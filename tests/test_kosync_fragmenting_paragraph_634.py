@@ -29,7 +29,9 @@ _STYLED = [
     f"and keeps going with <i>ordinary</i> words for a while longer."
     for n in range(2, 9)
 ]
-_BODY = "".join(f"<p>{t}</p>" for t in [_CLEAN, *_STYLED])
+# Paragraph 9 has no direct text node at all, so a raw p[9]/text().0 would miss.
+_WRAPPED = "<span class=\"calibre3\">Styled paragraph 9 sits wholly inside one span from its first word to its last.</span>"
+_BODY = "".join(f"<p>{t}</p>" for t in [_CLEAN, *_STYLED, _WRAPPED])
 
 
 class TestAudioToKoreaderStaysInTheTargetParagraph(_RealChainCase):
@@ -65,6 +67,11 @@ class TestAudioToKoreaderStaysInTheTargetParagraph(_RealChainCase):
             eighth = self._written_progress(self._pct_inside(8))
         self.assertEqual(fourth, "/body/DocFragment[1]/body/p[4].0")
         self.assertEqual(eighth, "/body/DocFragment[1]/body/p[8].0")
+
+    def test_paragraph_wrapped_in_one_span_is_written_as_its_block(self) -> None:
+        with _no_substitution(self):
+            ninth = self._written_progress(self._pct_inside(9))
+        self.assertEqual(ninth, "/body/DocFragment[1]/body/p[9].0")
 
     def test_generated_xpath_round_trips_into_its_paragraph(self) -> None:
         pct = self._pct_inside(6)

@@ -332,6 +332,17 @@ def _upsert_storyteller_mapping(
         selected_ebook_filename = web._ensure_bookfusion_ebook_cached(selected_ebook_source_id)
         if not selected_ebook_filename:
             return None, "Could not download the BookFusion book for linking", 502
+        # Hash the exact cached copy the sync parser opens, never a namesake elsewhere.
+        try:
+            precomputed_kosync_doc_id = web.container.ebook_parser().get_kosync_id(
+                web.container.epub_cache_dir() / selected_ebook_filename
+            )
+        except Exception as e:
+            web.logger.warning("⚠️ Could not compute KOSync hash for BookFusion '%s': %s",
+                               selected_ebook_source_id, e, exc_info=True)
+            precomputed_kosync_doc_id = None
+        if not precomputed_kosync_doc_id:
+            return None, "Could not compute KOSync ID for ebook", 404
 
     target_book = existing_book
     if mode_hint == "existing":
@@ -503,13 +514,23 @@ def _upsert_storyteller_mapping(
 
     if not web._may_absorb_mapping(migration_source_id):
         return None, web._FOREIGN_MAPPING_MESSAGE, 403
+    identity_filename, identity_source_id = resolved_ebook_filename, selected_ebook_source_id
+    if selected_ebook_source == "BookFusion":
+        prior_link = web.database_service.get_user_bookfusion_link_by_bookfusion_id(
+            web._active_bookfusion_link_user_id(), selected_ebook_source_id,
+        )
+        if prior_link and prior_link.get("abs_id") != target_book.abs_id:
+            return None, "This BookFusion book is already linked to another book in your library", 409
+        if not created_ebook_only and target_book.kosync_doc_id == kosync_doc_id:
+            # Same bytes: each reader's BookFusion id lives on their own link, not the shared row.
+            identity_filename = identity_source_id = None
     access = web._existing_mapping_access(
         None if created_ebook_only else target_book,
         kosync_doc_id=kosync_doc_id,
-        ebook_filename=resolved_ebook_filename,
+        ebook_filename=identity_filename,
         storyteller_uuid=selected_storyteller_uuid,
         ebook_source=selected_ebook_source,
-        ebook_source_id=selected_ebook_source_id,
+        ebook_source_id=identity_source_id,
     )
     if access == "join":
         web._persist_bookfusion_link_for_current_user(

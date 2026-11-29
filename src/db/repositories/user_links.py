@@ -117,6 +117,18 @@ class UserLinksMixin:
             ).first()
             return self._serialize_bookfusion_link(link) if link else None
 
+    def get_user_bookfusion_link_by_bookfusion_id(self, user_id: int, bookfusion_id: str) -> Optional[dict]:
+        """Return the user's link for one BookFusion book, whichever BookBridge book holds it."""
+        bf_id = str(bookfusion_id or "").strip()
+        if user_id is None or not bf_id:
+            return None
+        with self.get_session() as session:
+            link = session.query(UserBookFusionLink).filter(
+                UserBookFusionLink.user_id == user_id,
+                UserBookFusionLink.bookfusion_id == bf_id,
+            ).first()
+            return self._serialize_bookfusion_link(link) if link else None
+
     def get_user_bookfusion_links_for_books(self, user_id: int, abs_ids: list[str]) -> dict:
         """Return BookFusion links keyed by abs_id for a user's visible books."""
         if user_id is None or not abs_ids:
