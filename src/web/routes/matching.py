@@ -94,7 +94,7 @@ def match():
             return "Audiobook not found", 404
 
         if web._normalize_text_source_type(ebook_source) == "BookFusion" and ebook_source_id and web.request.form.get('action') != 'forge_match':
-            if audio_source not in ('ABS', *web._LIBRARY_AUDIO_SOURCES):
+            if audio_source and audio_source not in ('ABS', *web._LIBRARY_AUDIO_SOURCES):
                 return "BookFusion linking requires an audiobook", 400
             if audio_source == 'ABS' and not selected_ab:
                 return "Audiobook not found", 404

@@ -326,7 +326,12 @@ def _upsert_storyteller_mapping(
     selected_ebook_source_id = str(ebook_source_id).strip() if ebook_source_id is not None else None
     requested_abs_id = str(abs_id or "").strip() or None
     if selected_ebook_source == "BookFusion":
-        return None, "BookFusion links require an audiobook mapping", 400
+        if mode_hint != "ebook_only_create":
+            return None, "BookFusion links require an audiobook mapping", 400
+        # Always BookFusion's own cached copy: queue items carry a display title here.
+        selected_ebook_filename = web._ensure_bookfusion_ebook_cached(selected_ebook_source_id)
+        if not selected_ebook_filename:
+            return None, "Could not download the BookFusion book for linking", 502
 
     target_book = existing_book
     if mode_hint == "existing":
@@ -507,6 +512,9 @@ def _upsert_storyteller_mapping(
         ebook_source_id=selected_ebook_source_id,
     )
     if access == "join":
+        web._persist_bookfusion_link_for_current_user(
+            target_book.abs_id, selected_ebook_source, selected_ebook_source_id, title=abs_title,
+        )
         return target_book, None, None
     if access == "deny":
         return None, web._FOREIGN_MAPPING_MESSAGE, 403
@@ -620,6 +628,9 @@ def _upsert_storyteller_mapping(
     if isinstance(saved_book.kosync_doc_id, str) and saved_book.kosync_doc_id.strip():
         web.database_service.dismiss_suggestion(saved_book.kosync_doc_id)
     web._adopt_kosync_progress_for_book(saved_book.abs_id, saved_book.kosync_doc_id)
+    web._persist_bookfusion_link_for_current_user(
+        saved_book.abs_id, selected_ebook_source, selected_ebook_source_id, title=abs_title,
+    )
 
     if selected_storyteller_uuid:
         web._spawn_user_background(
