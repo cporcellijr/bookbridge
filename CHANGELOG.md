@@ -56,6 +56,14 @@ All notable changes to BookBridge will be documented in this file.
 
 ### Fixed
 
+- **More of the Classic interface is in Russian.** The request and edition-picker panels, the Job Queue, the Account and
+  integration pages, and the integration field labels added in 7.13 and 7.14 are now translated. Contributed by
+  [@chuzhba1-art](https://github.com/chuzhba1-art) in #636.
+
+- **Builds with the optional CTC aligner install a patched PyTorch.** Building the image with `INSTALL_CTC=true` now
+  requires torch and torchaudio 2.10 or newer, which fixes a high-severity PyTorch advisory. The standard image
+  doesn't include PyTorch and is unchanged. Contributed by [@splitsec2](https://github.com/splitsec2) in #635.
+
 - **Save integrations stays in view and shows when something is unsaved.** On **My Integrations** and an
   admin's per-user integrations page, in both interfaces, the Save integrations bar now stays at the bottom of
   the screen while you scroll. It is greyed out until you change something, then lights up with
