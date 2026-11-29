@@ -56,6 +56,15 @@ All notable changes to BookBridge will be documented in this file.
 
 ### Fixed
 
+- **Audiobook progress moves KOReader forward again in books with lots of inline formatting** (#634). In books
+  where most paragraphs carry italics or styling, BookBridge sent KOReader to an earlier, plain paragraph instead
+  of the one you'd reached, and kept sending the same one, so KOReader said the progress was already synchronized.
+  It now points at the paragraph you're actually in.
+
+- **A BookFusion book can be added without an audiobook** (#633). Choosing **No audiobook (ebook only)** with a
+  BookFusion copy, on Discover or the Match page, no longer stops with "BookFusion links require an audio mapping".
+  BookBridge downloads the book from BookFusion and syncs it with KOReader and your other ebook apps.
+
 - **More of the Classic interface is in Russian.** The request and edition-picker panels, the Job Queue, the Account and
   integration pages, and the integration field labels added in 7.13 and 7.14 are now translated. Contributed by
   [@chuzhba1-art](https://github.com/chuzhba1-art) in #636.
