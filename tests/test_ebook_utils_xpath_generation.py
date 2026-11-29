@@ -15,11 +15,21 @@ def _lxml_paragraphs(body_inner: str):
     return body, body.findall("p")
 
 
-class TestKOReaderXPathFragileParagraphSubstitution(unittest.TestCase):
+class TestKOReaderXPathFragileParagraphAnchor(unittest.TestCase):
+    """A <p> with inline children (<i>, <span>, <cite>...) anchors ITSELF.
+
+    It used to be swapped for the nearest clean sibling, which sent every
+    position in a run of styled paragraphs to the same earlier one (#634).
+    """
+
     def setUp(self):
         self.parser = EbookParser(books_dir=".")
 
-    def test_backward_substitution_to_clean_predecessor(self):
+    def _xpath(self, doc, index):
+        _, paragraphs = _lxml_paragraphs(doc)
+        return self.parser._build_crengine_safe_text_xpath(paragraphs[index], 17, doc)
+
+    def test_fragile_target_after_clean_paragraphs_keeps_its_own_paragraph(self):
         doc = (
             "<p>First clean paragraph with plenty of readable text content.</p>"
             "<p>Second clean paragraph with plenty of readable text content.</p>"
@@ -27,32 +37,23 @@ class TestKOReaderXPathFragileParagraphSubstitution(unittest.TestCase):
             "<p>Fourth fragile paragraph with <i>italic</i> word here.</p>"
             "<p>Target fragile paragraph with <i>another</i> italic span.</p>"
         )
-        _, paragraphs = _lxml_paragraphs(doc)
-        target = paragraphs[4]
-        xpath = self.parser._build_crengine_safe_text_xpath(target, 17, doc)
-        self.assertEqual(xpath, "/body/DocFragment[17]/body/p[3]/text().0")
+        self.assertEqual(self._xpath(doc, 4), "/body/DocFragment[17]/body/p[5]/text().0")
 
-    def test_forward_substitution_when_no_clean_predecessor(self):
+    def test_fragile_target_before_a_clean_paragraph_keeps_its_own_paragraph(self):
         doc = (
             "<p>Fragile <i>first</i> paragraph here for sure.</p>"
             "<p>Fragile <i>target</i> paragraph here for sure.</p>"
             "<p>Clean third paragraph with plenty of readable content.</p>"
         )
-        _, paragraphs = _lxml_paragraphs(doc)
-        target = paragraphs[1]
-        xpath = self.parser._build_crengine_safe_text_xpath(target, 17, doc)
-        self.assertEqual(xpath, "/body/DocFragment[17]/body/p[3]/text().0")
+        self.assertEqual(self._xpath(doc, 1), "/body/DocFragment[17]/body/p[2]/text().0")
 
-    def test_all_paragraphs_fragile_falls_back_to_original(self):
+    def test_all_paragraphs_fragile(self):
         doc = (
             "<p>Fragile <i>first</i> paragraph here for sure.</p>"
             "<p>Fragile <i>target</i> paragraph here for sure.</p>"
             "<p>Fragile <i>third</i> paragraph here for sure.</p>"
         )
-        _, paragraphs = _lxml_paragraphs(doc)
-        target = paragraphs[1]
-        xpath = self.parser._build_crengine_safe_text_xpath(target, 17, doc)
-        self.assertEqual(xpath, "/body/DocFragment[17]/body/p[2]/text().0")
+        self.assertEqual(self._xpath(doc, 1), "/body/DocFragment[17]/body/p[2]/text().0")
 
     def test_clean_target_unchanged(self):
         doc = (
@@ -60,55 +61,14 @@ class TestKOReaderXPathFragileParagraphSubstitution(unittest.TestCase):
             "<p>Second clean paragraph with plenty of readable text content.</p>"
             "<p>Third clean paragraph with plenty of readable text content.</p>"
         )
-        _, paragraphs = _lxml_paragraphs(doc)
-        target = paragraphs[2]
-        xpath = self.parser._build_crengine_safe_text_xpath(target, 17, doc)
-        self.assertEqual(xpath, "/body/DocFragment[17]/body/p[3]/text().0")
+        self.assertEqual(self._xpath(doc, 2), "/body/DocFragment[17]/body/p[3]/text().0")
 
-    def test_short_section_divider_paragraph_skipped(self):
-        doc = (
-            "<p>Clean opener paragraph with plenty of readable content.</p>"
-            "<p>· · • · ·</p>"
-            "<p>Target fragile paragraph with <i>italic</i> word here.</p>"
-        )
-        _, paragraphs = _lxml_paragraphs(doc)
-        target = paragraphs[2]
-        xpath = self.parser._build_crengine_safe_text_xpath(target, 17, doc)
-        self.assertEqual(xpath, "/body/DocFragment[17]/body/p[1]/text().0")
-
-    def test_cite_child_triggers_substitution(self):
+    def test_cite_child_counts_as_fragmenting(self):
         doc = (
             "<p>Clean opener paragraph with plenty of readable content.</p>"
             "<p>Quote citation: <cite>Cicero</cite> says hello.</p>"
         )
-        _, paragraphs = _lxml_paragraphs(doc)
-        target = paragraphs[1]
-        xpath = self.parser._build_crengine_safe_text_xpath(target, 17, doc)
-        self.assertEqual(xpath, "/body/DocFragment[17]/body/p[1]/text().0")
-
-    def test_bs4_helper_detects_fragmenting_children(self):
-        soup = BeautifulSoup(
-            "<body><p>Plain text only.</p>"
-            "<p>Has <i>italic</i> child here.</p></body>",
-            "html.parser",
-        )
-        ps = soup.find_all("p")
-        self.assertFalse(self.parser._p_has_fragmenting_inline_children(ps[0]))
-        self.assertTrue(self.parser._p_has_fragmenting_inline_children(ps[1]))
-
-    def test_bs4_find_clean_substitute_walks_backward_first(self):
-        soup = BeautifulSoup(
-            "<body>"
-            "<p>First clean paragraph with plenty of readable content.</p>"
-            "<p>Second clean paragraph with plenty of readable content.</p>"
-            "<p>Target has <i>italic</i> child causing fragility.</p>"
-            "<p>Fourth clean paragraph with plenty of readable content.</p>"
-            "</body>",
-            "html.parser",
-        )
-        ps = soup.find_all("p")
-        substitute = self.parser._find_clean_p_substitute(ps[2])
-        self.assertIs(substitute, ps[1])
+        self.assertEqual(self._xpath(doc, 1), "/body/DocFragment[17]/body/p[2]/text().0")
 
 
 class TestSplitXpathCharOffset(unittest.TestCase):

@@ -169,21 +169,14 @@ class _RealChainCase(unittest.TestCase):
     def _paragraph_of(offset: int, paragraph_starts: List[int]) -> int:
         return max(i for i, start in enumerate(paragraph_starts) if start <= offset)
 
-    def _acceptable_paragraphs(self, text: str, offset: int, paragraph_starts: List[int],
-                               substitutes: Optional[Dict[int, int]] = None) -> set:
+    def _acceptable_paragraphs(self, text: str, offset: int, paragraph_starts: List[int]) -> set:
         """Paragraphs a correct round trip may land in. An offset ON the
         separator space between two blocks belongs to neither, so both
-        neighbours are correct. `substitutes` maps a paragraph to the one a
-        KOReader XPath deliberately lands on instead: for a <p> with
-        fragmenting inline children, `_build_crengine_safe_text_xpath`
-        substitutes the nearest clean <p> sibling (a crengine compatibility
-        rule this test preserves, not judges)."""
+        neighbours are correct."""
         own = self._paragraph_of(offset, paragraph_starts)
         accepted = {own}
         if offset < len(text) and text[offset].isspace():
             accepted.add(self._paragraph_of(offset + 1, paragraph_starts))
-        if substitutes:
-            accepted |= {substitutes[p] for p in list(accepted) if p in substitutes}
         return accepted
 
     @staticmethod
@@ -206,8 +199,7 @@ class TestLocatorRoundTripIdentity(_RealChainCase):
     """char -> locator -> char lands in the SAME paragraph and chapter, at its
     start (the deliberate block-level snap)."""
 
-    def _assert_identity(self, name: str, formats: Tuple[str, ...] = ("xpath", "cfi"),
-                         xpath_substitutes: Optional[Dict[int, int]] = None) -> None:
+    def _assert_identity(self, name: str, formats: Tuple[str, ...] = ("xpath", "cfi")) -> None:
         filename, text, spine_map = self._book(name)
         paragraph_starts = self._paragraph_starts(text, spine_map)
         # Probe mid-paragraph (well past the opening) and at the paragraph start.
@@ -221,10 +213,7 @@ class TestLocatorRoundTripIdentity(_RealChainCase):
                         self.assertEqual(self._spine_of(back[fmt], spine_map), self._spine_of(offset, spine_map))
                         self.assertIn(
                             self._paragraph_of(back[fmt], paragraph_starts),
-                            self._acceptable_paragraphs(
-                                text, offset, paragraph_starts,
-                                substitutes=xpath_substitutes if fmt == "xpath" else None,
-                            ),
+                            self._acceptable_paragraphs(text, offset, paragraph_starts),
                             f"{fmt} round trip left the paragraph: {offset} -> {back[fmt]} "
                             f"({text[back[fmt]:back[fmt] + 20]!r})",
                         )
@@ -233,10 +222,9 @@ class TestLocatorRoundTripIdentity(_RealChainCase):
         self._assert_identity("nbsp")
 
     def test_inline_formatting(self) -> None:
-        """CFI keeps the exact paragraph. Paragraphs 2 and 3 both carry
-        inline markup, so the KOReader XPath lands on paragraph 1, the nearest
-        clean sibling, by design (see `_acceptable_paragraphs`)."""
-        self._assert_identity("inline", xpath_substitutes={1: 0, 2: 0})
+        """Paragraphs 2 and 3 carry inline markup; both locators still keep
+        the exact paragraph (#634: the XPath used to jump to paragraph 1)."""
+        self._assert_identity("inline")
 
     def test_chapter_boundaries(self) -> None:
         self._assert_identity("chapters")
@@ -251,9 +239,9 @@ class TestLocatorRoundTripIdentity(_RealChainCase):
 
     def test_scene_break(self) -> None:
         """A CFI into a short scene-break span resolves to the break, not to
-        the chapter start. The break's <p> wraps a <span>, so its KOReader
-        XPath takes the previous clean paragraph (index 1) by design."""
-        self._assert_identity("scene_break", xpath_substitutes={2: 1})
+        the chapter start. The break's <p> wraps a <span>; its KOReader XPath
+        anchors the break's own paragraph."""
+        self._assert_identity("scene_break")
 
 
 class TestAudioRoundTripThroughLocators(_RealChainCase):
