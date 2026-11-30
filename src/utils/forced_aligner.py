@@ -103,6 +103,10 @@ def container_timeline_filter(path: Union[str, os.PathLike]) -> Optional[str]:
     return None
 
 
+class AudioDecodeError(RuntimeError):
+    """ffmpeg could not decode a source audio file (a damaged or unsupported file)."""
+
+
 class ForcedAligner:
     """Lazily-loaded torchaudio MMS_FA forced aligner (see module docstring)."""
 
@@ -557,6 +561,10 @@ class ForcedAligner:
             )
             return alignment_map or None
 
+        except AudioDecodeError as e:
+            # A damaged audio file is a data problem the reader fixes, not a bridge fault.
+            logger.warning(f"⚠️ CTC forced alignment failed: {e}", exc_info=True)
+            return None
         except Exception as e:
             logger.error(f"❌ CTC forced alignment failed: {e}", exc_info=True)
             return None

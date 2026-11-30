@@ -641,7 +641,11 @@ class EbookParser:
             filepath = Path(filepath)
             with zipfile.ZipFile(filepath) as archive:
                 def read_entry(name, limit):
-                    if archive.getinfo(name).file_size > limit:
+                    try:
+                        info = archive.getinfo(name)
+                    except KeyError:
+                        raise zipfile.BadZipFile(f"no {name} entry") from None
+                    if info.file_size > limit:
                         raise ValueError(f"Cover extraction entry exceeds {limit} bytes")
                     with archive.open(name) as entry:
                         data = entry.read(limit + 1)
@@ -661,6 +665,9 @@ class EbookParser:
                     return False
                 opf_path = roots[0]
                 package = parse_metadata(opf_path)
+                get_persistent_condition_logger().resolve(
+                    logger, f"cover-not-epub:{filepath}", "✅ Cover extraction can read '%s' again", filepath,
+                )
                 images = package.xpath(
                     '//*[local-name()="manifest"]/*[local-name()="item"]'
                     '[starts-with(@media-type, "image/")]'
@@ -691,11 +698,11 @@ class EbookParser:
                     logger.debug(f"Extracted cover for {filepath.name}")
                     return True
                 return False
-        except (zipfile.BadZipFile, KeyError) as e:
+        except zipfile.BadZipFile as e:
             # A corrupt file or one missing its EPUB entries is a data problem, not a bridge fault.
             get_persistent_condition_logger().warn(
                 logger, f"cover-not-epub:{filepath}",
-                "⚠️ Skipping cover extraction for '%s': not a valid EPUB archive (%s: %s)",
+                "⚠️ Error extracting cover from '%s': not a valid EPUB archive (%s: %s)",
                 filepath, type(e).__name__, e, exc_info=True,
             )
             return False

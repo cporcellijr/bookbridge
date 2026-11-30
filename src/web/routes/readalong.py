@@ -214,7 +214,7 @@ def remove_readalong_epub_route(abs_id: str):
     except FileNotFoundError:
         return web.jsonify({"success": True, "removed": False, "message": "Source EPUB not found on disk."})
 
-    resolved = web.resolve_audiobook_folder(clients.bookorbit_client, audio_book_id)
+    resolved = web.resolve_audiobook_folder(clients.bookorbit_client, audio_book_id, require_readable=False)
     output_name = web._readalong_filename(web.Path(epub_path))
     output_path = resolved.folder / output_name if resolved else web.Path(output_name)
     ok = web._remove_readalong_epub_file(clients.bookorbit_client, audio_book_id, output_path)

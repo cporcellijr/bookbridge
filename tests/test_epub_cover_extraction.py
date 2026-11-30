@@ -205,5 +205,19 @@ def test_an_invalid_epub_is_a_warning_not_an_error(tmp_path, caplog, content):
     with caplog.at_level('WARNING'):
         assert not EbookParser(str(tmp_path)).extract_cover(source, target)
     assert not [r for r in caplog.records if r.levelname == 'ERROR']
-    assert "⚠️ Skipping cover extraction for" in caplog.text
+    assert "⚠️ Error extracting cover from" in caplog.text
     assert not target.exists()
+
+
+def test_a_repaired_epub_warns_again_if_it_breaks_again(tmp_path, caplog):
+    """The not-an-EPUB warning resets once the file reads cleanly, so a later break is not hidden at DEBUG."""
+    source, target = tmp_path / 'book.epub', tmp_path / 'cover.jpg'
+    parser = EbookParser(str(tmp_path))
+    with caplog.at_level('WARNING'):
+        source.write_bytes(b'not an epub')
+        parser.extract_cover(source, target)
+        make_epub(source, '<item id="c" href="images/art.jpg" media-type="image/jpeg" properties="cover-image"/>')
+        assert parser.extract_cover(source, target)
+        source.write_bytes(b'not an epub')
+        parser.extract_cover(source, target)
+    assert caplog.text.count("not a valid EPUB archive") == 2

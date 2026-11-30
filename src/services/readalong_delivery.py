@@ -131,8 +131,18 @@ class ResolvedAudioSource:
     track_paths: List[Path]
 
 
+def _can_read(path: Path) -> bool:
+    """Whether one byte of ``path`` can be read (``os.access`` passes for root on some mounts)."""
+    try:
+        with open(path, "rb") as handle:
+            handle.read(1)
+        return True
+    except OSError:
+        return False
+
+
 def resolve_audiobook_folder(
-    bookorbit_client: "BookOrbitClient", audio_book_id: object,
+    bookorbit_client: "BookOrbitClient", audio_book_id: object, *, require_readable: bool = True,
 ) -> Optional[ResolvedAudioSource]:
     """Resolve a BookOrbit audio entry's real track files and their shared folder.
 
@@ -141,7 +151,8 @@ def resolve_audiobook_folder(
     caller would have to download bytes with no folder to write into), a
     resolved path is not an existing readable file, or the tracks disagree about which
     folder they live in (unexpected for a normal BookOrbit entry, and not
-    safe to guess a destination from).
+    safe to guess a destination from). ``require_readable=False`` skips the
+    read check, for removal, which only needs the folder.
     """
     info = bookorbit_client.get_audiobook_info(audio_book_id)
     tracks = (info or {}).get("tracks") or []
@@ -156,7 +167,7 @@ def resolve_audiobook_folder(
         candidate = Path(raw)
         if not candidate.is_file():
             return None
-        if not os.access(candidate, os.R_OK):
+        if require_readable and not _can_read(candidate):
             # Visible but unreadable (mount permissions): ffmpeg would fail, so use the download path.
             logger.warning(
                 "⚠️ BookOrbit audio entry %s: track '%s' is not readable in this container; "

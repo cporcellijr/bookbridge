@@ -643,7 +643,7 @@ class ReadalongEpubActionTestCase(unittest.TestCase):
         )
 
         with patch.object(ws, "uc", return_value=clients), \
-             patch.object(ws, "resolve_audiobook_folder", return_value=resolved), \
+             patch.object(ws, "resolve_audiobook_folder", return_value=resolved) as mock_resolve, \
              patch.object(ws, "_remove_readalong_epub_file", return_value=True) as mock_remove:
             resp = self.client.post('/api/readalong-epub/rl-book-1/remove')
 
@@ -657,6 +657,8 @@ class ReadalongEpubActionTestCase(unittest.TestCase):
         # invented path.
         called_output_path = mock_remove.call_args[0][2]
         self.assertEqual(Path(called_output_path).parent, Path(self.temp_dir))
+        # An unreadable track must not turn removal into a bare filename that skips the disk copy.
+        self.assertEqual(mock_resolve.call_args.kwargs,{"require_readable": False})
         # The dashboard's read-along badge reads the latest read-along job, so a
         # removed read-along must clear those rows (and only those).
         self.mock_database_service.delete_jobs_for_book.assert_called_once_with(
