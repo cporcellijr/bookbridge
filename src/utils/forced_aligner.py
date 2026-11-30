@@ -23,6 +23,7 @@ linear interpolation absorb.
 from __future__ import annotations
 
 import bisect
+import errno
 import logging
 import os
 import re
@@ -337,13 +338,14 @@ class ForcedAligner:
                             stdout=out, stderr=subprocess.PIPE, check=True,
                         )
                     except subprocess.CalledProcessError as e:
-                        if e.returncode <= 0:  # a signal (OOM kill, shutdown) is not a damaged file
-                            raise
                         errors = (e.stderr or b"").decode("utf-8", "replace").strip()[-300:]
+                        # A signal (OOM kill, shutdown) or a full disk is not a damaged file.
+                        if e.returncode <= 0 or os.strerror(errno.ENOSPC) in errors:
+                            raise
                         raise AudioDecodeError(f"ffmpeg could not decode {path}: {errors}") from e
             num_samples = os.path.getsize(tmp_path) // 4
             if num_samples == 0:
-                raise ValueError("ffmpeg produced no audio samples")
+                raise AudioDecodeError("ffmpeg produced no audio samples")
         except Exception:
             try:
                 os.unlink(tmp_path)

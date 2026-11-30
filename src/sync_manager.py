@@ -572,6 +572,9 @@ class SyncManager:
         for client_name, client in self._iter_update_targets(active_clients, leader):
             if client_name in _COMPLETION_PROPAGATION_EXCLUDED_CLIENTS:
                 continue
+            if (getattr(current_states.get(client_name), 'current', None) or {}).get('_readalong_mirror'):
+                # BookOrbit finishes this format itself from the ebook side.
+                continue
             try:
                 if client_name.lower() == 'abs':
                     # A companion ABS copy has its own item id, not the book's.
@@ -1358,6 +1361,11 @@ class SyncManager:
             )
 
         audio_state.current['_readalong_mirror'] = True
+        if audio_state.current.get('pct') != audio_state.previous_pct:
+            # Nothing writes the mirror, so record what it reports here, before any
+            # no-write exit: the row would otherwise stay at its pre-mirror value, shown
+            # in the UI and re-detected as a change on every poll.
+            self._persist_state_snapshot(book, 'BookOrbitAudio', audio_state.current, time.time())
         get_persistent_condition_logger().warn(
             logger, key,
             f"🔗 '{abs_id}' '{title_snip}' BookOrbit read-along sync is active on entry "
@@ -6565,9 +6573,6 @@ class SyncManager:
                                 f"'{abs_id}' '{title_snip}' Skipping '{client_name}' write — "
                                 f"BookOrbit's read-along sync mirrors it from the ebook side"
                             )
-                            # Still record what it reports: the row is otherwise frozen at its
-                            # pre-mirror value, shown in the UI and re-detected as a change.
-                            self._persist_state_snapshot(book, client_name, client_state.current, time.time())
                             continue
                         if client_state and self._should_skip_deadband_rollback(
                             book, leader, leader_state, client_name, client_state, abs_id, title_snip

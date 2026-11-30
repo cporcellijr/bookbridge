@@ -7,6 +7,7 @@ are stubbed, so frame→time conversion, per-word token grouping and map assembl
 run for real. ``align_forced_and_store`` is tested for its store/fallback contract.
 """
 
+import logging
 import os
 import tempfile
 import unittest
@@ -750,3 +751,36 @@ def test_base_aligner_classifies_ffmpeg_exit_by_failure_type(
         record.levelname == ("ERROR" if expected_level == "WARNING" else "WARNING")
         for record in caplog.records
     )
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected_level"),
+    [("output-disk-full", logging.ERROR), ("empty-input", logging.WARNING)],
+)
+def test_mms_emissions_distinguish_output_failure_from_empty_audio(monkeypatch, caplog, failure, expected_level):
+    """Independent review of 221a0989: a full disk is a bridge fault (ERROR); a file that
+    decodes to nothing is a data problem (WARNING)."""
+    import subprocess
+    import sys
+    from unittest.mock import Mock
+    from src.utils import forced_aligner
+    aligner = forced_aligner.ForcedAligner()
+    aligner._sample_rate = 16000
+    monkeypatch.setattr(aligner, "is_available", lambda: True)
+    monkeypatch.setattr(aligner, "_load", Mock())
+    monkeypatch.setattr(forced_aligner, "container_timeline_filter", lambda _: None)
+    monkeypatch.setitem(sys.modules, "torch", Mock())
+
+    def run_ffmpeg(args, **kwargs):
+        if failure == "output-disk-full":
+            raise subprocess.CalledProcessError(
+                1, args, stderr=b"Error writing trailer: No space left on device",
+            )
+        return subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setattr(subprocess, "run", run_ffmpeg)
+
+    with caplog.at_level(logging.WARNING, logger="src.utils.forced_aligner"):
+        assert aligner.emissions_for("synthetic.wav") is None
+
+    assert [r.levelno for r in caplog.records if "CTC emissions failed" in r.getMessage()] == [expected_level]

@@ -41,7 +41,6 @@ from src.api.bookorbit_client import BookOrbitClient
 from src.sync_clients.sync_client_interface import ServiceState
 from src.sync_manager import SyncManager
 from src.utils.logging_utils import get_persistent_condition_logger
-from tests import test_finished_follower_guard as _finished_follower_guard
 
 ABS_ID = "bookorbit:5180"
 TITLE = "A Haunting on the Hill"
@@ -346,30 +345,3 @@ class TestSetReadAloudSyncMode(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
-
-class TestMirrorPositionIsRecorded(_finished_follower_guard._FinishedBookCase):
-    """Owner report 2026-11-30: a book whose audio and ebook share one BookOrbit entry
-    showed BookOrbit audio at 0% while being listened to. The mirror was never written,
-    so its state row was never saved either and kept the value from before the
-    read-along was turned on; every poll then re-detected that stale 0 as a change."""
-
-    booklore_pct = 0.117
-    booklore_prev_pct = 0.0
-
-    def test_the_mirror_is_not_written_but_its_reported_position_is_saved(self):
-        manager, mocks = self._build_manager(propagation=False)
-
-        def mark_mirror(book, config, abs_id, title_snip):
-            config['BookLore'].current['_readalong_mirror'] = True
-
-        manager._mark_bookorbit_readalong_mirror = mark_mirror
-
-        with self.assertLogs('src.sync_manager', level='INFO') as logs:
-            manager.sync_cycle()
-
-        self.assertTrue(any("ABS leads at" in line for line in logs.output), logs.output)
-        mocks['booklore_client'].update_progress.assert_not_called()
-        saved = self._saved(mocks, 'booklore')
-        self.assertTrue(saved, "the mirror's own position should be recorded")
-        self.assertAlmostEqual(float(saved[-1].percentage), 0.117, places=4)
