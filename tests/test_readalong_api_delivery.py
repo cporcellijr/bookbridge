@@ -176,6 +176,22 @@ def test_combined_library_folder_under_books_dir_uploads_with_local_tracks(api_e
     assert not list((api_env.tmp / "books" / "Combined").glob("*.readalong.epub"))
 
 
+def test_an_unreadable_track_warns_once_per_delivery(api_env, monkeypatch, caplog):
+    """The upload path resolved the tracks a second time, so every delivery logged
+    'is not readable in this container' twice for the same track."""
+    track = _make_audio(api_env.tmp / "books" / "Combined", name="book")
+    client = _UploadClient(folder_path="/books/Combined", root="/books", existing=False)
+    client._tracks = [{"id": 1, "absolute_path": str(track)}]
+    monkeypatch.setattr(readalong_delivery, "_can_read", lambda path: False)
+
+    with caplog.at_level(logging.WARNING):
+        result = _deliver(api_env, client)
+
+    assert result.delivery == "upload"
+    assert len(_FakeAdapter.instances) == 1  # unreadable, so the tracks were downloaded
+    assert caplog.text.count("is not readable in this container") == 1
+
+
 def test_name_conflict_publishes_a_distinct_revision_without_deleting_old_file(api_env, caplog):
     """9994: regenerate via a new attachment, not by deleting the existing one."""
     client = _UploadClient()

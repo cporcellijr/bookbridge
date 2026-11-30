@@ -34,6 +34,15 @@ _ABS_ALL_ITEMS_PERMISSIONS = ("accessAllLibraries", "accessAllTags", "accessExpl
 
 _ABS_ITEM_LISTING_TTL_SECONDS = 1800
 
+# Bridge-minted book keys: ebook-only mappings (`ebook-<kosync hash>`, `ebook:<key>`)
+# and library audiobooks served by Grimmory/BookOrbit. None names an ABS item.
+SYNTHETIC_KEY_PREFIXES = ("ebook-", "ebook:", "booklore:", "bookorbit:")
+
+
+def is_synthetic_book_key(item_id) -> bool:
+    """Whether ``item_id`` is a bridge-minted key rather than an ABS item id."""
+    return str(item_id or "").strip().lower().startswith(SYNTHETIC_KEY_PREFIXES)
+
 # ABS closes a user's open sessions on the same device when it starts another, so
 # credited listening gets its own device, apart from the per-push "bookbridge-bot".
 _ABS_LISTENING_DEVICE_ID = "bookbridge-listening"
@@ -1230,6 +1239,8 @@ class ABSClient:
             collection_name = os.environ.get("ABS_COLLECTION_NAME", "abs-kosync")
         if not isinstance(collection_name, str) or not collection_name.strip():
             return False
+        if is_synthetic_book_key(item_id):
+            return False
 
         self._update_session_headers()
         try:
@@ -1366,7 +1377,7 @@ class ABSClient:
 
     def remove_from_collection(self, item_id, collection_name="abs-kosync"):
         """Remove an audiobook from a collection."""
-        if not self.is_configured():
+        if not self.is_configured() or is_synthetic_book_key(item_id):
             return False
         self._update_session_headers()
         try:

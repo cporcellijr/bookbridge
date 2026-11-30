@@ -459,11 +459,13 @@ def _deliver_by_upload(
     confirm_timeout_seconds: float,
     confirm_poll_interval_seconds: float,
     progress_callback: Optional[ReadalongProgressCallback],
+    local_source: Optional[ResolvedAudioSource],
 ) -> Optional["ReadalongDeliveryResult"]:
     """Build in a staging dir and upload into the audio entry via BookOrbit's API.
 
     Used when the audio folder cannot be written directly (mismatched mounts,
-    or a folder inside the shared ebook library). Always removes the staging file.
+    or a folder inside the shared ebook library). ``local_source`` is the caller's
+    track resolution (``None`` downloads the tracks). Always removes the staging file.
     """
     abs_id = book.abs_id
     if _upload_destination_is_safe(bookorbit_client, audio_book_id) is None:
@@ -476,7 +478,7 @@ def _deliver_by_upload(
         )
         return None
 
-    resolved = resolve_audiobook_folder(bookorbit_client, audio_book_id)
+    resolved = local_source
     data_dir = Path(os.environ.get("DATA_DIR", "/data"))
     if resolved is not None:
         audio_paths = resolved.track_paths
@@ -706,7 +708,7 @@ def deliver_readalong_epub(
         )
         return None
 
-    resolved = resolve_audiobook_folder(bookorbit_client, audio_book_id)
+    local_source = resolved = resolve_audiobook_folder(bookorbit_client, audio_book_id)
     local_blocker = _local_delivery_blocker(bookorbit_client, audio_book_id, resolved)
     if local_blocker is not None:
         logger.info(
@@ -735,7 +737,7 @@ def deliver_readalong_epub(
         return _deliver_by_upload(
             parser, alignment_service, bookorbit_client, ebook_sync_client, book,
             audio_book_id, Path(epub_path), confirm_timeout_seconds,
-            confirm_poll_interval_seconds, progress_callback,
+            confirm_poll_interval_seconds, progress_callback, local_source,
         )
 
     output_path = resolved.folder / _readalong_filename(Path(epub_path))

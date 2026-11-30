@@ -105,6 +105,17 @@ class TestABSCollectionCreation(unittest.TestCase):
         self.assertIn("Internal Server Error", message)
         self.assertNotIn("collection id unavailable", message)
 
+    def test_a_bridge_minted_key_never_reaches_abs(self):
+        """Forge sends every non-'booklore:' id here, so a BookOrbit audiobook produced
+        'Could not resolve the library hosting item' (findings 9942/9943)."""
+        for key in ("bookorbit:5275", "booklore:12", "ebook-abc", "ebook:key"):
+            with self.subTest(key=key):
+                self.assertFalse(self.client.add_to_collection(key, "Synced with KOReader"))
+                self.assertFalse(self.client.remove_from_collection(key, "Synced with KOReader"))
+
+        self.client.session.get.assert_not_called()
+        self.client.session.post.assert_not_called()
+
     def test_blank_explicit_collection_name_skips_requests_instead_of_using_global(self):
         with patch.dict(os.environ, {"ABS_COLLECTION_NAME": "Global Shelf"}):
             for name in ("", " \t "):

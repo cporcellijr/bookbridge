@@ -2,7 +2,7 @@ import logging
 import os
 from typing import Optional
 
-from src.api.api_clients import ABSClient
+from src.api.api_clients import ABSClient, SYNTHETIC_KEY_PREFIXES as _SYNTHETIC_KEY_PREFIXES
 from src.db.models import Book, State
 from src.sync_clients.sync_client_interface import SyncClient, SyncResult, UpdateProgressRequest, ServiceState, ABS_ITEM_NOT_FOUND
 from src.utils.ebook_utils import EbookParser, build_readium_locator, parse_readium_locator
@@ -10,10 +10,6 @@ from src.utils.config_loader import env_truthy
 from src.utils.logging_utils import sanitize_log_data
 
 logger = logging.getLogger(__name__)
-
-# Bridge-minted book keys: ebook-only mappings (`ebook-<kosync hash>`, `ebook:<key>`)
-# and library audiobooks served by Grimmory/BookOrbit. None names an ABS item.
-_SYNTHETIC_KEY_PREFIXES = ("ebook-", "ebook:", "booklore:", "bookorbit:")
 
 class ABSEbookSyncClient(SyncClient):
     def __init__(self, abs_client: ABSClient, ebook_parser: EbookParser):
