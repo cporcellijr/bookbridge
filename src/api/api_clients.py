@@ -617,9 +617,8 @@ class ABSClient:
             return False
 
     def get_item_details(self, item_id):
-        # Keys BookBridge mints for books with no Audiobookshelf item (see
-        # web_server._is_synthetic_bridge_key); ABS can never serve them.
-        if str(item_id or "").lower().startswith(("ebook-", "ebook:", "booklore:", "bookorbit:")):
+        # ABS can never serve a key BookBridge minted for a book with no ABS item.
+        if is_synthetic_book_key(item_id):
             return None
         if not self.is_configured():
             logger.warning(
@@ -1239,7 +1238,7 @@ class ABSClient:
             collection_name = os.environ.get("ABS_COLLECTION_NAME", "abs-kosync")
         if not isinstance(collection_name, str) or not collection_name.strip():
             return False
-        if is_synthetic_book_key(item_id):
+        if not self.is_configured() or is_synthetic_book_key(item_id):
             return False
 
         self._update_session_headers()
