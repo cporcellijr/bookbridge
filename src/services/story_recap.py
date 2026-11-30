@@ -234,9 +234,36 @@ def merge_characters(sections: list[dict]) -> list[dict]:
                     entry["name"] = real
             for key in keys + [_match_key(entry["name"])]:
                 index.setdefault(key, entry)
+    entries = _fold_first_names(entries)
     ranked = sorted(entries, key=lambda e: (_ROLE_ORDER.get(e["role"].casefold(), 4), -e["appearances"],
                                             e["first"], e["name"].casefold()))
     return ranked[:_MAX_CHARACTERS]
+
+
+def _fold_first_names(entries: list[dict]) -> list[dict]:
+    """Fold a one-word entry into the only full name that starts with it ("Noah" into "Noah Ashe").
+
+    A surname alone is left apart (it may be a relative), and so is a first name
+    two full names share.
+    """
+    full = [e for e in entries if " " in e["name"]]
+    kept = []
+    for entry in entries:
+        matches = [] if " " in entry["name"] else [
+            e for e in full if _match_key(e["name"]).split()[0] == _match_key(entry["name"])]
+        if len(matches) != 1:
+            kept.append(entry)
+            continue
+        target = matches[0]
+        for alias in [entry["name"], *entry["aliases"]]:
+            if _match_key(alias) not in {_match_key(a) for a in target["aliases"]} | {_match_key(target["name"])}:
+                target["aliases"].append(alias)
+        target["appearances"] += entry["appearances"]
+        target["first"] = min(target["first"], entry["first"])
+        target["role"] = target["role"] or entry["role"]
+        target["description"] = target["description"] or entry["description"]
+        target["connections"] = target["connections"] or entry["connections"]
+    return kept
 
 
 def book_type(sections: list[dict]) -> str:

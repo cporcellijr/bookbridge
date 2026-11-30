@@ -148,6 +148,20 @@ def test_names_match_without_a_leading_article():
     assert [(m["name"], m["aliases"], m["description"]) for m in merged] == [("Jamie", ["Narrator"], "worried")]
 
 
+def test_a_first_name_folds_into_the_one_full_name_that_starts_with_it():
+    merged = merge_characters([
+        {"characters": [{"name": "Noah", "role": "Protagonist", "description": "a student"},
+                        {"name": "Alex", "description": "a friend"}, {"name": "Ashe", "description": "his father"}]},
+        {"characters": [{"name": "Noah Ashe", "role": "Protagonist", "description": "a warlock now"},
+                        {"name": "Alex Reed", "description": "x"}, {"name": "Alex Moore", "description": "y"}]},
+    ])
+    noah = next(m for m in merged if m["name"] == "Noah Ashe")
+    assert noah["aliases"] == ["Noah"] and noah["first"] == 1 and noah["appearances"] == 2
+    assert noah["description"] == "a warlock now"
+    assert sorted(m["name"] for m in merged) == ["Alex", "Alex Moore", "Alex Reed", "Ashe", "Noah Ashe"], \
+        "a shared first name and a bare surname stay apart"
+
+
 def test_a_bare_string_alias_is_not_split_into_letters():
     merged = merge_characters([
         {"characters": [{"name": "Jim", "aliases": "Jim Hawkins", "connections": "Long John (friend)"}]},
