@@ -93,8 +93,19 @@ def test_bookorbit_audio_observation_is_saved_when_no_write_is_needed(mirror_cyc
     assert saved == [current_audio]
 
 
-def test_completion_propagation_does_not_write_to_bookorbit_audio_mirror(mirror_cycle):
-    manager, book, audio, ebook, _ = mirror_cycle
+def test_completion_finishes_the_audio_mirror_before_the_ebook(mirror_cycle):
+    """Live 2026-11-30: BookOrbit's read-along sync does not move the audio when the ebook
+    gets a bare 100%, so completion must write the mirror too. It goes first: its end can
+    pull the ebook back to the narrated end, and the ebook's 100% must land last."""
+    manager, book, audio, ebook, reader = mirror_cycle
+    # Ebook first in the client order, so only the deliberate ordering puts the audio first.
+    manager.sync_clients = {"BookOrbit": ebook, "BookOrbitAudio": audio, "KoSync": reader}
+    order = []
+    for name, client in (("BookOrbit", ebook), ("BookOrbitAudio", audio)):
+        client.update_progress.side_effect = (
+            lambda _book, request, _name=name, _ret=client.update_progress.return_value:
+            (order.append((_name, request.locator_result.percentage)), _ret)[1]
+        )
     manager._completion_propagation_enabled.return_value = True
     manager._normalize_for_cross_format_comparison = Mock(return_value=None)
     manager.database_service.get_states_for_book.return_value = [
@@ -108,9 +119,4 @@ def test_completion_propagation_does_not_write_to_bookorbit_audio_mirror(mirror_
 
     manager._sync_cycle_internal(target_abs_id=book.abs_id)
 
-    ebook.update_progress.assert_called_once()
-    assert ebook.update_progress.call_args.args[1].locator_result.percentage == 1.0
-    assert not audio.update_progress.called, (
-        f"Completion directly pushed {audio.update_progress.call_args.args[1].locator_result.percentage:.0%} "
-        "to the audio mirror"
-    )
+    assert order == [("BookOrbitAudio", 1.0), ("BookOrbit", 1.0)]

@@ -569,11 +569,15 @@ class SyncManager:
         current_time = time.time()
         failed: dict[str, SyncResult] = {}
         current_states = current_states or {}
-        for client_name, client in self._iter_update_targets(active_clients, leader):
+        def is_mirror(target) -> bool:
+            return bool((getattr(current_states.get(target[0]), 'current', None) or {}).get('_readalong_mirror'))
+
+        # BookOrbit's read-along sync does not finish its audio from a bare 100% ebook write
+        # (live 2026-11-30), so the mirror is written too, and first: its end can pull the
+        # ebook back to the narrated end, and the ebook's 100% must land last.
+        targets = sorted(self._iter_update_targets(active_clients, leader), key=lambda t: not is_mirror(t))
+        for client_name, client in targets:
             if client_name in _COMPLETION_PROPAGATION_EXCLUDED_CLIENTS:
-                continue
-            if (getattr(current_states.get(client_name), 'current', None) or {}).get('_readalong_mirror'):
-                # BookOrbit finishes this format itself from the ebook side.
                 continue
             try:
                 if client_name.lower() == 'abs':
