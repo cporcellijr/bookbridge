@@ -169,6 +169,13 @@ class TestResolveBookPathGeneratedCacheNames(unittest.TestCase):
             with self.subTest(filename=filename):
                 self._assert_cache_hit_without_walk(filename)
 
+    def test_cwa_download_names_resolve_from_cache_first(self):
+        # Both shapes found in the live cache: CWA book id and the older title form.
+        # Each cold lookup walked every library root twice first (~8s on the 9p mount).
+        for filename in ("cwa_1264.epub", "cwa_Zodiac_Academy__The_Awakening.epub"):
+            with self.subTest(filename=filename):
+                self._assert_cache_hit_without_walk(filename)
+
     def test_generated_name_missing_from_cache_still_searches_library(self):
         filename = f"{ABS_ITEM_ID}_direct.epub"
         lib_file = self.books_dir / "Author A" / filename
@@ -197,6 +204,8 @@ class TestIsManagedCacheFilename(unittest.TestCase):
             f"{ABS_ITEM_ID}_cwa.epub",
             f"{ABS_ITEM_ID}_abs_search.epub",
             "li_8gch9ve09orgn4fdz8_direct.pdf",
+            "cwa_1264.epub",
+            "cwa_The_Dare.epub",
         ):
             with self.subTest(name=name):
                 self.assertTrue(is_managed_cache_filename(name))
