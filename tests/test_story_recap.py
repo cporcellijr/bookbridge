@@ -1,0 +1,212 @@
+"""Story so far + characters on the book page (``services/story_recap.py``).
+
+The recap must never use text past the reader's furthest position, and it is built
+once per book text and reused.
+"""
+
+import os
+import threading
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+
+from src.db.database_service import DatabaseService
+from src.db.models import Book
+from src.services.story_recap import (
+    StoryRecapService,
+    furthest_fraction,
+    merge_characters,
+    plan_sections,
+    sections_read,
+)
+from tests.test_ui_new_foundation import TestUiModeRoutes
+
+
+def _book_text(parts: int = 4, size: int = 1000) -> tuple[str, list[dict]]:
+    chapters = [(f"Chapter {i} " + "word " * (size // 5)).strip() for i in range(parts)]
+    text, spine, pos = "", [], 0
+    for chapter in chapters:
+        spine.append({"start": pos, "end": pos + len(chapter)})
+        text += chapter + " "
+        pos += len(chapter) + 1
+    return text, spine
+
+
+class _Parser:
+    def __init__(self, text, spine):
+        self.text, self.spine = text, spine
+
+    def resolve_book_path(self, name):
+        return name
+
+    def extract_text_and_map(self, path):
+        return self.text, self.spine
+
+
+class _Llm:
+    def __init__(self):
+        self.prompts = []
+
+    def recap_json(self, prompt, model):
+        self.prompts.append(prompt)
+        if prompt.startswith("Here are summaries"):
+            return {"recap": "Everything so far."}
+        part = len([p for p in self.prompts if not p.startswith("Here are")])
+        return {"summary": f"Part {part} happened.", "characters": [{"name": "Ada Vale", "note": f"note {part}"}]}
+
+
+def _join_builds():
+    for thread in threading.enumerate():
+        if thread.name == "story-recap":
+            thread.join(timeout=10)
+
+
+@pytest.fixture
+def database(tmp_path):
+    service = DatabaseService(str(tmp_path / "recap.db"))
+    yield service
+    service.db_manager.close()
+
+
+def test_sections_cover_the_text_and_end_on_chapter_breaks():
+    text, spine = _book_text(parts=6, size=1000)
+    sections = plan_sections(text, spine, size=2500)
+    assert sections[0][0] == 0 and sections[-1][1] == len(text)
+    assert all(a[1] == b[0] for a, b in zip(sections, sections[1:])), "contiguous, no gaps"
+    assert all(end - start <= 2500 for start, end in sections)
+    chapter_starts = {s["start"] for s in spine}
+    assert all(end in chapter_starts for _start, end in sections[:-1]), sections
+
+
+def test_an_unbroken_text_is_cut_at_whitespace():
+    text = "word " * 2000
+    sections = plan_sections(text, [], size=1000)
+    assert all(text[end - 1] != " " or text[end] == " " for _s, end in sections[:-1])
+    assert all(end - start <= 1000 for start, end in sections)
+
+
+def test_only_fully_read_sections_count():
+    sections = [(0, 100), (100, 200), (200, 300)]
+    assert sections_read(sections, 300, None) == 0
+    assert sections_read(sections, 300, 0.5) == 1, "the half-read second part would spoil"
+    assert sections_read(sections, 300, 2 / 3) == 2
+    assert sections_read(sections, 300, 1.0) == 3
+
+
+def test_furthest_position_across_services():
+    states = [SimpleNamespace(percentage=0.2), SimpleNamespace(percentage=0.45),
+              SimpleNamespace(percentage=None), SimpleNamespace(percentage=7)]
+    assert furthest_fraction(states) == 0.45
+    assert furthest_fraction([]) is None
+
+
+def test_characters_merge_by_name_and_keep_the_latest_note():
+    merged = merge_characters([
+        {"characters": [{"name": "Ada Vale", "note": "a pilot"}, {"name": "Bo", "note": "her dog"}]},
+        {"characters": [{"name": "ada  vale", "note": "now a captain"}, {"name": "", "note": "x"}]},
+    ])
+    assert merged[0] == {"name": "Ada Vale", "first": 1, "appearances": 2, "note": "now a captain"}
+    assert [m["name"] for m in merged] == ["Ada Vale", "Bo"]
+
+
+def test_build_stops_at_the_readers_position_and_is_reused(database):
+    text, spine = _book_text(parts=8, size=4000)
+    sections = plan_sections(text, spine)
+    llm = _Llm()
+    service = StoryRecapService(database, _Parser(text, spine), llm)
+    book = Book(abs_id="b1", abs_title="Example", ebook_filename="example.epub")
+    position = sections[1][1] / len(text) + 0.001  # two parts fully read, the third started
+
+    assert service.view(book, position)["state"] == "building"
+    assert service.ensure_built(book, position) is True
+    _join_builds()
+
+    view = service.view(book, position)
+    assert view["state"] == "ready" and view["done"] == 2 and view["total"] == 2
+    assert view["recap"] == "Everything so far."
+    assert [p["summary"] for p in view["parts"]] == ["Part 1 happened.", "Part 2 happened."]
+    assert view["characters"][0]["note"] == "note 2"
+    unread = text[sections[2][0]:sections[2][1]]
+    assert all(unread not in prompt for prompt in llm.prompts), "never sends text past the reader"
+
+    calls = len(llm.prompts)
+    assert service.ensure_built(book, position) is False
+    assert len(llm.prompts) == calls, "a ready recap is not rebuilt"
+
+
+def test_a_failed_part_keeps_what_was_built(database):
+    text, spine = _book_text(parts=8, size=4000)
+    llm = _Llm()
+    llm.recap_json = lambda prompt, model: None
+    service = StoryRecapService(database, _Parser(text, spine), llm)
+    book = Book(abs_id="b2", abs_title="Example", ebook_filename="example.epub")
+    service.ensure_built(book, 1.0)
+    _join_builds()
+    assert service.view(book, 1.0)["done"] == 0
+    assert not StoryRecapService._building, "a failed build frees its slot"
+    calls = []
+    llm.recap_json = lambda prompt, model: calls.append(prompt)
+    assert service.ensure_built(book, 1.0) is False, "no retry straight away: the page polls every 20 s"
+    StoryRecapService._failed_at.clear()
+    assert service.ensure_built(book, 1.0) is True, "retried once the back-off has passed"
+    _join_builds()
+    StoryRecapService._failed_at.clear()
+
+
+def test_audiobook_only_book_has_no_recap(database):
+    service = StoryRecapService(database, _Parser("", []), _Llm())
+    assert service.view(Book(abs_id="b3", abs_title="Audio"), 0.5) == {"state": "unavailable"}
+
+
+class TestRecapRoute(unittest.TestCase):
+    setUp = TestUiModeRoutes.setUp
+    tearDown = TestUiModeRoutes.tearDown
+    _login = TestUiModeRoutes._login
+
+    def _ready(self):
+        self.service.save_book(Book(abs_id="rc-owned", abs_title="Example", ebook_filename="rc.epub", status="active"))
+        self.service.link_user_book(self.reader.id, "rc-owned")
+        self.service.set_user_credential(self.reader.id, "UI_MODE", "new")
+        self._login("ui-reader")
+
+    def _with_setting(self, value):
+        prior = os.environ.get("STORY_RECAP_ENABLED")
+        os.environ["STORY_RECAP_ENABLED"] = value
+        self.addCleanup(lambda: os.environ.pop("STORY_RECAP_ENABLED", None) if prior is None
+                        else os.environ.__setitem__("STORY_RECAP_ENABLED", prior))
+
+    def test_off_by_default_and_hidden_on_the_page(self):
+        self._ready()
+        os.environ.pop("STORY_RECAP_ENABLED", None)
+        self.assertEqual(self.client.get("/api/book/rc-owned/recap").status_code, 404)
+        self.assertNotIn("data-book-recap", self.client.get("/book/rc-owned").get_data(as_text=True))
+
+    def test_enabled_with_true_or_on(self):
+        for value in ("true", "on"):
+            with self.subTest(value=value):
+                self._ready()
+                self._with_setting(value)
+                with patch("src.web.routes.book.StoryRecapService.view", return_value={"state": "not_started"}):
+                    response = self.client.get("/api/book/rc-owned/recap")
+                self.assertEqual((response.status_code, response.json), (200, {"state": "not_started"}))
+                self.assertIn("data-book-recap", self.client.get("/book/rc-owned").get_data(as_text=True))
+
+    def test_another_readers_book_is_404(self):
+        self._ready()
+        self._with_setting("true")
+        self.service.save_book(Book(abs_id="rc-other", abs_title="Secret", ebook_filename="s.epub"))
+        self.service.link_user_book(self.admin.id, "rc-other")
+        with patch("src.web.routes.book.StoryRecapService.view", side_effect=AssertionError("leak")):
+            self.assertEqual(self.client.get("/api/book/rc-other/recap").status_code, 404)
+
+    def test_missing_parts_start_a_build(self):
+        self._ready()
+        self._with_setting("true")
+        with patch("src.web.routes.book.StoryRecapService.view",
+                   return_value={"state": "building", "building": False, "done": 0, "total": 3}), \
+             patch("src.web.routes.book.StoryRecapService.ensure_built", return_value=True) as build:
+            body = self.client.get("/api/book/rc-owned/recap").json
+        build.assert_called_once()
+        self.assertTrue(body["building"])

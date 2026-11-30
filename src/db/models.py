@@ -1090,6 +1090,30 @@ class KOReaderPageStat(Base):
         self.uploaded_at = utcnow()
 
 
+class StoryRecapEntry(Base):
+    """A cached LLM story-recap result for one book text (``services/story_recap.py``).
+
+    ``kind`` 'section' holds one section's summary and characters (``idx`` = section
+    number); 'rollup' holds the "story so far" written from sections ``0..idx-1``.
+    Keyed by the text's hash, not a book or user, so readers of the same EPUB share it.
+    """
+    __tablename__ = 'story_recap_entries'
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    text_key = Column(String(64), nullable=False)
+    kind = Column(String(16), nullable=False)
+    idx = Column(Integer, nullable=False)
+    start_char = Column(Integer, nullable=True)
+    end_char = Column(Integer, nullable=True)
+    model = Column(String(128), nullable=True)
+    payload = Column(Text, nullable=False)
+    created_at = Column(DateTime, default=utcnow)
+
+    __table_args__ = (
+        UniqueConstraint('text_key', 'kind', 'idx', name='uq_story_recap_entry'),
+    )
+
+
 class KOReaderBookStatus(Base):
     """
     Per-device KOReader reading status, read from each device's ``.sdr`` sidecar.

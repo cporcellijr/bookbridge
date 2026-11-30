@@ -119,6 +119,9 @@
             'Try again. Your saved progress was not changed.': _('Try again. Your saved progress was not changed.')
             }|tojson }});
             window.BB_STRINGS['Unlink BookFusion?'] = {{ _('Unlink BookFusion?')|tojson }};
+            window.BB_STRINGS['Reading the book for your recap: part {done} of {total}…'] = {{ _('Reading the book for your recap: part {done} of {total}…')|tojson }};
+            window.BB_STRINGS['Up to {pct}% of the book'] = {{ _('Up to {pct}%% of the book')|tojson }};
+            window.BB_STRINGS['Your recap is still being written.'] = {{ _('Your recap is still being written.')|tojson }};
             window.BB_STRINGS['{count} pages'] = {% call(n) plural_forms() %}{{ ngettext('{count} page', '{count} pages', n) }}{% endcall %};
         </script>
         <script src="/static/js/hardcover-modal.js"></script>

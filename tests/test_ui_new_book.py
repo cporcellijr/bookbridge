@@ -303,6 +303,9 @@ class TestBookScriptsMatchClassic(unittest.TestCase):
     # Lines written for the drawer, and Classic helpers the copy skips (reset-menu dropdown, CTC badge poll).
     NEW_ONLY = ("form.target = '_top';", "window.top.location.assign('/');",
                 "window.BB_STRINGS['Unlink BookFusion?']",
+                "window.BB_STRINGS['Reading the book for your recap",
+                "window.BB_STRINGS['Up to {pct}% of the book']",
+                "window.BB_STRINGS['Your recap is still being written.']",
                 '<script src="/static/js/reading-position-preview.js"></script>',
                 '<script src="/static/js/next/book.js"></script>',
                 '<script src="/static/js/next/current-chapter.js"></script>')

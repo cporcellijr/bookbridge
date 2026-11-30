@@ -140,6 +140,7 @@ def settings():
             'OLLAMA_TRACKER_MATCH',
             'OLLAMA_LIBRARY_MATCH',
             'OLLAMA_EBOOK_TEXT_FALLBACK',
+            'STORY_RECAP_ENABLED',
             'DIAGNOSTICS_OPT_IN',
             'WHISPER_CPP_SEND_ORIGINAL',
             'WHISPER_VAD_FILTER',

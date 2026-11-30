@@ -162,6 +162,12 @@ summary::-webkit-details-marker { display: none; }
 .book-section h2 { font-size: 1.1rem; margin: 0 0 16px; }
 .book-about-text { margin: 0; white-space: pre-line; }
 .book-about-text.is-clamped { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 5; line-clamp: 5; overflow: hidden; }
+.book-recap-meta { margin: 0 0 8px; opacity: .7; font-size: .9em; }
+.book-recap-text p { margin: 0 0 10px; }
+.book-recap-more { margin-top: 10px; }
+.book-recap-more summary { cursor: pointer; font-weight: 600; }
+.book-recap-characters, .book-recap-parts { margin: 8px 0 0; padding-left: 20px; }
+.book-recap-characters li, .book-recap-parts li { margin-bottom: 6px; }
 .book-about-toggle { margin-top: 8px; padding: 0; border: 0; background: none; color: inherit; text-decoration: underline; font: inherit; cursor: pointer; }
 .book-alert { margin-top: 14px; padding: 12px 14px; border: 1px solid var(--warn); border-radius: 10px; }
 .book-alert h3 { margin: 0 0 6px; font-size: .95rem; color: var(--warn); }

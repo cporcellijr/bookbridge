@@ -34,6 +34,7 @@ from .repositories.booklore import BookloreMixin
 from .repositories.embeddings import EmbeddingsMixin
 from .repositories.suggestions import SuggestionsMixin
 from .repositories.koreader_status import KOReaderStatusMixin
+from .repositories.story_recap import StoryRecapMixin
 from .repositories.credentials import CredentialsMixin
 from .repositories.settings import SettingsMixin
 from .repositories.users import UsersMixin
@@ -59,6 +60,7 @@ class DatabaseService(
     EmbeddingsMixin,
     SuggestionsMixin,
     KOReaderStatusMixin,
+    StoryRecapMixin,
     CredentialsMixin,
     SettingsMixin,
     UsersMixin,

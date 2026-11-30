@@ -195,6 +195,35 @@ class OllamaClient:
             timeout=120,
         )
 
+    def recap_json(self, prompt: str, model: str, num_predict: int = 1500) -> Optional[dict]:
+        """Long-form JSON answer for story recaps, or None.
+
+        Not gated by OLLAMA_ENABLED: recaps have their own switch, so they can run
+        while the other LLM features stay off. Uses the model's own context size, so
+        a model shared with another app is not reloaded with a different one.
+        """
+        try:
+            r = self._post(
+                f"{self.base_url}/api/chat",
+                self._with_keep_alive({
+                    "model": model,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "stream": False,
+                    "format": "json",
+                    "think": False,
+                    "options": {"temperature": 0.2, "num_predict": num_predict},
+                }),
+                timeout=900,
+            )
+            if r.status_code != 200:
+                logger.warning(f"Ollama recap /api/chat returned {r.status_code}")
+                return None
+            parsed = json.loads(((r.json() or {}).get("message") or {}).get("content") or "null")
+            return parsed if isinstance(parsed, dict) else None
+        except Exception as e:
+            logger.warning(f"Ollama recap failed: {e}", exc_info=True)
+            return None
+
     def judge(self, prompt: str, schema: Optional[dict] = None) -> Optional[dict]:
         """Run a JSON-mode chat completion and return the parsed object, or None.
 

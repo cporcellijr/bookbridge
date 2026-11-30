@@ -2081,6 +2081,25 @@
                 </div>
             </div>
 
+            <div class="settings-section">
+                <div class="section-header">
+                    <h3>{{ _('Story so far') }}</h3>
+                </div>
+                <div class="section-body">
+                    <div class="checkbox-wrapper full-width">
+                        <input type="checkbox" id="story_recap" name="STORY_RECAP_ENABLED" {% if
+                            get_bool('STORY_RECAP_ENABLED') %}checked{% endif %}>
+                        <label for="story_recap">{{ _('Show a "Story so far" recap and character list on each book page') }}</label>
+                        <div class="help-text">{{ _('Your Ollama server (the URL above) reads the ebook up to your furthest position, ebook or audio, and never past it. Works without turning on the other AI features. A novel takes a while the first time; after that only the new parts are read.') }}</div>
+                    </div>
+                    <div class="form-group">
+                        <label>{{ _('Model for recaps') }}</label>
+                        <input type="text" name="STORY_RECAP_MODEL" value="{{ get_val('STORY_RECAP_MODEL') }}" placeholder="{{ get_val('OLLAMA_CHAT_MODEL') }}">
+                        <small>{% trans trimmed %}An Ollama model name exactly as <code>ollama list</code> shows it, such as <code>qwen2.5:14b</code>. Empty uses the chat model above.{% endtrans %}</small>
+                    </div>
+                </div>
+            </div>
+
             </div><!-- /ai panel -->
 
             <div class="tab-panel" data-panel="system">
