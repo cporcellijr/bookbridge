@@ -220,6 +220,7 @@ BOOKORBIT_AUDIO = {"audio_source": "BookOrbit", "audio_source_id": "5114", "brid
 def _edition_scanner(pool=(BOOKORBIT_AUDIO,)):
     svc = _service()
     svc.database_service.get_book.return_value = None
+    svc.database_service.get_book_by_audio_source.return_value = None
     svc._build_audiobook_candidate_pool = lambda *_a, **_k: [dict(c) for c in pool]
     return svc
 
@@ -254,9 +255,23 @@ def test_ebook_scan_falls_back_for_two_audiobooks_language_other_source_or_mappe
     assert all("authority" not in m for m in (result or {}).get("matches", []))
 
 
-def _watch(client, scanner=None, mapped_audio=None):
+def _mapped_under_old_key(source, source_id):
+    """A BookOrbit audiobook mapped before BookOrbit was its audio source: an ABS-style key."""
+    return MagicMock(abs_id="d3845713-old-abs-key") if (source, str(source_id)) == ("BookOrbit", "5114") else None
+
+
+def test_ebook_scan_falls_back_when_the_audiobook_is_mapped_under_an_old_key():
+    svc = _edition_scanner()
+    svc.database_service.get_book_by_audio_source.side_effect = _mapped_under_old_key
+    result = svc._scan_single_ebook(_ebook_anchor(), svc._build_audiobook_candidate_pool())
+
+    assert all("authority" not in m for m in (result or {}).get("matches", []))
+
+
+def _watch(client, scanner=None, mapped_audio=None, audio_source_lookup=None):
     db = MagicMock()
     db.get_book.side_effect = lambda key: mapped_audio if key == "bookorbit:5114" else None
+    db.get_book_by_audio_source.side_effect = audio_source_lookup or (lambda *_a: None)
     db.get_book_by_ebook_filename.return_value = None
     db.get_book_by_ebook_source.return_value = None
     db.get_shelf_watch_scan.return_value = None
@@ -322,6 +337,14 @@ def test_listening_watch_leaves_ambiguous_mapped_or_disabled_audiobooks_alone(eb
     client = _listening_client(ebook_ids, *languages)
     watch, mapping = _watch(client, mapped_audio=mapped_audio)
     with patch.dict(os.environ, {**WATCH_ON, "BOOKORBIT_READING_WATCH_ENABLED": enabled}):
+        assert watch._process_listening_watch() == 0
+
+    mapping.create_audio_mapping_from_match.assert_not_called()
+
+
+def test_listening_watch_leaves_an_audiobook_mapped_under_an_old_key_alone():
+    watch, mapping = _watch(_listening_client(), audio_source_lookup=_mapped_under_old_key)
+    with patch.dict(os.environ, WATCH_ON):
         assert watch._process_listening_watch() == 0
 
     mapping.create_audio_mapping_from_match.assert_not_called()
@@ -472,6 +495,7 @@ def test_koreader_discovery_maps_an_unknown_ebook_to_its_grouped_audiobook():
     db = MagicMock()
     db.get_book_by_ebook_filename.return_value = None
     db.get_book.return_value = None
+    db.get_book_by_audio_source.return_value = None
     container = MagicMock()
     container.ebook_parser.return_value.get_book_metadata.return_value = {}
     mapping = container.book_mapping_service.return_value
@@ -513,6 +537,20 @@ def test_koreader_edition_candidate_needs_one_unmapped_same_language_bookorbit_a
     with patch.object(ks, "_database_service", db), \
             patch.object(ks, "_resolve_library_ebook_source", return_value=(source, "2348")), \
             patch.object(ks, "_discovery_client", return_value=bookorbit):
+        assert ks._bookorbit_edition_audio_candidate("a.epub") is None
+
+
+def test_koreader_edition_candidate_skips_an_audiobook_mapped_under_an_old_key():
+    from src.api import kosync_server as ks
+    bookorbit = MagicMock()
+    bookorbit.get_book_by_id.side_effect = lambda book_id, allow_refresh=True: {
+        2348: {"id": 2348, "title": "Ebook", "language": "en", "editionAudioIds": [5114]},
+        5114: {"id": 5114, "title": "Audio Title", "language": ""},
+    }.get(book_id)
+    db = MagicMock()
+    db.get_book.return_value = None
+    db.get_book_by_audio_source.side_effect = _mapped_under_old_key
+    with patch.object(ks, "_database_service", db),             patch.object(ks, "_resolve_library_ebook_source", return_value=("BookOrbit", "2348")),             patch.object(ks, "_discovery_client", return_value=bookorbit):
         assert ks._bookorbit_edition_audio_candidate("a.epub") is None
 
 

@@ -173,6 +173,19 @@ class TestLatestWinsSiblingRows(unittest.TestCase):
             self._cycle_saves_state(0.40)
         self.assertAlmostEqual(self._get(DOC_A), 0.60, places=4)
 
+    def test_cycle_snapshot_ignores_the_bridges_own_rounded_row(self):
+        """The bridge's row is dated by the snapshot rounded to the microsecond, which can
+        land just after the snapshot: a second write from that snapshot is not stale."""
+        from datetime import datetime, timezone
+        from src.utils.progress_metadata import parse_service_timestamp
+        base = int(time.time()) - 5
+        read_started_at = next(
+            base + i / 7e6 for i in range(1, 200)
+            if (parse_service_timestamp(datetime.fromtimestamp(base + i / 7e6, timezone.utc).replace(tzinfo=None))
+                or 0) > base + i / 7e6)
+        self._put(DOC_A, 0.40, BOT, read_started_at=read_started_at)
+        self._put(DOC_A, 0.40, BOT, read_started_at=read_started_at)
+
     def test_cycle_snapshot_rejects_later_sibling_rewind_overwrite(self):
         self._put(DOC_A, 0.60, KOBO)
         read_started_at = time.time()

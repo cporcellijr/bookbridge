@@ -1925,7 +1925,10 @@ def _bookorbit_edition_audio_candidate(epub_filename, doc_hash=None):
         logger.debug(f"Auto-map: BookOrbit edition lookup failed: {e}")
         return None
     audio_ids = ebook.get("editionAudioIds") or []
-    if len(audio_ids) != 1 or _database_service.get_book(f"bookorbit:{audio_ids[0]}"):
+    if len(audio_ids) != 1 or (
+            _database_service.get_book(f"bookorbit:{audio_ids[0]}")
+            # A mapping made before BookOrbit was the audio source keeps its old key.
+            or _database_service.get_book_by_audio_source("BookOrbit", str(audio_ids[0]))):
         return None
     audio = client.get_book_by_id(int(audio_ids[0]), allow_refresh=False) or {}
     languages = {language_key(info.get("language")) for info in (ebook, audio)} - {""}
@@ -2461,8 +2464,11 @@ def kosync_put_progress():
                 rows = _database_service.get_kosync_documents_for_book(put_book.abs_id)
                 if request_user_id is not None:
                     rows = [row for row in rows if getattr(row, "user_id", None) in (None, request_user_id)]
+            # Rows are dated to the microsecond, so compare against the snapshot rounded the
+            # same way: the raw float can sit just below the bridge's own row from it.
+            snapshot_at = parse_service_timestamp(progress_timestamp) or read_started_at
             newer_device_row = any(
-                (parse_service_timestamp(row.timestamp) or 0) > read_started_at
+                (parse_service_timestamp(row.timestamp) or 0) > snapshot_at
                 for row in rows
             )
             if newer_device_row:

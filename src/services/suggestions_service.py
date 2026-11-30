@@ -2107,7 +2107,8 @@ class SuggestionsService:
         audio_language = language_key(cand.get("audio_language"))
         if ebook_language and audio_language and ebook_language != audio_language:
             return None
-        if cand.get("bridge_key") and self.database_service.get_book(cand["bridge_key"]):
+        if (cand.get("bridge_key") and self.database_service.get_book(cand["bridge_key"])
+                or self.database_service.get_book_by_audio_source("BookOrbit", str(cand.get("audio_source_id")))):
             return None
         match = {field: cand.get(field, "") for field in (
             "audio_source", "audio_source_id", "bridge_key", "audio_title", "audio_author",

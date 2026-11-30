@@ -351,7 +351,8 @@ class ShelfWatchService:
         does not: the mapping service adds that pairing to this reader's library. One
         paired with a different ebook would be refused every pass, so it counts too.
         """
-        existing = self.database_service.get_book(f"bookorbit:{audio_id}")
+        existing = (self.database_service.get_book(f"bookorbit:{audio_id}")
+                    or self.database_service.get_book_by_audio_source("BookOrbit", str(audio_id)))
         if not existing:
             return False
         if user_id is None or self.database_service.is_user_linked(user_id, existing.abs_id):
