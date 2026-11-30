@@ -1,3 +1,4 @@
+import math
 import time
 from collections import defaultdict
 from datetime import date, datetime
@@ -36,6 +37,13 @@ class KOReaderStatusMixin:
             float(row.received_at or 0.0),
         )
 
+    @staticmethod
+    def _star_rating(value) -> Optional[int]:
+        """KOReader's 1-5 star rating, or None. A device's JSON may send ``4.0``."""
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            return None
+        return int(value) if value == int(value) and 1 <= value <= 5 else None
+
     def upsert_koreader_book_status(
         self,
         device: str,
@@ -72,6 +80,7 @@ class KOReaderStatusMixin:
                 "device_key": device_key,
                 "status": status,
                 "modified": modified,
+                "rating": self._star_rating(book.get("rating")),
                 "received_at": stamp,
                 "last_updated": utcnow(),
             })
@@ -88,12 +97,54 @@ class KOReaderStatusMixin:
                     "device_id": stmt.excluded.device_id,
                     "status": stmt.excluded.status,
                     "modified": stmt.excluded.modified,
+                    "rating": stmt.excluded.rating,
                     "received_at": stmt.excluded.received_at,
                     "last_updated": utcnow(),
                 },
             )
             session.execute(stmt)
         return len(rows)
+
+    def get_pending_koreader_ratings(self, user_id: int = None) -> list[dict]:
+        """``[{md5, rating}]`` for each book whose newest device rating has not reached BookOrbit.
+
+        Per md5 the rating from the device that changed the book most recently wins
+        (same ordering as status). It is pending while it differs from the rating last
+        written for that row, so a device re-reporting an unchanged rating costs nothing
+        and a failed write is retried on the next upload.
+        """
+        uid = self._resolve_uid(user_id)
+        with self.get_session() as session:
+            query = session.query(
+                KOReaderBookStatus.md5,
+                KOReaderBookStatus.status,
+                KOReaderBookStatus.modified,
+                KOReaderBookStatus.received_at,
+                KOReaderBookStatus.rating,
+                KOReaderBookStatus.rating_synced,
+            ).filter(KOReaderBookStatus.rating.isnot(None))
+            rows = self._scope_koreader_user(query, KOReaderBookStatus, uid).all()
+        best: dict[str, tuple] = {}
+        for row in rows:
+            current = best.get(row.md5)
+            if current is None or self._koreader_status_sort_key(row) > self._koreader_status_sort_key(current):
+                best[row.md5] = row
+        return [
+            {"md5": md5, "rating": row.rating}
+            for md5, row in sorted(best.items())
+            if row.rating != row.rating_synced
+        ]
+
+    def mark_koreader_rating_synced(self, md5: str, rating: int, user_id: int = None) -> None:
+        """Record that ``rating`` for ``md5`` is now in BookOrbit."""
+        uid = self._resolve_uid(user_id)
+        with self.get_session() as session:
+            query = session.query(KOReaderBookStatus).filter(
+                KOReaderBookStatus.md5 == md5, KOReaderBookStatus.rating == rating,
+            )
+            self._scope_koreader_user(query, KOReaderBookStatus, uid).update(
+                {KOReaderBookStatus.rating_synced: rating}, synchronize_session=False,
+            )
 
     def record_koreader_status_for_book(
         self,

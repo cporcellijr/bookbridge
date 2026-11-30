@@ -280,6 +280,24 @@ class TestKoreaderStatusEndpoints(unittest.TestCase):
         self.assertEqual(entry["status"], "complete")
         self.assertEqual(entry["modified"], "2026-09-06")
 
+    def test_upload_with_a_rating_starts_the_bookorbit_push(self):
+        from unittest.mock import patch
+        md5 = _hex("endpoint-rating")
+        body = {"device": "kobo", "device_id": "kobo",
+                "books": [{"md5": md5, "status": "complete", "modified": "2026-11-30", "rating": 4}]}
+        with patch("src.api.kosync_server.threading.Thread") as thread:
+            post = self.client.post('/koreader/device-sync/status', headers=self.headers, json=body)
+        self.assertEqual(post.status_code, 200, post.get_data(as_text=True))
+        from src.api import kosync_server
+        targets = [c.kwargs.get("target") for c in thread.call_args_list]
+        self.assertIn(kosync_server._push_koreader_ratings, targets)
+
+        body["books"][0].pop("rating")
+        with patch("src.api.kosync_server.threading.Thread") as thread:
+            self.client.post('/koreader/device-sync/status', headers=self.headers, json=body)
+        targets = [c.kwargs.get("target") for c in thread.call_args_list]
+        self.assertNotIn(kosync_server._push_koreader_ratings, targets)
+
     def test_merged_returns_books_the_asking_device_never_reported(self):
         """A device that has never opened a book must still learn its status --
         that is the whole 'delivered but never opened' case."""

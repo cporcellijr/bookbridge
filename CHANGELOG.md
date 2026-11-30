@@ -8,6 +8,11 @@ All notable changes to BookBridge will be documented in this file.
 
 ### Added
 
+- **Your KOReader star rating reaches BookOrbit.** Rate a book on KOReader's end-of-book page and Bridge Sync
+  (plugin 0.9.16) sends the rating along with the book's reading status; BookBridge then sets it as your rating on
+  the BookOrbit entry the book is linked to. A rating changed on the device is sent again; a rating changed in
+  BookOrbit stays as it is. Books you rated before updating the plugin are sent on its first status sync.
+
 - **Fable is now a tracker.** Like Hardcover, StoryGraph and Goodreads, BookBridge can post your progress and
   finished books to [Fable](https://fable.co): turn it on under **Settings → Services → Fable**, then enter your
   Fable email and password under **Account → My Integrations → Fable**. Books move to Currently Reading and

@@ -40,6 +40,7 @@ from src.utils.progress_metadata import (
 from src.utils.fixed_page_progress import is_cbz_book, page_from_persisted_state
 from src.utils.time_utils import datetime_to_epoch, utcnow
 from src.utils.user_context import get_current_user_id, set_current_user_id, reset_current_user_id
+from src.services.koreader_rating_push import push_koreader_ratings
 from src.utils.user_config import (
     _ALLOW_GLOBAL_FALLBACK_KEY,
     global_fallback_allowed,
@@ -3075,6 +3076,7 @@ def koreader_upload_book_status():
             "md5": book.get("md5"),
             "status": status,
             "modified": book.get("modified"),
+            "rating": book.get("rating"),
         })
 
     user_id = getattr(g, "kosync_user_id", None)
@@ -3092,7 +3094,21 @@ def koreader_upload_book_status():
         )
         return jsonify({"error": "Failed to persist status upload"}), 500
 
+    if accepted and any(row.get("rating") is not None for row in accepted_rows):
+        threading.Thread(target=_push_koreader_ratings, args=(user_id,), daemon=True,
+                         name="koreader-rating-push").start()
     return jsonify({"enabled": True, "accepted": int(accepted or 0), "rejected": rejected}), 200
+
+
+def _push_koreader_ratings(user_id) -> None:
+    """Write the device's changed star ratings to the reader's BookOrbit."""
+    token = set_current_user_id(user_id)
+    try:
+        push_koreader_ratings(_database_service, _discovery_client("bookorbit_client"), user_id)
+    except Exception as e:
+        logger.error("KOReader rating push to BookOrbit failed for user %s: %s", user_id, e, exc_info=True)
+    finally:
+        reset_current_user_id(token)
 
 
 @kosync_sync_bp.route('/device-sync/status/merged', methods=['GET'])

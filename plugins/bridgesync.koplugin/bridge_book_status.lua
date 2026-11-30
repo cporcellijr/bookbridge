@@ -44,10 +44,20 @@ function BookStatus.today()
     return os.date("%Y-%m-%d")
 end
 
+-- The star rating KOReader's book status page keeps in `summary.rating`: whole
+-- stars 1-5, or nil when the reader has not rated the book.
+function BookStatus.ratingOf(summary)
+    local rating = type(summary) == "table" and tonumber(summary.rating) or nil
+    if not rating or rating < 1 or rating > 5 then
+        return nil
+    end
+    return math.floor(rating)
+end
+
 -- Read one book's status. Never creates a sidecar: a book that has never been
 -- opened has no status to report, and materializing one here would invent a
 -- reading decision the user never made.
--- @treturn table|nil { status = <string>, modified = <string|nil> }
+-- @treturn table|nil { status = <string>, modified = <string|nil>, rating = <number|nil> }
 function BookStatus.read(file)
     if not file or not DocSettings:hasSidecarFile(file) then
         return nil
@@ -66,6 +76,7 @@ function BookStatus.read(file)
         return {
             status = status,
             modified = summary.modified and tostring(summary.modified) or nil,
+            rating = BookStatus.ratingOf(summary),
         }
     end)
     if not ok then
@@ -166,11 +177,12 @@ local function statusFromSidecarTable(data)
     return {
         status = status,
         modified = summary.modified and tostring(summary.modified) or nil,
+        rating = BookStatus.ratingOf(summary),
     }
 end
 
 -- Read an orphaned sidecar directory, returning its md5 and status.
--- @treturn table|nil { md5 = , status = , modified = }
+-- @treturn table|nil { md5 = , status = , modified = , rating = }
 function BookStatus.readOrphanSidecar(sdr_dir, lfs_impl)
     local lfs = lfs_impl or require("libs/libkoreader-lfs")
     -- lfs.dir returns (iterator, directory_object) and the iterator REQUIRES that
@@ -190,6 +202,7 @@ function BookStatus.readOrphanSidecar(sdr_dir, lfs_impl)
                         md5 = tostring(md5),
                         status = entry_status.status,
                         modified = entry_status.modified,
+                        rating = entry_status.rating,
                     }
                     return
                 end
@@ -209,7 +222,7 @@ end
 --
 -- @param hash_index table  md5 -> absolute file path
 -- @param opts table        { dir = <managed folder>, lfs = <injected lfs> }
--- @treturn table  { { md5 = , status = , modified = }, ... }
+-- @treturn table  { { md5 = , status = , modified = , rating = }, ... }
 function BookStatus.collect(hash_index, opts)
     opts = opts or {}
     local by_md5 = {}
@@ -221,6 +234,7 @@ function BookStatus.collect(hash_index, opts)
                 md5 = hash,
                 status = entry.status,
                 modified = entry.modified,
+                rating = entry.rating,
             }
         end
     end

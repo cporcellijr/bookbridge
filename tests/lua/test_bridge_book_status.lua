@@ -68,6 +68,20 @@ do
     sidecars["/books/a.epub"] = { summary = { status = "complete", modified = "2026-05-05" } }
     local entry = BookStatus.read("/books/a.epub")
     assert(entry and entry.status == "complete" and entry.modified == "2026-05-05")
+    assert(entry.rating == nil, "an unrated book reports no rating")
+end
+
+-- The end-of-book star rating rides along with the status; junk is dropped.
+do
+    resetStore()
+    sidecars["/books/rated.epub"] = { summary = { status = "complete", modified = "2026-05-05", rating = 4 } }
+    sidecars["/books/zero.epub"] = { summary = { status = "complete", rating = 0 } }
+    sidecars["/books/huge.epub"] = { summary = { status = "complete", rating = 9 } }
+    assert(BookStatus.read("/books/rated.epub").rating == 4)
+    assert(BookStatus.read("/books/zero.epub").rating == nil, "0 stars is KOReader's 'not rated'")
+    assert(BookStatus.read("/books/huge.epub").rating == nil)
+    local books = BookStatus.collect({ aaa = "/books/rated.epub" })
+    assert(#books == 1 and books[1].rating == 4, "collect() carries the rating")
 end
 
 -- KOReader writes status = "" in the wild; it must read as no status at all.
@@ -237,6 +251,7 @@ return {
     ["percent_finished"] = 0.025,
     ["summary"] = {
         ["modified"] = "2026-09-06",
+        ["rating"] = 5,
         ["status"] = "complete",
     },
 }
@@ -245,6 +260,7 @@ return {
     assert(found, "orphaned sidecar must be readable")
     assert(found.md5 == "6b9b798b885a8c9858c230d8d63ac49b", found.md5)
     assert(found.status == "complete" and found.modified == "2026-09-06")
+    assert(found.rating == 5, "an orphaned sidecar keeps its rating")
 end
 
 -- No md5 stored -> nothing reportable (the bridge keys on md5).

@@ -978,6 +978,16 @@ class BookOrbitClient:
         data = self._parse_json(resp)
         return data if data is not None else {}
 
+    def set_personal_rating(self, book_id, rating: float) -> bool:
+        """Set this account's own star rating on a book (``PATCH /books/:id/personal-rating``)."""
+        endpoint = f"/api/v1/books/{int(book_id)}/personal-rating"
+        resp = self._make_request("PATCH", endpoint, {"rating": rating})
+        if resp is None or resp.status_code not in (200, 201, 204):
+            logger.warning("BookOrbit: rating book %s failed: status=%s", book_id,
+                           resp.status_code if resp is not None else "no response")
+            return False
+        return True
+
     def request_sources(self) -> Optional[object]:
         """Whether BookOrbit can search for requests; None when refused (403) or unreachable."""
         return self._request_json("GET", "/api/v1/book-requests/source-status", ok=(200,))
