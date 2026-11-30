@@ -61,7 +61,19 @@
                 const name = document.createElement('strong');
                 name.textContent = person.name;
                 li.appendChild(name);
-                if (person.note) li.appendChild(document.createTextNode(' — ' + person.note));
+                if (person.role) {
+                    const role = document.createElement('span');
+                    role.className = 'book-recap-role';
+                    role.textContent = person.role;
+                    li.appendChild(role);
+                }
+                if (person.description) li.appendChild(document.createTextNode(' — ' + person.description));
+                if ((person.connections || []).length) {
+                    const ties = document.createElement('span');
+                    ties.className = 'book-recap-ties';
+                    ties.textContent = person.connections.join(' · ');
+                    li.appendChild(ties);
+                }
                 characters.appendChild(li);
             });
             characters.parentElement.hidden = !characters.children.length;

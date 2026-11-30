@@ -19,6 +19,7 @@ from src.services.story_recap import (
     furthest_fraction,
     merge_characters,
     plan_sections,
+    text_key,
     sections_read,
 )
 from tests.test_ui_new_foundation import TestUiModeRoutes
@@ -46,15 +47,17 @@ class _Parser:
 
 
 class _Llm:
-    def __init__(self):
+    def __init__(self, book_type="fiction"):
         self.prompts = []
+        self.book_type = book_type
 
     def recap_json(self, prompt, model):
         self.prompts.append(prompt)
-        if prompt.startswith("Here are summaries"):
+        if prompt.startswith("Below are summaries"):
             return {"recap": "Everything so far."}
-        part = len([p for p in self.prompts if not p.startswith("Here are")])
-        return {"summary": f"Part {part} happened.", "characters": [{"name": "Ada Vale", "note": f"note {part}"}]}
+        part = len([p for p in self.prompts if not p.startswith("Below are")])
+        return {"book_type": self.book_type, "summary": f"Part {part} happened.",
+                "characters": [{"name": "Ada Vale", "role": "Protagonist", "description": f"note {part}"}]}
 
 
 def _join_builds():
@@ -102,13 +105,75 @@ def test_furthest_position_across_services():
     assert furthest_fraction([]) is None
 
 
-def test_characters_merge_by_name_and_keep_the_latest_note():
+def test_characters_merge_by_name_and_keep_the_latest_description():
     merged = merge_characters([
-        {"characters": [{"name": "Ada Vale", "note": "a pilot"}, {"name": "Bo", "note": "her dog"}]},
-        {"characters": [{"name": "ada  vale", "note": "now a captain"}, {"name": "", "note": "x"}]},
+        {"characters": [{"name": "Ada Vale", "role": "Supporting", "description": "a pilot"},
+                        {"name": "Bo", "description": "her dog"}]},
+        {"characters": [{"name": "ada  vale", "role": "Protagonist", "description": "now a captain",
+                         "connections": ["Bo (her dog)"]}, {"name": "", "description": "x"}]},
     ])
-    assert merged[0] == {"name": "Ada Vale", "first": 1, "appearances": 2, "note": "now a captain"}
+    assert merged[0] == {"name": "Ada Vale", "aliases": [], "role": "Protagonist", "description": "now a captain",
+                         "connections": ["Bo (her dog)"], "first": 1, "appearances": 2}
     assert [m["name"] for m in merged] == ["Ada Vale", "Bo"]
+
+
+def test_a_labelled_narrator_takes_their_name_once_the_book_gives_it():
+    merged = merge_characters([
+        {"characters": [{"name": "The narrator", "role": "Protagonist", "description": "a boy on the island"}]},
+        {"characters": [{"name": "Jamie", "aliases": ["The narrator", "Jim"], "description": "leads the boys"}]},
+        {"characters": [{"name": "Jim", "description": "now wary of Peter"}]},
+    ])
+    assert len(merged) == 1
+    assert merged[0]["name"] == "Jamie" and merged[0]["aliases"] == ["The narrator", "Jim"]
+    assert merged[0]["description"] == "now wary of Peter" and merged[0]["role"] == "Protagonist"
+
+
+def test_a_label_name_gives_way_to_a_real_alias_and_pairs_are_dropped():
+    merged = merge_characters([
+        {"characters": [{"name": "Narrator", "role": "Protagonist", "description": "a boy"}]},
+        {"characters": [{"name": "Narrator", "aliases": ["Jamie", "the narrator"], "description": "older now"},
+                        {"name": "Nod and Fog", "description": "twins"}, {"name": "Nod", "description": "a twin"}]},
+    ])
+    assert [(m["name"], m["aliases"]) for m in merged] == [("Jamie", ["Narrator"]), ("Nod", [])]
+
+
+def test_names_match_without_a_leading_article():
+    merged = merge_characters([
+        {"characters": [{"name": "Narrator", "role": "Protagonist", "description": "a boy"}]},
+        {"characters": [{"name": "Jamie", "aliases": ["the narrator"], "description": "older now"}]},
+        {"characters": [{"name": "The Narrator", "description": "worried"}]},
+    ])
+    assert [(m["name"], m["aliases"], m["description"]) for m in merged] == [("Jamie", ["Narrator"], "worried")]
+
+
+def test_a_bare_string_alias_is_not_split_into_letters():
+    merged = merge_characters([
+        {"characters": [{"name": "Jim", "aliases": "Jim Hawkins", "connections": "Long John (friend)"}]},
+        {"characters": [{"name": "J", "description": "someone else"}]},
+    ])
+    assert [(m["name"], m["aliases"], m["connections"]) for m in merged] == [("Jim", [], []), ("J", [], [])]
+
+
+def test_later_parts_get_the_known_characters_and_the_book_type(database):
+    text, spine = _book_text(parts=8, size=4000)
+    llm = _Llm(book_type="non-fiction")
+    service = StoryRecapService(database, _Parser(text, spine), llm)
+    book = Book(abs_id="b4", abs_title="Example", ebook_filename="example.epub")
+    sections = plan_sections(text, spine)
+    service.ensure_built(book, sections[2][1] / len(text))
+    _join_builds()
+    first, second, third, rollup = llm.prompts
+    assert '"book_type"' in first and "Known so far" not in first
+    assert "This book is non-fiction" in second and "the ground THIS part covers" in second
+    assert "- Ada Vale [Protagonist]: note 1" in second
+    assert "- Ada Vale [Protagonist]: note 2" in third
+    assert "non-fiction book" in rollup and "Main people: Ada Vale (Protagonist)" in rollup
+
+
+def test_a_new_prompt_version_rebuilds_instead_of_reusing_old_parts():
+    with patch("src.services.story_recap.PROMPT_VERSION", 1):
+        old = text_key("same text")
+    assert text_key("same text") != old and len(text_key("same text")) == 64
 
 
 def test_build_stops_at_the_readers_position_and_is_reused(database):
@@ -127,7 +192,7 @@ def test_build_stops_at_the_readers_position_and_is_reused(database):
     assert view["state"] == "ready" and view["done"] == 2 and view["total"] == 2
     assert view["recap"] == "Everything so far."
     assert [p["summary"] for p in view["parts"]] == ["Part 1 happened.", "Part 2 happened."]
-    assert view["characters"][0]["note"] == "note 2"
+    assert view["characters"][0]["description"] == "note 2"
     unread = text[sections[2][0]:sections[2][1]]
     assert all(unread not in prompt for prompt in llm.prompts), "never sends text past the reader"
 
@@ -210,3 +275,14 @@ class TestRecapRoute(unittest.TestCase):
             body = self.client.get("/api/book/rc-owned/recap").json
         build.assert_called_once()
         self.assertTrue(body["building"])
+
+
+def test_recap_paragraphs_come_back_separated():
+    from src.services.story_recap import _recap_text, _rollup_prompt
+
+    assert _recap_text({"recap": [" One. ", "", "Two.", 3]}) == "One.\n\nTwo."
+    assert _recap_text({"recap": "Plain text."}) == "Plain text."
+    assert _recap_text(None) == ""
+    prompt = _rollup_prompt([{"summary": "A.", "characters": [
+        {"name": "Jamie", "aliases": ["The narrator"], "role": "Protagonist"}]}])
+    assert "Jamie (Protagonist; also called The narrator)" in prompt

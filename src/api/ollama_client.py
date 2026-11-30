@@ -195,7 +195,7 @@ class OllamaClient:
             timeout=120,
         )
 
-    def recap_json(self, prompt: str, model: str, num_predict: int = 1500) -> Optional[dict]:
+    def recap_json(self, prompt: str, model: str, num_predict: int = 2000) -> Optional[dict]:
         """Long-form JSON answer for story recaps, or None.
 
         Not gated by OLLAMA_ENABLED: recaps have their own switch, so they can run

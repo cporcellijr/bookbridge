@@ -10,6 +10,11 @@ written from those section summaries.
 Building is slow on a home GPU (about 40 s per section, 30-40 sections in a
 novel), so it runs in one background worker, only as far as someone has read,
 and resumes where it stopped.
+
+The part prompt's character rules (known-character list, new or changed entries
+only, full names with aliases, a named first-person narrator, no front/back
+matter) are adapted from X-Ray for KOReader, github.com/ultimatejimmy/xray.koplugin,
+Copyright (c) 2026 Jimmy Pautz, MIT License.
 """
 
 import hashlib
@@ -25,26 +30,90 @@ from src.utils.config_loader import env_truthy
 logger = logging.getLogger(__name__)
 
 SECTION_CHARS = 16000
+PROMPT_VERSION = 4
 _RETRY_AFTER_SECONDS = 600
 _MAX_CHARACTERS = 40
+_MANIFEST_CHARACTERS = 25
+_MANIFEST_DESCRIPTION_CHARS = 240
+_ROLE_ORDER = {"protagonist": 0, "antagonist": 1, "supporting": 2, "minor": 3}
+_PLACEHOLDER_NAME = re.compile(r"^(the )?(narrator|protagonist|main character|unnamed\b.*|i|me)$", re.IGNORECASE)
+_GROUP_NAME = re.compile(r"\s(and|&)\s", re.IGNORECASE)
+
+_PEOPLE = {
+    "fiction": (
+        "2. List the characters for a reader's character guide: every named character who first appears in this "
+        "part, plus any KNOWN character whose situation changes in a lasting way here (a new identity or secret "
+        "revealed, a new allegiance or relationship, hurt, captured, dead). Do not list a known character only "
+        "because they appear or talk. One person per entry: list twins or a pair as separate people.\n"
+        "   - name: the full name as the book gives it. Never a pronoun, \"the narrator\" or \"the boy\": in a "
+        "first-person story, give the narrator's name once the text has given it, and put any earlier label you "
+        "used for them in aliases.\n"
+        "   - aliases: other names, nicknames or titles used for the same person (not a surname shared with "
+        "family members).\n"
+        "   - role: Protagonist, Antagonist, Supporting or Minor.\n"
+        "   - description: 1-3 sentences on who they are and where they stand at the end of this part: "
+        "personality, situation, what they want, ties to others. Not a list of what they did in this part. "
+        "For a known character, rewrite the whole description with the change folded in.\n"
+        "   - connections: other characters they are tied to, as \"Name (relationship)\".\n"
+    ),
+    "non_fiction": (
+        "2. List the people for a reader's guide: every real person or group the author discusses who first "
+        "appears in this part, plus any known one whose part in the book changes here. Not people only "
+        "mentioned in passing.\n"
+        "   - name: their full name.\n"
+        "   - aliases: other names used for them.\n"
+        "   - role: their part in the book (e.g. Subject, Author, Source, Critic, Historical figure).\n"
+        "   - description: 1-3 sentences on who they are and why they matter to the book so far.\n"
+        "   - connections: other people they are tied to, as \"Name (relationship)\".\n"
+    ),
+}
 
 _SECTION_PROMPT = (
-    "You are helping a reader keep track of a novel. Below is one part of the book{context}.\n"
-    "1. Summarise what happens in THIS part in 4-6 plain sentences.\n"
-    "2. List the named characters who appear in it, each with a one-line note on who they are and what they "
-    "do in this part. Use each character's full name as the book gives it.\n"
-    "Only use what is in the text; do not guess at what happens later.\n"
-    'Answer as JSON: {{"summary": "...", "characters": [{{"name": "...", "note": "..."}}]}}\n\n'
+    "You are helping a reader keep track of a book. Below is {which} part of it{context}.\n"
+    "{book_type}"
+    "{known}"
+    "1. {summary_task}\n"
+    "{people}"
+    "Ignore people named only in front or back matter (title page, copyright, dedication, acknowledgements, "
+    "\"also by\" lists, notes about the author).\n"
+    "Use only this text and the list above; do not use anything you may know about the book or what happens "
+    "later in it.\n"
+    'Answer as JSON: {{{type_field}"summary": "...", "characters": [{{"name": "...", "aliases": ["..."], '
+    '"role": "...", "description": "...", "connections": ["Name (relationship)"]}}]}}\n\n'
     "TEXT:\n{text}"
 )
 
+_SUMMARY_TASK = {
+    "fiction": "Summarise what happens in THIS part in 4-6 plain sentences, in order, naming who is involved "
+               "(a first-person narrator by their name once the book has given it).",
+    "non_fiction": "Summarise the ground THIS part covers in 4-6 plain sentences: its main points and evidence.",
+}
+
 _ROLLUP_PROMPT = (
-    "Here are summaries of consecutive parts of a novel, in order, covering everything the reader has read "
-    "so far. Write a 'story so far' recap for a reader coming back to the book: 2-4 short paragraphs, "
-    "past tense, the main threads and where things stand at the end. Mention nothing beyond these parts.\n"
-    'Answer as JSON: {{"recap": "..."}}\n\nPARTS:\n{parts}'
+    "Below are summaries of consecutive parts of a {kind}, in order, covering everything the reader has read "
+    "so far.{cast} The reader is coming back to the book after a break. Write a recap that gets them back "
+    "into it:\n{shape}"
+    "Write 3-5 short paragraphs, one item per paragraph, in the past tense. Call each person by name, never "
+    "\"the narrator\". Mention nothing beyond these "
+    "parts.\n"
+    'Answer as JSON: {{"recap": ["first paragraph", "second paragraph", "..."]}}\n\nPARTS:\n{parts}'
 )
 
+_ROLLUP_SHAPE = {
+    "fiction": (
+        "- Open with the situation the story is in, in a sentence or two.\n"
+        "- Go through the earlier parts briefly, keeping only what still matters: consequences, not every scene.\n"
+        "- Give the most detail to the last two parts.\n"
+        "- Name the conflicts, mysteries and goals still open.\n"
+        "- End with the scene where the last part stops.\n"
+    ),
+    "non_fiction": (
+        "- Open with what the book is about and the author's main argument, in a sentence or two.\n"
+        "- Go through the ground covered so far briefly, keeping the points later chapters build on.\n"
+        "- Give the most detail to the last two parts.\n"
+        "- End with the question or topic the last part leaves the reader on.\n"
+    ),
+}
 
 def recap_enabled() -> bool:
     """Whether story recaps are switched on (read per call)."""
@@ -59,8 +128,8 @@ def recap_model() -> str:
 
 
 def text_key(text: str) -> str:
-    """Identity of a book's text: recaps are shared by every reader of the same EPUB."""
-    return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
+    """Cache identity of a book's text and the prompt version: shared by every reader of the same EPUB."""
+    return hashlib.sha256(f"recap-v{PROMPT_VERSION}\n{text}".encode("utf-8", "replace")).hexdigest()
 
 
 def plan_sections(text: str, spine_map: list[dict], size: int = SECTION_CHARS) -> list[tuple[int, int]]:
@@ -104,34 +173,124 @@ def furthest_fraction(states: list[Any]) -> Optional[float]:
     return max(values) if values else None
 
 
+def _clean_name(value: Any) -> str:
+    return re.sub(r"\s+", " ", str(value or "")).strip()
+
+
+def _match_key(name: str) -> str:
+    """How names are compared: case-blind, without a leading article ("The Narrator" == "narrator")."""
+    return re.sub(r"^(the|a|an)\s+", "", name.casefold())
+
+
+def _string_list(value: Any) -> list[str]:
+    """Non-empty strings from a JSON list; anything else (a bare string included) gives none."""
+    if not isinstance(value, list):
+        return []
+    return [c for c in (_clean_name(v) for v in value if isinstance(v, str)) if c]
+
+
 def merge_characters(sections: list[dict]) -> list[dict]:
-    """One entry per character across sections: first part seen, latest note, parts appeared in."""
-    merged: dict[str, dict] = {}
-    for index, section in enumerate(sections):
+    """One entry per person across sections, matched by name or alias; the latest description wins.
+
+    When a later part names someone first listed under a label (an alias now, such as
+    "The narrator"), the entry takes the real name.
+    """
+    entries: list[dict] = []
+    index: dict[str, dict] = {}
+    for number, section in enumerate(sections, 1):
         for person in section.get("characters") or []:
             if not isinstance(person, dict):
                 continue
-            name = re.sub(r"\s+", " ", str(person.get("name") or "")).strip()
-            if not name or len(name) > 80:
+            name = _clean_name(person.get("name"))
+            if not name or len(name) > 80 or _GROUP_NAME.search(name):
                 continue
-            key = name.casefold()
-            entry = merged.setdefault(key, {"name": name, "first": index + 1, "appearances": 0, "note": ""})
+            aliases = [a for a in _string_list(person.get("aliases")) if len(a) <= 80]
+            keys = [_match_key(k) for k in [name, *aliases]]
+            entry = next((index[k] for k in keys if k in index), None)
+            if entry is None:
+                entry = {"name": name, "aliases": [], "role": "", "description": "", "connections": [],
+                         "first": number, "appearances": 0}
+                entries.append(entry)
+            elif _match_key(entry["name"]) in keys[1:] and _match_key(entry["name"]) != keys[0]:
+                entry["aliases"].insert(0, entry["name"])
+                entry["name"] = name
             entry["appearances"] += 1
-            note = str(person.get("note") or "").strip()
-            if note:
-                entry["note"] = note
-    ranked = sorted(merged.values(), key=lambda e: (-e["appearances"], e["first"], e["name"].casefold()))
+            for alias in aliases:
+                known = {_match_key(a) for a in entry["aliases"]} | {_match_key(entry["name"])}
+                if _match_key(alias) not in known:
+                    entry["aliases"].append(alias)
+            role = _clean_name(person.get("role"))[:40]
+            description = str(person.get("description") or "").strip()
+            connections = [c[:120] for c in _string_list(person.get("connections"))]
+            entry["role"] = role or entry["role"]
+            entry["description"] = description or entry["description"]
+            entry["connections"] = connections[:8] or entry["connections"]
+            if _PLACEHOLDER_NAME.match(entry["name"]):
+                real = next((a for a in entry["aliases"] if not _PLACEHOLDER_NAME.match(a)), None)
+                if real:
+                    entry["aliases"].remove(real)
+                    entry["aliases"].insert(0, entry["name"])
+                    entry["name"] = real
+            for key in keys + [_match_key(entry["name"])]:
+                index.setdefault(key, entry)
+    ranked = sorted(entries, key=lambda e: (_ROLE_ORDER.get(e["role"].casefold(), 4), -e["appearances"],
+                                            e["first"], e["name"].casefold()))
     return ranked[:_MAX_CHARACTERS]
 
 
-def _section_prompt(text: str, previous_summary: Optional[str]) -> str:
-    context = f" (what happened just before: {previous_summary})" if previous_summary else ""
-    return _SECTION_PROMPT.format(context=context, text=text)
+def book_type(sections: list[dict]) -> str:
+    """'fiction' or 'non_fiction', as the first part's answer said; fiction when unsure."""
+    value = re.sub(r"[\s-]+", "_", str((sections[0] if sections else {}).get("book_type") or "").strip().lower())
+    return "non_fiction" if value in ("non_fiction", "nonfiction") else "fiction"
 
 
-def _rollup_prompt(summaries: list[str]) -> str:
-    parts = "\n".join(f"{i}. {s}" for i, s in enumerate(summaries, 1))
-    return _ROLLUP_PROMPT.format(parts=parts)
+def _known_people(characters: list[dict]) -> str:
+    lines = []
+    for person in characters[:_MANIFEST_CHARACTERS]:
+        aka = f" (also {', '.join(person['aliases'][:3])})" if person["aliases"] else ""
+        role = f" [{person['role']}]" if person["role"] else ""
+        lines.append(f"- {person['name']}{aka}{role}: {person['description'][:_MANIFEST_DESCRIPTION_CHARS]}")
+    if not lines:
+        return ""
+    return "Known so far (list one again only when it changes):\n" + "\n".join(lines) + "\n"
+
+
+def _section_prompt(text: str, cached: list[dict]) -> str:
+    previous = cached[-1].get("summary") if cached else None
+    context = f" (what happened just before it: {previous})" if previous else ""
+    if cached:
+        kind = book_type(cached)
+        type_line, type_field = f"This book is {kind.replace('_', '-')}.\n", ""
+    else:
+        kind = "fiction"
+        type_line = 'First decide whether the book is fiction or non-fiction and give it as "book_type".\n'
+        type_field = '"book_type": "fiction or non_fiction", '
+    return _SECTION_PROMPT.format(
+        which="the next" if cached else "the opening", context=context, book_type=type_line, known=_known_people(merge_characters(cached)),
+        summary_task=_SUMMARY_TASK[kind], people=_PEOPLE[kind], type_field=type_field, text=text,
+    )
+
+
+def _recap_text(result: Any) -> str:
+    """The rollup answer as text: paragraphs joined by blank lines (a plain string is accepted too)."""
+    value = result.get("recap") if isinstance(result, dict) else None
+    if isinstance(value, list):
+        return "\n\n".join(p.strip() for p in value if isinstance(p, str) and p.strip())
+    return str(value or "").strip()
+
+
+def _rollup_prompt(cached: list[dict]) -> str:
+    kind = book_type(cached)
+    cast = []
+    for person in merge_characters(cached)[:12]:
+        notes = ([person["role"]] if person["role"] else []) + [f"also called {a}" for a in person["aliases"][:2]]
+        cast.append(f"{person['name']} ({'; '.join(notes)})" if notes else person["name"])
+    parts = "\n".join(f"{i}. {c.get('summary', '')}" for i, c in enumerate(cached, 1))
+    return _ROLLUP_PROMPT.format(
+        kind="novel" if kind == "fiction" else "non-fiction book",
+        cast=f" Main people: {', '.join(cast)}." if cast else "",
+        shape=_ROLLUP_SHAPE[kind], parts=parts,
+    )
 
 
 class StoryRecapService:
@@ -219,22 +378,24 @@ class StoryRecapService:
                     cached = self.db.get_story_recap_sections(key, wanted)
                     if len(cached) < wanted:
                         index = len(cached)
-                        previous = cached[-1].get("summary") if cached else None
                         start, end = sections[index]
-                        result = self.llm.recap_json(_section_prompt(text[start:end], previous), model=recap_model())
+                        result = self.llm.recap_json(_section_prompt(text[start:end], cached), model=recap_model())
                         if not isinstance(result, dict) or not str(result.get("summary") or "").strip():
                             logger.warning("📖 Story recap: section %d of '%s' failed; stopping for now",
                                            index + 1, self._building[key]["title"])
                             self._failed_at[key] = time.time()
                             return
-                        self.db.save_story_recap_section(key, index, start, end, recap_model(), {
+                        payload = {
                             "summary": str(result["summary"]).strip(),
                             "characters": result.get("characters") if isinstance(result.get("characters"), list) else [],
-                        })
+                        }
+                        if index == 0:
+                            payload["book_type"] = book_type([result])
+                        self.db.save_story_recap_section(key, index, start, end, recap_model(), payload)
                         continue
                     if not self.db.get_story_recap_rollup(key, wanted):
-                        result = self.llm.recap_json(_rollup_prompt([c["summary"] for c in cached]), model=recap_model())
-                        recap = str((result or {}).get("recap") or "").strip() if isinstance(result, dict) else ""
+                        result = self.llm.recap_json(_rollup_prompt(cached), model=recap_model())
+                        recap = _recap_text(result)
                         if not recap:
                             logger.warning("📖 Story recap: summary through part %d of '%s' failed",
                                            wanted, self._building[key]["title"])

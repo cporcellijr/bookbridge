@@ -168,6 +168,8 @@ summary::-webkit-details-marker { display: none; }
 .book-recap-more summary { cursor: pointer; font-weight: 600; }
 .book-recap-characters, .book-recap-parts { margin: 8px 0 0; padding-left: 20px; }
 .book-recap-characters li, .book-recap-parts li { margin-bottom: 6px; }
+.book-recap-role { margin-left: 6px; opacity: .7; font-size: .85em; }
+.book-recap-ties { display: block; opacity: .7; font-size: .85em; }
 .book-about-toggle { margin-top: 8px; padding: 0; border: 0; background: none; color: inherit; text-decoration: underline; font: inherit; cursor: pointer; }
 .book-alert { margin-top: 14px; padding: 12px 14px; border: 1px solid var(--warn); border-radius: 10px; }
 .book-alert h3 { margin: 0 0 6px; font-size: .95rem; color: var(--warn); }
