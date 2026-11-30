@@ -665,9 +665,6 @@ class EbookParser:
                     return False
                 opf_path = roots[0]
                 package = parse_metadata(opf_path)
-                get_persistent_condition_logger().resolve(
-                    logger, f"cover-not-epub:{filepath}", "✅ Cover extraction can read '%s' again", filepath,
-                )
                 images = package.xpath(
                     '//*[local-name()="manifest"]/*[local-name()="item"]'
                     '[starts-with(@media-type, "image/")]'
@@ -679,6 +676,7 @@ class EbookParser:
                 candidates = [item for item in images if 'cover-image' in item.get('properties', '').split()]
                 candidates += [item for item in images if item.get('id') in cover_ids]
                 candidates += [item for item in images if 'cover' in item.get('href', '').lower()]
+                found = False
                 for item in candidates:
                     href = urlsplit(item.get('href', ''))
                     if href.scheme or href.netloc:
@@ -696,8 +694,13 @@ class EbookParser:
                     os.replace(temporary_path, output_path)
                     temporary_path = None
                     logger.debug(f"Extracted cover for {filepath.name}")
-                    return True
-                return False
+                    found = True
+                    break
+                # Only after the image read: a corrupt cover entry fails there, not in the OPF.
+                get_persistent_condition_logger().resolve(
+                    logger, f"cover-not-epub:{filepath}", "✅ Cover extraction can read '%s' again", filepath,
+                )
+                return found
         except zipfile.BadZipFile as e:
             # A corrupt file or one missing its EPUB entries is a data problem, not a bridge fault.
             get_persistent_condition_logger().warn(

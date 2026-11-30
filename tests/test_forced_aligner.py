@@ -711,3 +711,42 @@ def test_recovery_preserves_bracketing_anchors_when_windows_overlap():
             None, torch, torch.zeros(1, 100, 2), [("a", i * 2) for i in range(6)],
             [[1]] * 6, 1.0, [], times, 100, [])
     assert times == [10.0, 11.0, 60.0, None, None, 90.0]
+
+
+@pytest.mark.parametrize("entrypoint", ["align", "emissions_for"])
+@pytest.mark.parametrize(("returncode", "expected_level"), [(1, "WARNING"), (-9, "ERROR")])
+def test_base_aligner_classifies_ffmpeg_exit_by_failure_type(
+    monkeypatch, caplog, entrypoint, returncode, expected_level,
+):
+    """Independent review of e169c011: the MMS decoder raised CalledProcessError directly,
+    so a damaged file still logged ERROR. A signal stays an error."""
+    import subprocess
+    import sys
+    from unittest.mock import Mock
+
+    aligner = ForcedAligner()
+    dictionary = {char: index + 1 for index, char in enumerate("abcdefghijklmnopqrstuvwxyz'")}
+
+    def fake_load(self):
+        self._dict = dictionary
+        self._device = "cpu"
+        self._sample_rate = 16000
+
+    monkeypatch.setattr(ForcedAligner, "is_available", staticmethod(lambda: True))
+    monkeypatch.setattr(ForcedAligner, "_load", fake_load)
+    monkeypatch.setattr(ForcedAligner, "_alignment_backend", lambda self: (Mock(), Mock()))
+    monkeypatch.setitem(sys.modules, "torch", Mock())
+
+    error = subprocess.CalledProcessError(returncode, ["ffmpeg", "synthetic-audio"])
+    monkeypatch.setattr(subprocess, "run", Mock(side_effect=error))
+    with caplog.at_level("WARNING", logger="src.utils.forced_aligner"):
+        if entrypoint == "align":
+            assert aligner.align("synthetic-audio", "synthetic text") is None
+        else:
+            assert aligner.emissions_for("synthetic-audio") is None
+
+    assert any(record.levelname == expected_level for record in caplog.records)
+    assert not any(
+        record.levelname == ("ERROR" if expected_level == "WARNING" else "WARNING")
+        for record in caplog.records
+    )

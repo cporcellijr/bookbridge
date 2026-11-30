@@ -342,3 +342,26 @@ def test_prefixed_xhtml_gets_marker_in_the_source_namespace():
 
     assert b"<h:span id=\"c1-s0\"" in modified
     assert b">First sentence.</h:span>" in modified
+
+
+def test_marker_verification_tolerates_a_split_namespace_prefixed_source_span():
+    """Independent review of 83db0287: only unprefixed spans were unwrapped, so an
+    XHTML book using `h:span` was still refused at the split boundary."""
+    from src.services.readalong_builder import _inject_markers_into_original
+    from src.utils.ebook_dom_map import content_string_nodes, original_body_scope, parse_original_spine_xml
+    original = (
+        b'<html xmlns="http://www.w3.org/1999/xhtml" xmlns:h="http://www.w3.org/1999/xhtml">'
+        b'<body><p><h:span id="s1" class="first">Alpha.[</h:span>'
+        b'<h:span id="s2" class="second">] Beta.</h:span></p></body></html>'
+    )
+    soup = parse_original_spine_xml(original)
+    nodes = content_string_nodes(original_body_scope(soup))
+    modified = _inject_markers_into_original(
+        soup,
+        nodes,
+        [(0, 0, 0, len("Alpha."), "c1-s0"),
+         (0, len("Alpha."), 1, len("] Beta."), "c1-s1")],
+    )
+
+    assert b'<h:span class="first">[</h:span>' in modified
+    _verify_marker_injection(original, modified, spine_index=1, href="chapter.xhtml")

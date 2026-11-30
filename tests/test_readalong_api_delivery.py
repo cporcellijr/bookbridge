@@ -483,3 +483,23 @@ def test_hash_discovery_still_finds_generated_readalong(tmp_path):
         assert kosync_server._scan_directory_for_hash(books, "h1") == "Dune.readalong.epub"
     finally:
         kosync_server._container, kosync_server._database_service = saved
+
+
+def test_upload_downloads_audio_when_mount_file_disappears_during_check(api_env, monkeypatch):
+    """Independent review of 9eb334b2: reusing the first track resolution made the upload
+    path fail when the track vanished during the destination check, instead of downloading."""
+    track = _make_audio(api_env.tmp / "books" / "combined", name="audio")
+    client = _UploadClient(folder_path="/books/combined", root="/books", existing=False)
+    client._tracks = [{"id": 1, "absolute_path": str(track)}]
+    get_libraries = client.get_libraries
+
+    def get_libraries_after_mount_change():
+        # The remote file still exists and can be downloaded after the mount churns.
+        track.unlink(missing_ok=True)
+        return get_libraries()
+
+    monkeypatch.setattr(client, "get_libraries", get_libraries_after_mount_change)
+
+    result = _deliver(api_env, client)
+
+    assert result is not None and result.delivery == "upload"

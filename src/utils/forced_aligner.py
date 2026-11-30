@@ -327,14 +327,20 @@ class ForcedAligner:
             with open(tmp_path, "wb") as out:
                 for path in audio_paths:
                     timeline = container_timeline_filter(path)
-                    subprocess.run(
-                        [
-                            "ffmpeg", "-nostdin", "-loglevel", "error", "-i", str(path),
-                            *(["-af", timeline] if timeline else []),
-                            "-f", "f32le", "-ac", "1", "-ar", str(self._sample_rate), "pipe:1",
-                        ],
-                        stdout=out, stderr=subprocess.PIPE, check=True,
-                    )
+                    try:
+                        subprocess.run(
+                            [
+                                "ffmpeg", "-nostdin", "-loglevel", "error", "-i", str(path),
+                                *(["-af", timeline] if timeline else []),
+                                "-f", "f32le", "-ac", "1", "-ar", str(self._sample_rate), "pipe:1",
+                            ],
+                            stdout=out, stderr=subprocess.PIPE, check=True,
+                        )
+                    except subprocess.CalledProcessError as e:
+                        if e.returncode <= 0:  # a signal (OOM kill, shutdown) is not a damaged file
+                            raise
+                        errors = (e.stderr or b"").decode("utf-8", "replace").strip()[-300:]
+                        raise AudioDecodeError(f"ffmpeg could not decode {path}: {errors}") from e
             num_samples = os.path.getsize(tmp_path) // 4
             if num_samples == 0:
                 raise ValueError("ffmpeg produced no audio samples")
@@ -592,6 +598,9 @@ class ForcedAligner:
             )
             emission = self._emissions(waveform, progress_callback=progress_callback)  # [1, T, C], log-probs
             return emission, self._frames(waveform) / self._frames(emission) / self._sample_rate
+        except AudioDecodeError as e:
+            logger.warning(f"⚠️ CTC emissions failed: {e}", exc_info=True)
+            return None
         except Exception as e:
             logger.error(f"❌ CTC emissions failed: {e}", exc_info=True)
             return None

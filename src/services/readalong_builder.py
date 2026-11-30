@@ -1763,7 +1763,9 @@ def _verify_marker_injection(original: bytes, modified: bytes, spine_index: int,
         soup = BeautifulSoup(content, "html.parser")
         # Every span, not only id-bearing ones: splitting a source span leaves an id-less half,
         # and a span boundary adds no text, only get_text()'s separator.
-        for span in list(soup.find_all("span")):
+        for span in list(soup.find_all(
+            lambda tag: getattr(tag, "name", "").rsplit(":", 1)[-1].lower() == "span"
+        )):
             span.unwrap()
         _merge_adjacent_split_inlines(soup)
         soup.smooth()

@@ -221,3 +221,51 @@ def test_a_repaired_epub_warns_again_if_it_breaks_again(tmp_path, caplog):
         source.write_bytes(b'not an epub')
         parser.extract_cover(source, target)
     assert caplog.text.count("not a valid EPUB archive") == 2
+
+
+def test_corrupt_cover_member_does_not_resolve_persistent_epub_warning(tmp_path, caplog):
+    """Independent review of e169c011: resolve() ran before the image read, so a corrupt
+    cover entry logged a false recovery and a fresh warning on every scan."""
+    import struct
+    from src.utils.logging_utils import get_persistent_condition_logger
+    source = tmp_path / "synthetic-corrupt-cover.epub"
+    target = tmp_path / "cover.jpg"
+    manifest = (
+        '<item id="art" href="images/art.jpg" media-type="image/jpeg" '
+        'properties="cover-image"/>'
+    )
+    with zipfile.ZipFile(source, "w", compression=zipfile.ZIP_STORED) as archive:
+        archive.writestr(
+            "META-INF/container.xml",
+            '<container><rootfiles><rootfile full-path="OPS/package.opf"/>'
+            '</rootfiles></container>',
+        )
+        archive.writestr(
+            "OPS/package.opf",
+            f'<package><metadata/><manifest>{manifest}</manifest></package>',
+        )
+        archive.writestr("OPS/images/art.jpg", b"synthetic-image-payload")
+
+    with zipfile.ZipFile(source) as archive:
+        cover_info = archive.getinfo("OPS/images/art.jpg")
+    raw = bytearray(source.read_bytes())
+    filename_length, extra_length = struct.unpack_from("<HH", raw, cover_info.header_offset + 26)
+    payload_offset = cover_info.header_offset + 30 + filename_length + extra_length
+    raw[payload_offset] ^= 0x01
+    source.write_bytes(raw)
+
+    conditions = get_persistent_condition_logger()
+    conditions.reset()
+    parser = EbookParser(str(tmp_path))
+    try:
+        with caplog.at_level("INFO", logger="src.utils.ebook_utils"):
+            assert not parser.extract_cover(source, target)
+            assert not parser.extract_cover(source, target)
+
+        warnings = [record for record in caplog.records if record.levelname == "WARNING"]
+        assert len(warnings) == 1
+        assert "not a valid EPUB archive" in warnings[0].getMessage()
+        assert "can read" not in caplog.text
+        assert not target.exists()
+    finally:
+        conditions.reset()

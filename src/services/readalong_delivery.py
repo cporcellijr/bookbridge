@@ -465,7 +465,8 @@ def _deliver_by_upload(
 
     Used when the audio folder cannot be written directly (mismatched mounts,
     or a folder inside the shared ebook library). ``local_source`` is the caller's
-    track resolution (``None`` downloads the tracks). Always removes the staging file.
+    track resolution: ``None`` downloads the tracks, otherwise they are re-checked
+    after the destination check. Always removes the staging file.
     """
     abs_id = book.abs_id
     if _upload_destination_is_safe(bookorbit_client, audio_book_id) is None:
@@ -478,7 +479,9 @@ def _deliver_by_upload(
         )
         return None
 
-    resolved = local_source
+    # Re-resolve only tracks that were usable: a vanished track falls back to the download,
+    # and an already-unusable one is not checked (and warned about) a second time.
+    resolved = resolve_audiobook_folder(bookorbit_client, audio_book_id) if local_source is not None else None
     data_dir = Path(os.environ.get("DATA_DIR", "/data"))
     if resolved is not None:
         audio_paths = resolved.track_paths
