@@ -104,5 +104,20 @@ class TestRawSourceFailureLogging(unittest.TestCase):
         self.assertFalse(cache.exists())
 
 
+class TestNoTracks(unittest.TestCase):
+    """Diagnostics finding 10658: '❌ <title>: No audio files were successfully downloaded
+    and normalized' named no cause; it only happens when the source listed no tracks."""
+
+    def test_an_empty_track_list_says_so(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp,                 patch.object(transcriber_module, "get_transcription_provider") as get_provider:
+            get_provider.return_value.supports_raw_audio = False
+            transcriber = AudioTranscriber(Path(tmp), MagicMock(), MagicMock())
+            with self.assertRaises(ValueError) as ctx:
+                transcriber.process_audio("no-tracks-book", [])
+
+        self.assertIn("the audio source listed no tracks for this book", str(ctx.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

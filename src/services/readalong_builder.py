@@ -2701,7 +2701,8 @@ def _build_readalong_epub_impl(
                 else:
                     file_start = file_starts[file_index]
                     _file_path, file_real_duration = audio_files_on_disk[file_index]
-                    rel_start = max(0.0, c.ts_start - file_start)
+                    # A split file can probe shorter than its planned cut, so a clip may start past its real end.
+                    rel_start = min(max(0.0, c.ts_start - file_start), file_real_duration)
                     rel_end = max(rel_start, min(c.ts_end - file_start, file_real_duration))
                     if (
                         last_clip_by_file.get(file_index) == c.sentence_id

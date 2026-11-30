@@ -139,7 +139,7 @@ def resolve_audiobook_folder(
     Returns ``None`` -- never raises -- when the entry has no tracks, a track
     has no ``absolute_path`` (BookOrbit could not resolve one locally, so the
     caller would have to download bytes with no folder to write into), a
-    resolved path is not an existing file, or the tracks disagree about which
+    resolved path is not an existing readable file, or the tracks disagree about which
     folder they live in (unexpected for a normal BookOrbit entry, and not
     safe to guess a destination from).
     """
@@ -155,6 +155,13 @@ def resolve_audiobook_folder(
             return None
         candidate = Path(raw)
         if not candidate.is_file():
+            return None
+        if not os.access(candidate, os.R_OK):
+            # Visible but unreadable (mount permissions): ffmpeg would fail, so use the download path.
+            logger.warning(
+                "⚠️ BookOrbit audio entry %s: track '%s' is not readable in this container; "
+                "treating the tracks as not available locally", audio_book_id, candidate,
+            )
             return None
         track_paths.append(candidate)
 

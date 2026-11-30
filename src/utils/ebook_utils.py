@@ -691,6 +691,14 @@ class EbookParser:
                     logger.debug(f"Extracted cover for {filepath.name}")
                     return True
                 return False
+        except (zipfile.BadZipFile, KeyError) as e:
+            # A corrupt file or one missing its EPUB entries is a data problem, not a bridge fault.
+            get_persistent_condition_logger().warn(
+                logger, f"cover-not-epub:{filepath}",
+                "⚠️ Skipping cover extraction for '%s': not a valid EPUB archive (%s: %s)",
+                filepath, type(e).__name__, e, exc_info=True,
+            )
+            return False
         except Exception as e:
             logger.error(f"❌ Error extracting cover from '{filepath}': {e}", exc_info=True)
             return False

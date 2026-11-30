@@ -190,3 +190,20 @@ def test_cached_cover_does_not_wait_for_colliding_cold_request(tmp_path, monkeyp
         finally:
             lock.release()
     assert response == b'cached cover'
+
+
+@pytest.mark.parametrize('content', ['not_zip', 'no_container'])
+def test_an_invalid_epub_is_a_warning_not_an_error(tmp_path, caplog, content):
+    """Diagnostics findings 10536/10632: '❌ Error extracting cover from ...: File is not
+    a zip file' and a bare KeyError for a missing META-INF/container.xml logged at ERROR."""
+    source, target = tmp_path / 'book.epub', tmp_path / 'cover.jpg'
+    if content == 'not_zip':
+        source.write_bytes(b'<html>not an epub</html>')
+    else:
+        with zipfile.ZipFile(source, 'w') as archive:
+            archive.writestr('OPS/chapter.xhtml', '<html/>')
+    with caplog.at_level('WARNING'):
+        assert not EbookParser(str(tmp_path)).extract_cover(source, target)
+    assert not [r for r in caplog.records if r.levelname == 'ERROR']
+    assert "⚠️ Skipping cover extraction for" in caplog.text
+    assert not target.exists()

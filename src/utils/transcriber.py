@@ -928,8 +928,12 @@ class AudioTranscriber:
                             # Split if needed
                             downloaded_files.extend(self.split_audio_file(normalized_path, MAX_DURATION_SECONDS))
 
+                    # Every part above either adds a file or raises, so only an empty track list lands here.
                     if not downloaded_files:
-                        raise ValueError("No audio files were successfully downloaded and normalized")
+                        raise ValueError(
+                            "No audio files were successfully downloaded and normalized: "
+                            "the audio source listed no tracks for this book"
+                        )
 
                     # Attribute a shortfall to the source before any later stage can be
                     # blamed for it: this fires when the audio the library served is

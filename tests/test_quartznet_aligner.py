@@ -158,6 +158,26 @@ def test_an_empty_or_sliver_decode_names_the_cause(windows, reason, caplog):
     assert "need at least one array" not in caplog.text
 
 
+def test_a_damaged_audio_file_is_a_warning_not_an_error(caplog):
+    """Diagnostics finding 10601: '❌ CTC emissions failed: ffmpeg could not decode
+    path:#.mp3: ... Failed to find two consecutive MPEG audio frames' logged at ERROR."""
+    def damaged(_paths):
+        raise qn.AudioDecodeError(
+            "ffmpeg could not decode book.mp3: Failed to find two consecutive MPEG audio frames"
+        )
+        yield  # pragma: no cover
+
+    aligner = _aligner_with_fake_session()
+    with patch.object(QuartzNetAligner, "_load"), \
+            patch.object(QuartzNetAligner, "_pcm_windows", side_effect=damaged), \
+            caplog.at_level("WARNING"):
+        assert aligner.emissions_for(["book.mp3"]) is None
+
+    records = [r for r in caplog.records if "could not decode book.mp3" in r.getMessage()]
+    assert [r.levelname for r in records] == ["WARNING"]
+    assert "⚠️ CTC emissions skipped: ffmpeg could not decode book.mp3" in caplog.text
+
+
 def test_word_starts_apply_the_onset_offset_and_frame_offset():
     aligner = _aligner_with_fake_session()
     log_probs = np.full((1, 40, 29), -10.0, dtype=np.float32)

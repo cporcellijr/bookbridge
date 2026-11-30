@@ -674,3 +674,17 @@ def test_deliver_refusal_before_build_still_reports_resolving_audio(tmp_path, mo
 
     assert result is None
     assert [stage for stage, _fraction in seen] == ["resolving_audio"]
+
+
+def test_resolve_audiobook_folder_refuses_an_unreadable_track(tmp_path, monkeypatch, caplog):
+    """Diagnostics finding 10575: tracks visible but not readable in the container made
+    ffmpeg fail 'Permission denied' instead of falling back to downloading the audio."""
+    import src.services.readalong_delivery as delivery
+
+    track = _make_audio(tmp_path / "Some Book", name="track_000")
+    client = _FakeBookOrbitClient(tracks=[{"absolute_path": str(track)}])
+    monkeypatch.setattr(delivery.os, "access", lambda path, mode: False)
+
+    with caplog.at_level("WARNING"):
+        assert resolve_audiobook_folder(client, "42") is None
+    assert "is not readable in this container" in caplog.text
