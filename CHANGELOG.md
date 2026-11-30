@@ -68,7 +68,9 @@ All notable changes to BookBridge will be documented in this file.
 - **Read-along builds hold up better with BookOrbit audio.** When BookBridge can see your BookOrbit audio files
   but isn't allowed to read them, it now downloads the audio from BookOrbit instead of failing with
   "Permission denied". In a long book split into several audio files, the last sentence of each file no longer
-  gets an end time before its start.
+  gets an end time before its start. Ebooks that already carry sentence markup (for example, one previously
+  prepared for read-along elsewhere) no longer fail with "Marker injection changed spine item … text at offset …";
+  BookBridge builds the read-along for them.
 
 - **More of the Classic interface is in Russian.** The request and edition-picker panels, the Job Queue, the Account and
   integration pages, and the integration field labels added in 7.13 and 7.14 are now translated. Contributed by

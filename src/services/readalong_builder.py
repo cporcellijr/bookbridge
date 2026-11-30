@@ -1713,7 +1713,7 @@ def _verify_marker_injection(original: bytes, modified: bytes, spine_index: int,
     own canonical single space, a false mismatch that has nothing to do with
     whether injection actually altered anything. ``canonical_text`` undoes
     the split before comparing instead of relying on ``get_text()``'s own
-    joining: it unwraps every id-bearing span (``Tag.unwrap()`` -- replace
+    joining: it unwraps every span (``Tag.unwrap()`` -- replace
     the tag with its own children, in place; a no-op content-wise for an
     empty span, so this subsumes the previous design's decompose-if-empty
     special case) and then ``smooth()``s the tree, which re-merges the
@@ -1761,9 +1761,10 @@ def _verify_marker_injection(original: bytes, modified: bytes, spine_index: int,
     """
     def canonical_text(content: bytes) -> str:
         soup = BeautifulSoup(content, "html.parser")
+        # Every span, not only id-bearing ones: splitting a source span leaves an id-less half,
+        # and a span boundary adds no text, only get_text()'s separator.
         for span in list(soup.find_all("span")):
-            if span.get("id") is not None:
-                span.unwrap()
+            span.unwrap()
         _merge_adjacent_split_inlines(soup)
         soup.smooth()
 
