@@ -243,6 +243,13 @@ class DatabaseService(
         with DatabaseService._progress_lock:
             return DatabaseService._progress_written_at.get(abs_id, 0) > seq
 
+    @classmethod
+    def progress_written_after(cls, seq: int) -> tuple[list[str], int]:
+        """Books whose progress was written after ``seq``, and the counter's current value."""
+        with DatabaseService._progress_lock:
+            books = [a for a, at in DatabaseService._progress_written_at.items() if at > seq]
+            return books, DatabaseService._progress_seq
+
     @staticmethod
     def _mark_progress_written(session, *abs_ids) -> None:
         """Queue books for the progress-write log; it is bumped once the session commits."""

@@ -155,7 +155,7 @@ def api_book_recap(abs_id: str):
     try:
         view = service.view(book, fraction)
         if view.get("state") == "building" and not view.get("building"):
-            view["building"] = service.ensure_built(book, fraction)
+            view["building"] = service.ensure_built(book, fraction, ahead=1)
     except Exception as exc:
         web.logger.warning("Story recap unavailable for %s: %s", abs_id, exc, exc_info=True)
         return web.jsonify({"state": "unavailable"})

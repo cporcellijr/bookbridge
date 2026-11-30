@@ -13,10 +13,12 @@ All notable changes to BookBridge will be documented in this file.
   the BookOrbit entry the book is linked to. A rating changed on the device is sent again; a rating changed in
   BookOrbit stays as it is. Books you rated before updating the plugin are sent on its first status sync.
 - **Story so far and characters on the book page.** Turn on Settings → AI → Story so far and the book page shows
-  a recap of what you have read, a character list and a part-by-part summary, written by your local Ollama
-  model. It never uses text past your furthest position on any service, so it can't spoil what's ahead. The
-  first recap of a book takes a while (about 40 seconds per part on a home GPU); parts are kept and shared by
-  every reader of the same EPUB, so coming back later only reads the new pages.
+  a "previously on" recap of what you have read, a character list with who each person is and how they are
+  connected, and a part-by-part summary, written by your local Ollama model. It only shows parts you have
+  finished, going by your own furthest position on any service, so it can't spoil what's ahead. As you read,
+  BookBridge prepares the part you are in, so the recap is ready when you finish it. Opening a book you are
+  already deep into takes a few minutes the first time (about 25 seconds per part on a home GPU). Parts are
+  kept and shared by every reader of the same EPUB.
 
 - **Fable is now a tracker.** Like Hardcover, StoryGraph and Goodreads, BookBridge can post your progress and
   finished books to [Fable](https://fable.co): turn it on under **Settings → Services → Fable**, then enter your

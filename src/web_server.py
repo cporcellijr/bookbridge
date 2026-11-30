@@ -442,6 +442,12 @@ def setup_dependencies(app, test_container=None):
     # The background alignment job (Match All's Storyteller-free path) hands a
     # finished book to the same read-along dispatcher the Forge path uses.
     manager.readalong_intent_dispatcher = forge.generate_readalong_if_requested
+    # Story recaps stay one part ahead of each book's furthest reader.
+    from src.api.ollama_client import OllamaClient
+    from src.services.story_recap import StoryRecapPrefetcher
+    manager.register_post_cycle_callback(
+        StoryRecapPrefetcher(database_service, lambda: container.ebook_parser(), OllamaClient)
+    )
 
     # Wire the SuggestionsService factory into the shelf-watch singleton.
     # web_server.py is the `__main__` entry point; if shelf_watch_service tried

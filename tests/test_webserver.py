@@ -263,6 +263,11 @@ class CleanFlaskIntegrationTest(unittest.TestCase):
     def _read_template_source(self, template_name: str) -> str:
         return discover_template_source(template_name)
 
+    def test_story_recap_prefetch_runs_after_each_sync_cycle(self):
+        registered = [type(c.args[0]).__name__ for c in
+                      self.mock_container.mock_sync_manager.register_post_cycle_callback.call_args_list if c.args]
+        self.assertIn("StoryRecapPrefetcher", registered)
+
     def test_manifest_rebuild_is_wired_to_catalog_changes_not_sync_cycles(self):
         """The device-sync manifest must be invalidated by catalog changes only.
 

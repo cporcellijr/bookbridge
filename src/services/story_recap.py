@@ -32,6 +32,7 @@ logger = logging.getLogger(__name__)
 SECTION_CHARS = 16000
 PROMPT_VERSION = 4
 _RETRY_AFTER_SECONDS = 600
+_PREFETCH_FROM = 0.01
 _MAX_CHARACTERS = 40
 _MANIFEST_CHARACTERS = 25
 _MANIFEST_DESCRIPTION_CHARS = 240
@@ -342,27 +343,38 @@ class StoryRecapService:
             "building": bool(progress),
         }
 
-    def ensure_built(self, book: Any, fraction: Optional[float]) -> bool:
-        """Start building this book up to ``fraction`` in the background; False when nothing to do."""
+    def ensure_built(self, book: Any, fraction: Optional[float], ahead: int = 0) -> bool:
+        """Start building this book in the background; False when nothing to do.
+
+        Builds every part that ends before ``fraction`` plus ``ahead`` more, with the
+        recap for both the reader's count and the prebuilt count, so crossing into the
+        next part needs no wait. Prefetching (``ahead``) starts once the reader is past
+        ``_PREFETCH_FROM``.
+        """
         loaded = self._book_text(book)
         if loaded is None:
             return False
         text, spine_map = loaded
         key = text_key(text)
         sections = plan_sections(text, spine_map)
-        wanted = sections_read(sections, len(text), fraction)
+        read = sections_read(sections, len(text), fraction)
+        if ahead and (fraction or 0) < _PREFETCH_FROM:
+            ahead = 0
+        wanted = min(read + ahead, len(sections))
         if wanted == 0:
             return False
+        rollups = {n for n in (read, wanted) if n}
         done = len(self.db.get_story_recap_sections(key, wanted))
-        if done == wanted and self.db.get_story_recap_rollup(key, done):
+        if done == wanted and all(self.db.get_story_recap_rollup(key, n) for n in rollups):
             return False
         if time.time() - self._failed_at.get(key, 0.0) < _RETRY_AFTER_SECONDS:
             return False
         with self._build_lock:
             if key in self._building:
                 self._building[key]["wanted"] = max(self._building[key]["wanted"], wanted)
+                self._building[key]["rollups"] |= rollups
                 return True
-            self._building[key] = {"wanted": wanted, "title": getattr(book, "abs_title", "")}
+            self._building[key] = {"wanted": wanted, "rollups": set(rollups), "title": getattr(book, "abs_title", "")}
         threading.Thread(
             target=self._build, args=(key, text, sections), daemon=True, name="story-recap",
         ).start()
@@ -374,7 +386,10 @@ class StoryRecapService:
         try:
             with self._gpu_lock:
                 while True:
-                    wanted = self._building[key]["wanted"]
+                    with self._build_lock:
+                        wanted = self._building[key]["wanted"]
+                        rollups = set(self._building[key]["rollups"])
+                    title = self._building[key]["title"]
                     cached = self.db.get_story_recap_sections(key, wanted)
                     if len(cached) < wanted:
                         index = len(cached)
@@ -382,7 +397,7 @@ class StoryRecapService:
                         result = self.llm.recap_json(_section_prompt(text[start:end], cached), model=recap_model())
                         if not isinstance(result, dict) or not str(result.get("summary") or "").strip():
                             logger.warning("📖 Story recap: section %d of '%s' failed; stopping for now",
-                                           index + 1, self._building[key]["title"])
+                                           index + 1, title)
                             self._failed_at[key] = time.time()
                             return
                         payload = {
@@ -393,22 +408,62 @@ class StoryRecapService:
                             payload["book_type"] = book_type([result])
                         self.db.save_story_recap_section(key, index, start, end, recap_model(), payload)
                         continue
-                    if not self.db.get_story_recap_rollup(key, wanted):
-                        result = self.llm.recap_json(_rollup_prompt(cached), model=recap_model())
-                        recap = _recap_text(result)
+                    missing = sorted(n for n in rollups if not self.db.get_story_recap_rollup(key, n))
+                    if missing:
+                        through = missing[0]
+                        recap = _recap_text(self.llm.recap_json(_rollup_prompt(cached[:through]), model=recap_model()))
                         if not recap:
-                            logger.warning("📖 Story recap: summary through part %d of '%s' failed",
-                                           wanted, self._building[key]["title"])
+                            logger.warning("📖 Story recap: summary through part %d of '%s' failed", through, title)
                             self._failed_at[key] = time.time()
                             return
-                        self.db.save_story_recap_rollup(key, wanted, recap_model(), recap)
-                    if wanted == self._building[key]["wanted"]:
-                        logger.info("📖 Story recap: '%s' ready through part %d",
-                                    self._building[key]["title"], wanted)
-                        return
+                        self.db.save_story_recap_rollup(key, through, recap_model(), recap)
+                        continue
+                    with self._build_lock:
+                        entry = self._building[key]
+                        if entry["wanted"] == wanted and entry["rollups"] <= rollups:
+                            self._building.pop(key, None)
+                            logger.info("📖 Story recap: '%s' ready through part %d", title, wanted)
+                            return
         except Exception as e:
             logger.error("📖 Story recap build failed: %s", e, exc_info=True)
             self._failed_at[key] = time.time()
         finally:
             with self._build_lock:
                 self._building.pop(key, None)
+
+
+class StoryRecapPrefetcher:
+    """Post-sync-cycle hook: keeps every recap one part ahead of its furthest reader.
+
+    Uses the progress-write log, so it only looks at books whose progress moved
+    since the last cycle. Parts are shared, so the furthest reader of a book sets
+    how far it is built; what each reader sees stays gated by their own position.
+    """
+
+    def __init__(self, database_service: Any, parser_factory: Any, llm_factory: Any) -> None:
+        self.db = database_service
+        self.parser_factory = parser_factory
+        self.llm_factory = llm_factory
+        self._seq = database_service.progress_write_seq()
+        self._lock = threading.Lock()
+
+    def __call__(self) -> None:
+        with self._lock:
+            abs_ids, self._seq = self.db.progress_written_after(self._seq)
+        if abs_ids and recap_enabled():
+            threading.Thread(target=self.prefetch, args=(abs_ids,), daemon=True, name="story-recap-check").start()
+
+    def prefetch(self, abs_ids: list[str]) -> None:
+        """Ask for one part past the furthest reader of each of these books."""
+        furthest: dict[str, list] = {}
+        try:
+            for state in self.db.get_all_states(abs_ids=abs_ids):
+                furthest.setdefault(state.abs_id, []).append(state)
+            service = StoryRecapService(self.db, self.parser_factory(), self.llm_factory())
+            for abs_id, states in furthest.items():
+                book = self.db.get_book(abs_id)
+                fraction = furthest_fraction(states)
+                if book is not None and getattr(book, "ebook_filename", None) and fraction:
+                    service.ensure_built(book, fraction, ahead=1)
+        except Exception as e:
+            logger.warning("📖 Story recap: prefetch failed: %s", e, exc_info=True)

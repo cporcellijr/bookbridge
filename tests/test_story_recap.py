@@ -13,8 +13,9 @@ from unittest.mock import patch
 import pytest
 
 from src.db.database_service import DatabaseService
-from src.db.models import Book
+from src.db.models import Book, State
 from src.services.story_recap import (
+    StoryRecapPrefetcher,
     StoryRecapService,
     furthest_fraction,
     merge_characters,
@@ -61,9 +62,10 @@ class _Llm:
 
 
 def _join_builds():
-    for thread in threading.enumerate():
-        if thread.name == "story-recap":
-            thread.join(timeout=10)
+    for name in ("story-recap-check", "story-recap"):
+        for thread in threading.enumerate():
+            if thread.name == name:
+                thread.join(timeout=10)
 
 
 @pytest.fixture
@@ -286,3 +288,90 @@ def test_recap_paragraphs_come_back_separated():
     prompt = _rollup_prompt([{"summary": "A.", "characters": [
         {"name": "Jamie", "aliases": ["The narrator"], "role": "Protagonist"}]}])
     assert "Jamie (Protagonist; also called The narrator)" in prompt
+
+
+def test_one_part_ahead_means_crossing_into_the_next_part_needs_no_wait(database):
+    text, spine = _book_text(parts=8, size=4000)
+    sections = plan_sections(text, spine)
+    llm = _Llm()
+    service = StoryRecapService(database, _Parser(text, spine), llm)
+    book = Book(abs_id="b5", abs_title="Example", ebook_filename="example.epub")
+    in_part_two = sections[0][1] / len(text) + 0.001
+    assert service.ensure_built(book, in_part_two, ahead=1) is True
+    _join_builds()
+
+    view = service.view(book, in_part_two)
+    assert view["state"] == "ready" and view["done"] == 1
+    assert [p["summary"] for p in view["parts"]] == ["Part 1 happened."], "the prebuilt part stays hidden"
+    assert view["characters"][0]["description"] == "note 1"
+    unread = text[sections[2][0]:sections[2][1]]
+    assert all(unread not in prompt for prompt in llm.prompts), "never reads past the part the reader is in"
+
+    calls = len(llm.prompts)
+    in_part_three = sections[1][1] / len(text) + 0.001
+    assert service.view(book, in_part_three)["state"] == "ready"
+    assert len(llm.prompts) == calls, "the next part and its recap were already there"
+
+
+def test_prefetch_waits_for_one_percent(database):
+    text, spine = _book_text(parts=8, size=4000)
+    llm = _Llm()
+    service = StoryRecapService(database, _Parser(text, spine), llm)
+    book = Book(abs_id="b6", abs_title="Example", ebook_filename="example.epub")
+    assert service.ensure_built(book, 0.005, ahead=1) is False and llm.prompts == []
+    assert service.ensure_built(book, 0.02, ahead=1) is True
+    _join_builds()
+    assert len(llm.prompts) == 2, "part 1 and its recap"
+    assert service.view(book, 0.02)["state"] == "not_started", "nothing is shown before part 1 is finished"
+
+
+def test_after_a_sync_the_furthest_reader_sets_the_build_and_each_reader_sees_their_own(database):
+    text, spine = _book_text(parts=16, size=4000)
+    sections = plan_sections(text, spine)
+    llm = _Llm()
+    parser = _Parser(text, spine)
+    database.save_book(Book(abs_id="b7", abs_title="Example", ebook_filename="example.epub", status="active"))
+    ahead_reader = database.create_user("ahead", "pw", role="user")
+    behind_reader = database.create_user("behind", "pw", role="user")
+    prefetcher = StoryRecapPrefetcher(database, lambda: parser, lambda: llm)
+    behind = sections[0][1] / len(text) + 0.001
+    ahead = sections[2][1] / len(text) + 0.001
+    database.save_state(State(abs_id="b7", client_name="kosync", percentage=behind, last_updated=1.0,
+                              user_id=behind_reader.id))
+    database.save_state(State(abs_id="b7", client_name="abs", percentage=ahead, last_updated=1.0,
+                              user_id=ahead_reader.id))
+    with patch.dict(os.environ, {"STORY_RECAP_ENABLED": "true"}):
+        prefetcher()
+        _join_builds()
+
+    service = StoryRecapService(database, parser, llm)
+    book = database.get_book("b7")
+    assert len(database.get_story_recap_sections(text_key(text), 10)) == 4, "three read by the furthest + one"
+    assert service.view(book, behind)["done"] == 1
+    assert service.view(book, ahead)["done"] == 3
+    calls = len(llm.prompts)
+    with patch.dict(os.environ, {"STORY_RECAP_ENABLED": "true"}):
+        prefetcher()
+        _join_builds()
+    assert len(llm.prompts) == calls, "nothing moved since, so nothing is looked at"
+
+
+def test_prefetch_is_off_with_the_setting(database):
+    text, spine = _book_text(parts=8, size=4000)
+    llm = _Llm()
+    database.save_book(Book(abs_id="b8", abs_title="Example", ebook_filename="example.epub", status="active"))
+    prefetcher = StoryRecapPrefetcher(database, lambda: _Parser(text, spine), lambda: llm)
+    database.save_state(State(abs_id="b8", client_name="kosync", percentage=0.5, last_updated=1.0))
+    with patch.dict(os.environ, {"STORY_RECAP_ENABLED": "false"}):
+        prefetcher()
+        _join_builds()
+    assert llm.prompts == []
+
+
+def test_progress_log_lists_books_written_after_a_point(database):
+    database.save_book(Book(abs_id="b9", abs_title="Example", status="active"))
+    seq = database.progress_write_seq()
+    database.save_state(State(abs_id="b9", client_name="kosync", percentage=0.3, last_updated=1.0))
+    books, now = database.progress_written_after(seq)
+    assert books == ["b9"] and now > seq
+    assert database.progress_written_after(now) == ([], now)
