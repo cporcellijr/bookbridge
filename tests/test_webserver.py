@@ -264,9 +264,13 @@ class CleanFlaskIntegrationTest(unittest.TestCase):
         return discover_template_source(template_name)
 
     def test_story_recap_prefetch_runs_after_each_sync_cycle(self):
-        registered = [type(c.args[0]).__name__ for c in
-                      self.mock_container.mock_sync_manager.register_post_cycle_callback.call_args_list if c.args]
-        self.assertIn("StoryRecapPrefetcher", registered)
+        from src.api.llm_client import create_llm_client
+        prefetchers = [c.args[0] for c in
+                       self.mock_container.mock_sync_manager.register_post_cycle_callback.call_args_list
+                       if c.args and type(c.args[0]).__name__ == "StoryRecapPrefetcher"]
+        self.assertEqual(len(prefetchers), 1)
+        self.assertIs(prefetchers[0].llm_factory, create_llm_client,
+                      "the prefetch builds its client from the configured AI provider")
 
     def test_manifest_rebuild_is_wired_to_catalog_changes_not_sync_cycles(self):
         """The device-sync manifest must be invalidated by catalog changes only.
