@@ -50,8 +50,8 @@ the corrected alignment accounts for timestamp gaps between audio chapters.
 
 ### KOReader sends progress under the wrong book
 
-Install **BridgeSync 0.9.12** (the current release) on each device. Close affected managed books, then run
-**Bridge Sync → Sync Reading Stats** to repair their saved book identities.
+Install the current **Bridge Sync** plugin (0.9.26) on each device. Close affected managed books, then run
+**Bridge Sync → Settings → Reading stats & status → Sync stats now** to repair their saved book identities.
 Positions and highlights are retained; do not delete the books' metadata to repair
 the checksum. The plugin also uses KOReader's metadata handling when managed books
 are renamed, replaced or removed.
@@ -165,7 +165,7 @@ New progress posts after the usual cooldown once the book is matched.
 ### Highlights or notes are not syncing
 
 - Update the **Bridge Sync** KOReader plugin to the current release or newer on every KOReader device that should sync annotations.
-- Plain KOReader/KOSync progress sync does not sync annotations. In KOReader, use **Tools → Bridge Sync → Sync Highlights** or **Sweep All Highlights**.
+- Plain KOReader/KOSync progress sync does not sync annotations. In KOReader, use **Tools → Bridge Sync → Settings → Highlights → Sync highlights now** or **Sweep all highlights**.
 - Make sure **Highlight Sync** is enabled on the **Settings → Services → KOReader / KoSync** card.
 - For Grimmory web-reader annotations, enable **Highlight Sync** in that reader's Grimmory integration.
 - For BookOrbit web-reader highlights, fill in the BookOrbit KOReader sync username/password in that reader's Integrations and make sure the owner matches the BookOrbit user.
@@ -173,7 +173,7 @@ New progress posts after the usual cooldown once the book is matched.
 - For Readest, enable **Readest → Highlight Sync** and enter that reader's Readest email/password.
 - For Hardcover, enable **Hardcover → Highlight Sync** and enter that reader's Hardcover API token.
 
-### Sync Reading Stats fails with "no such table: book"
+### Sync stats now fails with "no such table: book"
 
 A stray `statistics.sqlite` file sat next to KOReader's real `statistics.sqlite3` and older
 plugins read the wrong one. Install **BridgeSync 0.9.12** or later on the device; it reads
@@ -182,7 +182,7 @@ plugins read the wrong one. Install **BridgeSync 0.9.12** or later on the device
 ### Bridge Sync uses too much memory or a device download fails
 
 - Update the Bridge Sync plugin to **0.6.10** or newer, then restart KOReader.
-- A failed replacement leaves the previous good book on the device. Run **Sync books**
+- A failed replacement leaves the previous good book on the device. Run **Settings → Library → Sync library now**
   again after fixing network access; do not delete the existing copy first.
 
 ### Books are not appearing in Readest

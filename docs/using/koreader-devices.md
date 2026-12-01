@@ -17,7 +17,7 @@ Plain KOReader syncs your reading position with BookBridge. The free **Bridge Sy
 2. **Download plugin (.zip)**, unzip it into `koreader/plugins/` on each device, and restart KOReader.
 </div>
 
-Use the current plugin on every device. After upgrading from an older plugin, close the books you were reading and run **Bridge Sync → Sync Reading Stats** once; your positions and highlights are kept.
+Use the current plugin on every device. After upgrading from an older plugin, close the books you were reading and run **Bridge Sync → Settings → Reading stats & status → Sync stats now** once; your positions and highlights are kept.
 
 ## Choose what your devices share
 
@@ -45,9 +45,9 @@ Web readers join in when the reader has them set up in **My Integrations**: Grim
 
 ## Collections and delivery
 
-- **Sync books** in the plugin downloads your matched books to the device. They arrive identical to the library copy, so they link to BookBridge by themselves.
+- **Settings → Library → Sync library now** in the plugin downloads your matched books to the device. They arrive identical to the library copy, so they link to BookBridge by themselves.
 - **KOReader Collections** (My Integrations) turns your Grimmory shelves or Hardcover lists into KOReader collections. See [KOReader collections](../apps/koreader.md#koreader-collections-optional).
-- **Only download books on these Grimmory shelves** (My Integrations) limits which books **Sync books** puts on the device. Leave it blank for all of them.
+- **Only download books on these Grimmory shelves** (My Integrations) limits which books **Sync library now** puts on the device. Leave it blank for all of them.
 
 ??? info "When two devices disagree about your position"
     Normally the position furthest along wins. **When two KOReader devices disagree** (**Settings → Services →
@@ -58,5 +58,5 @@ Web readers join in when the reader has them set up in **My Integrations**: Grim
 
 ??? info "A book on the device says hash not found"
     The file on the device is not identical to the library copy, for example after a Kindle transfer or a
-    download that changed the file's details. Deliver it with **Sync books** instead, or link it by hand under
+    download that changed the file's details. Deliver it with **Sync library now** instead, or link it by hand under
     **Reader Documents** on Discover's **Search** tab.

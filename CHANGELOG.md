@@ -22,16 +22,17 @@ All notable changes to BookBridge will be documented in this file.
   **Story so far** and **Characters** buttons (Story so far is a gesture action too) that show the same recap and
   characters as the web book page, each on its own page, fetched only when you tap them. Turn on **About & updates → Tell me about updates on wake** and
   Bridge Sync checks once a day, when the device wakes or Wi-Fi connects, and offers each new version once. Update the Bridge Sync plugin on each
-  device (0.9.22) to get this.
+  device (0.9.26) to get this.
 - **Switching between KOReader and your other reading apps is faster.** When KOReader opens a book, BookBridge
   first syncs that book (for up to a second), so a place you reached in BookOrbit's reader or player shows up
   straight away instead of after the next poll. If that takes longer, KOReader gets the last known position as
   before and the sync finishes in the background. When you close a book, Bridge Sync asks BookBridge to sync it
   at once, so your other apps have your KOReader position without the usual wait of up to a few minutes.
-  Pausing on a page or putting the device to sleep doesn't trigger it. Update the Bridge Sync plugin on each
-  device (0.9.25) to get the close part.
+  Pausing on a page or putting the device to sleep doesn't trigger it. A book closed without Wi-Fi, or while
+  BookBridge couldn't answer, is sent when the device next connects. Update the Bridge Sync plugin on each
+  device (0.9.26) to get the close part.
 - **Your KOReader star rating reaches BookOrbit.** Rate a book on KOReader's end-of-book page and Bridge Sync
-  (plugin 0.9.16) sends the rating along with the book's reading status; BookBridge then sets it as your rating on
+  (plugin 0.9.26) sends the rating along with the book's reading status; BookBridge then sets it as your rating on
   the BookOrbit entry the book is linked to. A rating changed on the device is sent again; a rating changed in
   BookOrbit stays as it is until you change the rating on a device. Ratings in your managed KOReader library
   are picked up on the plugin's first status sync.
@@ -59,7 +60,9 @@ All notable changes to BookBridge will be documented in this file.
 - **Requested books pair as soon as BookOrbit files them.** BookBridge now listens for BookOrbit's request
   updates, so a finished request pairs within seconds instead of at the next sync. It pairs exactly the book
   BookOrbit says it filed for the request: a same-titled copy already in your library is no longer picked while
-  the request is still downloading.
+  the request is still downloading. BookBridge looks that book up by its BookOrbit ID, so it pairs even when its
+  library title differs from the request (a dropped comma, or a tagline such as "Title: A Space Opera"), and a
+  read-along BookBridge generated is never taken as the requested ebook or used for its KOReader link.
 
 - **Choose which BookOrbit library your requests go to.** On a shared BookOrbit server, a request that
   names no library lands in BookOrbit's default library for that format, which may belong to someone else.
@@ -92,14 +95,15 @@ All notable changes to BookBridge will be documented in this file.
   **Search library** under the request lets you look for it by any title and pick the right copy. Copies with
   the request's author and title (a tagline after the title is fine) are offered, and your pick is paired as the
   book you asked for. A copy that was delivered but still hasn't been found an hour later shows under
-  **Needs your choice** on the Library page.
+  **Needs your choice** on the Library page. The request dialog now asks for the author when there is no ISBN,
+  so BookBridge can recognise the book when it arrives.
 
 ### Fixed
 
 - **Closing a book sends your reading stats even when Bridge Sync isn't getting books.** With the book
   download options off, a closed book's stats, reading status and highlights from other devices waited for the
   next time the device woke. They are now sent a few seconds after you close the book (at most every 5 minutes),
-  with Bridge Sync 0.9.22.
+  with Bridge Sync 0.9.26.
 - **Audiobook progress moves KOReader forward again in books with lots of inline formatting** (#634). In books
   where most paragraphs carry italics or styling, BookBridge sent KOReader to an earlier, plain paragraph instead
   of the one you'd reached, and kept sending the same one, so KOReader said the progress was already synchronized.

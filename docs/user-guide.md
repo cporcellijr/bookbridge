@@ -395,13 +395,13 @@ that evidence.
 
 ### Books delivered by the Bridge Sync plugin
 
-Books sent to a device through the Bridge Sync plugin's **Sync books** action arrive
+Books sent to a device through the Bridge Sync plugin's **Sync library now** action (Settings → Library) arrive
 byte-identical to the library copy, so their KOSync hash matches and they link
 themselves with no further action.
 
 This is also why a book sideloaded by other means may report *hash not found* — a
 Kindle transfer or a re-stamped download is no longer byte-identical to the library
-file, so there is nothing to match. Delivering the book through **Sync books** is the
+file, so there is nothing to match. Delivering the book through **Sync library now** is the
 reliable fix; failing that, link the document by hand under
 **Reader Documents** on Discover's **Search** tab.
 
