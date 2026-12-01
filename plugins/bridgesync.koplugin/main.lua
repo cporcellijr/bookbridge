@@ -4177,6 +4177,9 @@ function BridgeSync:showThisBook()
             { _("Story so far"), function()
                 Trapper:wrap(function() self:showStorySoFar(book.abs_id, book.title) end)
             end },
+            { _("Characters"), function()
+                Trapper:wrap(function() self:showStorySoFar(book.abs_id, book.title, "characters") end)
+            end },
         }
     end
     local kosync = self.ui.kosync
@@ -4197,7 +4200,8 @@ function BridgeSync:showThisBook()
 end
 
 -- Fetched only when asked for (about 2-6 KB); nothing waits or polls on the device.
-function BridgeSync:showStorySoFar(abs_id, title)
+-- which: "characters" opens the Characters page, otherwise Story so far.
+function BridgeSync:showStorySoFar(abs_id, title, which)
     if not abs_id then
         if not (self.ui and self.ui.document) then
             self:_showMessage(_("Open a book first."), 2)
@@ -4238,10 +4242,21 @@ function BridgeSync:showStorySoFar(abs_id, title)
         end
     end
     view.title = title
-    BridgePages.show(_("Story so far"), BridgePages.recapText(view), {
+    self:_showRecapPage(view, abs_id, which)
+end
+
+-- One recap answer, two pages: switching between them needs no new request.
+function BridgeSync:_showRecapPage(view, abs_id, which)
+    local characters = which == "characters"
+    local other = characters and "story" or "characters"
+    BridgePages.show(characters and _("Characters") or _("Story so far"),
+        characters and BridgePages.charactersText(view) or BridgePages.recapText(view), {
         {
+            { characters and _("Story so far") or _("Characters"), function()
+                self:_showRecapPage(view, abs_id, other)
+            end },
             { _("Refresh"), function()
-                Trapper:wrap(function() self:showStorySoFar(abs_id, title) end)
+                Trapper:wrap(function() self:showStorySoFar(abs_id, view.title, which) end)
             end },
             { _("Close") },
         },

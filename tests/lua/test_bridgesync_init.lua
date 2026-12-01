@@ -1836,8 +1836,16 @@ do
     text = Pages.recapText{ title = "A Book", state = "ready", recap = "Ann left home.", through = 0.42,
         characters = { { name = "Ann", role = "protagonist", description = "Leads.", connections = { "Bo's sister" } },
                        { name = "Bo" } } }
-    assert(has_text(text, "A Book\n\nUp to 42% of the book\n\nAnn left home.")
-        and has_text(text, "Characters\n• Ann (protagonist) — Leads.\n   Bo's sister\n• Bo"), text)
+    assert(text == "A Book\n\nUp to 42% of the book\n\nAnn left home.", "the story page holds the story only: " .. text)
+    text = Pages.charactersText{ title = "A Book", state = "ready", recap = "Ann left home.", through = 0.42,
+        characters = { { name = "Ann", role = "protagonist", description = "Leads.", connections = { "Bo's sister" } },
+                       { name = "Bo" } } }
+    assert(text == "A Book\n\nUp to 42% of the book\n\nAnn (protagonist)\nLeads.\nBo's sister\n\nBo",
+        "the characters page lists people only, a blank line apart: " .. text)
+    assert(has_text(Pages.charactersText{ state = "building" }, "Being written"))
+    assert(has_text(Pages.charactersText{ state = "ready", recap = "x" }, "No characters yet."))
+    assert(Pages.charactersText{ problem = "Offline.", characters = { { name = "Ann" } } } == "Offline.")
+    assert(has_text(Pages.charactersText{ state = "off" }, "isn't available"))
     assert(not has_text(Pages.recapText{ state = "ready", recap = "x" }, "Up to"), "no position line without one")
     assert(has_text(Pages.recapText{ state = "building", recap = "Old." }, "Old.\n\nThe next part is being written"))
     assert(has_text(Pages.recapText{ state = "building" }, "Being written, check back in a minute."))
@@ -1863,7 +1871,20 @@ do
     page = shown[#shown]
     assert(recap_asked == "bookorbit:1" and page.title == "Story so far"
         and has_text(page.text, "A Book\n\nUp to 40% of the book\n\nAnn left home.")
-        and has_text(page.text, "• Ann"), page.text)
+        and not has_text(page.text, "Ann\n"), page.text)
+    -- Switching pages reuses the answer: no second request.
+    recap_asked = nil
+    button(page, "Characters")[2]()
+    assert(recap_asked == nil and shown[#shown].title == "Characters" and has_text(shown[#shown].text, "\nAnn"),
+        shown[#shown].text)
+    button(shown[#shown], "Story so far")[2]()
+    assert(recap_asked == nil and shown[#shown].title == "Story so far")
+    -- The sheet's Characters button opens the characters page directly.
+    story:showThisBook()
+    button(shown[#shown], "Characters")[2]()
+    assert(recap_asked == "bookorbit:1" and shown[#shown].title == "Characters")
+    button(shown[#shown], "Refresh")[2]()
+    assert(shown[#shown].title == "Characters", "Refresh keeps the page")
 
     -- The gesture looks the book up first, then fetches.
     recap_asked = nil

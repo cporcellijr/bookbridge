@@ -144,45 +144,63 @@ function Pages.bookText(info)
     return finish()
 end
 
---- The Story so far page. view: the recap endpoint's answer (state, recap, through,
--- building, characters), or problem; plus title.
-function Pages.recapText(view)
-    local lines = {}
+-- Title, then the line for a problem or a recap that isn't ready; nil when it is ready.
+local function recapHeader(view, lines)
     if view.title then
         lines[#lines + 1] = view.title
         lines[#lines + 1] = ""
     end
     local state = view.state
-    if view.problem then
-        lines[#lines + 1] = view.problem
-    elseif state == "off" or state == "unavailable" or state == nil then
-        lines[#lines + 1] = _("Story so far isn't available for this book right now.")
-    elseif state == "not_started" then
-        lines[#lines + 1] = _("Nothing to recap yet: read a little first.")
+    if view.problem then return view.problem end
+    if state == "off" or state == "unavailable" or state == nil then
+        return _("Story so far isn't available for this book right now.")
+    end
+    if state == "not_started" then return _("Nothing to recap yet: read a little first.") end
+    if (tonumber(view.through) or 0) > 0 then
+        lines[#lines + 1] = T(_("Up to %1 of the book"), Pages.percent(view.through))
+        lines[#lines + 1] = ""
+    end
+end
+
+--- The Story so far page. view: the recap endpoint's answer (state, recap, through,
+-- building, characters), or problem; plus title.
+function Pages.recapText(view)
+    local lines = {}
+    local notice = recapHeader(view, lines)
+    if notice then
+        lines[#lines + 1] = notice
     elseif not view.recap or view.recap == "" then
         lines[#lines + 1] = _("Being written, check back in a minute.")
     else
-        if (tonumber(view.through) or 0) > 0 then
-            lines[#lines + 1] = T(_("Up to %1 of the book"), Pages.percent(view.through))
-            lines[#lines + 1] = ""
-        end
         lines[#lines + 1] = view.recap
-        if state == "building" then
+        if view.state == "building" then
             lines[#lines + 1] = ""
             lines[#lines + 1] = _("The next part is being written, check back in a minute.")
         end
     end
+    return table.concat(lines, "\n")
+end
+
+--- The Characters page: one short block per person, a blank line between them.
+function Pages.charactersText(view)
+    local lines = {}
+    local notice = recapHeader(view, lines)
     local characters = view.characters or {}
-    if not view.problem and #characters > 0 then
-        lines[#lines + 1] = ""
-        lines[#lines + 1] = _("Characters")
-        for _i, person in ipairs(characters) do
-            local line = "• " .. tostring(person.name or "")
-            if person.role and person.role ~= "" then line = line .. " (" .. person.role .. ")" end
-            if person.description and person.description ~= "" then line = line .. " — " .. person.description end
-            lines[#lines + 1] = line
+    if notice then
+        lines[#lines + 1] = notice
+    elseif #characters == 0 then
+        lines[#lines + 1] = view.state == "building" and _("Being written, check back in a minute.")
+            or _("No characters yet.")
+    end
+    if not notice then
+        for i, person in ipairs(characters) do
+            if i > 1 then lines[#lines + 1] = "" end
+            local name = tostring(person.name or "")
+            if person.role and person.role ~= "" then name = name .. " (" .. person.role .. ")" end
+            lines[#lines + 1] = name
+            if person.description and person.description ~= "" then lines[#lines + 1] = person.description end
             if type(person.connections) == "table" and #person.connections > 0 then
-                lines[#lines + 1] = "   " .. table.concat(person.connections, " · ")
+                lines[#lines + 1] = table.concat(person.connections, " · ")
             end
         end
     end
