@@ -42,7 +42,7 @@ from src.utils.time_utils import datetime_to_epoch, utcnow
 from src.utils.user_context import get_current_user_id, set_current_user_id, reset_current_user_id
 from src.services.koreader_rating_push import push_koreader_ratings
 from src.services.story_recap import StoryRecapService, has_recap_text, recap_enabled
-from src.api.ollama_client import OllamaClient
+from src.api.llm_client import create_llm_client
 from src.utils.user_config import (
     _ALLOW_GLOBAL_FALLBACK_KEY,
     global_fallback_allowed,
@@ -2900,7 +2900,7 @@ def device_sync_book_recap(abs_id: str) -> ResponseReturnValue:
         return jsonify({"state": "off"}), 404, _NO_STORE
     try:
         states = _database_service.get_states_for_book(abs_id, user_id=getattr(g, "kosync_user_id", None))
-        service = StoryRecapService(_database_service, _container.ebook_parser(), OllamaClient(),
+        service = StoryRecapService(_database_service, _container.ebook_parser(), create_llm_client(),
                                     getattr(_manager, "alignment_service", None))
         view = service.reader_view(book, states)
     except Exception as exc:

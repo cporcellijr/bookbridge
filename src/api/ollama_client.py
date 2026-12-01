@@ -198,9 +198,9 @@ class OllamaClient:
     def recap_json(self, prompt: str, model: str, num_predict: int = 2000) -> Optional[dict]:
         """Long-form JSON answer for story recaps, or None.
 
-        Not gated by OLLAMA_ENABLED: recaps have their own switch, so they can run
-        while the other LLM features stay off. Uses the model's own context size, so
-        a model shared with another app is not reloaded with a different one.
+        Gated by the caller (``story_recap.recap_enabled``). Uses the model's own
+        context size, so a model shared with another app is not reloaded with a
+        different one.
         """
         try:
             r = self._post(

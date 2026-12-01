@@ -6,6 +6,20 @@ All notable changes to BookBridge will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- **Story so far works with any AI provider and follows the main AI switch.** It used to talk only to an
+  Ollama server, whatever you picked under Settings → AI. It now uses the same provider as the other AI
+  features (Ollama, OpenAI or an OpenAI-compatible server), and its switch sits with theirs under the main
+  **Enable** toggle. If you turned on Story so far without turning on that toggle, turn it on to keep your
+  recaps.
+
+### Fixed
+
+- **Choosing "OpenAI-compatible (llama-server / llama-swap)" under Settings → AI now actually uses that
+  server.** Since 7.1.0 the AI features quietly kept calling Ollama with that choice, even though **Test**
+  passed against the OpenAI-compatible server.
+
 ## [7.15.0] - 2026-12-01
 
 ### Added

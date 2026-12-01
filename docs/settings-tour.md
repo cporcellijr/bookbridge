@@ -59,7 +59,7 @@ An optional local or hosted language model, off by default.
 
 Point it at Ollama, OpenAI or any OpenAI-compatible server (llama-server, llama-swap) for smarter match suggestions and for rescuing alignments that fail. Everything falls back to normal behaviour when the model is unreachable.
 
-**Story so far** has its own switch at the end of this page: with an Ollama server it adds a recap and character list to each book page, never past where you are. See [Story so far](configuration.md#ai-llm-providers-optional).
+**Story so far** is one of the switches in this section: it adds a recap and character list to each book page, never past where you are. It is off by default, because it sends most of each book to the model. See [Story so far](configuration.md#ai-llm-providers-optional).
 
 ## Server
 
