@@ -1659,7 +1659,7 @@ do
     Dispatcher.registerAction = function(_, id) registered[id] = true end
     BridgeSync:new{}:onDispatcherRegisterActions()
     Dispatcher.registerAction = register
-    for _, id in ipairs({ "bridgesync_sync_all", "bridgesync_sync_books", "bridgesync_sync_stats",
+    for _, id in ipairs({ "bridgesync_sync_all", "bridgesync_this_book", "bridgesync_story_so_far", "bridgesync_sync_books", "bridgesync_sync_stats",
             "bridgesync_sync_annotations", "bridgesync_sweep_annotations" }) do
         assert(registered[id], "gesture action missing: " .. id)
     end
@@ -1831,6 +1831,60 @@ do
     assert(labels(require("bridge_menu").build(menu_plugin)) == "Sync now,Sync status: idle (0 queued),Settings")
     menu_plugin.ui = { document = {} }
     assert(labels(require("bridge_menu").build(menu_plugin)) == "Sync now,This book,Sync status: idle (0 queued),Settings")
+
+    -- Phase 3 (0.9.18): Story so far, fetched only when asked for.
+    text = Pages.recapText{ title = "A Book", state = "ready", recap = "Ann left home.", through = 0.42,
+        characters = { { name = "Ann", role = "protagonist", description = "Leads.", connections = { "Bo's sister" } },
+                       { name = "Bo" } } }
+    assert(has_text(text, "A Book\n\nUp to 42% of the book\n\nAnn left home.")
+        and has_text(text, "Characters\n• Ann (protagonist) — Leads.\n   Bo's sister\n• Bo"), text)
+    assert(not has_text(Pages.recapText{ state = "ready", recap = "x" }, "Up to"), "no position line without one")
+    assert(has_text(Pages.recapText{ state = "building", recap = "Old." }, "Old.\n\nThe next part is being written"))
+    assert(has_text(Pages.recapText{ state = "building" }, "Being written, check back in a minute."))
+    assert(has_text(Pages.recapText{ state = "not_started" }, "Nothing to recap yet"))
+    assert(has_text(Pages.recapText{ state = "off" }, "isn't available"))
+    assert(has_text(Pages.recapText{ state = "unavailable" }, "isn't available"))
+    assert(Pages.recapText{ problem = "Offline.", characters = { { name = "Ann" } } } == "Offline.",
+        "a problem shows alone")
+
+    local recap_answer, recap_asked = { true, 200, { state = "ready", recap = "Ann left home.", through = 0.4,
+        characters = { { name = "Ann" } } } }, nil
+    local story = reader({ getDocumentDigest = function() return "ABC" end })
+    story.api.getBookRecap = function(_, abs_id) recap_asked = abs_id; return table.unpack(recap_answer) end
+
+    lookup = { true, 200, { abs_id = "bookorbit:1", title = "A Book", recap = false, positions = {} } }
+    story:showThisBook()
+    assert(not button(shown[#shown], "Story so far"), "no Story so far button while the web switch is off")
+    assert(recap_asked == nil, "the sheet alone must not fetch a recap")
+
+    lookup = { true, 200, { abs_id = "bookorbit:1", title = "A Book", recap = true, positions = {} } }
+    story:showThisBook()
+    button(shown[#shown], "Story so far")[2]()
+    page = shown[#shown]
+    assert(recap_asked == "bookorbit:1" and page.title == "Story so far"
+        and has_text(page.text, "A Book\n\nUp to 40% of the book\n\nAnn left home.")
+        and has_text(page.text, "• Ann"), page.text)
+
+    -- The gesture looks the book up first, then fetches.
+    recap_asked = nil
+    story:onBridgeSyncStorySoFar()
+    assert(recap_asked == "bookorbit:1" and shown[#shown].title == "Story so far", "the gesture must open the recap")
+    local messages = {}
+    story._showMessage = function(_, message) messages[#messages + 1] = message end
+    lookup = { true, 200, { abs_id = "bookorbit:1", title = "A Book", recap = false, positions = {} } }
+    recap_asked = nil
+    story:onBridgeSyncStorySoFar()
+    assert(recap_asked == nil and has_text(messages[#messages], "Story so far is off"), tostring(messages[#messages]))
+    lookup = { false, 404, "Book not matched" }
+    story:onBridgeSyncStorySoFar()
+    assert(has_text(messages[#messages], "doesn't know this book yet"), tostring(messages[#messages]))
+
+    recap_answer = { false, 404, '{"state": "off"}' }
+    story:showStorySoFar("bookorbit:1", "A Book")
+    assert(has_text(shown[#shown].text, "isn't available"), shown[#shown].text)
+    recap_answer = { false, 500, "HTTP 500" }
+    story:showStorySoFar("bookorbit:1", "A Book")
+    assert(has_text(shown[#shown].text, "Could not reach BookBridge: HTTP 500"), shown[#shown].text)
 
     Pages.show = show
 end

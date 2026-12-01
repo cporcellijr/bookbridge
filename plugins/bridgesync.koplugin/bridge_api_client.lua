@@ -574,6 +574,20 @@ function APIClient:getBookByHashes(hashes)
     return true, code, scrubJsonNulls(result)
 end
 
+--- Story so far and characters for a BookBridge book (abs_id from getBookByHashes).
+function APIClient:getBookRecap(abs_id)
+    local ok, code, body = self:_request("GET", "/koreader/device-sync/books/" .. _urlencode(abs_id) .. "/recap",
+        nil, nil, { block_timeout = 5, total_timeout = 10, attempts = 1 })
+    if not ok then
+        return false, code, body or ("HTTP " .. tostring(code))
+    end
+    local parsed, result = pcall(json.decode, body or "{}")
+    if not parsed or type(result) ~= "table" then
+        return false, code, "Invalid recap response"
+    end
+    return true, code, scrubJsonNulls(result)
+end
+
 function APIClient:getMergedStatistics(device, device_id, since)
     local path = "/koreader/device-sync/statistics/merged"
         .. "?device=" .. _urlencode(device)

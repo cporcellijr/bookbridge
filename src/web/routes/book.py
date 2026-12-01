@@ -153,16 +153,7 @@ def api_book_recap(abs_id: str):
     service = StoryRecapService(web.database_service, web.container.ebook_parser(), OllamaClient(),
                                 getattr(web.manager, "alignment_service", None))
     try:
-        fraction = service.reader_fraction(book, states)
-        view = service.view(book, fraction)
-        state = view.get("state")
-        if state == "building" or (state in ("not_started", "ready") and fraction):
-            requested = service.ensure_built(book, fraction, ahead=1)
-            if state == "building":
-                if requested:
-                    view["building"] = True
-                else:
-                    view = service.view(book, fraction)
+        view = service.reader_view(book, states)
     except Exception as exc:
         web.logger.warning("Story recap unavailable for %s: %s", abs_id, exc, exc_info=True)
         return web.jsonify({"state": "unavailable"})

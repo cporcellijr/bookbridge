@@ -144,6 +144,51 @@ function Pages.bookText(info)
     return finish()
 end
 
+--- The Story so far page. view: the recap endpoint's answer (state, recap, through,
+-- building, characters), or problem; plus title.
+function Pages.recapText(view)
+    local lines = {}
+    if view.title then
+        lines[#lines + 1] = view.title
+        lines[#lines + 1] = ""
+    end
+    local state = view.state
+    if view.problem then
+        lines[#lines + 1] = view.problem
+    elseif state == "off" or state == "unavailable" or state == nil then
+        lines[#lines + 1] = _("Story so far isn't available for this book right now.")
+    elseif state == "not_started" then
+        lines[#lines + 1] = _("Nothing to recap yet: read a little first.")
+    elseif not view.recap or view.recap == "" then
+        lines[#lines + 1] = _("Being written, check back in a minute.")
+    else
+        if (tonumber(view.through) or 0) > 0 then
+            lines[#lines + 1] = T(_("Up to %1 of the book"), Pages.percent(view.through))
+            lines[#lines + 1] = ""
+        end
+        lines[#lines + 1] = view.recap
+        if state == "building" then
+            lines[#lines + 1] = ""
+            lines[#lines + 1] = _("The next part is being written, check back in a minute.")
+        end
+    end
+    local characters = view.characters or {}
+    if not view.problem and #characters > 0 then
+        lines[#lines + 1] = ""
+        lines[#lines + 1] = _("Characters")
+        for _i, person in ipairs(characters) do
+            local line = "• " .. tostring(person.name or "")
+            if person.role and person.role ~= "" then line = line .. " (" .. person.role .. ")" end
+            if person.description and person.description ~= "" then line = line .. " — " .. person.description end
+            lines[#lines + 1] = line
+            if type(person.connections) == "table" and #person.connections > 0 then
+                lines[#lines + 1] = "   " .. table.concat(person.connections, " · ")
+            end
+        end
+    end
+    return table.concat(lines, "\n")
+end
+
 --- Show a page. rows: { { {text, callback}, ... }, ... }; every button closes the page first.
 function Pages.show(title, text, rows)
     local TextViewer = require("ui/widget/textviewer")

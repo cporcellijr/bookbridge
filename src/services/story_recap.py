@@ -426,6 +426,20 @@ class StoryRecapService:
             "building": building and not ready,
         }
 
+    def reader_view(self, book: Any, states: list[Any]) -> dict:
+        """The view for this reader's furthest position, starting the build (one part ahead) when parts are missing."""
+        fraction = self.reader_fraction(book, states)
+        view = self.view(book, fraction)
+        state = view.get("state")
+        if state == "building" or (state in ("not_started", "ready") and fraction):
+            requested = self.ensure_built(book, fraction, ahead=1)
+            if state == "building":
+                if requested:
+                    view["building"] = True
+                else:
+                    view = self.view(book, fraction)
+        return view
+
     def ensure_built(self, book: Any, fraction: Optional[float], ahead: int = 0) -> bool:
         """Start building this book in the background; False when nothing to do.
 

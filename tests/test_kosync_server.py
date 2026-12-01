@@ -2401,6 +2401,60 @@ class TestKosyncEndpoints(unittest.TestCase):
         self.assertEqual(theirs.status_code, 404)
         self.assertEqual(unknown.status_code, 404)
 
+    def test_device_book_recap_gives_story_and_characters_without_parts(self):
+        """The plugin's Story so far: the web recap flow, parts left out, off with the web switch."""
+        from src import web_server
+        from src.services.story_recap import StoryRecapService
+        svc = web_server.database_service
+        me = svc._default_user_id()
+        self._save_claimed_book("abs-recap", title="Recap Book", ebook_filename="r.epub")
+        svc.save_kosync_document(KosyncDocument(document_hash="e" * 32, linked_abs_id="abs-recap"))
+        svc.save_state(State(abs_id="abs-recap", client_name="kosync", percentage=0.5,
+                             last_updated=time.time(), user_id=me))
+        other = svc.create_user(f"recap_other_{time.time_ns()}", "pw", role="user")
+        svc.save_book(Book(abs_id="abs-recap-theirs", abs_title="Theirs", ebook_filename="t.epub",
+                           status="active", user_id=other.id))
+        view = {"state": "ready", "recap": "So far, things happened.", "through": 0.42, "done": 3, "total": 3,
+                "building": False, "parts": [{"summary": "part one"}],
+                "characters": [{"name": "Ann", "role": "protagonist", "description": "Leads.",
+                                "connections": ["Bo's sister"], "aliases": ["A"], "first": 1, "appearances": 3}]}
+        previous = os.environ.get("STORY_RECAP_ENABLED")
+        try:
+            os.environ["STORY_RECAP_ENABLED"] = "false"
+            sheet_off = self.client.get(f'/koreader/device-sync/books/by-hash?hash={"e" * 32}',
+                                        headers=self.auth_headers).get_json()
+            off = self.client.get('/koreader/device-sync/books/abs-recap/recap', headers=self.auth_headers)
+            os.environ["STORY_RECAP_ENABLED"] = "on"
+            sheet_on = self.client.get(f'/koreader/device-sync/books/by-hash?hash={"e" * 32}',
+                                       headers=self.auth_headers).get_json()
+            with patch.object(StoryRecapService, "view", return_value=dict(view)) as seen, \
+                 patch.object(StoryRecapService, "ensure_built", return_value=False) as build:
+                found = self.client.get('/koreader/device-sync/books/abs-recap/recap', headers=self.auth_headers)
+                theirs = self.client.get('/koreader/device-sync/books/abs-recap-theirs/recap',
+                                         headers=self.auth_headers)
+            with patch.object(StoryRecapService, "view", side_effect=RuntimeError("ollama down")):
+                broken = self.client.get('/koreader/device-sync/books/abs-recap/recap', headers=self.auth_headers)
+        finally:
+            if previous is None:
+                os.environ.pop("STORY_RECAP_ENABLED", None)
+            else:
+                os.environ["STORY_RECAP_ENABLED"] = previous
+
+        self.assertFalse(sheet_off["recap"])
+        self.assertEqual((off.status_code, off.get_json()), (404, {"state": "off"}))
+        self.assertTrue(sheet_on["recap"])
+        self.assertEqual(found.status_code, 200)
+        self.assertEqual(found.get_json(), {
+            "state": "ready", "recap": "So far, things happened.", "through": 0.42, "building": False,
+            "characters": [{"name": "Ann", "role": "protagonist", "description": "Leads.",
+                            "connections": ["Bo's sister"]}],
+        })
+        self.assertAlmostEqual(seen.call_args.args[1], 0.5, msg="the recap follows the reader's furthest position")
+        build.assert_called_once()
+        self.assertEqual(build.call_args.kwargs, {"ahead": 1}, "the device keeps the web's one-part-ahead build")
+        self.assertEqual(theirs.status_code, 404)
+        self.assertEqual((broken.status_code, broken.get_json()), (200, {"state": "unavailable"}))
+
     def test_device_book_lookup_finds_a_grimmory_pair_by_either_id(self):
         self._save_claimed_book("abs-pair", title="Technopoly", ebook_filename="t.epub",
                                 ebook_source="BookLore", ebook_source_id="110",
