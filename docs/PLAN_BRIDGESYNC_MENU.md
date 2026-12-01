@@ -1,6 +1,6 @@
 # Plan: BridgeSync menu, status, This book, recap
 
-Status: phases 1-2 built 2026-11-30 (branch `feature/bridgesync-menu`); phase 3 under discussion. Owner approved the shape; phases run in order.
+Status: phases 1-2 built 2026-11-30 (branch `feature/bridgesync-menu`); phases 1-2 merged to dev + verified on device; phase 3 built 2026-11-30 (0.9.18). Owner approved the shape; phases run in order.
 
 ## Why
 
@@ -116,14 +116,25 @@ Deploy: bridge restart (bind-mounted) + plugin re-download.
 
 ## Phase 3: Story so far in KOReader
 
-Server: `GET /koreader/device-sync/books/<abs_id>/recap` (kosync auth, user's own
-linked book). Shares one helper with `api_book_recap` (book.py:138) so both routes
-use the same StoryRecapService flow; returns state / recap / characters / through.
-Off when `STORY_RECAP_ENABLED` is off.
+Owner decisions (2026-11-30): same position rule as the web (furthest point in any
+app, audio included); story so far + characters only, no per-part summaries; no new
+setting on the device or the web. The web Story so far switch (`STORY_RECAP_ENABLED`)
+is the only on/off, and the device button follows it.
 
-Plugin: "Story so far" on This book → TextViewer (recap, then characters).
-Building → "Being written, check back in a minute" (no polling loop on device).
-Hidden when the by-hash response says recap is off.
+Server: `GET /koreader/device-sync/books/<abs_id>/recap` (kosync auth, device-claimed
+book). Shares one helper with `api_book_recap` (book.py:138) so both routes use the
+same StoryRecapService flow (reader_fraction → view → ensure_built ahead=1). Device
+response: `state`, `recap`, `characters`, `through` only (`parts` dropped). 404 when
+the switch is off. by-hash adds `recap: true|false` (switch on and the book has an
+EPUB) so the button needs no extra request.
+
+Size (measured on the live DB, 121 entries): recap avg 1.2 KB / max 1.6 KB, one part
+with characters avg 1.9 KB / max 3.5 KB, so one tap is about 2-6 KB. Fetched only on
+tap; sync paths unchanged.
+
+Plugin: "Story so far" button on This book (shown when by-hash says recap) and a
+gesture → TextViewer (recap, then characters). Building → "Being written, check back
+in a minute" (no polling loop on device).
 
 Deploy: bridge restart + plugin re-download. Live: a book mid-read shows the same
 recap on device as on the web page.

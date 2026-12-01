@@ -41,6 +41,8 @@ from src.utils.fixed_page_progress import is_cbz_book, page_from_persisted_state
 from src.utils.time_utils import datetime_to_epoch, utcnow
 from src.utils.user_context import get_current_user_id, set_current_user_id, reset_current_user_id
 from src.services.koreader_rating_push import push_koreader_ratings
+from src.services.story_recap import StoryRecapService, recap_enabled
+from src.api.ollama_client import OllamaClient
 from src.utils.user_config import (
     _ALLOW_GLOBAL_FALLBACK_KEY,
     global_fallback_allowed,
@@ -2870,6 +2872,41 @@ def device_sync_book_by_hash() -> ResponseReturnValue:
         "title": getattr(book, "abs_title", None),
         "status": getattr(book, "status", None),
         "positions": positions,
+        "recap": recap_enabled() and bool(book.original_ebook_filename or book.ebook_filename),
+    })
+
+
+@kosync_sync_bp.route('/device-sync/books/<path:abs_id>/recap', methods=['GET'])
+@kosync_sync_bp.route('/koreader/device-sync/books/<path:abs_id>/recap', methods=['GET'])
+@kosync_auth_required
+def device_sync_book_recap(abs_id: str) -> ResponseReturnValue:
+    """The reader's story so far and characters, as on the web book page, for the plugin.
+
+    Same position rule and background build as ``/api/book/<abs_id>/recap``; the
+    per-part summaries are left out to keep the answer small.
+    """
+    book = _device_claimed_book(abs_id)
+    if book is None:
+        return jsonify({"error": "Book not available"}), 404
+    if not recap_enabled():
+        return jsonify({"state": "off"}), 404
+    states = _database_service.get_states_for_book(abs_id, user_id=getattr(g, "kosync_user_id", None))
+    service = StoryRecapService(_database_service, _container.ebook_parser(), OllamaClient(),
+                                getattr(_manager, "alignment_service", None))
+    try:
+        view = service.reader_view(book, states)
+    except Exception as exc:
+        logger.warning("Story recap unavailable for %s: %s", abs_id, exc, exc_info=True)
+        return jsonify({"state": "unavailable"})
+    return jsonify({
+        "state": view.get("state"),
+        "recap": view.get("recap"),
+        "through": view.get("through"),
+        "building": bool(view.get("building")),
+        "characters": [
+            {key: person.get(key) for key in ("name", "role", "description", "connections")}
+            for person in view.get("characters") or []
+        ],
     })
 
 

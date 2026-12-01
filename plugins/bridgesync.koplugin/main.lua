@@ -95,6 +95,12 @@ function BridgeSync:onDispatcherRegisterActions()
         title = _("Bridge Sync: This book"),
         reader = true,
     })
+    Dispatcher:registerAction("bridgesync_story_so_far", {
+        category = "none",
+        event = "BridgeSyncStorySoFar",
+        title = _("Bridge Sync: Story so far"),
+        reader = true,
+    })
     Dispatcher:registerAction("bridgesync_sync_books", {
         category = "none",
         event = "BridgeSyncSyncBooks",
@@ -4118,12 +4124,14 @@ function BridgeSync:onBridgeSyncThisBook()
     return true
 end
 
-function BridgeSync:showThisBook()
-    if not (self.ui and self.ui.document) then
-        self:_showMessage(_("Open a book first."), 2)
-        return
-    end
-    local info = { device_pct = self:_currentBookPercent(), now = os.time() }
+function BridgeSync:onBridgeSyncStorySoFar()
+    Trapper:wrap(function() self:showStorySoFar() end)
+    return true
+end
+
+-- Asks BookBridge about the open book; fills info (found, title, positions or problem)
+-- and returns the by-hash answer when the book is matched.
+function BridgeSync:_lookUpThisBook(info)
     local hashes = self:_currentBookHashes()
     if not self:_isConfigured() then
         info.problem = _("Not set up yet: add your server under Settings → Connection.")
@@ -4143,6 +4151,7 @@ function BridgeSync:showThisBook()
             UIManager:close(checking)
             if subprocess_ok and ok and type(data) == "table" then
                 info.found, info.title, info.positions = true, data.title, data.positions
+                return data
             elseif subprocess_ok and code == 404 then
                 info.found = false
             else
@@ -4151,8 +4160,25 @@ function BridgeSync:showThisBook()
             end
         end
     end
+    return nil
+end
+
+function BridgeSync:showThisBook()
+    if not (self.ui and self.ui.document) then
+        self:_showMessage(_("Open a book first."), 2)
+        return
+    end
+    local info = { device_pct = self:_currentBookPercent(), now = os.time() }
+    local book = self:_lookUpThisBook(info)
 
     local rows = {}
+    if book and book.recap and book.abs_id then
+        rows[#rows + 1] = {
+            { _("Story so far"), function()
+                Trapper:wrap(function() self:showStorySoFar(book.abs_id, book.title) end)
+            end },
+        }
+    end
     local kosync = self.ui.kosync
     if kosync then
         local Event = require("ui/event")
@@ -4168,6 +4194,58 @@ function BridgeSync:showThisBook()
         { _("Close") },
     }
     BridgePages.show(_("This book"), BridgePages.bookText(info), rows)
+end
+
+-- Fetched only when asked for (about 2-6 KB); nothing waits or polls on the device.
+function BridgeSync:showStorySoFar(abs_id, title)
+    if not abs_id then
+        if not (self.ui and self.ui.document) then
+            self:_showMessage(_("Open a book first."), 2)
+            return
+        end
+        local info = {}
+        local book = self:_lookUpThisBook(info)
+        if not book then
+            self:_showMessage(info.problem or _("BookBridge doesn't know this book yet."), 4)
+            return
+        end
+        if not (book.recap and book.abs_id) then
+            self:_showMessage(_("Story so far is off in BookBridge, or this book has no EPUB there."), 4)
+            return
+        end
+        abs_id, title = book.abs_id, book.title
+    end
+
+    local view
+    local network_ok, network_err = self:_preflightNetwork()
+    if not network_ok then
+        view = { problem = network_err }
+    else
+        local asking = InfoMessage:new{ text = _("Asking BookBridge…"), timeout = 0 }
+        UIManager:show(asking)
+        UIManager:forceRePaint()
+        local subprocess_ok, ok, code, data = self:_runInSubprocess(function()
+            return self.api:getBookRecap(abs_id)
+        end, { inline = true })
+        UIManager:close(asking)
+        if subprocess_ok and ok and type(data) == "table" then
+            view = data
+        elseif subprocess_ok and code == 404 then
+            view = { state = "off" }
+        else
+            self:logWarn("Story so far lookup failed:", tostring(code), tostring(data))
+            view = { problem = T(_("Could not reach BookBridge: %1"), tostring(data or code or _("unknown error"))) }
+        end
+    end
+    view.title = title
+    BridgePages.show(_("Story so far"), BridgePages.recapText(view), {
+        {
+            { _("Refresh"), function()
+                Trapper:wrap(function() self:showStorySoFar(abs_id, title) end)
+            end },
+            { _("Close") },
+        },
+    })
 end
 
 function BridgeSync:addToMainMenu(menu_items)
