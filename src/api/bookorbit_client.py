@@ -780,8 +780,12 @@ class BookOrbitClient:
     # Book detail (resolves primary file id, filename, duration, chapters)
     # ------------------------------------------------------------------
 
-    def get_book_detail(self, book_id, force: bool = False, fresh_only: bool = False) -> Optional[dict]:
-        """Book detail, TTL-cached. ``fresh_only`` returns None instead of a cached copy when the fetch fails."""
+    def get_book_detail(self, book_id, force: bool = False, fresh_only: bool = False,
+                        *, strict: bool = False) -> Optional[dict]:
+        """Book detail, TTL-cached. ``fresh_only`` returns None instead of a cached copy when the fetch fails.
+
+        ``strict`` raises when the read fails, so None means only that BookOrbit answered 404.
+        """
         if book_id is None:
             return None
         with self._cache_lock:
@@ -790,10 +794,14 @@ class BookOrbitClient:
             return cached[1]
         fallback = None if fresh_only else (cached[1] if cached else None)
         resp = self._make_request("GET", f"/api/v1/books/{book_id}")
-        if not resp or resp.status_code != 200:
-            return fallback
+        if strict and (resp is None or resp.status_code not in (200, 404)):
+            raise RuntimeError("BookOrbit book detail could not be read")
+        if resp is None or resp.status_code != 200:
+            return None if strict else fallback
         detail = self._parse_json(resp)
         if not isinstance(detail, dict):
+            if strict:
+                raise RuntimeError("BookOrbit book detail returned an invalid response")
             return fallback
         with self._cache_lock:
             self._detail_cache[book_id] = (time.time(), detail)

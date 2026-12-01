@@ -365,6 +365,9 @@ def acquisition_bookorbit():
             book_id = answer["ownedBookId"]
             detail = client.get_book_detail(book_id, force=True) if hasattr(client, "get_book_detail") else None
             from src.api.bookorbit_client import BookOrbitClient
+            from src.services.acquisition_library_catalog import without_generated_readalongs
+            if kind == "ebook" and isinstance(detail, dict):
+                detail = without_generated_readalongs(detail)[0]
             book_file = BookOrbitClient._primary_file(detail, kind=kind) if isinstance(detail, dict) else None
             normalized = BookOrbitClient._normalize_string
             title_matches = (isinstance(detail, dict) and bool(detail.get("title"))

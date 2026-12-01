@@ -13,6 +13,7 @@ from src.api.bookorbit_client import BookOrbitClient
 from src.services.audio_source_adapters import (
     ABSAudioSourceAdapter, BookLoreAudioSourceAdapter, BookOrbitAudioSourceAdapter,
 )
+from src.services.readalong_delivery import is_generated_readalong_epub
 from src.utils.series_metadata import extract_series_from_library_detail
 
 logger = logging.getLogger(__name__)
@@ -41,6 +42,75 @@ def _ebook(source: str, row: dict, *, filename: str = "") -> dict | None:
         "isbn13": row.get("isbn13") or row.get("isbn") or None,
         **({"subtitle": row["subtitle"]} if row.get("subtitle") else {}),
     }
+
+
+def without_generated_readalongs(detail: dict) -> tuple[dict, bool]:
+    """BookOrbit book detail without BookBridge's read-along EPUBs, and whether any were dropped.
+
+    A read-along attached to an audiobook entry is not the ebook that arrived.
+    """
+    files = detail.get("files") or []
+    kept = [f for f in files if not (
+        isinstance(f, dict) and is_generated_readalong_epub(str(f.get("filename") or ""))
+    )]
+    return {**detail, "files": kept}, len(kept) != len(files)
+
+
+def _bookorbit_candidate(client: Any, media_kind: str, book_id: Any, fallback: dict,
+                         *, strict: bool = False) -> tuple[bool, dict | None]:
+    """Read one BookOrbit book fresh: (its file of this kind is verified, candidate or None)."""
+    detail = client.get_book_detail(book_id, force=True, fresh_only=True, **({"strict": True} if strict else {}))
+    if not isinstance(detail, dict):
+        return False, None
+    detail_id = detail.get("id")
+    if detail_id is not None and (isinstance(detail_id, bool) or str(detail_id) != str(book_id)):
+        # A contradictory answer proves nothing about the asked-for book: unverified, not gone.
+        if strict:
+            raise RuntimeError("BookOrbit book detail named a different book")
+        return False, None
+    readalong_only = False
+    if media_kind == "ebook":
+        detail, readalong_only = without_generated_readalongs(detail)
+    file = BookOrbitClient._primary_file(detail, kind=media_kind)
+    if not file or (media_kind == "ebook" and not (isinstance(file, dict) and file.get("filename"))):
+        # An entry whose only EPUB is our read-along is answered, just not an ebook.
+        return readalong_only, None
+    series_name, series_index = extract_series_from_library_detail(detail)
+    subtitle = detail.get("subtitle")
+    isbn13 = detail.get("isbn13") or detail.get("isbn") or None
+    if media_kind == "ebook":
+        return True, _ebook("BookOrbit", {
+            **fallback, "id": book_id,
+            "title": detail.get("title") or fallback.get("title"),
+            "authors": detail.get("authors") or fallback.get("authors"),
+            "seriesName": series_name, "seriesIndex": series_index,
+            "isbn13": isbn13, "subtitle": subtitle,
+        }, filename=file["filename"])
+    return True, {
+        "source": "BookOrbit", "source_id": str(book_id),
+        "title": detail.get("title") or fallback.get("title"),
+        "authors": (BookOrbitClient._format_authors(detail.get("authors"))
+                    if detail.get("authors") else fallback.get("authors")),
+        "series_name": series_name, "series_index": series_index, "isbn13": isbn13,
+        **({"subtitle": subtitle} if subtitle else {}),
+    }
+
+
+def lookup_bookorbit_book(clients: Any, media_kind: str, book_id: str) -> tuple[dict | None, str | None]:
+    """The reader's BookOrbit book by ID: (candidate or None, error or None).
+
+    BookOrbit names the book it filed for a request, while its title search is a
+    literal substring match that can miss that copy (punctuation, subtitle apart).
+    No candidate and no error means BookOrbit answered: the book or its file is gone.
+    """
+    client = getattr(clients, "bookorbit_client", None) if clients is not None else None
+    if not _usable(client):
+        return None, "catalog_unavailable"
+    try:
+        return _bookorbit_candidate(client, media_kind, book_id, {}, strict=True)[1], None
+    except Exception:
+        logger.warning("Acquisition BookOrbit book %s could not be read", book_id, exc_info=True)
+        return None, "catalog_unavailable"
 
 
 def search_reader_library(clients: Any, media_kind: str, query: str) -> tuple[list[dict], dict[str, str]]:
@@ -83,29 +153,20 @@ def search_reader_library(clients: Any, media_kind: str, query: str) -> tuple[li
                             or info.get("bookFileId")
                         )
                     else:
-                        detail = client.get_book_detail(hit.source_id, force=True, fresh_only=True)
-                        proven = bool(isinstance(detail, dict) and
-                                      BookOrbitClient._primary_file(detail, kind="audiobook"))
+                        proven, found = _bookorbit_candidate(
+                            client, "audiobook", hit.source_id, {"title": hit.title, "authors": hit.authors},
+                        )
                     if not proven:
                         errors[source] = "audio_file_unverified"
                         continue
                     if source == "BookOrbit":
-                        series_name, series_index = extract_series_from_library_detail(detail)
-                        title = detail.get("title") or hit.title
-                        authors = (BookOrbitClient._format_authors(detail.get("authors"))
-                                   if detail.get("authors") else hit.authors)
-                        isbn13 = detail.get("isbn13") or detail.get("isbn") or None
-                        subtitle = detail.get("subtitle")
-                    else:
-                        title, authors = hit.title, hit.authors
-                        series_name, series_index = hit.series_name, hit.series_sequence
-                        isbn13 = subtitle = None
+                        candidates.append(found)
+                        continue
                     candidates.append({
                         "source": str(hit.source), "source_id": str(hit.source_id),
-                        "title": title, "authors": authors,
-                        "series_name": series_name, "series_index": series_index,
-                        "isbn13": isbn13,
-                        **({"subtitle": subtitle} if subtitle else {}),
+                        "title": hit.title, "authors": hit.authors,
+                        "series_name": hit.series_name, "series_index": hit.series_sequence,
+                        "isbn13": None,
                     })
             except Exception:
                 logger.warning("Acquisition audiobook catalog %s is unreachable", source, exc_info=True)
@@ -155,24 +216,12 @@ def search_reader_library(clients: Any, media_kind: str, query: str) -> tuple[li
                         ext = str(row.get("ext") or "epub").lstrip(".")
                         filename = f"cwa_{row.get('id')}.{ext}"
                     elif source == "BookOrbit":
-                        detail = client.get_book_detail(row.get("id"), force=True, fresh_only=True)
-                        file = (BookOrbitClient._primary_file(detail, kind="ebook")
-                                if isinstance(detail, dict) else None)
-                        if not isinstance(file, dict) or not file.get("filename"):
+                        proven, found = _bookorbit_candidate(client, "ebook", row.get("id"), row)
+                        if not proven:
                             errors[source] = "ebook_file_unverified"
-                            continue
-                        filename = file["filename"]
-                        series_name, series_index = extract_series_from_library_detail(detail)
-                        row = {
-                            **row,
-                            "id": row.get("id"),
-                            "title": detail.get("title") or row.get("title"),
-                            "authors": detail.get("authors") or row.get("authors"),
-                            "seriesName": series_name,
-                            "seriesIndex": series_index,
-                            "isbn13": detail.get("isbn13") or detail.get("isbn") or None,
-                            "subtitle": detail.get("subtitle"),
-                        }
+                        elif found:
+                            candidates.append(found)
+                        continue
                     else:
                         filename = row.get("fileName") or row.get("filename") or ""
                     result = _ebook(source, row, filename=filename)

@@ -362,6 +362,22 @@ class TestCreate(AcquisitionBase):
         self.assertEqual(len(self.svc.get_acquisition_requests(admin.id)), 1)
         self.assertEqual(len(self.svc.get_acquisition_requests(self.reg.id)), 1)
 
+    def test_owned_bookorbit_entry_uses_real_ebook_even_when_generated_readalong_is_primary(self):
+        self.bo.check_request_availability.side_effect = None
+        self.bo.check_request_availability.return_value = [{"ownedBookId": 99}]
+        self.bo.get_book_detail.return_value = {
+            "id": 99, "title": "Example Book", "authors": [{"name": "A. Writer"}],
+            "files": [
+                {"format": "epub", "role": "primary", "filename": "Example Book.readalong.epub"},
+                {"format": "epub", "role": "supplementary", "filename": "Example Book.epub"},
+            ],
+        }
+
+        data = self.create(authors="A. Writer").get_json()
+
+        self.assertEqual(data["already_owned"], [{"format": "ebook", "book_id": 99}])
+        self.assertEqual(data["job"]["ebook_filename"], "Example Book.epub")
+
     def test_already_owned_format_is_not_requested(self):
         self.bo.check_request_availability.side_effect = None
         self.bo.check_request_availability.return_value = [{"ownedBookId": 99}]

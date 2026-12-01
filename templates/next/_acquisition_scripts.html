@@ -71,6 +71,7 @@
     const ACQ_ERRORS = {
         not_allowed: {{ _('Getting books is not turned on for readers.')|tojson }},
         title_required: {{ _('Enter a title.')|tojson }},
+        author_required: {{ _('Enter the author, so BookBridge can recognise the book when it arrives.')|tojson }},
         invalid_formats: {{ _('Choose a format.')|tojson }},
         invalid_series_index: {{ _('Enter a whole number for the series number.')|tojson }},
         bookorbit_not_configured: {{ _('BookOrbit is not set up for your account.')|tojson }},
@@ -425,6 +426,11 @@
             return;
         }
         if (!metadata.title) { $('acqResult').textContent = ACQ_ERRORS.title_required; return; }
+        if (acqMissingAuthor(metadata.authors, metadata.isbn13)) {
+            $('acqResult').textContent = ACQ_ERRORS.author_required;
+            $('acqAuthor').focus();
+            return;
+        }
         if (acqPartner) {
             const identity = { source: acqPartner.source, source_id: acqPartner.source_id };
             if (acqPartner.kind === 'ebook') identity.filename = acqPartner.filename;
@@ -540,6 +546,11 @@
         $('acqReleaseTabs').innerHTML = '';
     }
 
+    // Without an author or ISBN, an arriving copy can't be told from another book of the same title.
+    function acqMissingAuthor(authors, isbn) {
+        return !String(authors || '').trim() && !String(isbn || '').trim();
+    }
+
     function acqSelection() {
         const format = document.querySelector('input[name="acqFormat"]:checked').value;
         return { format, title: $('acqTitle').value.trim(), authors: $('acqAuthor').value.trim() };
@@ -579,6 +590,11 @@
     async function submitShelfmark(releaseKey) {
         if (acqSubmitting) return;
         const { format, title, authors } = acqSelection();
+        if (acqMissingAuthor(authors)) {
+            $('acqResult').textContent = ACQ_ERRORS.author_required;
+            $('acqAuthor').focus();
+            return;
+        }
         const body = { title, authors, format };
         if (releaseKey) body.release_key = releaseKey;
         if (acqPartner) body.partner = acqPartner;

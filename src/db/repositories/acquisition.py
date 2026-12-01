@@ -430,7 +430,11 @@ class AcquisitionMixin:
             job = session.query(AcquisitionJob).filter_by(id=job_id, user_id=user_id).first()
             if job is None or job.dismissed:
                 return None
-            if any(getattr(job, key) not in (None, value) for key, value in fields.items()):
+            same_entry = all(getattr(job, f"{prefix}_{key}") == fields.get(f"{prefix}_{key}")
+                             for key in ("source", "source_id")) and getattr(job, f"{prefix}_source_id") is not None
+            # The same library entry may rename its file; any other change is a different edition.
+            if any(getattr(job, key) not in (None, value) for key, value in fields.items()
+                   if not (same_entry and key == f"{prefix}_filename")):
                 raise ValueError("Acquisition identity conflicts with a previously confirmed edition")
             receipt = None
             if receipt_id is not None:
