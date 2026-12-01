@@ -446,7 +446,8 @@ def setup_dependencies(app, test_container=None):
     from src.api.ollama_client import OllamaClient
     from src.services.story_recap import StoryRecapPrefetcher
     manager.register_post_cycle_callback(
-        StoryRecapPrefetcher(database_service, lambda: container.ebook_parser(), OllamaClient)
+        StoryRecapPrefetcher(database_service, lambda: container.ebook_parser(), OllamaClient,
+                             getattr(manager, "alignment_service", None))
     )
 
     # Wire the SuggestionsService factory into the shelf-watch singleton.

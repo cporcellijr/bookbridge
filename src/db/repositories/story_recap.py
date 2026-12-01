@@ -1,12 +1,22 @@
 import json
 from typing import Optional
 
-from ..models import StoryRecapEntry
+from ..models import BookAlignment, StoryRecapEntry
 from src.utils.time_utils import utcnow
 
 
 class StoryRecapMixin:
     """Cached LLM story recaps, keyed by a book text's hash (shared by every reader)."""
+
+    def get_story_recap_alignment_length(self, abs_id: str) -> Optional[int]:
+        """Text length of a measured alignment whose narration follows ebook order."""
+        with self.get_session() as session:
+            return session.query(BookAlignment.total_chars).filter(
+                BookAlignment.abs_id == abs_id,
+                BookAlignment.total_chars > 0,
+                BookAlignment.align_method.in_(("ctc", "lexical", "lexical_timed")),
+                BookAlignment.segments_json.is_(None),
+            ).scalar()
 
     def get_story_recap_sections(self, text_key: str, limit: int) -> list[dict]:
         """The cached section results ``0..limit-1`` that exist without a gap, in order."""

@@ -77,12 +77,15 @@ do
     sidecars["/books/rated.epub"] = { summary = { status = "complete", modified = "2026-05-05", rating = 4 } }
     sidecars["/books/zero.epub"] = { summary = { status = "complete", rating = 0 } }
     sidecars["/books/huge.epub"] = { summary = { status = "complete", rating = 9 } }
+    sidecars["/books/fraction.epub"] = { summary = { status = "complete", rating = 4.5 } }
     assert(BookStatus.read("/books/rated.epub").rating == 4)
     assert(BookStatus.read("/books/zero.epub").rating == nil, "0 stars is KOReader's 'not rated'")
     assert(BookStatus.read("/books/huge.epub").rating == nil)
+    assert(BookStatus.read("/books/fraction.epub").rating == nil, "fractional stars are invalid")
     local books = BookStatus.collect({ aaa = "/books/rated.epub" })
     assert(#books == 1 and books[1].rating == 4, "collect() carries the rating")
 end
+
 
 -- KOReader writes status = "" in the wild; it must read as no status at all.
 do
@@ -241,6 +244,26 @@ local function writeSidecar(name, body)
     fh:close()
     disk[dir] = { ".", "..", "metadata.epub.lua" }
     return dir
+end
+
+-- A live sidecar's status wins, while a matching rated orphan still supplies its rating.
+do
+    resetStore()
+    sidecars["/books/live.epub"] = { summary = { status = "reading", modified = "2026-01-01" } }
+    local orphan = writeSidecar("Duplicate.sdr", [[
+return {
+    ["partial_md5_checksum"] = "dddddddddddddddddddddddddddddddd",
+    ["summary"] = { ["modified"] = "2026-09-06", ["rating"] = 5, ["status"] = "complete" },
+}
+]])
+    disk[tmp_root] = { ".", "..", "Duplicate.sdr" }
+    local books = BookStatus.collect(
+        { ["dddddddddddddddddddddddddddddddd"] = "/books/live.epub" },
+        { dir = tmp_root, lfs = fake_lfs }
+    )
+    assert(#books == 1 and books[1].status == "reading", "live status keeps precedence")
+    assert(books[1].rating == 5, "unrated live metadata must not hide a matching orphan rating")
+    assert(orphan)
 end
 
 -- An orphaned sidecar reports the md5 it stores.

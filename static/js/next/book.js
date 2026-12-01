@@ -42,14 +42,18 @@
         let polls = 0;
         function render(data) {
             const building = data.state === 'building';
-            if (!data.recap && !(data.parts || []).length && !(building && data.building)) return false;
+            if (!data.recap && !(data.parts || []).length && !(building && data.building)) {
+                section.hidden = true;
+                return false;
+            }
             section.hidden = false;
             const notes = [];
             if (data.done) notes.push(bbT('Up to {pct}% of the book', { pct: Math.floor((data.through || 0) * 100) }));
             if (building && data.building) notes.push(bbT('Reading the book for your recap: part {done} of {total}…', { done: data.done, total: data.total }));
             meta.textContent = notes.join(' · ');
             text.replaceChildren();
-            String(data.recap || (data.parts && data.parts.length ? bbT('Your recap is still being written.') : '')).split(/\n+/).forEach(function (para) {
+            const status = data.building ? bbT('Your recap is still being written.') : bbT('Your recap is temporarily unavailable.');
+            String(data.recap || ((data.parts || []).length ? status : '')).split(/\n+/).forEach(function (para) {
                 if (!para.trim()) return;
                 const p = document.createElement('p');
                 p.textContent = para.trim();

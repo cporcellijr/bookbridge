@@ -211,6 +211,7 @@ class OllamaClient:
                     "stream": False,
                     "format": "json",
                     "think": False,
+                    "truncate": False,
                     "options": {"temperature": 0.2, "num_predict": num_predict},
                 }),
                 timeout=900,
@@ -218,7 +219,11 @@ class OllamaClient:
             if r.status_code != 200:
                 logger.warning(f"Ollama recap /api/chat returned {r.status_code}")
                 return None
-            parsed = json.loads(((r.json() or {}).get("message") or {}).get("content") or "null")
+            body = r.json() or {}
+            if body.get("done_reason") == "length":
+                logger.warning("Ollama recap /api/chat reached its response length limit")
+                return None
+            parsed = json.loads((body.get("message") or {}).get("content") or "null")
             return parsed if isinstance(parsed, dict) else None
         except Exception as e:
             logger.warning(f"Ollama recap failed: {e}", exc_info=True)

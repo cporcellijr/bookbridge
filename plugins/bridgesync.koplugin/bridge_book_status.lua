@@ -48,10 +48,10 @@ end
 -- stars 1-5, or nil when the reader has not rated the book.
 function BookStatus.ratingOf(summary)
     local rating = type(summary) == "table" and tonumber(summary.rating) or nil
-    if not rating or rating < 1 or rating > 5 then
+    if not rating or rating ~= rating or rating < 1 or rating > 5 or rating % 1 ~= 0 then
         return nil
     end
-    return math.floor(rating)
+    return rating
 end
 
 -- Read one book's status. Never creates a sidecar: a book that has never been
@@ -250,8 +250,15 @@ function BookStatus.collect(hash_index, opts)
                     -- A book whose file is present already reported above, with a
                     -- hash computed from the actual bytes; never let a stale
                     -- sidecar value displace it.
-                    if found and not by_md5[found.md5] then
-                        by_md5[found.md5] = found
+                    if found then
+                        local current = by_md5[found.md5]
+                        if not current then
+                            by_md5[found.md5] = found
+                        elseif current.rating == nil and found.rating ~= nil then
+                            -- Keep the live status, but don't let an unrated live
+                            -- sidecar hide a rating preserved by a duplicate orphan.
+                            current.rating = found.rating
+                        end
                     end
                 end
             end

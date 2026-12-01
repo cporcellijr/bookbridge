@@ -306,6 +306,7 @@ class TestBookScriptsMatchClassic(unittest.TestCase):
                 "window.BB_STRINGS['Reading the book for your recap",
                 "window.BB_STRINGS['Up to {pct}% of the book']",
                 "window.BB_STRINGS['Your recap is still being written.']",
+                "window.BB_STRINGS['Your recap is temporarily unavailable.']",
                 '<script src="/static/js/reading-position-preview.js"></script>',
                 '<script src="/static/js/next/book.js"></script>',
                 '<script src="/static/js/next/current-chapter.js"></script>')

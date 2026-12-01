@@ -54,6 +54,7 @@ from src.utils.ebook_utils import LRUCache
 from src.services import kosync_device_arbiter, observation_trail
 from src.services.llm_matching import judge_best_candidate
 from src.db.models import State
+from src.db.repositories.koreader_status import koreader_star_rating
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +72,8 @@ _hash_cache = None
 _ebook_dir = None
 _active_scans = set()
 _active_scans_lock = threading.Lock()
+_koreader_rating_workers: dict[int | None, bool] = {}
+_koreader_rating_workers_lock = threading.Lock()
 
 # Bounded auto-discovery: cap concurrent + queued unique scans at 16.
 _MAX_CONCURRENT_DISCOVERY = 2
@@ -3076,7 +3079,7 @@ def koreader_upload_book_status():
             "md5": book.get("md5"),
             "status": status,
             "modified": book.get("modified"),
-            "rating": book.get("rating"),
+            "rating": koreader_star_rating(book.get("rating")),
         })
 
     user_id = getattr(g, "kosync_user_id", None)
@@ -3094,13 +3097,12 @@ def koreader_upload_book_status():
         )
         return jsonify({"error": "Failed to persist status upload"}), 500
 
-    if accepted and any(row.get("rating") is not None for row in accepted_rows):
-        threading.Thread(target=_push_koreader_ratings, args=(user_id,), daemon=True,
-                         name="koreader-rating-push").start()
+    if accepted and any(row["rating"] is not None for row in accepted_rows):
+        _schedule_koreader_rating_push(user_id)
     return jsonify({"enabled": True, "accepted": int(accepted or 0), "rejected": rejected}), 200
 
 
-def _push_koreader_ratings(user_id) -> None:
+def _push_koreader_ratings(user_id: int | None) -> None:
     """Write the device's changed star ratings to the reader's BookOrbit."""
     token = set_current_user_id(user_id)
     try:
@@ -3109,6 +3111,35 @@ def _push_koreader_ratings(user_id) -> None:
         logger.error("KOReader rating push to BookOrbit failed for user %s: %s", user_id, e, exc_info=True)
     finally:
         reset_current_user_id(token)
+
+
+def _schedule_koreader_rating_push(user_id: int | None) -> None:
+    """Coalesce this user's rating uploads onto one worker plus one rerun."""
+    with _koreader_rating_workers_lock:
+        if user_id in _koreader_rating_workers:
+            _koreader_rating_workers[user_id] = True
+            return
+        _koreader_rating_workers[user_id] = False
+    try:
+        threading.Thread(target=_run_koreader_rating_worker, args=(user_id,), daemon=True,
+                         name="koreader-rating-push").start()
+    except RuntimeError as exc:
+        with _koreader_rating_workers_lock:
+            _koreader_rating_workers.pop(user_id, None)
+        logger.warning("⭐ KOReader rating: could not start push worker for user %s: %s",
+                       user_id, exc, exc_info=True)
+
+
+def _run_koreader_rating_worker(user_id: int | None) -> None:
+    """Run a user's rating push serially and consume uploads that arrived meanwhile."""
+    while True:
+        _push_koreader_ratings(user_id)
+        with _koreader_rating_workers_lock:
+            if _koreader_rating_workers.get(user_id):
+                _koreader_rating_workers[user_id] = False
+                continue
+            _koreader_rating_workers.pop(user_id, None)
+            return
 
 
 @kosync_sync_bp.route('/device-sync/status/merged', methods=['GET'])

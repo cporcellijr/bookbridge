@@ -2,14 +2,14 @@
 
 The ebook's text is cut into sections of about ``SECTION_CHARS`` characters, on
 chapter boundaries where possible. The local LLM summarises each section once and
-lists the characters in it; the results are cached per book text, so every reader
-of the same EPUB shares them. A reader sees only the sections that end at or
-before their furthest position (ebook or audio), plus one short "story so far"
+lists the characters in it; readers share results when both the extracted text
+and section boundaries match. A reader sees only the sections that end at or
+before their furthest ebook or aligned audio position, plus one short "story so far"
 written from those section summaries.
 
-Building is slow on a home GPU (about 40 s per section, 30-40 sections in a
-novel), so it runs in one background worker, only as far as someone has read,
-and resumes where it stopped.
+Building runs in the background and resumes from cached sections. Prefetch can
+prepare the current part for the furthest reader. Display still uses the
+requesting reader's own position.
 
 The part prompt's character rules (known-character list, new or changed entries
 only, full names with aliases, a named first-person narrator, no front/back
@@ -19,6 +19,7 @@ Copyright (c) 2026 Jimmy Pautz, MIT License.
 
 import hashlib
 import logging
+import math
 import os
 import re
 import threading
@@ -26,6 +27,7 @@ import time
 from typing import Any, Optional
 
 from src.utils.config_loader import env_truthy
+from src.utils.ebook_utils import LRUCache
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +35,7 @@ SECTION_CHARS = 16000
 PROMPT_VERSION = 4
 _RETRY_AFTER_SECONDS = 600
 _PREFETCH_FROM = 0.01
+_AUDIO_CLIENTS = {"ABS": "abs", "BookLore": "bookloreaudio", "BookOrbit": "bookorbitaudio"}
 _MAX_CHARACTERS = 40
 _MANIFEST_CHARACTERS = 25
 _MANIFEST_DESCRIPTION_CHARS = 240
@@ -123,14 +126,15 @@ def recap_enabled() -> bool:
 
 def recap_model() -> str:
     """The Ollama model recaps use; falls back to the general chat model."""
-    from src.api.llm_settings import llm_setting_value
+    return (os.environ.get("STORY_RECAP_MODEL", "").strip()
+            or os.environ.get("OLLAMA_CHAT_MODEL", "").strip()
+            or "qwen2.5:14b")
 
-    return (os.environ.get("STORY_RECAP_MODEL") or "").strip() or llm_setting_value("OLLAMA_CHAT_MODEL", "qwen2.5:14b")
 
-
-def text_key(text: str) -> str:
-    """Cache identity of a book's text and the prompt version: shared by every reader of the same EPUB."""
-    return hashlib.sha256(f"recap-v{PROMPT_VERSION}\n{text}".encode("utf-8", "replace")).hexdigest()
+def text_key(text: str, sections: list[tuple[int, int]]) -> str:
+    """Cache identity of the text, its section boundaries and the prompt version."""
+    ends = ",".join(str(end) for _start, end in sections)
+    return hashlib.sha256(f"recap-v{PROMPT_VERSION}:{ends}\n{text}".encode("utf-8", "replace")).hexdigest()
 
 
 def plan_sections(text: str, spine_map: list[dict], size: int = SECTION_CHARS) -> list[tuple[int, int]]:
@@ -163,15 +167,13 @@ def sections_read(sections: list[tuple[int, int]], length: int, fraction: Option
     """How many leading sections end at or before the reader's position."""
     if not fraction or fraction <= 0 or length <= 0:
         return 0
-    position = min(float(fraction), 1.0) * length
-    return sum(1 for _start, end in sections if end <= position + 1)
+    return sum(1 for _start, end in sections if end / length <= fraction)
 
 
 def furthest_fraction(states: list[Any]) -> Optional[float]:
     """The reader's furthest position across every service, as a 0-1 fraction."""
-    values = [float(s.percentage) for s in states or [] if getattr(s, "percentage", None) is not None]
-    values = [v for v in values if 0 <= v <= 1]
-    return max(values) if values else None
+    values = (getattr(state, "percentage", None) for state in states or [])
+    return max((v for v in values if isinstance(v, (int, float)) and 0 <= v <= 1), default=None)
 
 
 def _clean_name(value: Any) -> str:
@@ -210,7 +212,7 @@ def merge_characters(sections: list[dict]) -> list[dict]:
             entry = next((index[k] for k in keys if k in index), None)
             if entry is None:
                 entry = {"name": name, "aliases": [], "role": "", "description": "", "connections": [],
-                         "first": number, "appearances": 0}
+                         "first": number, "appearances": 0, "_profile_parts": {}}
                 entries.append(entry)
             elif _match_key(entry["name"]) in keys[1:] and _match_key(entry["name"]) != keys[0]:
                 entry["aliases"].insert(0, entry["name"])
@@ -223,9 +225,10 @@ def merge_characters(sections: list[dict]) -> list[dict]:
             role = _clean_name(person.get("role"))[:40]
             description = str(person.get("description") or "").strip()
             connections = [c[:120] for c in _string_list(person.get("connections"))]
-            entry["role"] = role or entry["role"]
-            entry["description"] = description or entry["description"]
-            entry["connections"] = connections[:8] or entry["connections"]
+            for field, value in (("role", role), ("description", description), ("connections", connections[:8])):
+                if value:
+                    entry[field] = value
+                    entry["_profile_parts"][field] = number
             if _PLACEHOLDER_NAME.match(entry["name"]):
                 real = next((a for a in entry["aliases"] if not _PLACEHOLDER_NAME.match(a)), None)
                 if real:
@@ -235,6 +238,8 @@ def merge_characters(sections: list[dict]) -> list[dict]:
             for key in keys + [_match_key(entry["name"])]:
                 index.setdefault(key, entry)
     entries = _fold_first_names(entries)
+    for entry in entries:
+        del entry["_profile_parts"]
     ranked = sorted(entries, key=lambda e: (_ROLE_ORDER.get(e["role"].casefold(), 4), -e["appearances"],
                                             e["first"], e["name"].casefold()))
     return ranked[:_MAX_CHARACTERS]
@@ -260,9 +265,10 @@ def _fold_first_names(entries: list[dict]) -> list[dict]:
                 target["aliases"].append(alias)
         target["appearances"] += entry["appearances"]
         target["first"] = min(target["first"], entry["first"])
-        target["role"] = target["role"] or entry["role"]
-        target["description"] = target["description"] or entry["description"]
-        target["connections"] = target["connections"] or entry["connections"]
+        for field, part in entry["_profile_parts"].items():
+            if part > target["_profile_parts"].get(field, 0):
+                target[field] = entry[field]
+                target["_profile_parts"][field] = part
     return kept
 
 
@@ -289,13 +295,15 @@ def _section_prompt(text: str, cached: list[dict]) -> str:
     if cached:
         kind = book_type(cached)
         type_line, type_field = f"This book is {kind.replace('_', '-')}.\n", ""
+        summary_task, people = _SUMMARY_TASK[kind], _PEOPLE[kind]
     else:
-        kind = "fiction"
         type_line = 'First decide whether the book is fiction or non-fiction and give it as "book_type".\n'
         type_field = '"book_type": "fiction or non_fiction", '
+        summary_task = f"If fiction: {_SUMMARY_TASK['fiction']} If non-fiction: {_SUMMARY_TASK['non_fiction']}"
+        people = "Use the corresponding guide:\nFiction:\n" + _PEOPLE["fiction"] + "Non-fiction:\n" + _PEOPLE["non_fiction"]
     return _SECTION_PROMPT.format(
         which="the next" if cached else "the opening", context=context, book_type=type_line, known=_known_people(merge_characters(cached)),
-        summary_task=_SUMMARY_TASK[kind], people=_PEOPLE[kind], type_field=type_field, text=text,
+        summary_task=summary_task, people=people, type_field=type_field, text=text,
     )
 
 
@@ -327,21 +335,54 @@ class StoryRecapService:
     _build_lock = threading.Lock()
     _building: dict[str, dict] = {}
     _failed_at: dict[str, float] = {}
+    _unreadable = LRUCache(capacity=256)
 
-    def __init__(self, database_service: Any, ebook_parser: Any, llm: Any) -> None:
+    def __init__(self, database_service: Any, ebook_parser: Any, llm: Any, alignment: Any = None) -> None:
         self.db = database_service
         self.parser = ebook_parser
         self.llm = llm
+        self.alignment = alignment
 
     def _book_text(self, book: Any) -> Optional[tuple[str, list[dict]]]:
-        filename = getattr(book, "original_ebook_filename", None) or getattr(book, "ebook_filename", None)
-        if not filename or not str(filename).lower().endswith(".epub"):
-            return None
-        try:
-            text, spine_map = self.parser.extract_text_and_map(self.parser.resolve_book_path(filename))
-        except FileNotFoundError:
-            return None
-        return (text, spine_map) if text else None
+        filenames = (getattr(book, "original_ebook_filename", None), getattr(book, "ebook_filename", None))
+        for filename in filenames:
+            if not filename or not str(filename).lower().endswith(".epub"):
+                continue
+            retry_after = self._unreadable.get(filename)
+            if retry_after is not None and time.monotonic() < retry_after:
+                continue
+            try:
+                text, spine_map = self.parser.extract_text_and_map(self.parser.resolve_book_path(filename))
+            except FileNotFoundError:
+                text = ""
+            if text and not text.isspace():
+                self._unreadable.delete(filename)
+                return text, spine_map
+            self._unreadable.put(filename, time.monotonic() + _RETRY_AFTER_SECONDS)
+        return None
+
+    def reader_fraction(self, book: Any, states: list[Any]) -> Optional[float]:
+        """Return the furthest available position on the recap EPUB's text axis."""
+        audio_clients = _AUDIO_CLIENTS.values()
+        ebook = furthest_fraction([s for s in states if s.client_name not in audio_clients])
+        primary = _AUDIO_CLIENTS.get(getattr(book, "audio_source", None) or "ABS")
+        timestamps = (s.timestamp for s in states if s.client_name == primary)
+        latest = max((ts for ts in timestamps if isinstance(ts, (int, float)) and 0 < ts < math.inf), default=0)
+        if self.alignment is None or not latest:
+            return ebook
+        length = self.db.get_story_recap_alignment_length(book.abs_id)
+        loaded = self._book_text(book) if length else None
+        if loaded is None or len(loaded[0]) != length:
+            return ebook
+        char = self.alignment.get_char_for_time(book.abs_id, latest)
+        if char is None or not 0 <= char <= length:
+            return ebook
+        # Reverse lookup clamps to the first anchor, which can still be ahead
+        # of a listener whose audiobook starts before the matched text.
+        matched_at = self.alignment.get_time_for_char(book.abs_id, char)
+        if matched_at is None or matched_at > latest:
+            return ebook
+        return max(ebook or 0, char / length)
 
     def view(self, book: Any, fraction: Optional[float]) -> dict:
         """What the reader may see now, and whether more is being prepared."""
@@ -349,8 +390,8 @@ class StoryRecapService:
         if loaded is None:
             return {"state": "unavailable"}
         text, spine_map = loaded
-        key = text_key(text)
         sections = plan_sections(text, spine_map)
+        key = text_key(text, sections)
         wanted = sections_read(sections, len(text), fraction)
         if wanted == 0:
             return {"state": "not_started"}
@@ -358,16 +399,18 @@ class StoryRecapService:
         done = len(cached)
         rollup = self.db.get_story_recap_rollup(key, done) if done else None
         through = sections[done - 1][1] / len(text) if done else 0.0
-        progress = self._building.get(key)
+        ready = done == wanted and bool(rollup)
+        with self._build_lock:
+            building = key in self._building
         return {
-            "state": "ready" if done == wanted and rollup else "building",
+            "state": "ready" if ready else "building",
             "recap": rollup,
             "parts": [{"summary": s.get("summary", "")} for s in cached],
             "characters": merge_characters(cached),
             "through": round(through, 4),
             "done": done,
             "total": wanted,
-            "building": bool(progress),
+            "building": building and not ready,
         }
 
     def ensure_built(self, book: Any, fraction: Optional[float], ahead: int = 0) -> bool:
@@ -382,8 +425,8 @@ class StoryRecapService:
         if loaded is None:
             return False
         text, spine_map = loaded
-        key = text_key(text)
         sections = plan_sections(text, spine_map)
+        key = text_key(text, sections)
         read = sections_read(sections, len(text), fraction)
         if ahead and (fraction or 0) < _PREFETCH_FROM:
             ahead = 0
@@ -394,38 +437,55 @@ class StoryRecapService:
         done = len(self.db.get_story_recap_sections(key, wanted))
         if done == wanted and all(self.db.get_story_recap_rollup(key, n) for n in rollups):
             return False
-        if time.time() - self._failed_at.get(key, 0.0) < _RETRY_AFTER_SECONDS:
-            return False
         with self._build_lock:
+            failed_at = self._failed_at.get(key)
+            if failed_at is not None and time.monotonic() - failed_at < _RETRY_AFTER_SECONDS:
+                return False
             if key in self._building:
                 self._building[key]["wanted"] = max(self._building[key]["wanted"], wanted)
                 self._building[key]["rollups"] |= rollups
                 return True
-            self._building[key] = {"wanted": wanted, "rollups": set(rollups), "title": getattr(book, "abs_title", "")}
-        threading.Thread(
-            target=self._build, args=(key, text, sections), daemon=True, name="story-recap",
-        ).start()
+            self._failed_at.pop(key, None)
+            build = {"wanted": wanted, "rollups": rollups, "title": getattr(book, "abs_title", "")}
+            self._building[key] = build
+            try:
+                threading.Thread(
+                    target=self._build, args=(key, text, sections, build), daemon=True, name="story-recap",
+                ).start()
+            except Exception:
+                self._building.pop(key)
+                raise
         return True
 
     _gpu_lock = threading.Lock()
 
-    def _build(self, key: str, text: str, sections: list[tuple[int, int]]) -> None:
+    def _build(self, key: str, text: str, sections: list[tuple[int, int]], build: dict) -> None:
+        title = build["title"]
         try:
             with self._gpu_lock:
                 while True:
                     with self._build_lock:
-                        wanted = self._building[key]["wanted"]
-                        rollups = set(self._building[key]["rollups"])
-                    title = self._building[key]["title"]
+                        wanted = build["wanted"]
+                        rollups = set(build["rollups"])
                     cached = self.db.get_story_recap_sections(key, wanted)
+                    through = next((n for n in sorted(rollups)
+                                    if n <= len(cached) and not self.db.get_story_recap_rollup(key, n)), None)
+                    if through is not None:
+                        model = recap_model()
+                        recap = _recap_text(self.llm.recap_json(_rollup_prompt(cached[:through]), model=model))
+                        if not recap:
+                            logger.warning("📖 Story recap: summary through part %d of '%s' failed", through, title)
+                            return
+                        self.db.save_story_recap_rollup(key, through, model, recap)
+                        continue
                     if len(cached) < wanted:
                         index = len(cached)
                         start, end = sections[index]
-                        result = self.llm.recap_json(_section_prompt(text[start:end], cached), model=recap_model())
+                        model = recap_model()
+                        result = self.llm.recap_json(_section_prompt(text[start:end], cached), model=model)
                         if not isinstance(result, dict) or not str(result.get("summary") or "").strip():
                             logger.warning("📖 Story recap: section %d of '%s' failed; stopping for now",
                                            index + 1, title)
-                            self._failed_at[key] = time.time()
                             return
                         payload = {
                             "summary": str(result["summary"]).strip(),
@@ -433,30 +493,21 @@ class StoryRecapService:
                         }
                         if index == 0:
                             payload["book_type"] = book_type([result])
-                        self.db.save_story_recap_section(key, index, start, end, recap_model(), payload)
-                        continue
-                    missing = sorted(n for n in rollups if not self.db.get_story_recap_rollup(key, n))
-                    if missing:
-                        through = missing[0]
-                        recap = _recap_text(self.llm.recap_json(_rollup_prompt(cached[:through]), model=recap_model()))
-                        if not recap:
-                            logger.warning("📖 Story recap: summary through part %d of '%s' failed", through, title)
-                            self._failed_at[key] = time.time()
-                            return
-                        self.db.save_story_recap_rollup(key, through, recap_model(), recap)
+                        self.db.save_story_recap_section(key, index, start, end, model, payload)
                         continue
                     with self._build_lock:
-                        entry = self._building[key]
-                        if entry["wanted"] == wanted and entry["rollups"] <= rollups:
-                            self._building.pop(key, None)
-                            logger.info("📖 Story recap: '%s' ready through part %d", title, wanted)
-                            return
+                        if build["wanted"] != wanted or not build["rollups"] <= rollups:
+                            continue
+                        self._building.pop(key)
+                    logger.info("📖 Story recap: '%s' ready through part %d", title, wanted)
+                    return
         except Exception as e:
             logger.error("📖 Story recap build failed: %s", e, exc_info=True)
-            self._failed_at[key] = time.time()
         finally:
             with self._build_lock:
-                self._building.pop(key, None)
+                if self._building.get(key) is build:
+                    self._failed_at[key] = time.monotonic()
+                    self._building.pop(key)
 
 
 class StoryRecapPrefetcher:
@@ -467,10 +518,11 @@ class StoryRecapPrefetcher:
     how far it is built; what each reader sees stays gated by their own position.
     """
 
-    def __init__(self, database_service: Any, parser_factory: Any, llm_factory: Any) -> None:
+    def __init__(self, database_service: Any, parser_factory: Any, llm_factory: Any, alignment: Any = None) -> None:
         self.db = database_service
         self.parser_factory = parser_factory
         self.llm_factory = llm_factory
+        self.alignment = alignment
         self._seq = database_service.progress_write_seq()
         self._lock = threading.Lock()
 
@@ -486,11 +538,16 @@ class StoryRecapPrefetcher:
         try:
             for state in self.db.get_all_states(abs_ids=abs_ids):
                 furthest.setdefault(state.abs_id, []).append(state)
-            service = StoryRecapService(self.db, self.parser_factory(), self.llm_factory())
-            for abs_id, states in furthest.items():
-                book = self.db.get_book(abs_id)
-                fraction = furthest_fraction(states)
-                if book is not None and getattr(book, "ebook_filename", None) and fraction:
-                    service.ensure_built(book, fraction, ahead=1)
+            service = StoryRecapService(self.db, self.parser_factory(), self.llm_factory(), self.alignment)
         except Exception as e:
             logger.warning("📖 Story recap: prefetch failed: %s", e, exc_info=True)
+            return
+        for abs_id, states in furthest.items():
+            try:
+                book = self.db.get_book(abs_id)
+                if book is not None:
+                    fraction = service.reader_fraction(book, states)
+                    if fraction:
+                        service.ensure_built(book, fraction, ahead=1)
+            except Exception as e:
+                logger.warning("📖 Story recap: prefetch failed: %s (book %s)", e, abs_id, exc_info=True)

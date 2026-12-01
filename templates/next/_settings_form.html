@@ -2090,12 +2090,12 @@
                         <input type="checkbox" id="story_recap" name="STORY_RECAP_ENABLED" {% if
                             get_bool('STORY_RECAP_ENABLED') %}checked{% endif %}>
                         <label for="story_recap">{{ _('Show a "Story so far" recap and character list on each book page') }}</label>
-                        <div class="help-text">{{ _('Your Ollama server (the URL above) reads the ebook up to your furthest position, ebook or audio, and never past it. Works without turning on the other AI features. A novel takes a while the first time; after that only the new parts are read.') }}</div>
+                        <div class="help-text">{{ _('Your Ollama server prepares the current part for the furthest reader. Each reader sees only completed parts, using their own ebook or aligned audiobook position. Recaps work independently of the other AI features.') }}</div>
                     </div>
                     <div class="form-group">
                         <label>{{ _('Model for recaps') }}</label>
                         <input type="text" name="STORY_RECAP_MODEL" value="{{ get_val('STORY_RECAP_MODEL') }}" placeholder="{{ get_val('OLLAMA_CHAT_MODEL') }}">
-                        <small>{% trans trimmed %}An Ollama model name exactly as <code>ollama list</code> shows it, such as <code>qwen2.5:14b</code>. Empty uses the chat model above.{% endtrans %}</small>
+                        <small>{% trans trimmed %}Enter an Ollama model name as it appears in <code>ollama list</code>. An empty field uses the chat model above. Configure the model for at least 12,288 context tokens. Long books may need a larger context for the recap.{% endtrans %}</small>
                     </div>
                 </div>
             </div>

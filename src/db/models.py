@@ -1142,7 +1142,8 @@ class KOReaderBookStatus(Base):
     modified = Column(String(10), nullable=True)      # KOReader's summary.modified, "YYYY-MM-DD"
     received_at = Column(Float, nullable=False)       # bridge clock, epoch seconds
     rating = Column(Integer, nullable=True)           # KOReader's summary.rating, 1-5 stars
-    rating_synced = Column(Integer, nullable=True)    # the rating last written to BookOrbit
+    rating_synced = Column(Integer, nullable=True)    # last BookOrbit write for this user and hash
+    # For a rated row, the bridge stamps only actual rating changes here.
     last_updated = Column(DateTime, default=utcnow, onupdate=utcnow, index=True)
 
     __table_args__ = (

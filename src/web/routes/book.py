@@ -3,7 +3,7 @@
 from typing import Any
 
 from src.api.ollama_client import OllamaClient
-from src.services.story_recap import StoryRecapService, furthest_fraction, recap_enabled
+from src.services.story_recap import StoryRecapService, recap_enabled
 
 
 _WEB_MODULE = None
@@ -67,7 +67,7 @@ def book_page(abs_id: str) -> object:
         kosync_devices=web.database_service.get_user_kosync_progress_for_book(abs_id, user_id=user_id),
         recent_syncs=sorted(states, key=lambda state: state.last_updated or 0, reverse=True),
         show_diagnostics_modal=False,
-        story_recap=recap_enabled() and bool(book.ebook_filename),
+        story_recap=recap_enabled() and bool(book.original_ebook_filename or book.ebook_filename),
     )
 
 
@@ -150,13 +150,20 @@ def api_book_recap(abs_id: str):
     if not recap_enabled():
         return web.jsonify({"state": "off"}), 404
     states = web.database_service.get_states_for_book(abs_id, user_id=user.id)
-    fraction = furthest_fraction(states)
-    service = StoryRecapService(web.database_service, web.container.ebook_parser(), OllamaClient())
+    service = StoryRecapService(web.database_service, web.container.ebook_parser(), OllamaClient(),
+                                getattr(web.manager, "alignment_service", None))
     try:
+        fraction = service.reader_fraction(book, states)
         view = service.view(book, fraction)
-        if view.get("state") == "building" and not view.get("building"):
-            view["building"] = service.ensure_built(book, fraction, ahead=1)
+        state = view.get("state")
+        if state == "building" or (state in ("not_started", "ready") and fraction):
+            requested = service.ensure_built(book, fraction, ahead=1)
+            if state == "building":
+                if requested:
+                    view["building"] = True
+                else:
+                    view = service.view(book, fraction)
     except Exception as exc:
         web.logger.warning("Story recap unavailable for %s: %s", abs_id, exc, exc_info=True)
         return web.jsonify({"state": "unavailable"})
-    return web.jsonify(view)
+    return web.jsonify(view), 200, {"Cache-Control": "private, no-store"}

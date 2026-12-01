@@ -8,18 +8,20 @@ import os
 import threading
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
 from src.db.database_service import DatabaseService
-from src.db.models import Book, State
+from src.api.ollama_client import OllamaClient
+from src.db.models import Book, BookAlignment, State
 from src.services.story_recap import (
     StoryRecapPrefetcher,
     StoryRecapService,
     furthest_fraction,
     merge_characters,
     plan_sections,
+    recap_model,
     text_key,
     sections_read,
 )
@@ -100,11 +102,58 @@ def test_only_fully_read_sections_count():
     assert sections_read(sections, 300, 1.0) == 3
 
 
+def test_a_part_stays_hidden_until_its_exact_boundary():
+    assert sections_read([(0, 100), (100, 300)], 300, 99.5 / 300) == 0
+
+
+def test_recap_model_falls_back_to_the_ollama_chat_model():
+    with patch.dict(os.environ, {"STORY_RECAP_MODEL": "", "OLLAMA_CHAT_MODEL": "local:14b",
+                                 "LLM_CHAT_MODEL": "model-for-another-provider"}):
+        assert recap_model() == "local:14b"
+
+
+def test_ollama_recap_rejects_a_truncated_answer_without_overriding_model_context():
+    client = OllamaClient()
+    response = Mock(status_code=200)
+    response.json.return_value = {"done_reason": "length", "message": {"content": '{"summary":"Partial."}'}}
+    with patch.object(client, "_post", return_value=response) as post:
+        assert client.recap_json("One part of the book.", "local:14b") is None
+    options = post.call_args.args[1]
+    assert options["truncate"] is False
+    assert "num_ctx" not in options["options"]
+
+
 def test_furthest_position_across_services():
     states = [SimpleNamespace(percentage=0.2), SimpleNamespace(percentage=0.45),
               SimpleNamespace(percentage=None), SimpleNamespace(percentage=7)]
     assert furthest_fraction(states) == 0.45
     assert furthest_fraction([]) is None
+
+
+def test_audio_time_cannot_unlock_text_beyond_the_aligned_position(database):
+    text, spine = _book_text(parts=8, size=4000)
+    database.save_book(Book(abs_id="audio-recap", abs_title="Example", ebook_filename="audio.epub",
+                            audio_source="ABS", status="active"))
+    book = database.get_book("audio-recap")
+    with database.get_session() as session:
+        session.add(BookAlignment(abs_id=book.abs_id, alignment_map_json="[]", total_chars=len(text),
+                                  align_method="lexical_timed"))
+    alignment = Mock()
+    alignment.get_char_for_time.return_value = int(len(text) * 0.25)
+    alignment.get_time_for_char.return_value = 750
+    service = StoryRecapService(database, _Parser(text, spine), _Llm(), alignment)
+    states = [State(book.abs_id, "abs", percentage=0.75, timestamp=750),
+              State(book.abs_id, "kosync", percentage=0.15)]
+    assert service.reader_fraction(book, states) == pytest.approx(0.25, abs=1 / len(text))
+    alignment.get_char_for_time.assert_called_once_with(book.abs_id, 750)
+    states[0].timestamp = 740
+    assert service.reader_fraction(book, states) == 0.15
+    with database.get_session() as session:
+        session.query(BookAlignment).filter_by(abs_id=book.abs_id).update({"segments_json": "[{}]"})
+    assert service.reader_fraction(book, states) == 0.15
+    with database.get_session() as session:
+        session.query(BookAlignment).filter_by(abs_id=book.abs_id).delete()
+    assert service.reader_fraction(book, states) == 0.15
 
 
 def test_characters_merge_by_name_and_keep_the_latest_description():
@@ -186,10 +235,19 @@ def test_later_parts_get_the_known_characters_and_the_book_type(database):
     assert "non-fiction book" in rollup and "Main people: Ada Vale (Protagonist)" in rollup
 
 
+def test_opening_prompt_uses_the_nonfiction_classification_in_part_one():
+    from src.services.story_recap import _section_prompt
+
+    prompt = _section_prompt("A history of flight.", [])
+    assert "If non-fiction:" in prompt and "ground THIS part covers" in prompt
+    assert "Non-fiction:" in prompt and "real person or group" in prompt
+
+
 def test_a_new_prompt_version_rebuilds_instead_of_reusing_old_parts():
+    sections = [(0, 9)]
     with patch("src.services.story_recap.PROMPT_VERSION", 1):
-        old = text_key("same text")
-    assert text_key("same text") != old and len(text_key("same text")) == 64
+        old = text_key("same text", sections)
+    assert text_key("same text", sections) != old and len(text_key("same text", sections)) == 64
 
 
 def test_build_stops_at_the_readers_position_and_is_reused(database):
@@ -292,6 +350,29 @@ class TestRecapRoute(unittest.TestCase):
         build.assert_called_once()
         self.assertTrue(body["building"])
 
+    def test_opening_page_requests_its_depth_even_with_an_existing_build(self):
+        self._ready()
+        self._with_setting("true")
+        self.service.save_state(State("rc-owned", "kosync", percentage=0.4, user_id=self.reader.id))
+        with patch("src.web.routes.book.StoryRecapService.view",
+                   return_value={"state": "building", "building": True, "done": 1, "total": 3}), \
+             patch("src.web.routes.book.StoryRecapService.ensure_built", return_value=True) as build:
+            response = self.client.get("/api/book/rc-owned/recap")
+        build.assert_called_once()
+        self.assertEqual(build.call_args.args[1:], (0.4,))
+        self.assertEqual(build.call_args.kwargs, {"ahead": 1})
+        self.assertEqual(response.headers["Cache-Control"], "private, no-store")
+
+    def test_opening_page_at_one_percent_requests_the_first_part(self):
+        self._ready()
+        self._with_setting("true")
+        self.service.save_state(State("rc-owned", "kosync", percentage=0.01, user_id=self.reader.id))
+        with patch("src.web.routes.book.StoryRecapService.view", return_value={"state": "not_started"}), \
+             patch("src.web.routes.book.StoryRecapService.ensure_built", return_value=True) as build:
+            response = self.client.get("/api/book/rc-owned/recap")
+        build.assert_called_once()
+        self.assertEqual(response.json, {"state": "not_started"})
+
 
 def test_recap_paragraphs_come_back_separated():
     from src.services.story_recap import _recap_text, _rollup_prompt
@@ -302,6 +383,121 @@ def test_recap_paragraphs_come_back_separated():
     prompt = _rollup_prompt([{"summary": "A.", "characters": [
         {"name": "Jamie", "aliases": ["The narrator"], "role": "Protagonist"}]}])
     assert "Jamie (Protagonist; also called The narrator)" in prompt
+
+
+def test_same_text_with_a_different_section_plan_cannot_reuse_unread_text(database):
+    text = "old chapter " * 1000 + "REVEAL " + "later " * 4000
+    long_plan = [{"start": 15000}]
+    short_plan = [{"start": 10000}]
+    book = Book(abs_id="same-text", abs_title="Example", ebook_filename="same-text.epub")
+    long_edition = StoryRecapService(database, _Parser(text, long_plan), _Llm())
+    assert long_edition.ensure_built(book, 15000 / len(text))
+    _join_builds()
+    assert long_edition.view(book, 15000 / len(text))["state"] == "ready"
+
+    short_llm = _Llm()
+    short_edition = StoryRecapService(database, _Parser(text, short_plan), short_llm)
+    assert short_edition.view(book, 10000 / len(text))["parts"] == []
+    assert short_edition.ensure_built(book, 10000 / len(text))
+    _join_builds()
+    assert short_edition.view(book, 10000 / len(text))["state"] == "ready"
+    assert all("REVEAL" not in prompt for prompt in short_llm.prompts)
+
+
+def test_completed_rollup_is_saved_before_a_lookahead_failure(database):
+    text, spine = _book_text(parts=9, size=4000)
+    end = plan_sections(text, spine)[0][1]
+    llm = _Llm()
+    generate = llm.recap_json
+
+    def fail_on_next_part(prompt, model):
+        if prompt.startswith("You are helping") and "Known so far" in prompt:
+            return None
+        return generate(prompt, model)
+
+    llm.recap_json = fail_on_next_part
+    service = StoryRecapService(database, _Parser(text, spine), llm)
+    book = Book(abs_id="lookahead-failed", abs_title="Example", ebook_filename="lookahead.epub")
+    with patch.object(StoryRecapService, "_failed_at", {}):
+        assert service.ensure_built(book, end / len(text), ahead=1)
+        _join_builds()
+        assert service.view(book, end / len(text))["state"] == "ready"
+
+
+def test_finished_worker_cannot_remove_a_followup_build(database):
+    text, spine = _book_text(parts=11, size=4000)
+    ends = [end / len(text) for _start, end in plan_sections(text, spine)]
+    service = StoryRecapService(database, _Parser(text, spine), _Llm())
+    book = Book(abs_id="followup", abs_title="Example", ebook_filename="followup.epub")
+
+    class BetweenWorkers:
+        first = None
+        queued = None
+
+        def __enter__(self):
+            if self.first is None:
+                self.first = threading.current_thread()
+            else:
+                self.first.join(timeout=5)
+
+        def __exit__(self, *args):
+            if threading.current_thread() is self.first:
+                self.queued = service.ensure_built(book, ends[1])
+
+    gate = BetweenWorkers()
+    with patch.object(StoryRecapService, "_gpu_lock", gate), patch.object(StoryRecapService, "_failed_at", {}):
+        assert service.ensure_built(book, ends[0])
+        _join_builds()
+        _join_builds()
+        assert gate.queued is True
+        assert service.view(book, ends[1])["state"] == "ready"
+
+
+def test_first_name_uses_the_latest_profile_without_mutating_cached_people():
+    part1 = {"characters": [{"name": "Ada Vale", "role": "Supporting", "description": "a pilot",
+                             "connections": ["Bo (colleague)"]}]}
+    part2 = {"characters": [{"name": "Ada", "role": "Protagonist", "description": "now captain",
+                             "connections": ["Bo (partner)"]}]}
+    guide = merge_characters([part1, part2])
+    assert len(guide) == 1
+    assert guide[0]["name"] == "Ada Vale"
+    assert guide[0]["role"] == "Protagonist" and guide[0]["description"] == "now captain"
+    assert guide[0]["connections"] == ["Bo (partner)"]
+    assert part1["characters"][0]["connections"] == ["Bo (colleague)"]
+
+    part3 = {"characters": [{"name": "Ada Shaw"}, {"name": "Magistra"}]}
+    assert {p["name"] for p in merge_characters([part1, part2, part3])} == {
+        "Ada Vale", "Ada", "Ada Shaw", "Magistra",
+    }
+
+
+def test_prefetch_continues_past_an_unexpected_book_failure(database):
+    text, spine = _book_text(parts=8, size=3000)
+    parser = _Parser(text, spine)
+    parser.resolve_book_path = Mock(side_effect=[RuntimeError("bad EPUB"), "next.epub"])
+    for abs_id in ("broken", "intact"):
+        database.save_book(Book(abs_id=abs_id, abs_title=abs_id, ebook_filename=f"{abs_id}.epub", status="active"))
+        database.save_state(State(abs_id, "kosync", percentage=0.5))
+    llm = _Llm()
+    StoryRecapPrefetcher(database, lambda: parser, lambda: llm).prefetch(["broken", "intact"])
+    _join_builds()
+    assert parser.resolve_book_path.call_count == 2 and llm.prompts
+
+
+def test_unreadable_original_uses_current_epub_and_backs_off(database):
+    text, spine = _book_text(parts=8, size=4000)
+    parser = _Parser(text, spine)
+    parser.extract_text_and_map = Mock(side_effect=lambda name: ("   ", []) if name == "broken-original.epub"
+                                                  else (text, spine))
+    service = StoryRecapService(database, parser, _Llm())
+    book = Book(abs_id="fallback-epub", original_ebook_filename="broken-original.epub",
+                ebook_filename="working-current.epub")
+    assert service.ensure_built(book, 0.5)
+    _join_builds()
+    assert service.view(book, 0.5)["state"] == "ready"
+    assert [c.args[0] for c in parser.extract_text_and_map.call_args_list] == [
+        "broken-original.epub", "working-current.epub", "working-current.epub",
+    ]
 
 
 def test_one_part_ahead_means_crossing_into_the_next_part_needs_no_wait(database):
@@ -352,7 +548,7 @@ def test_after_a_sync_the_furthest_reader_sets_the_build_and_each_reader_sees_th
     ahead = sections[2][1] / len(text) + 0.001
     database.save_state(State(abs_id="b7", client_name="kosync", percentage=behind, last_updated=1.0,
                               user_id=behind_reader.id))
-    database.save_state(State(abs_id="b7", client_name="abs", percentage=ahead, last_updated=1.0,
+    database.save_state(State(abs_id="b7", client_name="bookorbit", percentage=ahead, last_updated=1.0,
                               user_id=ahead_reader.id))
     with patch.dict(os.environ, {"STORY_RECAP_ENABLED": "true"}):
         prefetcher()
@@ -360,7 +556,7 @@ def test_after_a_sync_the_furthest_reader_sets_the_build_and_each_reader_sees_th
 
     service = StoryRecapService(database, parser, llm)
     book = database.get_book("b7")
-    assert len(database.get_story_recap_sections(text_key(text), 10)) == 4, "three read by the furthest + one"
+    assert len(database.get_story_recap_sections(text_key(text, sections), 10)) == 4, "three read by the furthest + one"
     assert service.view(book, behind)["done"] == 1
     assert service.view(book, ahead)["done"] == 3
     calls = len(llm.prompts)
