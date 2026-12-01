@@ -6,6 +6,15 @@ All notable changes to BookBridge will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Library-wide background passes no longer search your whole library for every book.** With more than 100
+  books syncing, BookBridge forgot where each ebook file was before it needed it again, so the device-sync
+  manifest and the hash check searched the library folders once per book on every pass (minutes per pass on a
+  network share). It now remembers up to 5000 file locations by default (`EBOOK_PATH_CACHE_SIZE`). The debug log
+  also stops repeating "keeping primary kosync_doc_id" for the same books on every pass; it now appears only when
+  a link is actually added.
+
 ## [7.15.0] - 2026-12-01
 
 ### Added

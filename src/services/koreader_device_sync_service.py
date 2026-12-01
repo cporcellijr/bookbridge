@@ -323,15 +323,15 @@ class KOReaderDeviceSyncService:
             # as a manually pinned or Storyteller-forged copy. Keep it primary and link
             # both hashes as siblings; GET/PUT resolution aggregates progress across
             # every hash linked to this book. Use atomic adopt to avoid stealing.
-            if abs_id and link_hashes:
-                self._link_sibling_hash(abs_id, stored_hash, adopt_only=True)
-            logger.debug(
-                "KOReader device-sync: keeping primary kosync_doc_id for '%s' "
-                "(stored hash %s; served hash %s linked as sibling)",
-                sanitize_log_data(getattr(book, "abs_title", None) or abs_id),
-                sanitize_log_data(stored_hash),
-                sanitize_log_data(kosync_hash),
-            )
+            # Log only a new link: every catalogue pass revisits this steady state.
+            if abs_id and link_hashes and self._link_sibling_hash(abs_id, stored_hash, adopt_only=True):
+                logger.debug(
+                    "KOReader device-sync: keeping primary kosync_doc_id for '%s' "
+                    "(stored hash %s; served hash %s linked as sibling)",
+                    sanitize_log_data(getattr(book, "abs_title", None) or abs_id),
+                    sanitize_log_data(stored_hash),
+                    sanitize_log_data(kosync_hash),
+                )
 
         return {
             "path": source_path,

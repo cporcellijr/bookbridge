@@ -210,8 +210,10 @@ class EbookParser:
         # Path-resolution cache: filename -> resolved Path. Avoids repeated 6-7s
         # recursive rglob scans for frequently-looked-up files. Entries are
         # validated on access (path must still exist). Cleared on invalidate call.
+        # Catalogue-wide passes visit every book in the same order, so a bound below
+        # the library size evicts each entry before reuse and every lookup rescans.
         self._path_cache: OrderedDict[str, Path] = OrderedDict()
-        self._path_cache_max = max(0, int(os.getenv("EBOOK_PATH_CACHE_SIZE", "100")))
+        self._path_cache_max = max(0, int(os.getenv("EBOOK_PATH_CACHE_SIZE", "5000")))
         self._path_cache_lock = threading.Lock()
         # Positive CBZ counts are cached only within one sync cycle. Failures are
         # deliberately not cached so a transient NAS/ZIP error can recover.
