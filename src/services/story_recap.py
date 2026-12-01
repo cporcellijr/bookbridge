@@ -41,6 +41,8 @@ _MANIFEST_CHARACTERS = 25
 _MANIFEST_DESCRIPTION_CHARS = 240
 _ROLE_ORDER = {"protagonist": 0, "antagonist": 1, "supporting": 2, "minor": 3}
 _PLACEHOLDER_NAME = re.compile(r"^(the )?(narrator|protagonist|main character|unnamed\b.*|i|me)$", re.IGNORECASE)
+_NARRATOR_LABEL_WORDS = {"the", "a", "an", "nameless", "unnamed", "unknown", "first", "person", "our", "main",
+                         "narrator"}
 _GROUP_NAME = re.compile(r"\s(and|&)\s", re.IGNORECASE)
 
 _PEOPLE = {
@@ -181,8 +183,19 @@ def _clean_name(value: Any) -> str:
 
 
 def _match_key(name: str) -> str:
-    """How names are compared: case-blind, without a leading article ("The Narrator" == "narrator")."""
-    return re.sub(r"^(the|a|an)\s+", "", name.casefold())
+    """How names are compared: case-blind, without a leading article ("The Narrator" == "narrator").
+
+    Every narrator label ("Nameless Narrator", "the first-person narrator") is one name.
+    """
+    key = re.sub(r"^(the|a|an)\s+", "", name.casefold())
+    words = key.replace("-", " ").split()
+    if "narrator" in words and set(words) <= _NARRATOR_LABEL_WORDS:
+        return "narrator"
+    return key
+
+
+def _is_placeholder(name: str) -> bool:
+    return bool(_PLACEHOLDER_NAME.match(name)) or _match_key(name) == "narrator"
 
 
 def _string_list(value: Any) -> list[str]:
@@ -229,8 +242,8 @@ def merge_characters(sections: list[dict]) -> list[dict]:
                 if value:
                     entry[field] = value
                     entry["_profile_parts"][field] = number
-            if _PLACEHOLDER_NAME.match(entry["name"]):
-                real = next((a for a in entry["aliases"] if not _PLACEHOLDER_NAME.match(a)), None)
+            if _is_placeholder(entry["name"]):
+                real = next((a for a in entry["aliases"] if not _is_placeholder(a)), None)
                 if real:
                     entry["aliases"].remove(real)
                     entry["aliases"].insert(0, entry["name"])

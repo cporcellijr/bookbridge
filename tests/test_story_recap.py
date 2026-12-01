@@ -211,6 +211,16 @@ def test_a_first_name_folds_into_the_one_full_name_that_starts_with_it():
         "a shared first name and a bare surname stay apart"
 
 
+def test_any_narrator_label_is_one_name_and_gives_way_to_the_real_one():
+    merged = merge_characters([
+        {"characters": [{"name": "Nameless Narrator", "role": "Protagonist", "description": "a boy"}]},
+        {"characters": [{"name": "Jamie", "aliases": ["The Narrator"], "role": "Protagonist", "description": "x"}]},
+        {"characters": [{"name": "the first-person narrator", "description": "older now"}]},
+    ])
+    assert [(m["name"], m["aliases"], m["description"]) for m in merged] == [
+        ("Jamie", ["Nameless Narrator"], "older now")]
+
+
 def test_a_bare_string_alias_is_not_split_into_letters():
     merged = merge_characters([
         {"characters": [{"name": "Jim", "aliases": "Jim Hawkins", "connections": "Long John (friend)"}]},
