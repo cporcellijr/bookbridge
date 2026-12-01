@@ -258,6 +258,7 @@ class TestKosyncEndpoints(unittest.TestCase):
         # Ensure DB service is initialized in web_server logic
         # We need to monkeypatch the global database_service in web_server
         from src import web_server
+        cls.addClassCleanup(setattr, web_server, 'database_service', web_server.database_service)
         web_server.database_service = DatabaseService(cls.db_path)
         if not hasattr(web_server, 'app'):
             web_server.app, _ = web_server.create_app()
@@ -2360,6 +2361,115 @@ class TestKosyncEndpoints(unittest.TestCase):
         manager.sync_cycle.assert_called_once_with(target_abs_id="abs-now", user_id=user_id)
         self.assertNotIn(key, kosync_server._device_sync_now_inflight)
 
+    def test_device_book_by_hash_lists_each_reading_apps_position(self):
+        """The plugin's This book sheet: a linked hash gives the reader's per-app positions, trackers left out."""
+        from src import web_server
+        svc = web_server.database_service
+        me = svc._default_user_id()
+        self._save_claimed_book("abs-sheet", title="Sheet Book", ebook_filename="s.epub")
+        svc.save_kosync_document(KosyncDocument(document_hash="a" * 32, linked_abs_id="abs-sheet"))
+        now = time.time()
+        for client, pct, ts, updated in (("kosync", 0.42, None, now - 60), ("bookorbit", 0.45, None, now - 10),
+                                         ("bookorbitaudio", 0.44, 3600.0, now - 30), ("hardcover", 0.40, None, now)):
+            svc.save_state(State(abs_id="abs-sheet", client_name=client, percentage=pct, timestamp=ts,
+                                 last_updated=updated, user_id=me))
+        svc.save_state(State(abs_id="abs-sheet", client_name="storyteller", percentage=1.2,
+                             last_updated=now - 3600, user_id=me))
+        other = svc.create_user(f"sheet_other_{time.time_ns()}", "pw", role="user")
+        # Another reader's progress on the same book must never show on this reader's sheet.
+        svc.save_state(State(abs_id="abs-sheet", client_name="cwa", percentage=0.9,
+                             last_updated=now, user_id=other.id))
+        svc.save_book(Book(abs_id="abs-sheet-theirs", abs_title="Theirs", ebook_filename="t.epub",
+                           status="active", user_id=other.id))
+        svc.save_kosync_document(KosyncDocument(document_hash="b" * 32, linked_abs_id="abs-sheet-theirs"))
+
+        found = self.client.get(f'/koreader/device-sync/books/by-hash?hash={"c" * 32}&hash={"A" * 32}',
+                                headers=self.auth_headers)
+        theirs = self.client.get(f'/koreader/device-sync/books/by-hash?hash={"b" * 32}', headers=self.auth_headers)
+        unknown = self.client.get(f'/koreader/device-sync/books/by-hash?hash={"d" * 32}', headers=self.auth_headers)
+
+        self.assertEqual(found.status_code, 200)
+        data = found.get_json()
+        self.assertEqual((data["abs_id"], data["title"]), ("abs-sheet", "Sheet Book"))
+        self.assertEqual([(p["service"], p["name"], p["audio"]) for p in data["positions"]],
+                         [("bookorbit", "BookOrbit", False), ("bookorbitaudio", "BookOrbit", True),
+                          ("kosync", "KOReader", False), ("storyteller", "Storyteller", False)])
+        self.assertAlmostEqual(data["positions"][0]["pct"], 0.45)
+        self.assertEqual(data["positions"][3]["pct"], 1.0, "an out-of-range percentage is clamped to 0-1")
+        self.assertEqual(data["positions"][1]["seconds"], 3600.0)
+        self.assertIsNone(data["positions"][0]["seconds"])
+        self.assertEqual(theirs.status_code, 404)
+        self.assertEqual(unknown.status_code, 404)
+        for response in (found, theirs, unknown):
+            self.assertEqual(response.headers.get("Cache-Control"), "private, no-store")
+
+    def test_device_book_recap_gives_story_and_characters_without_parts(self):
+        """The plugin's Story so far: the web recap flow, parts left out, off with the web switch."""
+        from src import web_server
+        from src.services.story_recap import StoryRecapService
+        svc = web_server.database_service
+        me = svc._default_user_id()
+        self._save_claimed_book("abs-recap", title="Recap Book", ebook_filename="r.epub")
+        svc.save_kosync_document(KosyncDocument(document_hash="e" * 32, linked_abs_id="abs-recap"))
+        svc.save_state(State(abs_id="abs-recap", client_name="kosync", percentage=0.5,
+                             last_updated=time.time(), user_id=me))
+        other = svc.create_user(f"recap_other_{time.time_ns()}", "pw", role="user")
+        svc.save_book(Book(abs_id="abs-recap-theirs", abs_title="Theirs", ebook_filename="t.epub",
+                           status="active", user_id=other.id))
+        view = {"state": "ready", "recap": "So far, things happened.", "through": 0.42, "done": 3, "total": 3,
+                "building": False, "parts": [{"summary": "part one"}],
+                "characters": [{"name": "Ann", "role": "protagonist", "description": "Leads.",
+                                "connections": ["Bo's sister"], "aliases": ["A"], "first": 1, "appearances": 3}]}
+        previous = os.environ.get("STORY_RECAP_ENABLED")
+        try:
+            os.environ["STORY_RECAP_ENABLED"] = "false"
+            sheet_off = self.client.get(f'/koreader/device-sync/books/by-hash?hash={"e" * 32}',
+                                        headers=self.auth_headers).get_json()
+            off = self.client.get('/koreader/device-sync/books/abs-recap/recap', headers=self.auth_headers)
+            os.environ["STORY_RECAP_ENABLED"] = "on"
+            sheet_on = self.client.get(f'/koreader/device-sync/books/by-hash?hash={"e" * 32}',
+                                       headers=self.auth_headers).get_json()
+            with patch.object(StoryRecapService, "view", return_value=dict(view)) as seen, \
+                 patch.object(StoryRecapService, "ensure_built", return_value=False) as build:
+                found = self.client.get('/koreader/device-sync/books/abs-recap/recap', headers=self.auth_headers)
+                theirs = self.client.get('/koreader/device-sync/books/abs-recap-theirs/recap',
+                                         headers=self.auth_headers)
+            with patch.object(StoryRecapService, "view", side_effect=RuntimeError("ollama down")):
+                broken = self.client.get('/koreader/device-sync/books/abs-recap/recap', headers=self.auth_headers)
+            with patch.object(svc, "get_states_for_book", side_effect=RuntimeError("database is locked")):
+                setup_broken = self.client.get('/koreader/device-sync/books/abs-recap/recap',
+                                               headers=self.auth_headers)
+            # A PDF can't be recapped, so its sheet offers no button.
+            self._save_claimed_book("abs-recap-pdf", title="PDF Book", ebook_filename="demo.pdf")
+            svc.save_kosync_document(KosyncDocument(document_hash="f" * 32, linked_abs_id="abs-recap-pdf"))
+            sheet_pdf = self.client.get(f'/koreader/device-sync/books/by-hash?hash={"f" * 32}',
+                                        headers=self.auth_headers).get_json()
+        finally:
+            if previous is None:
+                os.environ.pop("STORY_RECAP_ENABLED", None)
+            else:
+                os.environ["STORY_RECAP_ENABLED"] = previous
+
+        self.assertFalse(sheet_off["recap"])
+        self.assertEqual((off.status_code, off.get_json()), (404, {"state": "off"}))
+        self.assertTrue(sheet_on["recap"])
+        self.assertEqual(found.status_code, 200)
+        self.assertEqual(found.get_json(), {
+            "state": "ready", "recap": "So far, things happened.", "through": 0.42, "building": False,
+            "characters": [{"name": "Ann", "role": "protagonist", "description": "Leads.",
+                            "connections": ["Bo's sister"]}],
+        })
+        self.assertAlmostEqual(seen.call_args.args[1], 0.5, msg="the recap follows the reader's furthest position")
+        build.assert_called_once()
+        self.assertEqual(build.call_args.kwargs, {"ahead": 1}, "the device keeps the web's one-part-ahead build")
+        self.assertEqual(theirs.status_code, 404)
+        self.assertEqual((broken.status_code, broken.get_json()), (200, {"state": "unavailable"}))
+        self.assertEqual((setup_broken.status_code, setup_broken.get_json()), (200, {"state": "unavailable"}))
+        self.assertFalse(sheet_pdf["recap"])
+        # Per-reader answers: a shared cache must not hand one reader's recap to another.
+        for response in (off, found, theirs, broken):
+            self.assertEqual(response.headers.get("Cache-Control"), "private, no-store")
+
     def test_device_book_lookup_finds_a_grimmory_pair_by_either_id(self):
         self._save_claimed_book("abs-pair", title="Technopoly", ebook_filename="t.epub",
                                 ebook_source="BookLore", ebook_source_id="110",
@@ -2972,6 +3082,23 @@ class TestKosyncEndpoints(unittest.TestCase):
             mtime=None, booklore_id='bl-1', hash_method='content',
         )
 
+    def test_plugin_session_upload_survives_a_debounce_loop_tick(self):
+        # Once any test has started it, _kosync_debounce_loop ticks every 10 s for the
+        # rest of the run; each tick finalizes open sessions idle for over 300 s.
+        from src.api import kosync_server
+
+        original = kosync_server._update_grouped_kosync_session
+        calls = []
+
+        def update_then_tick(*args, **kwargs):
+            original(*args, **kwargs)
+            calls.append(1)
+            if len(calls) == 2:
+                kosync_server._flush_stale_kosync_sessions()
+
+        with patch.object(kosync_server, "_update_grouped_kosync_session", update_then_tick):
+            self.test_plugin_session_upload_auto_classifies_device_and_replaces_estimated_overlap()
+
     def test_plugin_session_upload_auto_classifies_device_and_replaces_estimated_overlap(self):
         from src import web_server
         from src.api import kosync_server
@@ -2979,7 +3106,7 @@ class TestKosyncEndpoints(unittest.TestCase):
         doc_hash = 'u' * 32
         device = 'Kobo_monza'
         device_id = 'KOBO123'
-        start_time = 1_742_900_000.0
+        start_time = time.time() - 150.0  # recent: a debounce-loop tick must not finalize it
         end_time = start_time + 120.0
 
         book = Book(
@@ -3601,6 +3728,7 @@ class TestKosyncAuthStubs(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         from src import web_server
+        cls.addClassCleanup(setattr, web_server, 'database_service', web_server.database_service)
         web_server.database_service = DatabaseService(os.path.join(TEST_DIR, 'test.db'))
         if not hasattr(web_server, 'app'):
             web_server.app, _ = web_server.create_app()
@@ -4045,8 +4173,10 @@ class TestAnnotationExchangeEndpoints(unittest.TestCase):
         import hashlib
         cls.db_path = os.path.join(TEST_DIR, 'test_annotations.db')
         from src import web_server
+        cls.addClassCleanup(setattr, web_server, 'database_service', web_server.database_service)
         web_server.database_service = DatabaseService(cls.db_path)
         from src.api import kosync_server
+        cls.addClassCleanup(setattr, kosync_server, '_database_service', kosync_server._database_service)
         kosync_server._database_service = web_server.database_service
         if not hasattr(web_server, 'app'):
             web_server.app, _ = web_server.create_app()

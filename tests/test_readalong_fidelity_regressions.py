@@ -249,6 +249,31 @@ def test_marker_verification_tolerates_a_tab_at_the_split():
     _verify_marker_injection(original, modified, spine_index=1, href="ch1.xhtml")
 
 
+def test_marker_verification_tolerates_a_split_source_sentence_span():
+    """Diagnostics findings 10226/10227/10699 (and 10351/10352): 'Marker injection
+    changed spine item 26 (href=OEBPS/...ch21.html) text at offset 9163' refused
+    four real books whose EPUBs already carry id-bearing sentence spans. A sentence
+    starting inside one such span is wrapped by splitting it; the half that keeps
+    the id was unwrapped before comparing but the id-less half stayed a tag, so the
+    comparison read '[??] The' as '[?? ] The' although the markup renders unchanged."""
+    original = (
+        b'<html><body><p><span id="s180">One two three. [??</span>'
+        b'<span id="s181">] Four five six. [x?]</span></p></body></html>'
+    )
+    soup = parse_original_spine_xml(original)
+    assert soup is not None
+    nodes = content_string_nodes(original_body_scope(soup))
+    second = "] Four five six. [x?]"
+    modified = _inject_markers_into_original(soup, nodes, [
+        (0, 0, 0, len("One two three."), "c1-s0"),
+        (0, len("One two three. "), 1, len("] Four five six."), "c1-s1"),
+        (1, len("] Four five six. "), 1, len(second), "c1-s2"),
+    ])
+    assert b"<span>[??</span>" in modified, "fixture must leave the id-less half of the split span"
+
+    _verify_marker_injection(original, modified, spine_index=26, href="OEBPS/ch21.html")
+
+
 def test_marker_verification_still_catches_a_real_text_change():
     """The whitespace-run collapse must not be a blanket weakening: a genuine
     content change (a dropped word) is still refused."""
@@ -317,3 +342,26 @@ def test_prefixed_xhtml_gets_marker_in_the_source_namespace():
 
     assert b"<h:span id=\"c1-s0\"" in modified
     assert b">First sentence.</h:span>" in modified
+
+
+def test_marker_verification_tolerates_a_split_namespace_prefixed_source_span():
+    """Independent review of 83db0287: only unprefixed spans were unwrapped, so an
+    XHTML book using `h:span` was still refused at the split boundary."""
+    from src.services.readalong_builder import _inject_markers_into_original
+    from src.utils.ebook_dom_map import content_string_nodes, original_body_scope, parse_original_spine_xml
+    original = (
+        b'<html xmlns="http://www.w3.org/1999/xhtml" xmlns:h="http://www.w3.org/1999/xhtml">'
+        b'<body><p><h:span id="s1" class="first">Alpha.[</h:span>'
+        b'<h:span id="s2" class="second">] Beta.</h:span></p></body></html>'
+    )
+    soup = parse_original_spine_xml(original)
+    nodes = content_string_nodes(original_body_scope(soup))
+    modified = _inject_markers_into_original(
+        soup,
+        nodes,
+        [(0, 0, 0, len("Alpha."), "c1-s0"),
+         (0, len("Alpha."), 1, len("] Beta."), "c1-s1")],
+    )
+
+    assert b'<h:span class="first">[</h:span>' in modified
+    _verify_marker_injection(original, modified, spine_index=1, href="chapter.xhtml")

@@ -4,7 +4,7 @@ const vm = require('node:vm');
 const source = fs.readFileSync('static/js/next/display.js', 'utf8');
 assert.match(fs.readFileSync('static/js/next/cover-loader.js','utf8'), /getElementById\('library-page'\) \|\| document\.getElementById\('display-preview-stage'\)/, 'preview thumbnails must use the shared cover loader');
 
-function mount({fails = false, key = 'UI_LIBRARY_STYLE', choices = ['cards', 'spines', 'faceout', 'list'], applyTheme = null, sizeRow = null, finishRow = null} = {}) {
+function mount({fails = false, key = 'UI_LIBRARY_STYLE', choices = ['cards', 'spines', 'faceout', 'list'], applyTheme = null, sizeRow = null, finishRow = null, faceoutRow = null} = {}) {
     const values = {};
     const requests = [];
     const listeners = {};
@@ -32,13 +32,16 @@ function mount({fails = false, key = 'UI_LIBRARY_STYLE', choices = ['cards', 'sp
         contains(button) { return buttons.includes(button); },
         closest(selector) { return selector === '[data-display-group]' ? group : null; }
     };
-    const stage = {dataset: {view: 'covers', libraryStyle: 'cards', shelfFinish: 'theme'}, querySelectorAll() { return []; }};
+    const stage = {dataset: {view: 'covers', libraryStyle: 'cards', shelfFinish: 'theme', coverFinish: choices[0]}, querySelectorAll() { return []; }};
     const page = {classList: {add(name) { values.className = name; }}};
+    const root = {dataset: {accent: choices[0]}};
     const document = {
+        documentElement: root,
         querySelector(selector) {
             if (selector === '.display-page') return page;
             if (selector === '.display-size-row') return sizeRow;
             if (selector === '.display-finish-row') return finishRow;
+            if (selector === '.display-faceout-row') return faceoutRow;
             return selector === '[data-display-setting="' + key + '"]' ? form : null;
         },
         querySelectorAll(selector) { return selector === '.display-page form[data-display-setting]' ? [form] : []; },
@@ -62,7 +65,7 @@ function mount({fails = false, key = 'UI_LIBRARY_STYLE', choices = ['cards', 'sp
         await new Promise(resolve => setImmediate(resolve));
         assert.equal(prevented, true);
     }
-    return {click, buttons, stage, attrs, values, requests, status};
+    return {click, buttons, stage, attrs, values, requests, status, root};
 }
 
 function verifyShellThemeBridge() {
@@ -156,8 +159,97 @@ function mountCoverSetting(key, {initial = 'true', fails = false} = {}) {
     return {changeToggle, clickStep, requests, checkbox, input, down, up, dots, stage, help, status};
 }
 
+// Shelf props rows: the trinket chips and How many stepper save, re-place the preview, and
+// only show while the Shelf props switch is on.
+async function verifyTrinketControls() {
+    const requests = [], placed = [], listeners = new Map();
+    let fails = false;
+    const status = {textContent: '', toggleAttribute() {}, removeAttribute() {}};
+    const group = {querySelector() { return status; }};
+    const flat = {id: 'flat'};
+    const stage = {dataset: {view: 'spines', libraryStyle: 'spines', shelfPropKinds: 'bookends,plant,stack,candle', shelfPropAmount: '3'},
+        querySelectorAll() { return []; }, querySelector(selector) { return selector === '.display-preview-flat' ? flat : null; }};
+    function form(key, {selectors = {}, lists = {}, detail = false} = {}) {
+        const node = {dataset: {displaySetting: key}, hidden: false,
+            classList: {contains(name) { return name === 'display-props-detail' && detail; }},
+            addEventListener(name, fn) { listeners.set(key + ':' + name, fn); },
+            querySelector(selector) { return typeof selectors[selector] === 'function' ? selectors[selector]() : (selectors[selector] || null); },
+            querySelectorAll(selector) { return typeof lists[selector] === 'function' ? lists[selector]() : (lists[selector] || []); },
+            closest() { return group; }, contains() { return true; }};
+        return node;
+    }
+    const toggle = {checked: false, attrs: {}, addEventListener(name, fn) { listeners.set('switch:' + name, fn); },
+        setAttribute(name, value) { this.attrs[name] = value; }};
+    const switchForm = form('UI_SHELF_PROPS', {selectors: {'[role="switch"]': toggle}});
+    const checks = ['bookends', 'plant', 'candle', 'stack'].map(value => ({value, checked: true, disabled: false}));
+    const kindsInput = {value: 'bookends,plant,stack,candle'};
+    const kinds = form('UI_SHELF_PROP_KINDS', {detail: true,
+        selectors: {'[data-hero-piece], [data-display-piece]': checks[0], 'input[name="UI_SHELF_PROP_KINDS"]': kindsInput},
+        lists: {'[data-display-piece]': checks, 'button, input[type="checkbox"]': checks,
+            '[data-hero-piece]:checked, [data-display-piece]:checked': () => checks.filter(check => check.checked)}});
+    const amountInput = {value: '3'};
+    const down = {dataset: {displayStep: '-1'}, value: '2', disabled: false};
+    const up = {dataset: {displayStep: '1'}, value: '4', disabled: false};
+    const dots = Array.from({length: 5}, (_, i) => ({dataset: {sizeDot: String(i + 1)}, active: i < 3,
+        classList: {toggle(name, value) { dots[i].active = value; }}}));
+    const amount = form('UI_SHELF_PROP_AMOUNT', {detail: true,
+        selectors: {'input[name="UI_SHELF_PROP_AMOUNT"]': amountInput},
+        lists: {'[data-display-step]': [down, up], '[data-size-dot]': dots, 'button, input[type="checkbox"]': [down, up]}});
+    const rows = [switchForm, kinds, amount];
+    const document = {
+        querySelector(selector) { return selector === '.display-page' ? {classList: {add() {}}} : null; },
+        querySelectorAll(selector) {
+            if (selector === '.display-props-row') return rows;
+            return selector === '.display-page form[data-display-setting]' ? rows : [];
+        },
+        getElementById(id) { return id === 'display-preview-stage' ? stage : id === 'display-switch-ui_shelf_props' ? toggle : null; },
+        addEventListener() {}
+    };
+    const window = {bbT: value => value, setTimeout: () => 1, clearTimeout() {},
+        bbShelfProps: {place(grid) { placed.push([grid, stage.dataset.shelfPropKinds, stage.dataset.shelfPropAmount]); }},
+        fetch(url, options) { requests.push(JSON.parse(options.body)); return Promise.resolve({ok: !fails}); }};
+    vm.runInNewContext(source, {document, window, WeakMap, console});
+    const tick = () => new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(rows.map(row => row.hidden), [false, true, true], 'trinket rows wait for the switch');
+    toggle.checked = true;
+    listeners.get('switch:change')();
+    await tick();
+    assert.deepEqual(requests.pop(), {UI_SHELF_PROPS: 'true'});
+    assert.deepEqual(rows.map(row => row.hidden), [false, false, false], 'switch on shows the trinket rows');
+
+    placed.length = 0;
+    checks[1].checked = false;
+    listeners.get('UI_SHELF_PROP_KINDS:change')({target: {matches: () => true}});
+    await tick();
+    assert.deepEqual(requests.pop(), {UI_SHELF_PROP_KINDS: 'bookends,candle,stack'});
+    assert.equal(kindsInput.value, 'bookends,candle,stack');
+    assert.deepEqual(placed, [[flat, 'bookends,candle,stack', '3']], 'unticking a trinket re-places the preview');
+
+    listeners.get('UI_SHELF_PROP_AMOUNT:click')({target: {closest: selector => (selector === '[data-display-step]' ? up : null)}, preventDefault() {}});
+    await tick();
+    assert.deepEqual(requests.pop(), {UI_SHELF_PROP_AMOUNT: '4'});
+    assert.equal(amountInput.value, '4');
+    assert.equal(dots.filter(dot => dot.active).length, 4);
+    assert.deepEqual(placed.at(-1), [flat, 'bookends,candle,stack', '4'], 'more trinkets re-places the preview');
+
+    fails = true;
+    checks[2].checked = false;
+    listeners.get('UI_SHELF_PROP_KINDS:change')({target: {matches: () => true}});
+    await tick();
+    assert.equal(stage.dataset.shelfPropKinds, 'bookends,candle,stack', 'a failed save rolls the preview back');
+    assert.equal(checks[2].checked, true);
+    assert.equal(kindsInput.value, 'bookends,candle,stack');
+
+    fails = false;
+    toggle.checked = false;
+    listeners.get('switch:change')();
+    await tick();
+    assert.deepEqual(rows.map(row => row.hidden), [false, true, true], 'switch off hides them again');
+}
+
 (async () => {
     verifyShellThemeBridge();
+    await verifyTrinketControls();
     const good = mount();
     assert.equal(good.values.className, 'js-display');
     await good.click('faceout');
@@ -211,23 +303,44 @@ function mountCoverSetting(key, {initial = 'true', fails = false} = {}) {
     await failedStyle.click('list');
     assert.equal(failedStyle.stage.dataset.libraryStyle, 'cards');
     assert.equal(failedStyle.stage.dataset.view, 'covers');
+    const faceoutRow = {hidden: true};
+    const faceoutStyles = mount({faceoutRow});
+    await faceoutStyles.click('faceout');
+    assert.equal(faceoutRow.hidden, false, 'face-out shows Cover finish');
+    await faceoutStyles.click('spines');
+    assert.equal(faceoutRow.hidden, true, 'spines hide Cover finish');
+    const coverFinish = mount({key: 'UI_COVER_FINISH', choices: ['standard', 'hardcover', 'paperback', 'flat']});
+    await coverFinish.click('paperback');
+    assert.equal(JSON.parse(coverFinish.requests[0].options.body).UI_COVER_FINISH, 'paperback');
+    assert.equal(coverFinish.stage.dataset.coverFinish, 'paperback', 'cover finish previews immediately');
     const failedFinishRow = {hidden: true};
     const failedStyleFinish = mount({fails: true, finishRow: failedFinishRow});
     await failedStyleFinish.click('spines');
     assert.equal(failedFinishRow.hidden, true, 'failed style save restores finish visibility');
-    for (const finish of ['wood', 'dark', 'plain']) {
-        const control = mount({key: 'UI_SHELF_FINISH', choices: ['theme', 'wood', 'dark', 'plain']});
+    const finishes = ['theme', 'wood', 'dark', 'plain', 'walnut', 'cherry', 'white', 'glass', 'pastel'];
+    for (const finish of finishes.slice(1)) {
+        const control = mount({key: 'UI_SHELF_FINISH', choices: finishes});
         await control.click(finish);
         assert.equal(control.requests.length, 1, 'finish change makes exactly one POST');
         assert.equal(control.requests[0].url, '/account/display');
         assert.equal(JSON.parse(control.requests[0].options.body).UI_SHELF_FINISH, finish);
         assert.equal(control.stage.dataset.shelfFinish, finish, 'preview updates immediately');
         assert.equal(control.buttons.find(button => button.dataset.displayValue === finish).attrs['aria-pressed'], 'true');
-        const failed = mount({key: 'UI_SHELF_FINISH', choices: ['theme', 'wood', 'dark', 'plain'], fails: true});
+        const failed = mount({key: 'UI_SHELF_FINISH', choices: finishes, fails: true});
         await failed.click(finish);
         assert.equal(failed.stage.dataset.shelfFinish, 'theme', 'failed finish save rolls back preview');
         assert.equal(failed.buttons[0].attrs['aria-pressed'], 'true');
         assert.equal(failed.attrs['data-error'], true);
+    }
+    const accents = ['amber', 'teal', 'rose', 'violet', 'blue'];
+    for (const accent of accents.slice(1)) {
+        const control = mount({key: 'UI_ACCENT', choices: accents});
+        await control.click(accent);
+        assert.equal(JSON.parse(control.requests[0].options.body).UI_ACCENT, accent);
+        assert.equal(control.root.dataset.accent, accent, 'accent applies to the page immediately');
+        const failed = mount({key: 'UI_ACCENT', choices: accents, fails: true});
+        await failed.click(accent);
+        assert.equal(failed.root.dataset.accent, 'amber', 'failed accent save restores the accent');
     }
 
     for (const [key, dataset] of [

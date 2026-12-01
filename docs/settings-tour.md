@@ -25,7 +25,7 @@ How positions move between your apps.
 
 - **When BookBridge syncs:** the full check every 5 minutes, instant sync for Audiobookshelf and KOReader, and how long to wait after the last KOReader page turn.
 - **How often each app is checked:** give apps that can't notify BookBridge their own, faster timer.
-- **Posting to trackers:** when Hardcover, StoryGraph and Goodreads get your progress.
+- **Posting to trackers:** when Hardcover, StoryGraph, Goodreads and Fable get your progress.
 - **Highlights & notes, Finished books, Protecting your place:** copying highlights between devices, marking a finished book finished everywhere, and the guards that stop an out-of-date device pulling you backwards.
 - **Reading sessions, Reading history & stats:** how sessions are counted and shared.
 
@@ -58,6 +58,8 @@ An optional local or hosted language model, off by default.
 ![Settings, AI](assets/guide/settings-ai.webp){ .bb-shot loading=lazy }
 
 Point it at Ollama, OpenAI or any OpenAI-compatible server (llama-server, llama-swap) for smarter match suggestions and for rescuing alignments that fail. Everything falls back to normal behaviour when the model is unreachable.
+
+**Story so far** has its own switch at the end of this page: with an Ollama server it adds a recap and character list to each book page, never past where you are. See [Story so far](configuration.md#ai-llm-providers-optional).
 
 ## Server
 

@@ -118,13 +118,15 @@ class TestNewLibrary(unittest.TestCase):
         self._login("ui-reader")
         for style in ("spines", "faceout", "cards", "list"):
             self.service.set_user_credential(self.reader.id, "UI_LIBRARY_STYLE", style)
-            for finish in ("theme", "wood", "dark", "plain"):
+            for finish in ("theme", "wood", "dark", "plain", "walnut", "cherry", "white", "glass", "pastel"):
                 with self.subTest(style=style, finish=finish):
                     self.service.set_user_credential(self.reader.id, "UI_SHELF_FINISH", finish)
                     html = self.client.get("/").get_data(as_text=True)
                     self.assertRegex(html, rf'id="library-page"[^>]*data-shelf-finish="{finish}"')
         css = (_ROOT / "static/css/next.css").read_text(encoding="utf-8")
-        for finish, plank in (("wood", "#B9955F"), ("dark", "#1E2430"), ("plain", "#2C333D")):
+        for finish, plank in (("wood", "#B9955F"), ("dark", "#1E2430"), ("plain", "#2C333D"),
+                              ("walnut", "#4A2F1E"), ("cherry", "#7A3524"), ("white", "#D9D9D4"),
+                              ("glass", "rgba(170,210,230,.18)"), ("pastel", "#E3A4BA")):
             with self.subTest(finish=finish):
                 rule = f':root .library-page[data-view="spines"][data-shelf-finish="{finish}"] {{'
                 self.assertIn(rule, css)
@@ -146,6 +148,86 @@ class TestNewLibrary(unittest.TestCase):
         self.assertNotIn('[data-view="covers"][data-shelf-finish=', css)
         self.assertNotIn('[data-view="list"][data-shelf-finish=', css)
 
+    def test_library_background_follows_the_current_book(self):
+        from src import web_server
+        self.service.save_state(State(abs_id="library-book", client_name="abs", percentage=.42,
+            timestamp=1512, last_updated=1793800300, user_id=self.reader.id))
+        self.service.set_user_credential(self.reader.id, "UI_MODE", "new")
+        self._login("ui-reader")
+        page = lambda: re.search(r'<div id="library-page"[^>]*>', self.client.get("/").get_data(as_text=True)).group()
+        self.assertIn('data-background="none"', page())
+        self.assertNotIn("--library-wallpaper", page())
+        self.service.set_user_credential(self.reader.id, "UI_LIBRARY_BACKGROUND", "cover")
+        self.assertIn("data-background=\"cover\" style=\"--library-wallpaper: url('/api/cover-proxy/library-book')\"", page())
+        self.service.set_user_credential(self.reader.id, "UI_SHOW_HERO", "false")
+        html = self.client.get("/").get_data(as_text=True)
+        self.assertIn("url('/api/cover-proxy/library-book')", html, "the background does not need the hero card")
+        self.assertNotIn('data-hero-excluded="true"', html)
+        hostile = {"abs_id": "x", "cover_url": "/c'\");}body{background:red}\\"}
+        with patch.object(web_server, "_pick_hero_mapping", return_value=hostile):
+            self.assertIn("url('/c%27%22);}body{background:red}%5C')", page())
+        self.service.set_user_credential(self.reader.id, "UI_MODE", "classic")
+        self.assertNotIn("--library-wallpaper", self.client.get("/").get_data(as_text=True))
+        css = (_ROOT / "static/css/next.css").read_text(encoding="utf-8")
+        self.assertIn('.library-page[data-background="cover"]::before {', css)
+        self.assertIn("background: var(--library-wallpaper, none) center / cover no-repeat;", css)
+
+    def test_shelf_props_switch_reaches_library_and_only_shelves_show_props(self):
+        self.service.set_user_credential(self.reader.id, "UI_MODE", "new")
+        self._login("ui-reader")
+        html = self.client.get("/").get_data(as_text=True)
+        self.assertRegex(html, r'id="library-page"[^>]*data-shelf-props="false"')
+        self.assertLess(html.index('/static/js/next/shelf-props.js'), html.index("function placeShelfProps()"))
+        self.service.set_user_credential(self.reader.id, "UI_SHELF_PROPS", "on")
+        self.assertRegex(self.client.get("/").get_data(as_text=True), r'id="library-page"[^>]*data-shelf-props="true"')
+        self.service.set_user_credential(self.reader.id, "UI_SHELF_PROP_KINDS", "plant")
+        self.service.set_user_credential(self.reader.id, "UI_SHELF_PROP_AMOUNT", "4")
+        self.assertRegex(self.client.get("/").get_data(as_text=True),
+                         r'id="library-page"[^>]*data-shelf-prop-kinds="plant" data-shelf-prop-amount="4"')
+        css = (_ROOT / "static/css/next.css").read_text(encoding="utf-8")
+        self.assertIn(".shelf-prop { display: none; }", css)
+        self.assertIn('.library-page[data-view="spines"][data-shelf-props="true"] .shelf-prop {', css)
+        for kind in ("plant", "candle"):
+            self.assertIn(f'.shelf-prop[data-prop="{kind}"] {{ --prop-w:', css)
+        # Book stacks are the reader's own books lying flat, not drawn art; off the shelves they stand as usual.
+        self.assertNotIn('.shelf-prop[data-prop="stack"]', css)
+        self.assertIn(".shelf-stack { display: contents; }", css)
+        self.assertIn('.library-page[data-view="spines"][data-shelf-props="true"] .shelf-stack > .book-card {', css)
+        # Face-out piles wear the same cover-edge art and curve shading as Spine piles, not a plain colour slab.
+        faceout_pile = '.library-page[data-library-style="faceout"][data-view="spines"][data-shelf-props="true"] .shelf-stack > .book-card'
+        self.assertRegex(css, re.escape(faceout_pile + " .cover-image {") + r"[^}]*width: calc\(var\(--spine-w, 42px\) \* 8\)")
+        self.assertRegex(css, re.escape(faceout_pile + " .cover-wrap {") + r"[^}]*transform: rotate\(90deg\)")
+        self.assertIn(faceout_pile + " .book-open::after {", css)
+        # Each piled book keeps its own spine length and thickness; the pile scales as a whole to fit a cover cell.
+        self.assertRegex(css, re.escape(faceout_pile + " {") + r"[^}]*width: var\(--spine-h, 214px\); height: var\(--spine-w, 42px\)")
+        self.assertRegex(css, re.escape(faceout_pile[:-len(" > .book-card")] + " {") + r"[^}]*zoom: var\(--face-pile-scale")
+        self.assertIn(faceout_pile + "[data-page-top]:not([data-reading]) .book-open::before {", css)
+        for size in "12345":
+            self.assertRegex(css, rf'\[data-library-style="faceout"\]\[data-cover-size="{size}"\] {{[^}}]*--face-pile-scale:', size)
+        self.assertNotRegex(css, re.escape(faceout_pile) + r" \.cover-wrap,\s*\n[^{]*\{ display: none !important; \}")
+        self.assertIn('.shelf-prop[data-prop^="bookend"] { --prop-w:', css)
+        scripts = (_ROOT / "templates/next/_library_scripts.html").read_text(encoding="utf-8")
+        self.assertRegex(scripts, r"if \(shelfPropsOn\(\)\) window\.bbShelfProps\?\.clear\(libraryGrid\);\s+sortCards\(")
+        filter_body = scripts[scripts.index("function filterBooks() {"):scripts.index("window.toggleSeries = function")]
+        self.assertIn("placeShelfProps();", filter_body, "filtering re-places the props around the visible books")
+        self.assertRegex(filter_body, r"^function filterBooks\(\) \{\s+//[^\n]*\n\s+clearShelfProps\(\);",
+                         "piles are unwrapped before filtering counts the grid's visible books")
+
+    def test_reader_accent_reaches_the_page_and_every_accent_is_complete(self):
+        self.service.set_user_credential(self.reader.id, "UI_MODE", "new")
+        self._login("ui-reader")
+        self.assertIn('data-accent="amber"', self.client.get("/").get_data(as_text=True))
+        self.service.set_user_credential(self.reader.id, "UI_ACCENT", "teal")
+        self.assertRegex(self.client.get("/").get_data(as_text=True), r'<html[^>]*data-accent="teal"')
+        css = (_ROOT / "static/css/next.css").read_text(encoding="utf-8")
+        for accent in ("teal", "rose", "violet", "blue"):
+            for rule in (f':root[data-accent="{accent}"] {{', f':root[data-theme="light"][data-accent="{accent}"] {{'):
+                with self.subTest(rule=rule):
+                    body = css[css.index(rule):css.index("}", css.index(rule))]
+                    for token in ("--ribbon:", "--ribbon-hover:", "--ribbon-strong:", "--ribbon-ink:"):
+                        self.assertIn(token, body)
+        self.assertIn("--hero-audio: var(--amber);", css, "the per-app audio colour stays amber")
+
     def test_cover_size_steps_and_visibility_rules_affect_only_new_library(self):
         css = (_ROOT / "static/css/next.css").read_text(encoding="utf-8")
         for size, desktop, phone, face_width, face_cols in (
@@ -158,7 +240,8 @@ class TestNewLibrary(unittest.TestCase):
                 self.assertIn(f'repeat({phone}, minmax(0, 1fr))', css)
                 self.assertIn(f'[data-library-style="faceout"][data-cover-size="{size}"] {{ --face-book-width: {face_width}px;', css)
                 self.assertIn(f'--face-cols: {face_cols};', css)
-                self.assertIn(f'[data-cover-size="{size}"] > .display-preview-flat > :nth-child(n+', css)
+                # Shelf props share the preview grid, so the book limit counts book elements only.
+                self.assertIn(f'[data-cover-size="{size}"] > .display-preview-flat > :nth-of-type(n+', css)
                 self.assertIn(f'[data-cover-size="{size}"] > .book-grid.display-preview-grouped > :nth-child(n+', css)
         self.assertIn('.library-page[data-view="covers"] .cover-wrap { height: auto; aspect-ratio: 2 / 3; }', css)
         for key, selector in (
@@ -245,6 +328,38 @@ class TestNewLibrary(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_group_series_keeps_each_series_together_on_flat_views(self):
+        import shutil
+        import subprocess
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("Node is required to run the Library series grouping check")
+        result = subprocess.run(
+            [node, str(_ROOT / "tests/test_ui_library_flat_series.js")],
+            capture_output=True, text=True, timeout=15, cwd=_ROOT,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        scripts = (_ROOT / "templates/next/_library_scripts.html").read_text(encoding="utf-8")
+        self.assertIn("if (seriesGroupingToggle?.checked && flatLibraryView()) gatherSeries();", scripts)
+        self.assertIn("const stacks = enabled && !flatLibraryView();", scripts)
+        self.assertNotIn("seriesGroupingToggle.disabled =", scripts, "Group series works in every view")
+
+    def test_cover_finish_reaches_faceout_only(self):
+        self.service.set_user_credential(self.reader.id, "UI_MODE", "new")
+        self._login("ui-reader")
+        self.assertRegex(self.client.get("/").get_data(as_text=True), r'id="library-page"[^>]*data-cover-finish="standard"')
+        self.service.set_user_credential(self.reader.id, "UI_COVER_FINISH", "flat")
+        self.assertRegex(self.client.get("/").get_data(as_text=True), r'id="library-page"[^>]*data-cover-finish="flat"')
+        css = (_ROOT / "static/css/next.css").read_text(encoding="utf-8")
+        for finish in ("hardcover", "paperback", "flat"):
+            with self.subTest(finish=finish):
+                self.assertIn(f'.library-page[data-library-style="faceout"][data-cover-finish="{finish}"][data-view="spines"] .book-card {{', css)
+        self.assertNotIn('[data-cover-finish="standard"]', css, "Standard is the existing face-out look")
+        ring = '.library-page[data-library-style="faceout"][data-view="spines"][data-select-mode="on"] .book-card.is-selected {'
+        self.assertLess(css.index('[data-cover-finish="flat"][data-view="spines"] .book-card {'), css.index(ring),
+                        "the selection ring must still win over a cover finish")
+
     def test_rendered_new_library_uses_thumbnails_with_original_proxy_fallback(self):
         from src import web_server
 
@@ -299,6 +414,47 @@ class TestNewLibrary(unittest.TestCase):
         self.assertGreaterEqual(html.count('src="/covers/thumb/coverlibrarybook.jpg?v=a-b" alt=""'), 2)
         self.assertNotIn('data-thumb-url="/covers/thumb/coverlibrarybook.jpg"', html)
         self.assertIn('data-thumb-url="/covers/thumb/coverlibraryfinished.jpg" alt="" hidden', html)
+        # A ready thumbnail that later 404s falls back to the EPUB cover, not provider art (#627).
+        self.assertIn('data-cover-original="/covers/coverlibrarybook.jpg"', html)
+
+    def test_hero_without_a_ready_thumbnail_shows_the_epub_cover(self):
+        # #627: the server-rendered Hero is never observed by the grid loader, so a
+        # hidden pending thumbnail stayed blank. It now asks for the EPUB cover itself.
+        from src import web_server
+
+        book = self.service.get_book("library-book")
+        book.kosync_doc_id = "herohash"
+        self.service.save_book(book)
+        self.service.save_state(State(abs_id="library-book", client_name="abs", percentage=.42,
+            timestamp=1512, last_updated=1793800300, user_id=self.reader.id))
+        self.service.set_user_credential(self.reader.id, "UI_MODE", "new")
+        self._login("ui-reader")
+        web_server._thumb_versions.clear()
+        html = self.client.get("/").get_data(as_text=True)
+        hero = re.search(r'<section id="library-hero"[^>]*>.*?</section>', html, re.S).group()
+        cover = re.search(r'<img class="cover-image"[^>]*>', hero).group()
+        self.assertIn('src="/covers/herohash.jpg"', cover)
+        self.assertNotIn("hidden", cover.split("onerror=")[0])
+        self.assertNotIn("data-cover-original", cover)
+
+    def test_classic_cover_falls_back_to_the_placeholder_after_provider_art(self):
+        from src import web_server
+
+        original = web_server._build_dashboard_mappings
+
+        def covers(*args, **kwargs):
+            mappings, progress = original(*args, **kwargs)
+            for mapping in mappings:
+                mapping["kosync_doc_id"] = "cover" + mapping["abs_id"].replace("-", "")
+                mapping["cover_url"] = "/api/cover-proxy/" + mapping["abs_id"]
+            return mappings, progress
+
+        self._login("ui-reader")
+        with patch.object(web_server, "_build_dashboard_mappings", side_effect=covers):
+            self.service.set_user_credential(self.reader.id, "UI_MODE", "classic")
+            classic = self.client.get("/").get_data(as_text=True)
+        self.assertIn("this.onerror=function(){this.style.display='none';"
+                      "this.nextElementSibling.classList.remove('hidden');}", classic)
 
     def test_book_drawer_eases_in_instead_of_flashing_dark(self):
         # The drawer opens before its frame loads; an instant dim + empty panel flashed black.
@@ -422,7 +578,8 @@ class TestNewLibrary(unittest.TestCase):
         # Cover art replaces the flat top band; a coverless spine keeps it.
         self.assertIn(spines + ".book-card:not([data-reading]):has(.cover-image:not([hidden]))::before { display: none; }", css)
         # The finished tick is gold and shadowed like the title when it sits on cover art.
-        self.assertIn(spines + ".spine-progress { display: block; padding: 0 0 8px; text-align: center; line-height: 0; color: #F7C766; }", css)
+        self.assertIn(spines + ".spine-progress { display: block; padding: 0 0 8px; text-align: center; line-height: 0; color: var(--ribbon-bright); }", css)
+        self.assertIn(":root { --amber: #F2B544; --ribbon-bright: #F7C766; }", css)
         self.assertIn(spines + ".book-card:has(.cover-image:not([hidden])) .spine-progress { filter: drop-shadow(", css)
         # A square cover fills the face-out card instead of leaving bands.
         self.assertIn(spines + ".book-card[data-reading] .cover-image { object-fit: cover; }", css)
@@ -557,7 +714,7 @@ class TestNewLibrary(unittest.TestCase):
         self.assertIn(':not(:focus-within) :is(.format-slot.is-last, .format-slot.is-oos) { background-color: rgba(11,13,18,.62); }', hover_block)
         self.assertNotIn(".format-strip { opacity: 0;", css)
 
-    def test_covers_paint_lazily_and_spines_force_covers_to_load(self):
+    def test_covers_and_spines_paint_lazily(self):
         import shutil
         import subprocess
 
@@ -569,8 +726,6 @@ class TestNewLibrary(unittest.TestCase):
             capture_output=True, text=True, timeout=15, cwd=_ROOT,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        scripts = (_ROOT / "templates/next/_library_scripts.html").read_text(encoding="utf-8")
-        self.assertIn("paintSpines(initialLibraryView === 'spines');", scripts)
 
     def test_library_batch_actions_execute_sequentially_and_prompt_once(self):
         import shutil
@@ -673,7 +828,8 @@ class TestNewLibrary(unittest.TestCase):
         self.assertIn('id="search-handoff"', text)
         self.assertIn('id="search-handoff-link"', text)
         self.assertNotIn('data-library-search-slot', text)
-        self.assertEqual(text.count('type="search"'), 4)
+        markup = re.sub(r'<script\b[^>]*>.*?</script>', '', text, flags=re.S)
+        self.assertEqual(markup.count('type="search"'), 4)
         self.assertIn('id="filter-author-search"', text)
         self.assertIn('id="filter-series-search"', text)
         stats = self.client.get("/stats").get_data(as_text=True)

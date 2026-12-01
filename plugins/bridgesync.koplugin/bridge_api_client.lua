@@ -47,6 +47,19 @@ local APIClient = {
     request_runner = nil,
 }
 
+-- Trim a typed server URL, lowercase its scheme and default a bare host to http://.
+function APIClient.normalizeServerUrl(value)
+    local url = tostring(value or ""):match("^%s*(.-)%s*$")
+    if url == "" then
+        return url
+    end
+    local scheme, rest = url:match("^(%a[%w+.-]*)://(.*)$")
+    if scheme then
+        return scheme:lower() .. "://" .. rest
+    end
+    return "http://" .. url
+end
+
 function APIClient:new(o)
     o = o or {}
     setmetatable(o, self)
@@ -540,6 +553,45 @@ local function _urlencode(value)
     return tostring(value or ""):gsub("[^%w%-%.%_%~]", function(char)
         return string.format("%%%02X", string.byte(char))
     end)
+end
+
+--- The reader's book for these document hashes, with each reading app's position.
+-- Returns ok, http_code, data (a table) or an error message; 404 means not matched.
+function APIClient:getBookByHashes(hashes)
+    local query = {}
+    for _i, hash in ipairs(hashes or {}) do
+        query[#query + 1] = "hash=" .. _urlencode(hash)
+    end
+    local ok, code, body = self:_request("GET", "/koreader/device-sync/books/by-hash?" .. table.concat(query, "&"),
+        nil, nil, { block_timeout = 5, total_timeout = 10, attempts = 1 })
+    if not ok then
+        return false, code, body or ("HTTP " .. tostring(code))
+    end
+    local parsed, result = pcall(json.decode, body or "{}")
+    if not parsed or type(result) ~= "table" then
+        return false, code, "Invalid book response"
+    end
+    return true, code, scrubJsonNulls(result)
+end
+
+--- Ask BookBridge to sync one of the reader's books now; it answers 202 and syncs in the background.
+function APIClient:syncBookNow(abs_id)
+    return self:_requestJSON("POST", "/koreader/device-sync/books/" .. _urlencode(abs_id) .. "/sync-now", "{}",
+        { block_timeout = 5, total_timeout = 10, attempts = 1 })
+end
+
+--- Story so far and characters for a BookBridge book (abs_id from getBookByHashes).
+function APIClient:getBookRecap(abs_id)
+    local ok, code, body = self:_request("GET", "/koreader/device-sync/books/" .. _urlencode(abs_id) .. "/recap",
+        nil, nil, { block_timeout = 5, total_timeout = 10, attempts = 1 })
+    if not ok then
+        return false, code, body or ("HTTP " .. tostring(code))
+    end
+    local parsed, result = pcall(json.decode, body or "{}")
+    if not parsed or type(result) ~= "table" then
+        return false, code, "Invalid recap response"
+    end
+    return true, code, scrubJsonNulls(result)
 end
 
 function APIClient:getMergedStatistics(device, device_id, since)

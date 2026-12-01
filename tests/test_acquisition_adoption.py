@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from pathlib import Path
 from threading import Barrier, Event
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import sqlalchemy as sa
@@ -690,6 +691,25 @@ class TestCycle(AdoptionBase):
         self.bo.list_requests.assert_called_once()
         self.assertEqual(self.rows()[0]["status"], "paired")
 
+    def test_a_bookorbit_change_adopts_a_new_request_inside_the_scan_interval(self):
+        registry = MagicMock()
+        registry.get_clients.return_value = MagicMock(bookorbit_client=self.bo, shelfmark_client=None)
+        manager = self.manager(registry)
+        manager._refresh_acquisition_requests(self.user.id)  # scanned moments ago, nothing to adopt
+        self.assertEqual(self.rows(), [])
+        self.serve(_item(31))  # the reader's own BookOrbit request then finishes
+        manager._refresh_acquisition_requests(self.user.id)
+        self.assertEqual(self.rows(), [])  # the regular check keeps its ten-minute spacing
+        manager._refresh_acquisition_requests(self.user.id, force=True)
+        self.assertEqual(self.rows()[0]["status"], "paired")
+
+    def test_a_forced_check_never_runs_a_second_concurrent_scan(self):
+        self.service._adoption_active[self.user.id] = True
+        self.serve(_item(31))
+        self.assertFalse(self.service._claim_adoption(self.user.id, force=True))
+        self.service.refresh_user(self.user.id, self.bo, force=True)
+        self.bo.list_requests.assert_not_called()
+
     def test_user_without_the_opt_in_makes_no_http_call(self):
         self.opt_in(self.user, "false")
         self.serve(_item(31))
@@ -782,7 +802,139 @@ class TestSettingAndMigration(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         cfg = Config(str(root / "alembic.ini"))
         cfg.set_main_option("script_location", str(root / "alembic"))
-        self.assertEqual(ScriptDirectory.from_config(cfg).get_heads(), ["d3f1a7c9e2b5"])
+        self.assertEqual(ScriptDirectory.from_config(cfg).get_heads(), ["d2a6f1c8e3b4"])
+
+
+class TestPairAbsCopy(AdoptionBase):
+    """BOOKORBIT_PAIR_ABS_COPY: a requested audiobook pairs with the reader's Audiobookshelf copy of the same files."""
+
+    def setUp(self):
+        super().setUp()
+        self.abs = MagicMock()
+        self.abs.is_configured.return_value = True
+        self.abs.get_all_audiobooks.return_value = [
+            {"id": "li_copy", "path": "/audiobooks/A. Writer/Example Book", "isFile": False,
+             "media": {"duration": 36000.0}},
+            {"id": "li_other", "path": "/audiobooks/A. Writer/Another Book", "isFile": False,
+             "media": {"duration": 20000.0}},
+        ]
+        self.bo.get_audiobook_info.return_value = {"duration_seconds": 36000.0, "tracks": [
+            {"absolute_path": "/library/audio/A. Writer/Example Book/01.mp3"}]}
+        self.db.set_user_credential(self.user.id, "BOOKORBIT_PAIR_ABS_COPY", "true")
+        self.serve(_item(31))
+
+    def refresh_with_abs(self, abs_client="default"):
+        clients = SimpleNamespace(bookorbit_client=self.bo,
+                                  abs_client=self.abs if abs_client == "default" else abs_client)
+        return self.service.refresh_user(self.user.id, self.bo, library_clients=clients)
+
+    def assert_paired_with(self, abs_id, audio_source):
+        [row] = self.rows()
+        self.assertEqual((row["status"], row["linked_abs_id"]), ("paired", abs_id))
+        book = self.db.get_book(abs_id)
+        self.assertEqual((book.audio_source, book.ebook_source_id), (audio_source, "2167"))
+
+    def test_on_pairs_the_abs_item_in_the_same_folder(self):
+        with self.assertLogs(_LOG, level="INFO") as logs:
+            self.refresh_with_abs()
+        self.assert_paired_with("li_copy", "ABS")
+        self.assertIsNone(self.db.get_book("bookorbit:6099"))
+        self.assertIn(
+            f"user {self.user.id} pairs Audiobookshelf item li_copy instead of BookOrbit audiobook 6099 "
+            "(same files, 2 matching path parts)", " | ".join(logs.output))
+
+    def test_on_spelling_from_a_checkbox_also_enables_it(self):
+        self.db.set_user_credential(self.user.id, "BOOKORBIT_PAIR_ABS_COPY", "on")
+        self.refresh_with_abs()
+        self.assert_paired_with("li_copy", "ABS")
+
+    def test_off_keeps_the_bookorbit_copy(self):
+        self.db.set_user_credential(self.user.id, "BOOKORBIT_PAIR_ABS_COPY", "false")
+        self.refresh_with_abs()
+        self.assert_paired_with("bookorbit:6099", "BookOrbit")
+        self.abs.get_all_audiobooks.assert_not_called()
+
+    def test_reader_without_audiobookshelf_keeps_the_bookorbit_copy(self):
+        self.refresh_with_abs(abs_client=None)
+        self.assert_paired_with("bookorbit:6099", "BookOrbit")
+
+    def test_two_equally_matching_items_keep_the_bookorbit_copy(self):
+        self.abs.get_all_audiobooks.return_value.append(
+            {"id": "li_twin", "path": "/mnt/A. Writer/Example Book", "isFile": False, "media": {"duration": 36000.0}})
+        with self.assertLogs(_LOG, level="INFO") as logs:
+            self.refresh_with_abs()
+        self.assert_paired_with("bookorbit:6099", "BookOrbit")
+        self.assertIn("found no single Audiobookshelf copy of BookOrbit audiobook 6099 (2 items share its folder)",
+                      " | ".join(logs.output))
+
+    def test_waits_for_audiobookshelf_to_scan_the_folder_then_pairs_its_copy(self):
+        # #585: BookOrbit said "available" ~6 s before Audiobookshelf's folder watcher added the item.
+        copy = self.abs.get_all_audiobooks.return_value[0]
+        self.abs.get_all_audiobooks.return_value = []
+        clock = {"now": utcnow()}
+        with patch("src.services.acquisition_service.utcnow", side_effect=lambda: clock["now"]):
+            with self.assertLogs(_LOG, level="INFO") as logs:
+                self.refresh_with_abs()
+            row = self.assert_no_pairing(status="arrived")
+            self.assertEqual(row["status_detail"], "Waiting for Audiobookshelf to add this audiobook.")
+            self.assertIn(f"user {self.user.id} waits for Audiobookshelf to add BookOrbit audiobook 6099",
+                          " | ".join(logs.output))
+            self.abs.get_all_audiobooks.return_value = [copy]
+            clock["now"] += timedelta(seconds=31)
+            self.refresh_with_abs()
+        self.assert_paired_with("li_copy", "ABS")
+        self.assertIsNone(self.db.get_book("bookorbit:6099"))
+
+    def test_gives_up_waiting_after_fifteen_minutes_and_pairs_the_bookorbit_copy(self):
+        self.abs.get_all_audiobooks.return_value = []
+        clock = {"now": utcnow()}
+        with patch("src.services.acquisition_service.utcnow", side_effect=lambda: clock["now"]):
+            self.refresh_with_abs()
+            self.assert_no_pairing(status="arrived")
+            clock["now"] += timedelta(minutes=14)
+            self.refresh_with_abs()
+            self.assert_no_pairing(status="arrived")
+            clock["now"] += timedelta(minutes=2)
+            with self.assertLogs(_LOG, level="INFO") as logs:
+                self.refresh_with_abs()
+        self.assert_paired_with("bookorbit:6099", "BookOrbit")
+        self.assertIn("found no single Audiobookshelf copy of BookOrbit audiobook 6099 (0 items share its folder)",
+                      " | ".join(logs.output))
+
+    def test_folder_name_alone_needs_the_same_duration(self):
+        self.abs.get_all_audiobooks.return_value = [
+            {"id": "li_flat", "path": "/audiobooks/Example Book", "isFile": False, "media": {"duration": 36100.0}}]
+        self.bo.get_audiobook_info.return_value["tracks"] = [{"absolute_path": "/library/Example Book/01.mp3"}]
+        self.refresh_with_abs()
+        self.assert_paired_with("li_flat", "ABS")
+
+    def test_folder_name_alone_with_another_duration_keeps_the_bookorbit_copy(self):
+        self.abs.get_all_audiobooks.return_value = [
+            {"id": "li_flat", "path": "/audiobooks/Example Book", "isFile": False, "media": {"duration": 20000.0}}]
+        self.bo.get_audiobook_info.return_value["tracks"] = [{"absolute_path": "/library/Example Book/01.mp3"}]
+        self.refresh_with_abs()
+        self.assert_paired_with("bookorbit:6099", "BookOrbit")
+
+    def test_single_file_item_matches_on_the_file_itself(self):
+        self.abs.get_all_audiobooks.return_value = [
+            {"id": "li_file", "path": "/audiobooks/A. Writer/Example Book.m4b", "isFile": True, "media": {}}]
+        self.bo.get_audiobook_info.return_value["tracks"] = [
+            {"absolute_path": "/library/A. Writer/Example Book.m4b"}]
+        self.refresh_with_abs()
+        self.assert_paired_with("li_file", "ABS")
+
+    def test_bookorbit_without_file_paths_keeps_the_bookorbit_copy(self):
+        self.bo.get_audiobook_info.return_value["tracks"] = [{"absolute_path": None}]
+        self.refresh_with_abs()
+        self.assert_paired_with("bookorbit:6099", "BookOrbit")
+        self.abs.get_all_audiobooks.assert_not_called()
+
+    def test_setting_is_registered_per_user_with_a_false_default(self):
+        key = "BOOKORBIT_PAIR_ABS_COPY"
+        self.assertIn(key, ALL_SETTINGS)
+        self.assertEqual(DEFAULT_CONFIG[key], "false")
+        self.assertIn(key, PER_USER_CREDENTIAL_KEYS)
+        self.assertIn((key, "bool"), [(f[0], f[2]) for _group, fields in PER_USER_FIELD_GROUPS for f in fields])
 
 
 if __name__ == "__main__":

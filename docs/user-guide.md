@@ -395,13 +395,13 @@ that evidence.
 
 ### Books delivered by the Bridge Sync plugin
 
-Books sent to a device through the Bridge Sync plugin's **Sync books** action arrive
+Books sent to a device through the Bridge Sync plugin's **Sync library now** action (Settings → Library) arrive
 byte-identical to the library copy, so their KOSync hash matches and they link
 themselves with no further action.
 
 This is also why a book sideloaded by other means may report *hash not found* — a
 Kindle transfer or a re-stamped download is no longer byte-identical to the library
-file, so there is nothing to match. Delivering the book through **Sync books** is the
+file, so there is nothing to match. Delivering the book through **Sync library now** is the
 reliable fix; failing that, link the document by hand under
 **Reader Documents** on Discover's **Search** tab.
 
@@ -466,6 +466,9 @@ StoryGraph does not have an official public API for third-party apps, so the bri
    - `_storygraph_session`
    - `remember_user_token`
 6. Paste these into **Account → My Integrations → StoryGraph**, then **Save integrations**.
+
+Paste the values as you copied them. Some cookie-export extensions show them decoded (`+`, `/`, `=`) and others
+URL-encoded (`%2B`, `%2F`, `%3D`); BookBridge sends them in the encoded form StoryGraph expects.
 
 > [!WARNING]
 > If you log out of StoryGraph in your browser, your session cookie might expire. If the bridge fails to sync to StoryGraph, you may need to refresh these cookies.

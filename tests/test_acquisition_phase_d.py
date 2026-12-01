@@ -296,12 +296,66 @@ class TestPhaseDArrivals(unittest.TestCase):
         ):
             with self.subTest(title=title):
                 candidate = {**audio("BookLore", "31"), "title": title}
-                self.assertEqual(AcquisitionService._candidate_matches(
-                    job, candidate, shelfmark_delivered=True,
-                ), expected)
-                self.assertEqual(AcquisitionService._candidate_matches(job, candidate), title == "Title")
+                # One rule for every flow (owner 2026-11-25): no provider confirmation needed.
+                self.assertEqual(AcquisitionService._candidate_matches(job, candidate), expected)
 
-    def test_shelfmark_suffix_requires_completed_download_and_exact_unabridged_suffix(self):
+    def test_audio_title_restating_its_own_series_pairs_with_the_requested_ebook(self):
+        # Live 2026-11-25: BookOrbit marked the audio request available with no matchedBookId,
+        # and the copy was titled "<Title>: <Series>, Book 2"; the job sat at "Waiting for library import".
+        job = self.db.create_acquisition_job(
+            self.reader.id, "Title", ["ebook", "audiobook"], authors="Author",
+            ebook={"source": "BookOrbit", "source_id": "13", "filename": "Title.epub"},
+        )
+        self.add_receipt(job, "audiobook", service="BookOrbit", remote_status="available", remote_id="37")
+        self.bo.get_request.return_value = {
+            "id": 37, "status": "available", "mediaKind": "audiobook", "matchedBookId": None,
+        }
+        # The audio copy has no series metadata; the verified ebook says Series #2.
+        delivered = {**audio("BookOrbit", "31"), "title": "Title: Series, Book 2",
+                     "series_name": None, "series_index": None}
+        self.candidates["audiobook"] = [delivered]
+
+        self.refresh()
+
+        saved = self.db.get_acquisition_job(self.reader.id, job["id"])
+        self.assertEqual((saved["audio_source"], saved["audio_source_id"]), ("BookOrbit", "31"))
+        self.assertEqual(saved["linked_abs_id"], "bookorbit:31")
+
+    def test_audio_title_naming_another_series_does_not_borrow_the_ebook_series(self):
+        job = self.db.create_acquisition_job(
+            self.reader.id, "Title", ["ebook", "audiobook"], authors="Author",
+            ebook={"source": "BookOrbit", "source_id": "13", "filename": "Title.epub"},
+        )
+        for title in ("Title: Other Series, Book 2", "Title: Series, Book 3"):
+            with self.subTest(title=title):
+                self.candidates["audiobook"] = [{**audio("BookOrbit", "31"), "title": title,
+                                                 "series_name": None, "series_index": None}]
+                self.service._reconcile_job(self.reader.id, self.db.get_acquisition_job(self.reader.id, job["id"]),
+                                            self.clients)
+                saved = self.db.get_acquisition_job(self.reader.id, job["id"])
+                self.assertIsNone(saved["audio_source_id"])
+                self.assertEqual(saved["audio_library_state"], "waiting_import")
+
+    def test_series_subtitle_matches_only_the_copys_own_series(self):
+        job = self.db.create_acquisition_job(self.reader.id, "Title", ["audiobook"], authors="Author")
+        for title, series_name, series_index, expected in (
+            ("Title: Series, Book 2", "Series", 2, True),
+            ("Title: Series Book 2", "Series", "2", True),
+            ("Title (Series #2)", "Series", 2.0, True),
+            ("Title: Series", "Series", None, True),
+            ("Title: Series, Book 3", "Series", 2, False),
+            ("Title: Other Series, Book 2", "Series", 2, False),
+            ("Title: Series, Book 2", None, None, False),
+            ("Title Two: Series, Book 2", "Series", 2, False),
+        ):
+            with self.subTest(title=title, series=series_name, index=series_index):
+                candidate = {**audio("BookOrbit", "31"), "title": title,
+                             "series_name": series_name, "series_index": series_index}
+                self.assertEqual(AcquisitionService._candidate_matches(job, candidate), expected)
+                self.assertEqual(AcquisitionService._delivered_title_matches(job, candidate), expected)
+
+    def test_unabridged_copy_counts_as_the_same_title_without_a_finished_delivery(self):
+        # Before 2026-11-25 only a completed Shelfmark download let the suffix match.
         job = self.make_job(formats=("audiobook",))
         self.add_receipt(job, "audiobook", status="in_progress", remote_status="downloading")
         candidate = audio("BookLore", "31")
@@ -310,9 +364,9 @@ class TestPhaseDArrivals(unittest.TestCase):
 
         self.refresh()
         saved = self.db.get_acquisition_job(self.reader.id, job["id"])
-        self.assertIsNone(saved["audio_source_id"])
+        self.assertEqual((saved["audio_source"], saved["audio_source_id"]), ("BookLore", "31"))
         self.assertFalse(AcquisitionService._candidate_matches(
-            job, {**candidate, "title": "Title: Abridged"}, shelfmark_delivered=True,
+            job, {**candidate, "title": "Title: Abridged"},
         ))
 
     def test_current_bookorbit_audio_detail_confirms_requested_isbn(self):
@@ -434,8 +488,9 @@ class TestPhaseDArrivals(unittest.TestCase):
         self.assertEqual(job["audio_library_state"], "needs_review")
         self.assertEqual(job["linked_abs_id"], "aud-14")
 
-    def test_later_bookorbit_matched_book_id_records_provenance_of_same_owned_pair(self):
+    def test_open_bookorbit_request_waits_for_the_book_bookorbit_names(self):
         job = self.make_job()
+        # A same-title copy is already in the library (an older or broken edition).
         self.candidates["audiobook"] = [audio("BookOrbit", "42")]
         receipt = self.add_receipt(
             job, "audiobook", service="BookOrbit",
@@ -443,8 +498,11 @@ class TestPhaseDArrivals(unittest.TestCase):
         )
         self.bo.get_request.return_value = {"status": "downloading"}
         self.refresh()
-        self.assertEqual(self.db.get_acquisition_job(self.reader.id, job["id"])["linked_abs_id"],
-                         "bookorbit:42")
+        waiting = self.db.get_acquisition_job(self.reader.id, job["id"])
+        self.assertIsNone(waiting["linked_abs_id"])
+        self.assertIsNone(waiting["audio_source_id"])
+        self.assertEqual(waiting["audio_library_state"], "waiting_import")
+        self.assertEqual(self.pairer.calls, [])
         self.bo.get_request.return_value = {"status": "available", "matchedBookId": 42}
         self.bo.get_book_detail.return_value = {
             "id": 42, "title": "Title", "authors": [{"name": "Author"}],
@@ -464,12 +522,11 @@ class TestPhaseDArrivals(unittest.TestCase):
     def test_later_bookorbit_different_edition_is_recorded_for_review_without_takeover(self):
         job = self.make_job()
         self.candidates["audiobook"] = [audio("BookOrbit", "42")]
+        self.refresh()  # the reader's own copy pairs before any request is made
         receipt = self.add_receipt(
             job, "audiobook", service="BookOrbit",
             status="in_progress", remote_status="downloading",
         )
-        self.bo.get_request.return_value = {"status": "downloading"}
-        self.refresh()
         self.bo.get_request.return_value = {"status": "available", "matchedBookId": 99}
         self.bo.get_book_detail.return_value = {
             "id": 99, "title": "Title", "authors": [{"name": "Author"}],
@@ -488,7 +545,7 @@ class TestPhaseDArrivals(unittest.TestCase):
                          ("42", "bookorbit:42"))
         self.assertEqual(len(self.pairer.calls), 1)
 
-    def test_confirmed_bookorbit_both_request_pairs_unabridged_suffix_after_reindex(self):
+    def test_confirmed_bookorbit_both_request_pairs_unabridged_suffix_before_reindex(self):
         title = "Love in the Age of Mechanical Reproduction"
         job = self.db.create_acquisition_job(
             self.reader.id, title, ["ebook", "audiobook"],
@@ -510,21 +567,7 @@ class TestPhaseDArrivals(unittest.TestCase):
             "files": [{"id": "track-1", "format": "mp3", "role": "primary"}],
         }
 
-        self.refresh()
-        saved = self.db.get_acquisition_job(self.reader.id, job["id"])
-        arrived = self.db.get_acquisition_request(self.reader.id, receipt["id"])
-        self.assertEqual(arrived["arrived_source_id"], "6509")
-        self.assertIsNone(saved["linked_abs_id"])
-        self.assertEqual(saved["audio_library_state"], "waiting_import")
-
-        self.candidates["audiobook"] = [{
-            "source": "BookOrbit", "source_id": "6509",
-            "title": f"{title}: A Novel (Unabridged)", "authors": "Judd Trichter",
-            "isbn13": "9781250036018",
-        }]
-        self.db.update_acquisition_request(
-            self.reader.id, receipt["id"], last_checked_at=utcnow() - timedelta(minutes=11),
-        )
+        # BookOrbit's search has not indexed the new copy yet; the named book is read by its ID.
         self.refresh()
         saved = self.db.get_acquisition_job(self.reader.id, job["id"])
         arrived = self.db.get_acquisition_request(self.reader.id, receipt["id"])
@@ -533,7 +576,8 @@ class TestPhaseDArrivals(unittest.TestCase):
         self.assertEqual((arrived["arrived_source"], arrived["arrived_source_id"], arrived["status"]),
                          ("BookOrbit", "6509", "paired"))
         self.assertTrue(self.db.is_user_linked(self.reader.id, "bookorbit:6509"))
-        self.assertEqual(self.bo.get_book_detail.call_args.kwargs, {"force": True, "fresh_only": True})
+        self.assertEqual(self.bo.get_book_detail.call_args.kwargs,
+                         {"force": True, "fresh_only": True, "strict": True})
 
     def test_bookorbit_metadata_conflict_stays_needs_review_without_fallback(self):
         title = "Love in the Age of Mechanical Reproduction"
@@ -564,7 +608,88 @@ class TestPhaseDArrivals(unittest.TestCase):
         self.assertIsNone(receipt["arrived_source_id"])
         self.assertIsNone(saved["audio_source_id"])
         self.assertIsNone(saved["linked_abs_id"])
-        self.assertEqual(saved["review_candidates"]["audiobook"], [])
+        # Only the book BookOrbit named is offered, never the other library's copy.
+        self.assertEqual([(c["source"], c["source_id"]) for c in saved["review_candidates"]["audiobook"]],
+                         [("BookOrbit", "6509")])
+
+    def _named_audio_arrival(self, title, authors="Author", series_index=None, remote_id="request51"):
+        job = self.db.create_acquisition_job(
+            self.reader.id, "Incursion", ["audiobook"], authors="Author", series_index=series_index,
+        )
+        receipt = self.add_receipt(
+            job, "audiobook", service="BookOrbit", status="in_progress",
+            remote_status="downloading", remote_id=remote_id,
+        )
+        self.bo.get_request.return_value = {"status": "available", "matchedBookId": 7274}
+        self.bo.get_book_detail.return_value = {
+            "id": 7274, "title": title, "authors": [{"name": authors}],
+            "files": [{"id": "track-1", "format": "m4b", "role": "primary"}],
+        }
+        self.candidates["audiobook"] = []
+        self.refresh()
+        return (self.db.get_acquisition_job(self.reader.id, job["id"]),
+                self.db.get_acquisition_request(self.reader.id, receipt["id"]))
+
+    def test_bookorbit_named_copy_titled_with_a_tagline_and_series_is_accepted(self):
+        # Live 2026-12-01: requested "Incursion"; BookOrbit filed its own item under the full
+        # marketing title and the half sat at "Edition review needed" with nothing to choose.
+        saved, receipt = self._named_audio_arrival(
+            "Incursion: A Space Opera Harem Adventure (The Lost Fleet, Book 1) (Unabridged)")
+        self.assertEqual((saved["audio_source"], saved["audio_source_id"]), ("BookOrbit", "7274"))
+        self.assertEqual(saved["audio_library_state"], "indexed")
+        self.assertEqual(receipt["status"], "arrived")
+
+    def test_bookorbit_named_tagline_copy_still_refuses_other_editions_authors_and_volumes(self):
+        for title, authors, index in (
+            ("Incursion: A Space Opera Adventure (Abridged)", "Author", None),
+            ("Incursion: A Space Opera Adventure", "Someone Else", None),
+            ("Incursion: A Space Opera Adventure (The Lost Fleet, Book 3)", "Author", 2),
+        ):
+            with self.subTest(title=title, authors=authors):
+                saved, receipt = self._named_audio_arrival(title, authors, index, remote_id=title)
+                self.assertIsNone(saved["audio_source_id"])
+                self.assertEqual(saved["audio_library_state"], "needs_review")
+                self.assertEqual(receipt["status"], "needs_look")
+
+    def test_reader_confirms_the_book_bookorbit_named_despite_conflicting_metadata(self):
+        saved, receipt = self._named_audio_arrival("Incursion: Collector's Edition", "Someone Else")
+        (offered,) = saved["review_candidates"]["audiobook"]
+        self.assertEqual((offered["source"], offered["source_id"]), ("BookOrbit", "7274"))
+
+        chosen, error = self.service.choose_review_candidate(
+            self.reader.id, saved["id"], "audiobook", offered, self.clients,
+        )
+
+        self.assertIsNone(error)
+        self.assertEqual((chosen["audio_source_id"], chosen["audio_library_state"]), ("7274", "indexed"))
+        self.db.update_acquisition_request(
+            self.reader.id, receipt["id"], last_checked_at=utcnow() - timedelta(minutes=11),
+        )
+        self.refresh()
+        saved = self.db.get_acquisition_job(self.reader.id, saved["id"])
+        receipt = self.db.get_acquisition_request(self.reader.id, receipt["id"])
+        self.assertEqual((saved["audio_source_id"], saved["audio_library_state"]), ("7274", "indexed"))
+        self.assertEqual((receipt["status"], receipt["arrived_source_id"]), ("arrived", "7274"))
+
+    def test_delivered_copy_titled_with_a_tagline_is_offered_not_taken(self):
+        job = self.db.create_acquisition_job(self.reader.id, "Incursion", ["ebook"], authors="Author")
+        self.add_receipt(job, "ebook", service="Shelfmark", status="arrived", remote_status="complete")
+        tagline = {**ebook(source="BookLore", id="88", filename="Incursion_ A Space Opera Adventure.epub"),
+                   "title": "Incursion: A Space Opera Adventure (The Lost Fleet Book 1)",
+                   "series_name": None, "series_index": None}
+        self.candidates["ebook"] = [tagline]
+
+        self.refresh()
+
+        saved = self.db.get_acquisition_job(self.reader.id, job["id"])
+        self.assertIsNone(saved["ebook_source_id"])
+        self.assertEqual(saved["ebook_library_state"], "needs_review")
+        (offered,) = saved["review_candidates"]["ebook"]
+        chosen, error = self.service.choose_review_candidate(
+            self.reader.id, job["id"], "ebook", offered, self.clients,
+        )
+        self.assertIsNone(error)
+        self.assertEqual((chosen["ebook_source_id"], chosen["ebook_library_state"]), ("88", "indexed"))
 
     def test_bookorbit_wrong_format_stays_needs_review_without_provenance(self):
         job = self.db.create_acquisition_job(self.reader.id, "Title", ["audiobook"])
@@ -594,12 +719,249 @@ class TestPhaseDArrivals(unittest.TestCase):
         }
         self.assertFalse(AcquisitionService._candidate_matches(job, candidate))
         self.assertTrue(AcquisitionService._candidate_matches(
-            job, candidate, explicit=True, provider_confirmed=True,
+            job, candidate, explicit=True,
         ))
         self.assertFalse(AcquisitionService._candidate_matches(
             job, {**candidate, "title": f"{job['title']}: Abridged"},
-            explicit=True, provider_confirmed=True,
+            explicit=True,
         ))
+
+    def test_bookorbit_arrival_reads_its_subtitle_as_part_of_the_title(self):
+        # Live 2026-11-26: BookOrbit filed the request title as "Title: Subtitle" but keeps the
+        # book's subtitle in its own field, so the bare title looked like a metadata conflict.
+        job = self.db.create_acquisition_job(
+            self.reader.id, "Short Title: The True Story of Someone", ["audiobook"],
+        )
+        receipt = self.add_receipt(
+            job, "audiobook", service="BookOrbit", status="in_progress",
+            remote_status="downloading", remote_id="request44",
+        )
+        self.bo.get_request.return_value = {"status": "available", "matchedBookId": 7264}
+        self.bo.get_book_detail.return_value = {
+            "id": 7264, "title": "Short Title", "subtitle": "The True Story of Someone",
+            "authors": [], "isbn13": "9780399584022",
+            "files": [{"id": "track-1", "format": "m4b", "role": "primary"}],
+        }
+        same_short_title = {"source": "BookOrbit", "source_id": "99", "title": "Short Title",
+                            "subtitle": "Another Story", "authors": "", "isbn13": "9780399584022"}
+
+        # BookOrbit's search misses the filed copy; the receipt's book ID still finds it.
+        with patch("src.services.acquisition_service.search_reader_library",
+                   return_value=([same_short_title], {})):
+            self.refresh()
+        saved = self.db.get_acquisition_job(self.reader.id, job["id"])
+        receipt = self.db.get_acquisition_request(self.reader.id, receipt["id"])
+        self.assertNotEqual(receipt["status"], "needs_look")
+        self.assertEqual((receipt["arrived_source"], receipt["arrived_source_id"]), ("BookOrbit", "7264"))
+        self.assertEqual((saved["audio_source"], saved["audio_source_id"]), ("BookOrbit", "7264"))
+
+    def test_bookorbit_arrival_the_title_search_misses_is_found_by_its_id(self):
+        # Live 2026-12-01: BookOrbit filed the requested "Good Me, Bad Me" ebook as "Good Me Bad Me";
+        # its search is a literal substring match, so the requested title never found the arrived copy.
+        # The receipt already names BookOrbit's book, so it is read by that ID.
+        job = self.db.create_acquisition_job(self.reader.id, "Comma Title, Second Half", ["ebook"])
+        self.add_receipt(
+            job, "ebook", service="BookOrbit", status="in_progress",
+            remote_status="downloading", remote_id="request49",
+        )
+        self.bo.get_request.return_value = {"status": "available", "matchedBookId": 7273}
+        self.bo.get_book_detail.return_value = {
+            "id": 7273, "title": "Comma Title Second Half", "subtitle": "A Novel",
+            "authors": [{"name": "Some Author"}], "isbn13": "9781405923934",
+            "files": [{"id": 5, "format": "epub", "role": "primary", "filename": "Comma Title Second Half.epub"}],
+        }
+        with patch("src.services.acquisition_service.search_reader_library", return_value=([], {})):
+            self.refresh()
+        saved = self.db.get_acquisition_job(self.reader.id, job["id"])
+        self.assertEqual((saved["ebook_source"], saved["ebook_source_id"]), ("BookOrbit", "7273"))
+        self.assertEqual(saved["ebook_filename"], "Comma Title Second Half.epub")
+        self.assertEqual(saved["ebook_library_state"], "indexed")
+
+        # A failed read is not proof the copy is gone: the indexed half stays indexed.
+        with patch("src.services.acquisition_service.search_reader_library", return_value=([], {})):
+            self.bo.get_book_detail.side_effect = RuntimeError("BookOrbit book detail could not be read")
+            self.refresh()
+            self.assertEqual(self.db.get_acquisition_job(self.reader.id, job["id"])["ebook_library_state"], "indexed")
+            # BookOrbit answering 404 does prove it.
+            self.bo.get_book_detail.side_effect = None
+            self.bo.get_book_detail.return_value = None
+            self.refresh()
+        self.assertEqual(self.db.get_acquisition_job(self.reader.id, job["id"])["ebook_library_state"], "waiting_import")
+
+    def test_saved_bookorbit_half_without_a_receipt_is_revalidated_by_its_id(self):
+        # A reader-chosen (or already-owned) BookOrbit copy has no receipt handle; the title
+        # search misses it the same way, so its saved ID is read directly.
+        job = self.db.create_acquisition_job(self.reader.id, "Comma Title, Second Half", ["ebook"])
+        self.db.confirm_acquisition_arrival(
+            self.reader.id, job["id"], "ebook",
+            {"source": "BookOrbit", "source_id": "7273", "filename": "Comma Title Second Half.epub"},
+        )
+        self.bo.get_book_detail.return_value = {
+            "id": 7273, "title": "Comma Title Second Half", "authors": [{"name": "Some Author"}],
+            "files": [{"id": 5, "format": "epub", "role": "primary", "filename": "Comma Title Second Half.epub"}],
+        }
+        with patch("src.services.acquisition_service.search_reader_library", return_value=([], {})):
+            self.refresh()
+        self.assertEqual(self.db.get_acquisition_job(self.reader.id, job["id"])["ebook_library_state"], "indexed")
+
+    def test_bookorbit_arrival_is_confirmed_while_another_library_is_unreachable(self):
+        # BookOrbit named and returned the copy; a different library being down (or BookOrbit's
+        # 20-hit search page filling up) must not hold the first arrival at catalog_unavailable.
+        job = self.db.create_acquisition_job(self.reader.id, "Comma Title, Second Half", ["ebook"])
+        self.add_receipt(
+            job, "ebook", service="BookOrbit", status="in_progress",
+            remote_status="downloading", remote_id="request50",
+        )
+        self.bo.get_request.return_value = {"status": "available", "matchedBookId": 7273}
+        self.bo.get_book_detail.return_value = {
+            "id": 7273, "title": "Comma Title Second Half", "authors": [{"name": "Some Author"}],
+            "files": [{"id": 5, "format": "epub", "role": "primary", "filename": "Comma Title Second Half.epub"}],
+        }
+        with patch("src.services.acquisition_service.search_reader_library",
+                   return_value=([], {"Kavita": "catalog_unavailable"})):
+            self.refresh()
+        saved = self.db.get_acquisition_job(self.reader.id, job["id"])
+        self.assertEqual((saved["ebook_source_id"], saved["ebook_library_state"]), ("7273", "indexed"))
+
+    def test_available_bookorbit_request_with_unread_named_copy_does_not_pair_another_edition(self):
+        job = self.make_job(audio_identity={"source": "ABS", "source_id": "aud-14"})
+        receipt = self.add_receipt(
+            job, "ebook", service="BookOrbit", status="in_progress", remote_status="downloading",
+        )
+        self.bo.get_request.return_value = {"status": "available", "matchedBookId": 7273}
+        self.bo.get_book_detail.return_value = None
+        self.candidates["ebook"] = [ebook(source="BookLore", id="55", filename="Older edition.epub")]
+
+        self.refresh()
+
+        saved = self.db.get_acquisition_job(self.reader.id, job["id"])
+        arrived = self.db.get_acquisition_request(self.reader.id, receipt["id"])
+        self.assertEqual(arrived["remote_status"], "available")
+        self.assertIsNone(arrived["arrived_source_id"])
+        self.assertIsNone(saved["linked_abs_id"])
+        self.assertIsNone(saved["ebook_source_id"])
+
+    def test_bookorbit_named_copy_unreadable_waits_instead_of_pairing_another_edition(self):
+        job = self.make_job(audio_identity={"source": "ABS", "source_id": "aud-14"})
+        receipt = self.add_receipt(
+            job, "ebook", service="BookOrbit", status="in_progress", remote_status="downloading",
+        )
+        self.bo.get_request.return_value = {"status": "available", "matchedBookId": 7273}
+        self.bo.get_book_detail.side_effect = RuntimeError("BookOrbit book detail could not be read")
+        self.candidates["ebook"] = [ebook(source="BookLore", id="55", filename="Older edition.epub")]
+
+        self.refresh()
+
+        saved = self.db.get_acquisition_job(self.reader.id, job["id"])
+        unread = self.db.get_acquisition_request(self.reader.id, receipt["id"])
+        self.assertEqual((unread["status"], unread["remote_status"]), ("in_progress", "available"))
+        self.assertIsNone(unread["arrived_source_id"])
+        self.assertIsNone(saved["linked_abs_id"])
+        self.assertIsNone(saved["ebook_source_id"])
+        self.assertEqual(saved["ebook_library_state"], "waiting_import")
+
+    def test_bookorbit_saved_ebook_404_demotes_despite_incomplete_title_search(self):
+        job = self.make_job(formats=("ebook",))
+        self.db.confirm_acquisition_arrival(
+            self.reader.id, job["id"], "ebook",
+            {"source": "BookOrbit", "source_id": "7273", "filename": "Title.epub"},
+        )
+        self.candidates["ebook"] = []
+        self.errors["ebook"] = {"BookOrbit": "catalog_page_limit_reached"}
+        self.bo.get_book_detail.return_value = None  # Strict detail means a 404.
+
+        self.refresh()
+
+        self.bo.get_book_detail.assert_called_once_with("7273", force=True, fresh_only=True, strict=True)
+        saved = self.db.get_acquisition_job(self.reader.id, job["id"])
+        self.assertEqual(saved["ebook_library_state"], "waiting_import")
+
+    def test_reader_can_reselect_renamed_file_of_saved_bookorbit_ebook(self):
+        job = self.make_job(formats=("ebook",))
+        self.db.confirm_acquisition_arrival(
+            self.reader.id, job["id"], "ebook",
+            {"source": "BookOrbit", "source_id": "7273", "filename": "Old Title.epub"},
+        )
+        self.candidates["ebook"] = []
+        self.bo.get_book_detail.return_value = {
+            "id": 7273, "title": "Title", "authors": [{"name": "Author"}],
+            "seriesName": "Series", "seriesIndex": 2,
+            "files": [{"format": "epub", "role": "primary", "filename": "New Title.epub"}],
+        }
+
+        self.refresh()
+
+        saved = self.db.get_acquisition_job(self.reader.id, job["id"])
+        self.assertEqual(saved["ebook_library_state"], "needs_review")
+        (offered,) = saved["review_candidates"]["ebook"]
+        self.assertEqual(offered["filename"], "New Title.epub")
+        chosen, error = self.service.choose_review_candidate(
+            self.reader.id, job["id"], "ebook", offered, self.clients,
+        )
+        self.assertIsNone(error)
+        self.assertEqual((chosen["ebook_library_state"], chosen["ebook_filename"]), ("indexed", "New Title.epub"))
+
+    def test_bookorbit_ebook_arrival_never_records_a_generated_readalong(self):
+        # matchedBookId named an audiobook entry whose only EPUB is BookBridge's read-along.
+        job = self.db.create_acquisition_job(self.reader.id, "Title", ["ebook"])
+        receipt = self.add_receipt(
+            job, "ebook", service="BookOrbit", status="in_progress",
+            remote_status="downloading", remote_id="request51",
+        )
+        self.bo.get_request.return_value = {"status": "available", "matchedBookId": 6600}
+        self.bo.get_book_detail.return_value = {
+            "id": 6600, "title": "Title", "authors": [{"name": "Some Author"}],
+            "files": [{"id": 1, "format": "m4b", "role": "primary", "filename": "Title.m4b"},
+                      {"id": 2, "format": "epub", "role": "supplementary", "filename": "Title.readalong.epub"}],
+        }
+        with patch("src.services.acquisition_service.search_reader_library", return_value=([], {})):
+            self.refresh()
+        receipt = self.db.get_acquisition_request(self.reader.id, receipt["id"])
+        saved = self.db.get_acquisition_job(self.reader.id, job["id"])
+        self.assertEqual(receipt["status"], "needs_look")
+        self.assertIsNone(receipt["arrived_filename"])
+        self.assertIsNone(saved["ebook_source_id"])
+
+    def test_review_choice_the_title_search_misses_is_confirmed_by_its_bookorbit_id(self):
+        job = self.db.create_acquisition_job(self.reader.id, "Comma Title, Second Half", ["ebook"])
+        offered = {"source": "BookOrbit", "source_id": "7273", "filename": "Renamed.epub",
+                   "title": "Comma Title Second Half", "authors": "Some Author"}
+        self.db.set_acquisition_library_state(
+            self.reader.id, job["id"], "ebook", "needs_review", "choose", candidates=[offered],
+        )
+        self.bo.get_book_detail.return_value = {
+            "id": 7273, "title": "Comma Title Second Half", "authors": [{"name": "Some Author"}],
+            "files": [{"id": 5, "format": "epub", "role": "primary", "filename": "Renamed.epub"}],
+        }
+        with patch("src.services.acquisition_service.search_reader_library", return_value=([], {})):
+            saved, error = self.service.choose_review_candidate(
+                self.reader.id, job["id"], "ebook",
+                {"source": "BookOrbit", "source_id": "7273", "filename": "Renamed.epub"}, self.clients,
+            )
+        self.assertIsNone(error)
+        self.assertEqual((saved["ebook_source_id"], saved["ebook_filename"], saved["ebook_library_state"]),
+                         ("7273", "Renamed.epub", "indexed"))
+
+    def test_reader_confirmed_grimmory_copy_found_only_by_short_title_stays_indexed(self):
+        job = self.db.create_acquisition_job(self.reader.id, "Short Title: A Novel", ["ebook"])
+        receipt = self.add_receipt(job, "ebook")
+        identity = {"source": "BookLore", "source_id": "55", "filename": "Short Title.epub"}
+        self.db.confirm_acquisition_arrival(self.reader.id, job["id"], "ebook", identity, receipt_id=receipt["id"])
+        retitled = {**identity, "title": "Short Title", "subtitle": "A Novel", "authors": ""}
+
+        def library_search(_clients, _kind, query):
+            return ([retitled] if query == "Short Title" else []), {}
+
+        with patch("src.services.acquisition_service.search_reader_library", side_effect=library_search):
+            self.refresh()
+        saved = self.db.get_acquisition_job(self.reader.id, job["id"])
+        self.assertEqual((saved["ebook_source"], saved["ebook_library_state"]), ("BookLore", "indexed"))
+
+    def test_bookorbit_subtitle_does_not_excuse_a_different_title(self):
+        job = {"title": "Short Title: The True Story of Someone"}
+        candidate = {"source": "BookOrbit", "source_id": "1", "title": "Short Title",
+                     "subtitle": "A Different Story"}
+        self.assertFalse(AcquisitionService._candidate_matches(job, candidate, explicit=True))
 
     def test_bookorbit_arrival_rejects_contradictory_request_and_detail_ids(self):
         job = self.db.create_acquisition_job(self.reader.id, "Title", ["audiobook"])
@@ -621,8 +983,12 @@ class TestPhaseDArrivals(unittest.TestCase):
         self.service._record_bookorbit_job_arrival(self.reader.id, receipt, {
             "id": "request-1", "mediaKind": "audiobook", "status": "available", "matchedBookId": 6509,
         }, self.bo)
-        self.bo.get_book_detail.assert_called_once_with(6509, force=True, fresh_only=True)
-        self.assertIsNone(self.db.get_acquisition_request(self.reader.id, receipt["id"])["arrived_source_id"])
+        self.bo.get_book_detail.assert_called_once_with(6509, force=True, fresh_only=True, strict=True)
+        saved = self.db.get_acquisition_request(self.reader.id, receipt["id"])
+        self.assertIsNone(saved["arrived_source_id"])
+        # Review 2026-12-01: a contradictory answer waits like an unread one, so the refresh
+        # cannot pair another same-title copy in its place.
+        self.assertEqual(saved["status"], "in_progress")
 
     def test_unresolved_delivery_review_survives_transient_and_contradictory_refreshes(self):
         title = "Love in the Age of Mechanical Reproduction"
@@ -646,12 +1012,13 @@ class TestPhaseDArrivals(unittest.TestCase):
         first = self.db.get_acquisition_job(self.reader.id, job["id"])
         self.assertEqual(first["audio_library_state"], "needs_review")
         for detail, remote in (
-            (None, {"status": "available", "matchedBookId": 6509}),
+            (RuntimeError("BookOrbit book detail could not be read"), {"status": "available", "matchedBookId": 6509}),
             (self.bo.get_book_detail.return_value, {
                 "id": "another-request", "mediaKind": "audiobook",
                 "status": "available", "matchedBookId": 6509,
             }),
         ):
+            self.bo.get_book_detail.side_effect = detail if isinstance(detail, Exception) else None
             self.bo.get_book_detail.return_value = detail
             self.bo.get_request.return_value = remote
             self.db.update_acquisition_request(
@@ -664,7 +1031,8 @@ class TestPhaseDArrivals(unittest.TestCase):
             self.assertEqual(saved_receipt["status"], "needs_look")
             self.assertEqual(saved_receipt["status_detail"], first["audio_library_reason"])
             self.assertIsNone(saved["audio_source_id"])
-            self.assertEqual(saved["review_candidates"]["audiobook"], [])
+            self.assertEqual([(c["source"], c["source_id"]) for c in saved["review_candidates"]["audiobook"]],
+                             [("BookOrbit", "6509")])
 
         self.bo.get_request.return_value = {
             "id": "request35", "mediaKind": "audiobook", "status": "available", "matchedBookId": 6509,
@@ -721,6 +1089,38 @@ class TestPhaseDArrivals(unittest.TestCase):
         self.service = AcquisitionService(self.db, self.pairer)
         self.refresh()
         self.assertEqual(self.db.get_acquisition_job(self.reader.id, job["id"])["linked_abs_id"], "aud-14")
+
+    def test_forced_refresh_checks_a_request_checked_moments_ago(self):
+        job = self.make_job(formats=("audiobook",))
+        receipt = self.add_receipt(
+            job, "audiobook", service="BookOrbit", status="in_progress", remote_status="downloading",
+        )
+        self.db.update_acquisition_request(self.reader.id, receipt["id"], last_checked_at=utcnow())
+        self.bo.get_request.return_value = {"status": "downloading"}
+        self.refresh()
+        self.bo.get_request.assert_not_called()
+        self.service.refresh_user(self.reader.id, None, None, library_clients=self.clients, force=True)
+        self.bo.get_request.assert_called_once_with(receipt["remote_id"])
+
+    def test_forced_refresh_pairs_an_arrival_seconds_after_the_last_check(self):
+        # BookOrbit's "importing" and "available" changes can land seconds apart.
+        self.service.job_reconcile_interval = timedelta(seconds=30)
+        job = self.make_job()
+        self.candidates["audiobook"] = [audio("BookOrbit", "42")]
+        receipt = self.add_receipt(
+            job, "audiobook", service="BookOrbit", status="in_progress", remote_status="importing",
+        )
+        self.bo.get_request.return_value = {"status": "importing"}
+        self.service.refresh_user(self.reader.id, None, None, library_clients=self.clients, force=True)
+        self.bo.get_request.return_value = {"status": "available", "matchedBookId": 42}
+        self.bo.get_book_detail.return_value = {
+            "id": 42, "title": "Title", "authors": [{"name": "Author"}],
+            "seriesName": "Series", "seriesIndex": 2,
+            "files": [{"id": 19, "format": "m4b", "role": "primary", "filename": "Title.m4b"}],
+        }
+        self.service.refresh_user(self.reader.id, None, None, library_clients=self.clients, force=True)
+        self.assertEqual(self.db.get_acquisition_job(self.reader.id, job["id"])["linked_abs_id"], "bookorbit:42")
+        self.assertEqual(self.db.get_acquisition_request(self.reader.id, receipt["id"])["arrived_source_id"], "42")
 
     def test_pending_provider_receipt_is_provenance_not_a_blocker_or_erased(self):
         job = self.make_job()

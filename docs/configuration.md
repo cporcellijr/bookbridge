@@ -192,7 +192,7 @@ The bridge **is** a KoSync server — KOReader devices sync directly with it. De
 | KOReader: wait after the last page turn | `KOSYNC_PUT_DEBOUNCE_SECONDS` | `300` | Under **Reading & Sync → When BookBridge syncs**. Wait this long after KOReader stops pushing before running the sync cycle. |
 | Use Percentage from Server | `KOSYNC_USE_PERCENTAGE_FROM_SERVER` | `false` | Uses raw percentage instead of text matching. |
 | Highlight Sync | `KOREADER_ANNOTATION_SYNC` | `true` | Enables bridge-side annotation exchange for the Bridge Sync KOReader plugin. Requires the current Bridge Sync plugin on each device. |
-| Sync Reading Status Between Devices | `KOREADER_STATUS_SYNC_ENABLED` | `true` | Shares each book's KOReader status (reading / finished / abandoned) across your devices — including filling it in from your reading position, marking a book finished when the bridge decides it is complete, and clearing it when you clear progress. Requires the **BridgeSync 0.9.6** plugin (or newer) on each device. |
+| Sync Reading Status Between Devices | `KOREADER_STATUS_SYNC_ENABLED` | `true` | Shares each book's KOReader status (reading / finished / abandoned) across your devices — including filling it in from your reading position, marking a book finished when the bridge decides it is complete, and clearing it when you clear progress. Requires the **BridgeSync 0.9.6** plugin (or newer) on each device. With **BridgeSync 0.9.16** or newer, the star rating you give a book on KOReader's end-of-book page also goes to the BookOrbit entry the book is linked to (one way: a rating changed in BookOrbit is not sent back to the device). |
 | KOReader: share recently-read books between devices | `KOREADER_SYNC_READ_HISTORY` | `false` | Under **Reading & Sync → Reading history & stats**. Adds a book you read on one device into KOReader's History on your others, so views built from History (like a "Recent" shelf) look the same everywhere. Bounded per sync: only books whose file is already on the device, nothing read more than 30 days ago, and at most 25 books. Requires the **BridgeSync 0.9.6** plugin (or newer) on each device. |
 | Target KOSync URL | `KOSYNC_SERVER` | empty | Under **Advanced** on the card. An empty value uses the built-in server at `http://127.0.0.1:<KOSYNC_PORT or 5757>`, including installs configured only through environment variables. Set another URL only to relay through a separate external KoSync instance. |
 | Split-Port Listener | `KOSYNC_PORT` | empty | Optional dedicated KOSync port for internet-safe exposure. |
@@ -564,9 +564,37 @@ stop working until BookBridge is updated.
     - Books are matched by ISBN, ASIN or title and author, and you can pick the edition from the
       book's page.
 
+### Fable
+
+Fable is a **write-only tracker**, like Hardcover, StoryGraph and Goodreads: it receives your
+progress and finished books but never leads a sync.
+
+Fable has no public API, so BookBridge signs in with your Fable email and password the way
+Fable's own apps do, and uses their app API. Fable can change it at any time, so updates may
+stop until BookBridge is updated.
+
+| Setting | Env Var | Default | Notes |
+| --- | --- | --- | --- |
+| Enable | `FABLE_ENABLED` | `false` | Turns on Fable updates. |
+| Account email | `FABLE_EMAIL` | empty | The email you sign in to Fable with. |
+| Account password | `FABLE_PASSWORD` | empty | Your Fable password. Stored encrypted, like other passwords. |
+| Update Cooldown (minutes) | `FABLE_UPDATE_COOLDOWN_MINS` | `60` | Global. Same meaning as StoryGraph's cooldown. |
+
+??? note "More about Fable"
+
+    - **Lists:** past 2% a book moves to Currently Reading, and at 99% to Finished. Want to Read is only set
+      on a book that isn't on any of your lists yet. A Finished or Did Not Finish book is never moved back.
+    - **Matching:** Fable lists each edition as its own book, so BookBridge first looks for the book on your own
+      Fable lists (by ISBN, or title and author), then searches Fable by ISBN, ASIN, then title and author.
+      Change the match from the book's page with a Fable URL, ID or search text.
+    - **Sign-in:** BookBridge keeps the signed-in session in memory and renews it with Fable's refresh token,
+      so your password is only sent again after a restart or when the session can't be renewed. After a
+      rejected sign-in it waits 30 minutes before trying again.
+    - Your rating and reviews are never posted; the book's Fable rating is shown on its card.
+
 ### Progress Trackers
 
-Hardcover, StoryGraph and Goodreads are independent - enable any of them on their cards in
+Hardcover, StoryGraph, Goodreads and Fable are independent - enable any of them on their cards in
 **Settings → Services**. Each reader then picks which they use, and supplies their own
 token/cookies, under **Account → My Integrations**. Admins can also manage those values under
 **Settings → Users → Integrations**.
@@ -612,7 +640,16 @@ Found under **Settings → Library & Matching**.
 
 BookOrbit readers can also turn on **Follow audiobook requests I make in BookOrbit and pair
 them with my ebook** (`BOOKORBIT_ADOPT_REQUESTS`, per reader, off by default) in their BookOrbit
-integration.
+integration. **Library ID for ebooks I request** and **Library ID for audiobooks I request**
+(`BOOKORBIT_REQUEST_LIBRARY_EBOOK`, `BOOKORBIT_REQUEST_LIBRARY_AUDIOBOOK`, per reader, empty) send that
+reader's requests to a BookOrbit library; empty uses BookOrbit's default library for the format.
+
+**Pair requested audiobooks with my Audiobookshelf copy of the same files** (`BOOKORBIT_PAIR_ABS_COPY`,
+per reader, off by default) is for readers who listen in Audiobookshelf while BookOrbit imports requested
+audiobooks into a folder Audiobookshelf also scans. When a requested audiobook arrives, BookBridge pairs the
+Audiobookshelf item in the same folder instead of BookOrbit's copy. The two apps can mount the folder at
+different paths: the folder and its parent must match, or the folder name and a duration within 1%. If no
+single item matches, the BookOrbit copy is paired as before. Pairings made before you turn it on are not moved.
 
 ### Series Display
 
@@ -637,7 +674,7 @@ Connection:
 | API Key | `LLM_API_KEY` | empty | Optional for local OpenAI-compatible servers. OpenAI cloud uses `OPENAI_API_KEY` or this value. |
 | Generic Embedding Model | `LLM_EMBED_MODEL` | empty | Overrides the legacy Ollama embedding model setting for all providers. |
 | Generic Chat / Judge Model | `LLM_CHAT_MODEL` | empty | Overrides the legacy Ollama chat model setting for all providers. |
-| Enable | `OLLAMA_ENABLED` | `false` | Master switch for all Ollama features. |
+| Enable | `OLLAMA_ENABLED` | `false` | Master switch for the matching and alignment features below. **Story so far** has its own switch. |
 | Server URL | `OLLAMA_URL` | `http://ollama:11434` | Your Ollama server. Use container DNS (`http://ollama:11434`) or `http://localhost:11434`. |
 | Embedding Model | `OLLAMA_EMBED_MODEL` | `nomic-embed-text` | Used for similarity. Pull it first: `ollama pull nomic-embed-text`. |
 | Chat / Judge Model | `OLLAMA_CHAT_MODEL` | `qwen2.5:14b` | Used to judge ambiguous matches. Thinking models such as qwen3 work too: BookBridge turns thinking off for these calls. |
@@ -658,9 +695,28 @@ What it can do — each is a separate toggle, and the defaults below only take e
 | Tracker match verify | `OLLAMA_TRACKER_MATCH` | `true` | Double-checks Hardcover/StoryGraph matches before writing. |
 | Library match rescue | `OLLAMA_LIBRARY_MATCH` | `true` | When a Grimmory/BookOrbit ebook won't match by name, shortlists the library and lets the model pick the right book. |
 
+Story so far — a recap and character list on each book page, written by your Ollama server:
+
+| Setting | Env Var | Default | Notes |
+| --- | --- | --- | --- |
+| Show a "Story so far" recap | `STORY_RECAP_ENABLED` | `false` | Works without **Enable** above. Uses the Ollama server URL above, whatever the provider. |
+| Model for recaps | `STORY_RECAP_MODEL` | empty | An Ollama model name as `ollama list` shows it. Empty uses **Chat / Judge Model**. Give the model at least 12,288 tokens of context; long books may need more for the recap. |
+
+??? note "How Story so far works"
+
+    - The EPUB is read in parts of about 16,000 characters, cut at chapter breaks where possible. Each part
+      is summarised once with the characters in it; then a short "previously on" recap is written from those
+      summaries.
+    - Each reader sees only the parts they have finished, going by their own furthest ebook position, or their
+      audiobook position when the book has an audio-to-text alignment. Nothing past that point is shown.
+    - After a sync moves someone's position, BookBridge prepares the part the furthest reader of that book is
+      in, so the next recap is ready when they finish it. It starts once a reader is past 1%.
+    - Parts are cached and shared by every reader of an EPUB with the same text. A first recap for a book you
+      are deep into takes a few minutes (about 25 seconds per part on a home GPU).
+
 ??? note "More about Ollama"
 
-    - The model never runs on hot sync paths — only on linking, suggestion scans, and alignment work — so day-to-day syncing stays fast.
+    - The model never runs on hot sync paths — only on linking, suggestion scans, alignment work and, with Story so far on, recap building in the background after a sync — so day-to-day syncing stays fast.
     - Use the **Test** button to confirm the server is reachable. It reports each model's context length and capabilities, and warns if your embedding model can't actually embed.
     - OpenAI-compatible providers are tested with `/v1/models`; embeddings and chat calls are still lazy so local servers can load models on first real use.
     - Existing `OLLAMA_*` feature toggles remain supported. Generic `LLM_*` connection/model settings take precedence when present.
@@ -707,7 +763,7 @@ audio ↔ text alignment; it runs locally by default and needs no external servi
 | --- | --- | --- | --- |
 | Provider | `TRANSCRIPTION_PROVIDER` | `local` | `local`, `deepgram`, or `whispercpp`. |
 | Whisper Model | `WHISPER_MODEL` | `tiny` | Local Whisper model size or a custom Whisper.cpp model name. |
-| Whisper Language | `WHISPER_LANGUAGE` | empty | Local Whisper only. Blank detects each chunk's language; a code such as `ru` or `en` fixes it. Applies to new transcriptions; saved transcripts are reused. |
+| Whisper Language | `WHISPER_LANGUAGE` | empty | Local Whisper only. Blank uses the ebook's language, or detects each chunk's language when the ebook names none; a code such as `ru` or `en` fixes it for every book. Applies to new transcriptions; saved transcripts are reused. |
 | Skip music and silence | `WHISPER_VAD_FILTER` | `false` | Local Whisper only. Uses voice activity detection to reduce transcription over music and silence while preserving audio timestamps. Check quiet narration before enabling broadly. Applies to new transcriptions. |
 | Whisper Device | `WHISPER_DEVICE` | `auto` | `auto`, `cpu`, or `cuda`. |
 | Whisper Compute Type | `WHISPER_COMPUTE_TYPE` | `auto` | Precision mode for local Whisper. |
@@ -753,7 +809,7 @@ keeps its own value until you change that control; the changed value then goes t
 | When to check / Check every / Wait until you pause | Reading & Sync → How often each app is checked | `*_POLL_MODE`, `*_POLL_SECONDS`, `*_POLL_WAIT_FOR_SETTLE` for Storyteller, Grimmory (+ audiobooks), BookOrbit (+ audiobooks), Kavita, CWA Kobo sync and BookFusion |
 | Sync highlights every (minutes) | Reading & Sync → Highlights & notes | `BOOKORBIT_`, `BOOKLORE_`, `READEST_` and `HARDCOVER_ANNOTATION_SYNC_MINUTES` (the highlight timer always ran on the shortest of these) |
 | "Up Next" shelf | Library & Matching → "Up Next" shelf | `BOOKORBIT_`, `BOOKLORE_` and `KAVITA_SHELF_WATCH_ENABLED` / `_NAME` / `_THRESHOLD` / `_RESCAN_HOURS` |
-| Wait before posting progress (minutes) | Reading & Sync → Posting to trackers | `HARDCOVER_`, `STORYGRAPH_` and `GOODREADS_UPDATE_COOLDOWN_MINS` |
+| Wait before posting progress (minutes) | Reading & Sync → Posting to trackers | `HARDCOVER_`, `STORYGRAPH_`, `GOODREADS_` and `FABLE_UPDATE_COOLDOWN_MINS` |
 
 When the services currently disagree, the control shows the fastest custom check timer,
 "on" if any service has a switch on, the shortest highlight interval and the longest tracker
@@ -943,8 +999,11 @@ settings read only at startup, which restart the app when saved in Settings.
 | [`BOOKORBIT_API_KEY`](#bookorbit) | empty | each reader |  |
 | [`BOOKORBIT_SHELF_NAME`](#bookorbit) | `Kobo` | each reader |  |
 | `BOOKORBIT_ADOPT_REQUESTS` | `false` | each reader |  |
+| `BOOKORBIT_PAIR_ABS_COPY` | `false` | each reader |  |
 | [`BOOKORBIT_POLL_MODE`](#bookorbit) | `global` | server |  |
 | [`BOOKORBIT_POLL_SECONDS`](#bookorbit) | `300` | server |  |
+| `BOOKORBIT_REQUEST_LIBRARY_EBOOK` | empty | each reader |  |
+| `BOOKORBIT_REQUEST_LIBRARY_AUDIOBOOK` | empty | each reader |  |
 | [`BOOKORBIT_POLL_WAIT_FOR_SETTLE`](#bookorbit) | `false` | server |  |
 | [`BOOKORBIT_AUDIO_POLL_MODE`](#bookorbit) | `global` | server |  |
 | [`BOOKORBIT_AUDIO_POLL_SECONDS`](#bookorbit) | `300` | server |  |
@@ -1060,6 +1119,15 @@ settings read only at startup, which restart the app when saved in Settings.
 | [`GOODREADS_BROWSER_URL`](#goodreads) | empty | each reader |  |
 | [`GOODREADS_UPDATE_COOLDOWN_MINS`](#goodreads) | `60` | server |  |
 
+### Fable { #every-setting-fable }
+
+| Variable | Default | Applies to | Restart |
+| --- | --- | --- | --- |
+| [`FABLE_ENABLED`](#fable) | `false` | server and each reader |  |
+| [`FABLE_EMAIL`](#fable) | empty | each reader |  |
+| [`FABLE_PASSWORD`](#fable) | empty | each reader |  |
+| [`FABLE_UPDATE_COOLDOWN_MINS`](#fable) | `60` | server |  |
+
 ### AI { #every-setting-ai }
 
 | Variable | Default | Applies to | Restart |
@@ -1093,6 +1161,8 @@ settings read only at startup, which restart the app when saved in Settings.
 | `OLLAMA_SUGGEST_AUTOKEEP_SCORE` | `90` | server |  |
 | [`OLLAMA_TRACKER_MATCH`](#ai-llm-providers-optional) | `true` | server |  |
 | [`OLLAMA_LIBRARY_MATCH`](#ai-llm-providers-optional) | `true` | server |  |
+| [`STORY_RECAP_ENABLED`](#ai-llm-providers-optional) | `false` | server |  |
+| [`STORY_RECAP_MODEL`](#ai-llm-providers-optional) | empty | server |  |
 
 ### Diagnostics { #every-setting-diagnostics }
 
@@ -1170,8 +1240,14 @@ settings read only at startup, which restart the app when saved in Settings.
 | --- | --- | --- | --- |
 | `UI_MODE` | `classic` | each reader |  |
 | `UI_THEME` | `auto` | server default; each reader can override |  |
+| `UI_ACCENT` | `amber` | server default; each reader can override |  |
 | `UI_LIBRARY_STYLE` | `cards` | server default; each reader can override |  |
 | `UI_SHELF_FINISH` | `theme` | server default; each reader can override |  |
+| `UI_LIBRARY_BACKGROUND` | `none` | server default; each reader can override |  |
+| `UI_SHELF_PROPS` | `false` | server default; each reader can override |  |
+| `UI_SHELF_PROP_KINDS` | `bookends,plant,stack,candle` | server default; each reader can override |  |
+| `UI_SHELF_PROP_AMOUNT` | `3` | server default; each reader can override |  |
+| `UI_COVER_FINISH` | `standard` | server default; each reader can override |  |
 | `UI_COVER_SIZE` | `2` | server default; each reader can override |  |
 | `UI_SHOW_PROGRESS` | `true` | server default; each reader can override |  |
 | `UI_SHOW_FINISHED` | `true` | server default; each reader can override |  |

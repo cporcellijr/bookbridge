@@ -33,6 +33,74 @@
     }
     const about = document.querySelector('[data-book-about]');
     if (about) initBookAbout(about);
+    // Story so far: shown once anything is ready; polls while the server is still reading the book.
+    function initBookRecap(section) {
+        const meta = section.querySelector('[data-recap-meta]');
+        const text = section.querySelector('[data-recap-text]');
+        const characters = section.querySelector('[data-recap-characters]');
+        const parts = section.querySelector('[data-recap-parts]');
+        let polls = 0;
+        function render(data) {
+            const building = data.state === 'building';
+            if (!data.recap && !(data.parts || []).length && !(building && data.building)) {
+                section.hidden = true;
+                return false;
+            }
+            section.hidden = false;
+            const notes = [];
+            if (data.done) notes.push(bbT('Up to {pct}% of the book', { pct: Math.floor((data.through || 0) * 100) }));
+            if (building && data.building) notes.push(bbT('Reading the book for your recap: part {done} of {total}…', { done: data.done, total: data.total }));
+            meta.textContent = notes.join(' · ');
+            text.replaceChildren();
+            const status = data.building ? bbT('Your recap is still being written.') : bbT('Your recap is temporarily unavailable.');
+            String(data.recap || ((data.parts || []).length ? status : '')).split(/\n+/).forEach(function (para) {
+                if (!para.trim()) return;
+                const p = document.createElement('p');
+                p.textContent = para.trim();
+                text.appendChild(p);
+            });
+            characters.replaceChildren();
+            (data.characters || []).forEach(function (person) {
+                const li = document.createElement('li');
+                const name = document.createElement('strong');
+                name.textContent = person.name;
+                li.appendChild(name);
+                if (person.role) {
+                    const role = document.createElement('span');
+                    role.className = 'book-recap-role';
+                    role.textContent = person.role;
+                    li.appendChild(role);
+                }
+                if (person.description) li.appendChild(document.createTextNode(' — ' + person.description));
+                if ((person.connections || []).length) {
+                    const ties = document.createElement('span');
+                    ties.className = 'book-recap-ties';
+                    ties.textContent = person.connections.join(' · ');
+                    li.appendChild(ties);
+                }
+                characters.appendChild(li);
+            });
+            characters.parentElement.hidden = !characters.children.length;
+            parts.replaceChildren();
+            (data.parts || []).forEach(function (part) {
+                const li = document.createElement('li');
+                li.textContent = part.summary;
+                parts.appendChild(li);
+            });
+            parts.parentElement.hidden = !parts.children.length;
+            return building && data.building;
+        }
+        function load() {
+            fetch(section.dataset.recapUrl, { credentials: 'same-origin' }).then(function (response) {
+                return response.ok ? response.json() : null;
+            }).then(function (data) {
+                if (data && render(data) && polls++ < 120) setTimeout(load, 20000);
+            }).catch(function () {});
+        }
+        load();
+    }
+    const recap = document.querySelector('[data-book-recap]');
+    if (recap) initBookRecap(recap);
     document.querySelectorAll('[data-bookfusion-unlink]').forEach(function (button) {
         button.addEventListener('click', async function () {
             if (!confirm(bbT('Unlink BookFusion?'))) return;

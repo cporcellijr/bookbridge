@@ -1,5 +1,8 @@
 """Library audio, audio-only and BookFusion mapping writers, moved from web_server."""
 
+import io
+import os
+import zipfile
 from importlib import import_module
 
 _WEB_MODULE = None
@@ -113,6 +116,10 @@ def _create_or_update_library_audio_mapping(
 
     if not kosync_doc_id:
         return None, "Could not compute KOSync ID for ebook", 404
+
+    if web._conflicting_audio_mapping(web.database_service.get_book_by_kosync_id(kosync_doc_id),
+                                      existing_book.abs_id if existing_book else bridge_key):
+        return None, web._AUDIO_MATCH_CONFLICT, 409
 
     from src.db.models import Book
 
@@ -373,18 +380,20 @@ def _ensure_bookfusion_ebook_cached(bookfusion_id) -> "str | None":
     if not bf_id:
         return None
     filename = f"bookfusion_{bf_id}.epub"
-    epub_cache = web.container.epub_cache_dir()
-    epub_cache.mkdir(parents=True, exist_ok=True)
-    cached_path = epub_cache / filename
-    try:
-        if cached_path.exists() and cached_path.stat().st_size > 0:
-            return filename
-    except OSError:
-        pass
-
     client = web.uc().bookfusion_client
     if not client.is_configured():
         return None
+    try:
+        epub_cache = web.container.epub_cache_dir()
+        epub_cache.mkdir(parents=True, exist_ok=True)
+        cached_path = epub_cache / filename
+        if cached_path.is_file() and zipfile.is_zipfile(cached_path):
+            # The cache is shared by every reader; it is not proof this one can open the book.
+            return filename if client.get_download_url(bf_id) else None
+    except OSError as e:
+        web.logger.error("❌ Could not cache BookFusion EPUB for '%s': %s", bf_id, e, exc_info=True)
+        return None
+
     try:
         content = client.download_book(bf_id)
     except Exception as e:
@@ -393,9 +402,15 @@ def _ensure_bookfusion_ebook_cached(bookfusion_id) -> "str | None":
     if not content:
         web.logger.warning("⚠️ BookFusion download returned no content for '%s'", bf_id)
         return None
+    if not zipfile.is_zipfile(io.BytesIO(content)):
+        web.logger.warning("⚠️ BookFusion download for '%s' is not an EPUB (%d bytes)", bf_id, len(content))
+        return None
+    staging_path = cached_path.with_name(f".{filename}.part")
     try:
-        cached_path.write_bytes(content)
+        staging_path.write_bytes(content)
+        os.replace(staging_path, cached_path)
     except Exception as e:
+        staging_path.unlink(missing_ok=True)
         web.logger.error("❌ Could not cache BookFusion EPUB for '%s': %s", bf_id, e, exc_info=True)
         return None
     web.logger.info("📥 Cached BookFusion EPUB '%s' (%d bytes)", filename, len(content))
@@ -554,6 +569,11 @@ def _create_or_update_bookfusion_progress_mapping(
                 "⚠️ BookFusion tri-link: could not obtain Storyteller artifact '%s' for '%s'",
                 storyteller_uuid, target_book.abs_title,
             )
+
+    if getattr(target_book, "kosync_doc_id", None) and web._conflicting_audio_mapping(
+        web.database_service.get_book_by_kosync_id(target_book.kosync_doc_id), target_book.abs_id
+    ):
+        return None, web._AUDIO_MATCH_CONFLICT, 409
 
     if getattr(target_book, "kosync_doc_id", None) and not web._may_absorb_mapping(
         web.database_service.find_duplicate_mapping(target_book)

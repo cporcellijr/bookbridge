@@ -60,6 +60,8 @@ from src.utils.ebook_utils import (
     is_linkable_ebook_filename,
 )
 from src.utils.ebook_sources import is_grimmory_source, local_ebook_filename, normalize_ebook_source
+from src.services.companion_audio import verify_audio_pair
+from src.utils.epub_readalong import embedded_audio
 from src.utils.local_ebook_metadata import read_local_ebook_metadata, read_local_ebook_series
 from src.utils.logging_utils import memory_log_handler, LOG_PATH
 from src.utils.logging_utils import sanitize_log_data
@@ -80,6 +82,7 @@ from src.services.alignment_workers import AlignmentWorkerCoordinator
 from src.api.hardcover_routes import hardcover_bp, init_hardcover_routes
 from src.api.storygraph_routes import storygraph_bp, init_storygraph_routes
 from src.api.goodreads_routes import goodreads_bp, init_goodreads_routes
+from src.api.fable_routes import fable_bp, init_fable_routes
 from src.api.bookfusion_upload_client import extract_epub_metadata, _S3_TIMEOUT_LARGE
 from src.version import APP_VERSION, get_update_status
 from src.db.models import State, JOB_KIND_ALIGNMENT, JOB_KIND_READALONG
@@ -439,6 +442,13 @@ def setup_dependencies(app, test_container=None):
     # The background alignment job (Match All's Storyteller-free path) hands a
     # finished book to the same read-along dispatcher the Forge path uses.
     manager.readalong_intent_dispatcher = forge.generate_readalong_if_requested
+    # Story recaps stay one part ahead of each book's furthest reader.
+    from src.api.ollama_client import OllamaClient
+    from src.services.story_recap import StoryRecapPrefetcher
+    manager.register_post_cycle_callback(
+        StoryRecapPrefetcher(database_service, lambda: container.ebook_parser(), OllamaClient,
+                             getattr(manager, "alignment_service", None))
+    )
 
     # Wire the SuggestionsService factory into the shelf-watch singleton.
     # web_server.py is the `__main__` entry point; if shelf_watch_service tried
@@ -481,6 +491,8 @@ def setup_dependencies(app, test_container=None):
     app.register_blueprint(storygraph_bp)
     init_goodreads_routes(database_service, container)
     app.register_blueprint(goodreads_bp)
+    init_fable_routes(database_service, container)
+    app.register_blueprint(fable_bp)
 
     # Token-authenticated admin API (disabled unless ADMIN_API_TOKEN is set)
     init_admin_api(
@@ -621,6 +633,8 @@ from src.web.request_context import (
     _request_wants_json,
     inject_csrf_script,
     gzip_html_response,
+    version_static_urls,
+    static_asset_response,
     _bind_request_user_context,
     _release_request_user_context,
     ui_template,
@@ -955,6 +969,7 @@ _USER_TEST_SERVICES = {
     "Hardcover": "hardcover",
     "StoryGraph": "storygraph",
     "Goodreads": "goodreads",
+    "Fable": "fable",
     "Shelfmark": "shelfmark",
 }
 
@@ -1148,6 +1163,16 @@ from src.web.audio_source_adapters import (
 )
 
 
+_AUDIO_MATCH_CONFLICT = "This ebook is already linked to another audiobook. The existing link was not changed."
+
+
+def _conflicting_audio_mapping(candidate, target_id):
+    return bool(
+        isinstance(getattr(candidate, 'abs_id', None), str)
+        and candidate.abs_id != target_id and getattr(candidate, 'sync_mode', None) != 'ebook_only'
+    )
+
+
 from src.web import mapping_creation as _mapping_creation
 _mapping_creation._WEB_MODULE = sys.modules[__name__]
 from src.web.mapping_creation import (
@@ -1296,14 +1321,7 @@ from src.web.dashboard_projection import (
 
 
 _FORMAT_STRIP_EBOOK_CLIENTS = ("bookorbit", "booklore", "kavita", "cwa", "bookfusion", "absebook")
-_FORMAT_STRIP_SERVICE_NAMES = {
-    "abs": "Audiobookshelf", "absebook": "Audiobookshelf", "bookorbit": "BookOrbit",
-    "bookorbitaudio": "BookOrbit", "booklore": "Grimmory", "bookloreaudio": "Grimmory",
-    "kavita": "Kavita", "cwa": "Calibre-Web", "bookfusion": "BookFusion",
-    "storyteller": "Storyteller", "kosync": "KOReader",
-    "BookOrbit": "BookOrbit", "BookLore": "Grimmory", "Booklore": "Grimmory", "Kavita": "Kavita", "CWA": "Calibre-Web",
-    "ABS": "Audiobookshelf", "BookFusion": "BookFusion",
-}
+from src.utils.service_names import SERVICE_DISPLAY_NAMES as _FORMAT_STRIP_SERVICE_NAMES
 
 
 from src.web import library_access as _library_access
@@ -1657,6 +1675,54 @@ from src.web.readalong_generation_jobs import (
 
 
 
+_LINKED_READALONG_TTL = 300.0
+# Dashboard renders stat every linked EPUB (~1.6 ms each on the 9p mount), so
+# remember the local answer per filename set for a few minutes.
+_linked_readalong_seen: dict = {}
+
+
+def _has_linked_readalong(book, *, resolve_local=False):
+    """Check the linked input EPUB independently of BookBridge generation jobs."""
+    names = tuple(
+        name for name in dict.fromkeys((getattr(book, "ebook_filename", None), local_ebook_filename(book)))
+        if isinstance(name, str) and name.lower().endswith(".epub")
+    )
+    now = time.monotonic()
+    seen = None if resolve_local else _linked_readalong_seen.get(names)
+    if seen and seen[0] > now:
+        found = seen[1]
+    else:
+        found = False
+        parser = container.ebook_parser()
+        for name in names:
+            try:
+                path = parser.resolve_book_path(name) if resolve_local else parser.cached_book_path(name)
+                if embedded_audio(path):
+                    found = True
+                    break
+            except OSError:
+                continue
+        if names:
+            _linked_readalong_seen[names] = (now + _LINKED_READALONG_TTL, found)
+    if found:
+        return True
+    # BookOrbit v3 confirms the existence of an overlay EPUB on a combined
+    # entry. Read the existing client cache on dashboard polls, not one HTTP
+    # request per book. Disabled sync is not proof the EPUB is absent.
+    if getattr(book, 'ebook_source', None) == 'BookOrbit' and getattr(book, 'ebook_source_id', None):
+        try:
+            clients = uc()
+            ebook_client = clients.sync_clients.get('BookOrbit')
+            entry = ebook_client.resolve_bookorbit_book_id(book) if ebook_client else None
+            if entry is not None:
+                sync = clients.bookorbit_client.get_read_aloud_sync(entry, cached_only=not resolve_local)
+                if isinstance(sync, dict) and sync.get('state') == 'enabled':
+                    return True
+        except Exception:
+            logger.debug('Could not inspect BookOrbit read-along status', exc_info=True)
+    return False
+
+
 from src.web.routes.readalong import generate_readalong_epub, readalong_epub_status, remove_readalong_epub_route
 
 
@@ -1838,7 +1904,7 @@ from src.web.connection_tests import (
 
 from src.services.integration_connection_probes import (
     _test_conn_error, _build_test_url, _test_llm_provider,
-    _test_openai_compatible, _test_whispercpp, _test_ollama, _ollama_show_info, _test_abs, _test_kosync, _test_storyteller, _test_booklore, _test_bookorbit, _test_kavita, _test_cwa, _test_hardcover, _test_readest, _test_bookfusion, _test_shelfmark, _test_storygraph, _test_goodreads, _test_telegram,
+    _test_openai_compatible, _test_whispercpp, _test_ollama, _ollama_show_info, _test_abs, _test_kosync, _test_storyteller, _test_booklore, _test_bookorbit, _test_kavita, _test_cwa, _test_hardcover, _test_readest, _test_bookfusion, _test_shelfmark, _test_storygraph, _test_goodreads, _test_fable, _test_telegram,
 )
 
 
@@ -2098,6 +2164,8 @@ def create_app(test_container=None):
     app.before_request(csrf_protect_guard)
     app.teardown_request(_release_request_user_context)
     app.after_request(gzip_html_response)  # registered first, so it runs after the CSRF injection
+    app.after_request(version_static_urls)  # stamps the page before it is compressed
+    app.after_request(static_asset_response)
     app.after_request(inject_csrf_script)
 
     # Register context processors, jinja globals, etc.
@@ -2176,6 +2244,8 @@ def create_app(test_container=None):
     suggestions_routes.register(app, sys.modules[__name__])
     from src.web.routes import readalong as readalong_routes
     readalong_routes.register(app, sys.modules[__name__])
+    from src.web.routes import audio_links as audio_link_routes
+    audio_link_routes.register(app, sys.modules[__name__])
     from src.web.routes import me as me_routes
     me_routes.register(app, sys.modules[__name__])
     from src.web.routes import covers as covers_routes
@@ -2286,8 +2356,8 @@ if __name__ == '__main__':
     logger.info("🚀 Sync daemon thread started")
 
     # Start ABS Socket.IO listener for real-time / instant sync
-    instant_sync_enabled = os.environ.get('INSTANT_SYNC_ENABLED', 'true').lower() != 'false'
-    abs_socket_enabled = os.environ.get('ABS_SOCKET_ENABLED', 'true').lower() != 'false'
+    instant_sync_enabled = env_truthy('INSTANT_SYNC_ENABLED', 'true')
+    abs_socket_enabled = env_truthy('ABS_SOCKET_ENABLED', 'true')
     if instant_sync_enabled and abs_socket_enabled and container.abs_client().is_configured():
         from src.services.abs_socket_manager import ABSSocketManager
         abs_socket_manager = ABSSocketManager(
@@ -2313,6 +2383,15 @@ if __name__ == '__main__':
     )
     poller_thread = threading.Thread(target=client_poller.start, daemon=True)
     poller_thread.start()
+
+    # BookOrbit announces request changes; pair a finished request now, not at the next sync.
+    if instant_sync_enabled:
+        from src.services.bookorbit_request_watcher import BookOrbitRequestWatcher
+        BookOrbitRequestWatcher(
+            database_service=database_service,
+            user_client_registry=container.user_client_registry(),
+            on_change=lambda user_id: manager._refresh_acquisition_requests(user_id, force=True),
+        ).start()
 
     # Annotation hub — BookOrbit spoke: relay highlights between devices and
     # BookOrbit's web reader for users with BOOKORBIT_KOSYNC_* creds configured.

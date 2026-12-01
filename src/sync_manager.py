@@ -57,10 +57,12 @@ from src.utils.transcription_cancel import (
     unregister_worker,
 )
 from src.utils.transcriber import TranscriptionCancelled
+from src.utils.transcription_providers import ebook_language_hint
 from src.utils.source_fingerprint import AcquiredPaths, SourceAudioChanged, verify_unchanged
 from src.utils.logging_utils import sanitize_log_data, get_persistent_condition_logger, redact_url_secrets
 from src.utils.progress_metadata import state_metadata_kwargs
 from src.utils.ebook_utils import LINKABLE_EBOOK_EXTENSIONS, is_in_hidden_folder, is_linkable_ebook_filename, normalize_href
+from src.utils.epub_readalong import audio_matches_single_embedded_track, embedded_audio
 from src.utils.fixed_page_progress import coerce_page, is_cbz_book, is_cbz_filename
 from src.utils.ebook_sources import (
     is_grimmory_source,
@@ -100,7 +102,7 @@ logger = logging.getLogger(__name__)
 _STATE_FETCH_SLOW_SECONDS = 15.0
 
 # Clients that must not receive completion propagation writes.
-# StoryGraph, Hardcover, and Goodreads are write-only trackers driven by the
+# StoryGraph, Hardcover, Goodreads and Fable are write-only trackers driven by the
 # trailing-edge idle-cooldown handlers (_handle_tracker_cooldown), which bypass
 # their cooldown and post immediately at completion. Writing to them here would
 # be a layering violation and redundant.
@@ -119,6 +121,7 @@ _COMPLETION_PROPAGATION_EXCLUDED_CLIENTS: frozenset[str] = frozenset({
     "StoryGraph",
     "Hardcover",
     "Goodreads",
+    "Fable",
     "ABSEbook",
 })
 
@@ -143,6 +146,7 @@ _HIGH_CONFIDENCE_NORMALIZATION_SOURCES: frozenset[str] = frozenset({
     "cfi",
     "href_frag",
     "href_progression",
+    "shared_audio_clock",
 })
 
 # How long a follower fill that did not complete waits before it is attempted again.
@@ -293,6 +297,8 @@ class SyncManager:
         self._hardcover_cooldown_lock = threading.Lock()
         self._goodreads_cooldown: dict[tuple[int | None, str], dict] = {}
         self._goodreads_cooldown_lock = threading.Lock()
+        self._fable_cooldown: dict[tuple[int | None, str], dict] = {}
+        self._fable_cooldown_lock = threading.Lock()
         # (user_id, abs_id) -> monotonic time of the last attempt to fill a KoSync
         # follower; an attempt that never completes is not retried for the cooldown.
         self._follower_init_attempts: dict[tuple[int | None, str], float] = {}
@@ -547,11 +553,12 @@ class SyncManager:
         leader: str,
         abs_id: str,
         title_snip: str,
+        current_states: dict | None = None,
     ) -> dict[str, SyncResult]:
         """Mark a book finished on non-leader clients once the leader crosses
         the configured completion threshold.
 
-        Trackers (StoryGraph, Hardcover, Goodreads) and ABSEbook are excluded: trackers
+        Trackers (StoryGraph, Hardcover, Goodreads, Fable) and ABSEbook are excluded: trackers
         are driven by trailing-edge idle-cooldown handlers, and ABSEbook rejects
         a percentage-only locator. ABS uses mark_finished instead of
         update_progress.
@@ -561,23 +568,37 @@ class SyncManager:
         """
         current_time = time.time()
         failed: dict[str, SyncResult] = {}
-        request = UpdateProgressRequest(LocatorResult(percentage=1.0), "Book finished", previous_location=None)
-        for client_name, client in self._iter_update_targets(active_clients, leader):
+        current_states = current_states or {}
+        def is_mirror(target) -> bool:
+            return bool((getattr(current_states.get(target[0]), 'current', None) or {}).get('_readalong_mirror'))
+
+        # BookOrbit's read-along sync does not finish its audio from a bare 100% ebook write
+        # (live 2026-11-30), so the mirror is written too, and first: its end can pull the
+        # ebook back to the narrated end, and the ebook's 100% must land last.
+        targets = sorted(self._iter_update_targets(active_clients, leader), key=lambda t: not is_mirror(t))
+        for client_name, client in targets:
             if client_name in _COMPLETION_PROPAGATION_EXCLUDED_CLIENTS:
                 continue
             try:
                 if client_name.lower() == 'abs':
-                    success = client.abs_client.mark_finished(abs_id)
+                    # A companion ABS copy has its own item id, not the book's.
+                    item_id = getattr(client, '_audio_item_id', lambda _book: abs_id)(book)
+                    item_id = item_id if isinstance(item_id, str) else abs_id
+                    success = client.abs_client.mark_finished(item_id)
                     if success:
                         try:
                             from src.services.write_tracker import record_write
-                            record_write('ABS', abs_id)
+                            record_write('ABS', item_id)
                         except ImportError:
                             pass
                         logger.info(f"🏁 '{abs_id}' '{title_snip}' completion propagated to '{client_name}'")
                     else:
                         logger.warning(f"⚠️ Completion propagation failed for '{client_name}': mark_finished returned False")
                 else:
+                    request = UpdateProgressRequest(
+                        LocatorResult(percentage=1.0), "Book finished", previous_location=None,
+                        current_state=current_states.get(client_name),
+                    )
                     result = client.update_progress(book, request)
                     self._record_bridge_write(client_name, abs_id, result)
                     if self._sync_result_was_applied(result):
@@ -1344,6 +1365,11 @@ class SyncManager:
             )
 
         audio_state.current['_readalong_mirror'] = True
+        if audio_state.current.get('pct') != audio_state.previous_pct:
+            # Nothing writes the mirror, so record what it reports here, before any
+            # no-write exit: the row would otherwise stay at its pre-mirror value, shown
+            # in the UI and re-detected as a change on every poll.
+            self._persist_state_snapshot(book, 'BookOrbitAudio', audio_state.current, time.time())
         get_persistent_condition_logger().warn(
             logger, key,
             f"🔗 '{abs_id}' '{title_snip}' BookOrbit read-along sync is active on entry "
@@ -2025,7 +2051,9 @@ class SyncManager:
             and 'ebook' in self.sync_clients.get(k).get_supported_sync_types()
         ]
 
-        if not has_primary_audio or not ebook_clients:
+        companions = {name: config[name] for name in ('ABS', 'BookOrbitAudio', 'BookLoreAudio')
+                      if name != primary_audio_client and name in config}
+        if not companions and (not has_primary_audio or not ebook_clients):
             return None
 
         if not book.transcript_file:
@@ -2035,8 +2063,18 @@ class SyncManager:
         normalized = {}
         # The key is present with an explicit None for an unstarted audiobook, so the
         # `0` default never fires; leader selection subtracts these values downstream.
-        abs_ts = config[primary_audio_client].current.get('ts')
-        normalized[primary_audio_client] = 0 if abs_ts is None else abs_ts
+        if has_primary_audio:
+            abs_ts = config[primary_audio_client].current.get('ts')
+            normalized[primary_audio_client] = 0 if abs_ts is None else abs_ts
+        for companion, companion_state in companions.items():
+            if companion_state.current.get('_readalong_mirror'):
+                continue
+            companion_ts = companion_state.current.get('ts')
+            if isinstance(companion_ts, (int, float)) and math.isfinite(companion_ts) and companion_ts >= 0:
+                normalized[companion] = companion_ts
+                companion_state.current.update(_normalized_ts=companion_ts,
+                                               _normalization_source='shared_audio_clock',
+                                               _normalization_confidence='high')
 
         for client_name in ebook_clients:
             if client_name not in self.sync_clients:
@@ -2056,12 +2094,17 @@ class SyncManager:
                     )
                     continue
             except Exception as e:
-                logger.warning(
+                # A missing EPUB stays missing every change event; warn once per book+client.
+                get_persistent_condition_logger().warn(
+                    logger, f"normalization-text:{book.abs_id}:{client_name}",
                     f"⚠️ '{book.abs_id}' Failed to load ebook text for normalization "
                     f"client '{client_name}' epub='{sanitize_log_data(client_epub)}': {e}",
                     exc_info=True
                 )
                 continue
+            get_persistent_condition_logger().resolve(
+                logger, f"normalization-text:{book.abs_id}:{client_name}",
+                f"'{book.abs_id}' Ebook text for normalization client '{client_name}' loaded again")
 
             client_state = config[client_name]
             client_pct = client_state.current.get('pct', 0)
@@ -2438,8 +2481,6 @@ class SyncManager:
                         logger.error(f"❌ Failed to download EPUB content from Grimmory")
             else:
                 logger.error(f"❌ EPUB not found in Grimmory: {sanitize_log_data(ebook_filename)}")
-            if not filesystem_matches:
-                logger.error(f"❌ EPUB not found on filesystem and Grimmory not configured")
 
         # Try to download from BookOrbit API (library-hosted; mirrors Grimmory).
         # Lets a BookOrbit-sourced book hydrate when the shared /books volume
@@ -2448,7 +2489,13 @@ class SyncManager:
         if hasattr(bookorbit_client, 'is_configured') and bookorbit_client.is_configured():
             try:
                 bo_book = bookorbit_client.find_book_by_filename(ebook_filename)
-                if bo_book:
+                mapped_bookorbit_id = (getattr(mapped_book, "ebook_source_id", None)
+                                       if mapped_book and normalize_ebook_source(getattr(mapped_book, "ebook_source", None)) == "BookOrbit"
+                                       else None)
+                if bo_book and mapped_bookorbit_id is not None and str(bo_book.get('id')) == str(mapped_bookorbit_id):
+                    # The by-id download of this same book just failed; a second try only repeats it.
+                    logger.debug("BookOrbit filename match is the mapped id '%s' that already failed", mapped_bookorbit_id)
+                elif bo_book:
                     logger.info(f"⚡ Downloading EPUB from BookOrbit: {sanitize_log_data(ebook_filename)}")
                     content = bookorbit_client.download_book(bo_book.get('id'))
                     if content:
@@ -2801,7 +2848,7 @@ class SyncManager:
                 logger.warning("Suggestion discovery could not scope clients for user %s: %s", user_id, exc, exc_info=True)
                 return
 
-        if os.environ.get("SUGGESTIONS_ENABLED", "true").lower() != "true":
+        if not env_truthy("SUGGESTIONS_ENABLED", "true"):
             if library_token is not None:
                 _library_service_override.reset(library_token)
             if bundle_token is not None:
@@ -2848,7 +2895,7 @@ class SyncManager:
         suggestions_enabled_val = os.environ.get("SUGGESTIONS_ENABLED", "true")
         logger.debug(f"SUGGESTIONS_ENABLED env var is: '{suggestions_enabled_val}'")
         
-        if suggestions_enabled_val.lower() != "true":
+        if not env_truthy("SUGGESTIONS_ENABLED", "true"):
             return
 
         try:
@@ -4096,13 +4143,44 @@ class SyncManager:
                 else:
                     logger.info(f"Storyteller manifest unavailable for '{abs_id}', falling back to SMIL/Whisper")
 
+            # A single byte-identical embedded track already gives us the
+            # selected audiobook's clock. Do not re-align the recording with CTC
+            # or infer chapter offsets in this case. Still validate the overlays
+            # and build the character map used by the sync clients.
+            verified_smil_clock = False
+            if not direct_aligned and self.alignment_service and len(embedded_audio(epub_path)) == 1:
+                try:
+                    ensure_active()
+                    ctc_local_paths = self._ctc_local_audio_paths(audio_adapter, audio_source_id, abs_id)
+                    verified_smil_clock = bool(
+                        ctc_local_paths and len(ctc_local_paths) == 1
+                        and audio_matches_single_embedded_track(epub_path, ctc_local_paths[0])
+                    )
+                    if verified_smil_clock:
+                        overlay_segments = self.transcriber.transcribe_from_smil(
+                            abs_id, epub_path, chapters, full_book_text=book_text,
+                            verified_single_track=True,
+                        )
+                        ensure_active()
+                        verify_unchanged(abs_id, getattr(ctc_local_paths, "fingerprints", None), "using embedded audio clock")
+                        if overlay_segments and self.alignment_service.align_and_store(
+                            abs_id, overlay_segments, book_text, spine_chapters
+                        ):
+                            direct_aligned = True
+                            transcript_source = "smil"
+                            update_progress(1.0, 2)
+                except (TranscriptionCancelled, SourceAudioChanged):
+                    raise
+                except Exception:
+                    logger.debug("Could not use verified EPUB audio clock for '%s'", abs_id, exc_info=True)
+
             # A read-along EPUB (Storyteller, storyalign) already carries SMIL timings for
             # this text. With SMIL_SKIP_CTC on, timings with no slips are the map, so
             # neither CTC pass runs; CTC would spend hours of CPU deriving the same timings.
             # It only chooses between the SMIL timings and CTC, so without CTC it changes nothing.
             smil_first = AlignmentService.ctc_enabled() and AlignmentService.smil_skip_ctc_enabled()
             smil_trusted = False
-            if smil_first and not direct_aligned and hasattr(self.transcriber, 'transcribe_from_smil'):
+            if smil_first and not verified_smil_clock and not direct_aligned and hasattr(self.transcriber, 'transcribe_from_smil'):
                 raw_transcript = self.transcriber.transcribe_from_smil(
                     abs_id, epub_path, chapters,
                     full_book_text=book_text,
@@ -4119,7 +4197,7 @@ class SyncManager:
             # needs local files to decode).
             if not direct_aligned and not smil_trusted and AlignmentService.ctc_enabled():
                 try:
-                    ctc_local_paths = self._ctc_local_audio_paths(audio_adapter, audio_source_id, abs_id)
+                    ctc_local_paths = ctc_local_paths or self._ctc_local_audio_paths(audio_adapter, audio_source_id, abs_id)
                     if ctc_local_paths:
                         # First pass: succeeds directly for short books, and for a Remap
                         # (existing map -> chunk boundaries). A new long book has no prior
@@ -4144,7 +4222,7 @@ class SyncManager:
                     logger.warning(f"CTC alignment failed for '{abs_id}': {ctc_err}", exc_info=True)
 
             # Attempt SMIL extraction
-            if not smil_first and not direct_aligned and hasattr(self.transcriber, 'transcribe_from_smil'):
+            if not verified_smil_clock and not smil_first and not direct_aligned and hasattr(self.transcriber, 'transcribe_from_smil'):
                   raw_transcript = self.transcriber.transcribe_from_smil(
                       abs_id, epub_path, chapters,
                       full_book_text=book_text,
@@ -4185,6 +4263,7 @@ class SyncManager:
                     expected_duration=(
                         getattr(book, "audio_duration", None) or getattr(book, "duration", None)
                     ),
+                    language=ebook_language_hint(epub_path),
                 )
                 if raw_transcript:
                     transcript_source = "whisper"
@@ -4462,6 +4541,20 @@ class SyncManager:
             cooldown_lock_attr='_goodreads_cooldown_lock',
             schedule_followup=schedule_followup,
             allow_reset=True,
+        )
+
+    def _handle_fable_cooldown(
+        self, book, config, now: float, schedule_followup: bool = True
+    ) -> None:
+        """Post Fable progress on the shared trailing-edge idle cooldown."""
+        self._handle_tracker_cooldown(
+            book, config, now,
+            client_key='Fable',
+            state_name='fable',
+            cooldown_env='FABLE_UPDATE_COOLDOWN_MINS',
+            cooldown_store_attr='_fable_cooldown',
+            cooldown_lock_attr='_fable_cooldown_lock',
+            schedule_followup=schedule_followup,
         )
 
     def _handle_hardcover_cooldown(
@@ -5578,11 +5671,12 @@ class SyncManager:
             except Exception as e:
                 logger.error("Sync cycle failed for user %s: %s", getattr(user, "id", None), e, exc_info=True)
 
-    def _refresh_acquisition_requests(self, user_id: int) -> None:
+    def _refresh_acquisition_requests(self, user_id: int, force: bool = False) -> None:
         """Check one user's BookOrbit and Shelfmark book requests with their own clients; never raises.
 
         Makes no HTTP call unless the database shows a request that needs checking or
         the reader has opted in to adopting their BookOrbit requests and a scan is due.
+        ``force`` skips the per-request 30 s spacing (BookOrbit announced a change).
         """
         acquisition = getattr(self, 'acquisition_service', None)
         registry = getattr(self, 'user_client_registry', None)
@@ -5590,7 +5684,7 @@ class SyncManager:
             return
         user_token = credentials_token = None
         try:
-            if not acquisition.has_work(user_id):
+            if not acquisition.has_work(user_id, force=force):
                 return
             bundle = registry.get_clients(user_id)
             client, shelfmark = (
@@ -5599,11 +5693,11 @@ class SyncManager:
             )
             # Durable jobs with already-owned halves can pair without either
             # acquisition provider, using the reader's ordinary library clients.
-            if client is None and shelfmark is None and not acquisition.has_work(user_id):
+            if client is None and shelfmark is None and not acquisition.has_work(user_id, force=force):
                 return
             user_token = set_current_user_id(user_id)
             credentials_token = set_current_user_credentials(getattr(bundle, 'credentials', None))
-            acquisition.refresh_user(user_id, client, shelfmark, library_clients=bundle)
+            acquisition.refresh_user(user_id, client, shelfmark, library_clients=bundle, force=force)
         except Exception:
             logger.warning("Acquisition check failed for user %s", user_id, exc_info=True)
         finally:
@@ -6003,17 +6097,17 @@ class SyncManager:
                 self._handle_goodreads_cooldown(
                     book, decision_config, time.time(), schedule_followup=tracker_followup
                 )
+                self._handle_fable_cooldown(
+                    book, decision_config, time.time(), schedule_followup=tracker_followup
+                )
 
-                # Check for ABS offline condition (only for audiobook mode)
-                # Check for ABS offline condition (only for audiobook mode)
+                # The primary may be offline while companions or ebook readers are available.
                 if not (hasattr(book, 'sync_mode') and book.sync_mode == 'ebook_only'):
                     primary_audio_client = self._get_primary_audio_client_name(book)
                     audio_state = decision_config.get(primary_audio_client) if primary_audio_client else None
                     if audio_state is None:
-                        # Fallback logic: If ABS is missing but we have ebook clients, try to sync them as ebook-only
-                        ebook_clients_active = [k for k in decision_config.keys() if k != primary_audio_client]
-                        if ebook_clients_active:
-                             logger.info(f"'{abs_id}' '{title_snip}' Primary audio source not found/offline, falling back to ebook-only sync between {ebook_clients_active}")
+                        if decision_config:
+                             logger.info(f"'{abs_id}' '{title_snip}' Primary audio source not found/offline, continuing with {list(decision_config)}")
                         else:
                              logger.debug(f"'{abs_id}' '{title_snip}' Primary audio source offline and no other clients, skipping")
                              continue
@@ -6044,8 +6138,13 @@ class SyncManager:
                         # only while no client moved by its own measure (a mover is handled as before).
                         duration = getattr(book, 'duration', None)
                         quiet = not any(self._has_significant_delta(k, decision_config, book) for k in decision_config)
+                        # Every client at its own start is one unstarted book, however the
+                        # alignment places ebook 0% (out-of-order narration maps it mid-audio).
+                        at_start = all(pct == 0 for pct in progress_values)
+                        if target_abs_id and duration and quiet and at_start:
+                            logger.info(f"'{abs_id}' '{title_snip}' Skipping the audio-timeline comparison: every client is at its start")
                         normalized = (self._normalize_for_cross_format_comparison(book, decision_config)
-                                      if target_abs_id and duration and quiet else None)
+                                      if target_abs_id and duration and quiet and not at_start else None)
                         positions = [ts for k, ts in (normalized or {}).items()
                                      if not decision_config[k].current.get('_readalong_mirror')]
                         if len(positions) >= 2:
@@ -6343,8 +6442,14 @@ class SyncManager:
                 # longer resolves in this EPUB, or an out-of-range alignment timestamp
                 # mapping back to char 0 — pushing that 0% to ABS/the other clients
                 # silently wipes real progress (issue #290 follow-up). A genuine reset
-                # keeps leader_pct ~0 and is unaffected.
-                if self._locator_collapsed_to_start(locator, leader_pct):
+                # keeps leader_pct ~0 and is unaffected. An exact locator (#523) with
+                # the leader itself near the start is not screened: its share of the
+                # text can sit far below the reader's share of pages (image-only front
+                # matter). Further on, the resolver's fallbacks can still land at a
+                # chapter start, so the guard applies.
+                exact_near_start = (locator_source == "exact_locator"
+                                    and leader_pct is not None and leader_pct < 0.05)
+                if not exact_near_start and self._locator_collapsed_to_start(locator, leader_pct):
                     logger.warning(
                         f"⚠️ '{abs_id}' '{title_snip}' Resolved locator collapsed to "
                         f"start-of-book (0%) while leader '{leader}' is at "
@@ -6430,11 +6535,16 @@ class SyncManager:
                 results: dict[str, SyncResult] = {}
                 for client_name, client in self._iter_update_targets(active_clients, leader):
                     try:
-                        if client_name in ('StoryGraph', 'Hardcover', 'Goodreads'):
+                        if client_name in ('StoryGraph', 'Hardcover', 'Goodreads', 'Fable'):
                             # Driven by the idle-cooldown handlers, not the dispatch loop.
                             continue
                         client_state = config.get(client_name)
                         is_follower = bool(client_state and client_state.follower_only)
+                        kosync_read_started_at = getattr(client_state, "kosync_read_started_at", None)
+                        kosync_synced_pct = (
+                            getattr(client_state, "previous_pct", None)
+                            if client_name == "KoSync" else None
+                        )
                         if init_followers_only and not is_follower:
                             continue
                         if is_follower:
@@ -6490,6 +6600,9 @@ class SyncManager:
                             and client.get_supported_sync_types() == {'audiobook'}
                             else None
                         )
+                        if (locator_source == 'alignment_direct' and client_state and
+                            client_state.current.get('_normalization_source') == 'shared_audio_clock'):
+                            target_audio_ts = leader_state.current.get('ts')
                         if target_audio_ts is not None:
                             logger.info(
                                 f"🎯 '{abs_id}' '{title_snip}' Writing '{client_name}' at the leader's "
@@ -6504,6 +6617,8 @@ class SyncManager:
                             # This cycle already read this client; handing the read back
                             # lets it skip re-fetching state it just had.
                             current_state=client_state,
+                            kosync_read_started_at=kosync_read_started_at,
+                            kosync_synced_pct=kosync_synced_pct,
                             target_audio_ts=target_audio_ts,
                             # Set by `_determine_leader` only on the corroborated
                             # rewind paths. Without it an audio client drops the
@@ -6573,7 +6688,9 @@ class SyncManager:
 
                 if propagating_completion:
                     # A failed 100% write replaced the follower's ordinary write, so it retries like one.
-                    results.update(self._propagate_completion(book, active_clients, leader, abs_id, title_snip))
+                    results.update(self._propagate_completion(
+                        book, active_clients, leader, abs_id, title_snip, config,
+                    ))
 
                 # Genuine failures only: a policy no-write is success=True, skipped=True.
                 retry_key = (get_current_user_id(), abs_id)
@@ -7161,7 +7278,7 @@ class SyncManager:
                 }
 
                 # [CHANGED LOGIC] Handle book status update based on alignment presence and user setting
-                smart_reset = os.getenv('REPROCESS_ON_CLEAR_IF_NO_ALIGNMENT', 'true').lower() == 'true'
+                smart_reset = env_truthy('REPROCESS_ON_CLEAR_IF_NO_ALIGNMENT', 'true')
 
                 if getattr(book, 'sync_mode', 'audiobook') == 'audiobook_only':
                     # Audio-only mappings never need alignment or EPUB recovery.

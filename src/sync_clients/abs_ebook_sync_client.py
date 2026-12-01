@@ -2,17 +2,14 @@ import logging
 import os
 from typing import Optional
 
-from src.api.api_clients import ABSClient
+from src.api.api_clients import ABSClient, SYNTHETIC_KEY_PREFIXES as _SYNTHETIC_KEY_PREFIXES
 from src.db.models import Book, State
 from src.sync_clients.sync_client_interface import SyncClient, SyncResult, UpdateProgressRequest, ServiceState, ABS_ITEM_NOT_FOUND
 from src.utils.ebook_utils import EbookParser, build_readium_locator, parse_readium_locator
+from src.utils.config_loader import env_truthy
 from src.utils.logging_utils import sanitize_log_data
 
 logger = logging.getLogger(__name__)
-
-# Bridge-minted book keys: ebook-only mappings (`ebook-<kosync hash>`, `ebook:<key>`)
-# and library audiobooks served by Grimmory/BookOrbit. None names an ABS item.
-_SYNTHETIC_KEY_PREFIXES = ("ebook-", "ebook:", "booklore:", "bookorbit:")
 
 class ABSEbookSyncClient(SyncClient):
     def __init__(self, abs_client: ABSClient, ebook_parser: EbookParser):
@@ -22,13 +19,13 @@ class ABSEbookSyncClient(SyncClient):
         self.delta_abs_thresh = float(os.getenv("SYNC_DELTA_ABS_EBOOK_PERCENT", 1)) / 100.0
 
     def is_configured(self) -> bool:
-        return os.getenv("SYNC_ABS_EBOOK", "false").lower() == "true" and self.abs_client.is_configured()
+        return env_truthy("SYNC_ABS_EBOOK", "false") and self.abs_client.is_configured()
 
     def check_connection(self):
         return self.abs_client.check_connection()
 
     def can_be_leader(self) -> bool:
-        return os.getenv("SYNC_ABS_EBOOK_CAN_BE_LEADER", "true").lower() == "true"
+        return env_truthy("SYNC_ABS_EBOOK_CAN_BE_LEADER", "true")
 
     def get_supported_sync_types(self) -> set:
         """ABS ebook participates in both audiobook (cross-format) and ebook-only modes.

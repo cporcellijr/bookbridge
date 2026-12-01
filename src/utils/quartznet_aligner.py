@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 from src.utils.forced_aligner import (
+    AudioDecodeError,
     AudioProgressCallback,
     ForcedAligner,
     container_timeline_filter,
@@ -36,6 +37,7 @@ from src.utils.forced_aligner import (
 )
 
 logger = logging.getLogger(__name__)
+
 
 _SAMPLE_RATE = 16000
 _SAMPLES_PER_FRAME = 320
@@ -332,7 +334,9 @@ class QuartzNetAligner(ForcedAligner):
                 if returncode != 0:
                     errors_file.seek(max(0, errors_file.seek(0, os.SEEK_END) - 4096))
                     errors = errors_file.read()
-                    raise RuntimeError(
+                    # A signal (OOM kill, shutdown) is not a damaged file.
+                    error_type = AudioDecodeError if returncode > 0 else RuntimeError
+                    raise error_type(
                         f"ffmpeg could not decode {path}: {errors.decode('utf-8', 'replace').strip()[-300:]}"
                     )
         if pending:
@@ -370,6 +374,10 @@ class QuartzNetAligner(ForcedAligner):
         try:
             self._load()
             return self._stream_emissions(audio_paths, progress_callback=progress_callback)
+        except AudioDecodeError as e:
+            # A damaged audio file is a data problem the reader fixes, not a bridge fault.
+            logger.warning(f"⚠️ CTC emissions failed: {e}", exc_info=True)
+            return None
         except Exception as e:
             logger.error(f"❌ CTC emissions failed: {e}", exc_info=True)
             return None

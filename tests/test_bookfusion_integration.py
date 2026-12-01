@@ -344,6 +344,8 @@ class BookFusionPerUserLinkDbTest(unittest.TestCase):
 
                 self.assertEqual(db.resolve_bookfusion_id(alice.id, book), "bf-alice")
                 self.assertEqual(db.resolve_bookfusion_id(bob.id, book), "bf-bob")
+                self.assertEqual(db.get_user_bookfusion_link_by_bookfusion_id(bob.id, "bf-bob")["abs_id"], "abs-1")
+                self.assertIsNone(db.get_user_bookfusion_link_by_bookfusion_id(bob.id, "bf-alice"))
             finally:
                 db.db_manager.engine.dispose()
 

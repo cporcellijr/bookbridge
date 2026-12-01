@@ -71,7 +71,7 @@ class TestBookPage(unittest.TestCase):
             text = response.get_data(as_text=True)
             assert response.status_code == 200
             for action in ['syncNow(', 'markComplete(', 'clearPosition(', 'remapAlignment(',
-                           'generateReadalongEpub(', 'linkHardcover(event)',
+                           'generateReadalongEpub(', 'openCompanionAudio("book-1", "BookOrbit")', 'linkHardcover(event)',
                            'linkStorygraph(event)', 'linkBookFusion(event)',
                            'updateKoSyncHash(event)', 'openStorytellerModal(',
                            '/delete/book-1', '/static/js/reading-position-preview.js',
@@ -100,6 +100,113 @@ class TestBookPage(unittest.TestCase):
             assert 'index.html' in observed
         finally:
             template_rendered.disconnect(capture, self.app)
+
+    def test_companion_abs_has_a_deep_link_and_unlink_action(self):
+        self._login('ui-reader')
+        book = self.service.get_book('book-1')
+        book.audio_source = 'BookOrbit'
+        book.audio_source_id = '42'
+        self.service.save_book(book)
+        self.service.set_user_bookorbit_link(self.reader.id, 'book-1', audio_id='42')
+        self.service.set_companion_audio(self.reader.id, 'book-1', 'ABS', 'abs-companion', '42')
+        assert self.service.get_companion_suggestion_keys(self.reader.id) == {'abs-companion'}
+        with patch.dict('os.environ', {'ABS_WEB_URL': 'https://abs.example'}), \
+             patch('src.web_server._build_dashboard_integrations', return_value={'abs': True}):
+            text = self.client.get('/book/book-1').get_data(as_text=True)
+        assert 'https://abs.example/item/abs-companion' in text
+        assert 'unlinkCompanionAudio("book-1", "ABS", this)' in text
+        assert self.service.get_companion_suggestion_keys(self.admin.id) == set()
+        assert self.service.find_book_by_companion_audio(self.reader.id, 'ABS', 'abs-companion').abs_id == 'book-1'
+        assert self.service.find_book_by_companion_audio(self.admin.id, 'ABS', 'abs-companion') is None
+        self.service.set_user_bookorbit_link(self.reader.id, 'book-1', audio_id='99')
+        assert self.service.find_book_by_companion_audio(self.reader.id, 'ABS', 'abs-companion') is None
+        assert self.service.get_companion_suggestion_keys(self.reader.id) == set()
+
+    def test_standard_match_adds_each_enabled_audio_provider_to_the_same_book(self):
+        from types import SimpleNamespace
+        from src import web_server
+        from src.web.audio_link_jobs import process_audio_link
+
+        self._login('ui-reader')
+        worker = SimpleNamespace(database_service=self.service, container=web_server.container,
+                                 verify_audio_pair=lambda *_: True, logger=web_server.logger)
+        jobs = []
+        with patch('src.web_server._build_dashboard_integrations', return_value={'abs': True, 'bookorbitaudio': True, 'bookloreaudio': True}), \
+             patch('src.web_server.verify_audio_pair', side_effect=AssertionError('request verified audio')):
+            for provider, item in [('BookOrbit', '42'), ('BookLore', '43')]:
+                data = {
+                    'existing_book_id': 'book-1', 'audio_source': provider, 'audio_source_id': item,
+                }
+                response = self.client.post('/match', data=data)
+                assert response.status_code == 202, response.get_data(as_text=True)
+                jobs.append(response.json['job_id'])
+                assert self.client.post('/match', data=data).json['job_id'] == jobs[-1]
+            assert self.service.get_active_companion_audio(self.reader.id) == {}
+            assert self.service.get_audio_link_jobs(self.admin.id) == []
+            assert 'Waiting for audio verification' in self.client.get('/job-queue').get_data(as_text=True)
+            worker.container = SimpleNamespace(user_client_registry=lambda: SimpleNamespace(get_clients=lambda _: object()))
+            for job_id in jobs:
+                job = self.service.next_audio_link_job()
+                assert job.id == job_id and job.stage == 'running'
+                # An interrupted worker job is selected again after a restart.
+                assert self.service.next_audio_link_job().id == job_id
+                process_audio_link(worker, job)
+            assert {job.stage for job in self.service.get_audio_link_jobs(self.reader.id)} == {'completed'}
+            page = self.client.get('/book/book-1').get_data(as_text=True)
+            assert 'unlinkCompanionAudio("book-1", "BookOrbit", this)' in page
+            assert 'unlinkCompanionAudio("book-1", "BookLore", this)' in page
+            assert self.client.delete('/api/companion-audio/book-1?provider=BookOrbit').status_code == 200
+        assert self.service.get_active_companion_audio(self.reader.id) == {'book-1': {'BookLore': '43'}}
+        assert self.service.get_book('book-1').status == 'active'
+
+    def test_audio_link_routes_scope_search_and_reject_invalid_requests(self):
+        from types import SimpleNamespace
+
+        self.service.save_book(Book(abs_id='private', abs_title='Private book', ebook_filename='private.epub'))
+        self.service.link_user_book(self.admin.id, 'private')
+        self._login('ui-reader')
+        targets = self.client.get('/api/existing-audio-match-targets?provider=BookOrbit')
+        assert [row['id'] for row in targets.json['candidates']] == ['book-1']
+        assert self.client.get('/api/companion-audio/private?provider=BookOrbit').status_code == 403
+        candidates = [SimpleNamespace(source=source, source_id=item_id, title='Match', authors='Author')
+                      for source, item_id in [('ABS', 'ignored'), ('BookOrbit', '42')]]
+        with patch('src.web_server._build_dashboard_integrations', return_value={'bookorbitaudio': True}), \
+             patch('src.web_server.get_searchable_audiobooks', return_value=candidates) as search:
+            response = self.client.get('/api/companion-audio/book-1?provider=BookOrbit&q=Match')
+            assert [row['id'] for row in response.json['candidates']] == ['42']
+            search.assert_called_once_with('Match')
+            assert self.client.post('/api/companion-audio/book-1', json={
+                'provider': 'BookOrbit', 'item_id': 'invalid/id',
+            }).status_code == 400
+        assert self.service.get_audio_link_jobs(self.reader.id) == []
+
+    def test_audio_link_worker_rejects_mismatched_audio_and_can_retry_idempotently(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from src.web.audio_link_jobs import process_audio_link
+
+        db = self.service
+        uid = self.reader.id
+        inputs = dict(provider='BookOrbit', item_id='42', primary='ABS', primary_id='book-1')
+        verify = Mock(side_effect=[False, True])
+        clients = Mock()
+        worker = SimpleNamespace(database_service=db, verify_audio_pair=verify, logger=Mock(),
+                                 container=SimpleNamespace(user_client_registry=lambda: clients))
+        first = db.enqueue_audio_link(uid, 'book-1', inputs)
+        process_audio_link(worker, db.next_audio_link_job())
+        failed = next(job for job in db.get_audio_link_jobs(uid) if job.id == first)
+        assert failed.stage == 'failed' and 'different audio bytes' in failed.last_error
+        assert db.get_active_companion_audio(uid) == {}
+
+        retry = db.enqueue_audio_link(uid, 'book-1', inputs)
+        assert retry != first
+        job = db.next_audio_link_job()
+        assert job.id == retry
+        process_audio_link(worker, job)
+        process_audio_link(worker, job)  # replay after the link was saved
+        assert verify.call_count == 2
+        assert db.get_active_companion_audio(uid) == {'book-1': {'BookOrbit': '42'}}
+        assert next(job for job in db.get_audio_link_jobs(uid) if job.id == retry).stage == 'completed'
 
     def test_app_states_link_changes_readalong_and_devices(self):
         from types import SimpleNamespace
@@ -196,6 +303,10 @@ class TestBookScriptsMatchClassic(unittest.TestCase):
     # Lines written for the drawer, and Classic helpers the copy skips (reset-menu dropdown, CTC badge poll).
     NEW_ONLY = ("form.target = '_top';", "window.top.location.assign('/');",
                 "window.BB_STRINGS['Unlink BookFusion?']",
+                "window.BB_STRINGS['Reading the book for your recap",
+                "window.BB_STRINGS['Up to {pct}% of the book']",
+                "window.BB_STRINGS['Your recap is still being written.']",
+                "window.BB_STRINGS['Your recap is temporarily unavailable.']",
                 '<script src="/static/js/reading-position-preview.js"></script>',
                 '<script src="/static/js/next/book.js"></script>',
                 '<script src="/static/js/next/current-chapter.js"></script>')
@@ -268,7 +379,7 @@ class TestBookScriptsMatchClassic(unittest.TestCase):
         library = normalize(library)
         # Exact allowed changes: new paired/attention predicates; localized counts;
         # storage denial handling; duplicate-card/spine updates and live sort values.
-        changes = LIBRARY_HEADER_ALLOWED_CHANGES + LIBRARY_ALLOWED_CHANGES + P16C_LIBRARY_ALLOWED_CHANGES
+        changes = LIBRARY_HEADER_ALLOWED_CHANGES + LIBRARY_ALLOWED_CHANGES + P16C_LIBRARY_ALLOWED_CHANGES + SHELF_PROPS_LIBRARY_ALLOWED_CHANGES
         for new, original in changes:
             new = normalize(new)
             self.assertIn(new, library, 'Allowed change moved: review it explicitly')
@@ -316,6 +427,58 @@ P16C_LIBRARY_ALLOWED_CHANGES = (
     ("refreshHeroFromPoll(data.mappings, cardsById);", ""),
 )
 
+
+# Shelf props and series grouping on flat views: New-only code around the shared sort and grouping.
+SHELF_PROPS_LIBRARY_ALLOWED_CHANGES = (
+    ('// Props are decoration: take them out so the sort only orders books, then put them back.\n'
+     'function shelfPropsOn() {\n'
+     'return !!libraryGrid?.closest(\'.library-page[data-view="spines"][data-shelf-props="true"]\');\n'
+     '}\n'
+     'function placeShelfProps() {\n'
+     'if (shelfPropsOn()) window.bbShelfProps?.place(libraryGrid);\n'
+     '}\n'
+     'function clearShelfProps() {\n'
+     'if (shelfPropsOn()) window.bbShelfProps?.clear(libraryGrid);\n'
+     '}\n'
+     'function flatLibraryView() {\n'
+     'return !!libraryGrid?.closest(\'.library-page:not([data-view="covers"])\');\n'
+     '}\n'
+     '// Shelves and List cannot show stacks, so a grouped series sits together, in reading\n'
+     '// order, where its (hidden) stack sorted.\n'
+     'function gatherSeries() {\n'
+     'const bySeries = new Map();\n'
+     "libraryGrid.querySelectorAll(':scope > .book-card[data-series-container-id]').forEach(card => {\n"
+     "const group = document.getElementById(card.dataset.seriesContainerId)?.closest('.series-group');\n"
+     'if (!group || group.parentNode !== libraryGrid) return;\n'
+     'if (!bySeries.has(group)) bySeries.set(group, []);\n'
+     'bySeries.get(group).push(card);\n'
+     '});\n'
+     'const sequence = card => {\n'
+     'const number = parseFloat(card.dataset.seriesSequence);\n'
+     'return Number.isFinite(number) ? number : Infinity;\n'
+     '};\n'
+     'bySeries.forEach((cards, group) => {\n'
+     'cards.sort((a, b) => (sequence(a) - sequence(b))\n'
+     '|| (Number(a.dataset.seriesOrder || 0) - Number(b.dataset.seriesOrder || 0)));\n'
+     'group.after(...cards);\n'
+     '});\n'
+     '}\n'
+     'function sortBooks(sortBy, direction) {\n'
+     'if (shelfPropsOn()) window.bbShelfProps?.clear(libraryGrid);\n'
+     'dashboardGrids.forEach(grid => sortCards(grid, sortBy, direction));\n'
+     'if (seriesGroupingToggle?.checked && flatLibraryView()) gatherSeries();\n'
+     'placeShelfProps();\n'
+     '}',
+     'function sortBooks(sortBy, direction) {\n'
+     'dashboardGrids.forEach(grid => sortCards(grid, sortBy, direction));\n'
+     '}'),
+    ('// Only Cards shows series stacks; the flat views keep each series together instead.\n'
+     'const stacks = enabled && !flatLibraryView();\n'
+     "document.body.classList.toggle('series-grouping-off', !stacks);\n"
+     'if (stacks) restoreSeriesGroups();',
+     "document.body.classList.toggle('series-grouping-off', !enabled);\n"
+     'if (enabled) restoreSeriesGroups();'),
+)
 
 # P16a's intentional New-only changes, reversed exactly for the copied-Classic check.
 P16A_LIBRARY_ALLOWED_CHANGES = (
@@ -407,8 +570,9 @@ LIBRARY_ALLOWED_CHANGES = (("if (formatValue === 'paired') return card.dataset.s
   "return original.apply(this, arguments);\n"
   "};\n"
   "});",
-  "// Poll every 5s\n"
-  "setInterval(checkForgeStatus, 5000);\n"
+  "// Poll every 5s while the tab is visible, and check at once when it is shown again\n"
+  "setInterval(() => { if (!document.hidden) checkForgeStatus(); }, 5000);\n"
+  "document.addEventListener('visibilitychange', () => { if (!document.hidden) checkForgeStatus(); });\n"
   "// Initial check\n"
   "document.addEventListener('DOMContentLoaded', checkForgeStatus);"),
  ("if (refreshPaused) return;",
@@ -696,8 +860,8 @@ class TestOpsPages(unittest.TestCase):
                         'id="linesCount"', 'id="autoRefresh"', 'id="liveMode"',
                         'id="loadMore"', 'toggleLiveMode();', 'id="scrollToTop"',
                         'id="scrollToBottom"', 'bbPlural(LINES_TOTAL,',
-                        'setInterval(fetchLiveLogs, 2000)',
-                        'setInterval(() => fetchLogs(), 30000)',
+                        'setInterval(() => { if (!document.hidden) fetchLiveLogs(); }, 2000)',
+                        'setInterval(() => { if (!document.hidden) fetchLogs(); }, 30000)',
                     ):
                         self.assertIn(expected, html)
                     scripts = re.findall(r'<script\b[^>]*>.*?</script>', html, flags=re.DOTALL)

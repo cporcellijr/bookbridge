@@ -1,11 +1,14 @@
 """Arrival catalogs reuse reader-authenticated source clients and audio adapters."""
+import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 from src.api.api_clients import ABSClient
 from src.api.bookorbit_client import BookOrbitClient
 from src.services.audio_source_adapters import AudioResult
-from src.services.acquisition_library_catalog import search_reader_library
+from src.services.acquisition_library_catalog import lookup_bookorbit_book, search_reader_library
 
 
 def _clients(**names):
@@ -184,3 +187,76 @@ def test_abs_ebook_detail_failure_is_not_a_successful_empty_file_list():
             [], {"ABS": "catalog_unavailable"},
         )
         assert search_reader_library(clients, "ebook", "Title") == ([], {})
+
+
+def test_bookorbit_candidates_carry_the_subtitle_bookorbit_keeps_apart():
+    bo = MagicMock()
+    bo.is_configured.return_value = True
+    bo.search_ebooks.return_value = [{"id": 13, "title": "Short Title"}]
+    bo.get_book_detail.return_value = {
+        "title": "Short Title", "subtitle": "The True Story of Someone",
+        "files": [{"format": "epub", "filename": "book.epub", "role": "primary"},
+                  {"format": "m4b", "role": "primary"}],
+    }
+    ebooks, _ = search_reader_library(_clients(bookorbit_client=bo), "ebook", "Short Title")
+    with patch("src.services.acquisition_library_catalog.BookOrbitAudioSourceAdapter") as adapter:
+        adapter.return_value.catalog_incomplete = False
+        adapter.return_value.search.return_value = [AudioResult(
+            source="BookOrbit", source_id="14", title="Short Title", authors="")]
+        audio, _ = search_reader_library(_clients(bookorbit_client=bo), "audiobook", "Short Title")
+    assert [c.get("subtitle") for c in ebooks + audio] == ["The True Story of Someone"] * 2
+
+
+def _bookorbit(detail=None, error=None):
+    bo = MagicMock()
+    bo.is_configured.return_value = True
+    if error is not None:
+        bo.get_book_detail.side_effect = error
+    else:
+        bo.get_book_detail.return_value = detail
+    return _clients(bookorbit_client=bo)
+
+
+def test_bookorbit_lookup_by_id_tells_a_failed_read_from_a_missing_book():
+    epub = {"id": 7273, "title": "Title", "files": [{"format": "epub", "filename": "Title.epub", "role": "primary"}]}
+    hit, error = lookup_bookorbit_book(_bookorbit(epub), "ebook", "7273")
+    assert (hit["source"], hit["source_id"], hit["filename"], error) == ("BookOrbit", "7273", "Title.epub", None)
+    # BookOrbit answered 404 (strict read returns None): the book is gone, not unreadable.
+    assert lookup_bookorbit_book(_bookorbit(None), "ebook", "7273") == (None, None)
+    assert lookup_bookorbit_book(_bookorbit({**epub, "files": []}), "ebook", "7273") == (None, None)
+    assert lookup_bookorbit_book(_bookorbit(error=RuntimeError("503")), "ebook", "7273") == (
+        None, "catalog_unavailable")
+    assert lookup_bookorbit_book(_clients(bookorbit_client=None), "ebook", "7273") == (None, "catalog_unavailable")
+
+
+def test_bookorbit_lookup_by_id_refuses_detail_for_a_different_book():
+    epub = {"id": 7279, "title": "Title", "files": [{"format": "epub", "filename": "Title.epub", "role": "primary"}]}
+    assert lookup_bookorbit_book(_bookorbit(epub), "ebook", "7273") == (None, "catalog_unavailable")
+
+
+def test_bookorbit_generated_readalong_is_never_the_arrived_ebook():
+    audio_entry = {"id": 7270, "title": "Title", "files": [
+        {"format": "mp3", "filename": "01.mp3", "role": "primary"},
+        {"format": "epub", "filename": "Title.readalong.epub", "role": "supplementary"},
+    ]}
+    assert lookup_bookorbit_book(_bookorbit(audio_entry), "ebook", "7270") == (None, None)
+    # Nor does such an entry make the title search report the library unverified.
+    clients = _bookorbit(audio_entry)
+    clients.bookorbit_client.search_ebooks.return_value = [{"id": 7270, "title": "Title"}]
+    assert search_reader_library(clients, "ebook", "Title") == ([], {})
+    both = {**audio_entry, "files": [audio_entry["files"][1],
+                                     {"format": "epub", "filename": "Title.epub", "role": "supplementary"}]}
+    hit, error = lookup_bookorbit_book(_bookorbit(both), "ebook", "7270")
+    assert (hit["filename"], error) == ("Title.epub", None)
+
+
+def test_strict_book_detail_raises_on_a_failed_read_and_returns_none_on_404():
+    client = BookOrbitClient.__new__(BookOrbitClient)
+    client._cache_lock = threading.Lock()
+    client._detail_cache, client._filename_index = {}, {}
+    for answer in (MagicMock(status_code=500), MagicMock(status_code=503), None):
+        with patch.object(client, "_make_request", return_value=answer), pytest.raises(RuntimeError):
+            client.get_book_detail(1, force=True, fresh_only=True, strict=True)
+    with patch.object(client, "_make_request", return_value=MagicMock(status_code=404)):
+        assert client.get_book_detail(1, force=True, fresh_only=True, strict=True) is None
+        assert client.get_book_detail(1, force=True, fresh_only=True) is None

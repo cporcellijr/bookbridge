@@ -3,12 +3,12 @@ import os
 import re
 from datetime import date
 from typing import Optional
-from urllib.parse import urlparse
+from urllib.parse import quote, unquote, urlparse
 
 import requests
 from bs4 import BeautifulSoup
 
-from src.utils.string_utils import author_match_floor, calculate_similarity, clean_book_title
+from src.utils.string_utils import author_match_floor, calculate_similarity, clean_book_title, same_volume
 from src.utils.user_config import resolve_setting
 
 _AUDIO_FORMAT_MAP = (
@@ -34,6 +34,22 @@ _PRINT_FORMAT_MAP = (
     ("e-book", "Ebook"),
     ("digital", "Ebook"),
 )
+
+
+def normalize_cookie_value(value) -> str:
+    """A pasted StoryGraph cookie value in the form StoryGraph's own Set-Cookie uses.
+
+    StoryGraph sends its cookies URL-encoded (``+`` as ``%2B``, ``/`` as ``%2F``, ``=`` as
+    ``%3D``) and reads them back as sent: a decoded session cookie is not a session.
+    Copies arrive encoded, decoded or encoded twice, so decode fully and encode once.
+    """
+    value = (value or "").strip()
+    for _ in range(3):
+        decoded = unquote(value)
+        if decoded == value:
+            break
+        value = decoded
+    return quote(value, safe="*-._")  # the characters Rack leaves unescaped
 
 
 def _parse_audio_seconds(text: str) -> Optional[int]:
@@ -70,6 +86,10 @@ def _classify_format(text: str) -> tuple[str, bool]:
 logger = logging.getLogger(__name__)
 
 
+# Editions pages searched for the one on your lists before automatch falls back to its own pick.
+SHELVED_EDITION_MAX_PAGES = 5
+
+
 class StorygraphClient:
     """StoryGraph client using unofficial web endpoints + session cookies."""
 
@@ -88,10 +108,10 @@ class StorygraphClient:
         self._auth_expired_cookie: Optional[str] = None
 
     def _session_cookie(self) -> str:
-        return (resolve_setting(self._creds, "STORYGRAPH_SESSION_COOKIE") or "").strip()
+        return normalize_cookie_value(resolve_setting(self._creds, "STORYGRAPH_SESSION_COOKIE"))
 
     def _remember_user_token(self) -> str:
-        return (resolve_setting(self._creds, "STORYGRAPH_REMEMBER_USER_TOKEN") or "").strip()
+        return normalize_cookie_value(resolve_setting(self._creds, "STORYGRAPH_REMEMBER_USER_TOKEN"))
 
     def is_configured(self) -> bool:
         # Hardcover and StoryGraph are independent now — each is gated solely by its
@@ -102,20 +122,41 @@ class StorygraphClient:
             return False
         return bool(self._session_cookie() and self._remember_user_token())
 
-    def _cookie_header(self) -> str:
+    def _cookie_header(self, fresh_cookies: Optional[dict] = None) -> str:
+        fresh_cookies = fresh_cookies or {}
         return (
-            f"remember_user_token={self._remember_user_token()}; "
+            f"remember_user_token={fresh_cookies.get('remember_user_token') or self._remember_user_token()}; "
             "cookies_popup_seen=yes; plus_popup_seen=yes; "
-            f"_storygraph_session={self._session_cookie()}"
+            f"_storygraph_session={fresh_cookies.get('_storygraph_session') or self._session_cookie()}"
         )
 
-    def _headers(self, *, accept: str = "text/html,application/xhtml+xml") -> dict:
+    @staticmethod
+    def _rotated_cookies(resp) -> dict:
+        """Session cookies StoryGraph re-issued with a page response.
+
+        StoryGraph sends a new ``_storygraph_session`` with every page, and the page's
+        CSRF token is only accepted together with that new session. A form post that
+        sends the saved cookie instead is redirected to sign-in, which looks exactly
+        like an expired login. Callers pass these to the post that uses the page's token.
+        """
+        jar = getattr(resp, "cookies", None) if resp is not None else None
+        if jar is None or not hasattr(jar, "get"):
+            return {}
+        rotated = {}
+        for name in ("_storygraph_session", "remember_user_token"):
+            value = jar.get(name)
+            if isinstance(value, str) and value:
+                rotated[name] = value
+        return rotated
+
+    def _headers(self, *, accept: str = "text/html,application/xhtml+xml",
+                 fresh_cookies: Optional[dict] = None) -> dict:
         return {
             "User-Agent": (
                 "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
                 "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
             ),
-            "Cookie": self._cookie_header(),
+            "Cookie": self._cookie_header(fresh_cookies),
             "Accept": accept,
             "Origin": self.base_url,
             "Referer": self.base_url,
@@ -255,12 +296,13 @@ class StorygraphClient:
         data: dict | None = None,
         headers: dict | None = None,
         allow_redirects: bool = True,
+        fresh_cookies: dict | None = None,
     ):
         if not self.is_configured():
             return None
 
         url = path if path.startswith("http") else f"{self.base_url}{path}"
-        req_headers = self._headers()
+        req_headers = self._headers(fresh_cookies=fresh_cookies)
         if headers:
             req_headers.update(headers)
 
@@ -343,10 +385,12 @@ class StorygraphClient:
     def book_url(self, book_id: str) -> str:
         return f"{self.base_url}/books/{book_id}"
 
-    def get_book_editions(self, book_id: str) -> list[dict]:
+    def get_book_editions(self, book_id: str, page: int = 1) -> list[dict]:
         """
-        Fetches all editions for a book.
-        Returns a list of dicts with: id, book_id, title, format, pages, audio_seconds, is_audio, language.
+        Fetches one page of a book's editions (StoryGraph lists them a page at a time).
+        Returns a list of dicts with: id, book_id, title, format, pages, audio_seconds, is_audio, language,
+        and status_id: your reading status for that edition (see _parse_status_id), or None when it isn't
+        on your lists.
 
         Mirrors the Lua plugin's findEditions: format from .edition-info p "Format: X" labels,
         pages/duration from p.text-xs.font-light.
@@ -354,7 +398,8 @@ class StorygraphClient:
         if not book_id:
             return []
 
-        resp = self._request(f"/books/{book_id}/editions")
+        path = f"/books/{book_id}/editions" + (f"?page={int(page)}" if page and int(page) > 1 else "")
+        resp = self._request(path)
         if not resp or resp.status_code != 200:
             return []
 
@@ -402,6 +447,10 @@ class StorygraphClient:
                 if is_audio:
                     audio_seconds = _parse_audio_seconds(detail_text)
 
+            # An edition on your lists shows its status label; others show the "add" buttons.
+            status_label = pane.select_one(".read-status-label")
+            status_id = self._parse_status_id(status_label.get_text(" ", strip=True)) if status_label else None
+
             editions.append({
                 "id": ed_id,
                 "book_id": ed_id,
@@ -411,15 +460,78 @@ class StorygraphClient:
                 "audio_seconds": audio_seconds,
                 "is_audio": is_audio,
                 "language": language,
+                "status_id": status_id,
             })
 
         return editions
 
+    def find_shelved_edition(self, book_id: str, first_page: Optional[list] = None,
+                             max_pages: int = SHELVED_EDITION_MAX_PAGES) -> Optional[dict]:
+        """The edition of this book that is already on your StoryGraph lists, or None.
+
+        Linking that edition keeps your reading history in one place: posting to any other edition
+        adds the book to your lists a second time. `first_page` reuses an editions page already fetched.
+        """
+        seen = set()
+        for page in range(1, max_pages + 1):
+            editions = first_page if page == 1 and first_page is not None else self.get_book_editions(book_id, page)
+            ids = {e.get("id") for e in editions or []}
+            if not editions or ids <= seen:  # past the last page
+                return None
+            seen |= ids
+            for edition in editions:
+                if edition.get("status_id"):
+                    return edition
+        return None
+
+    def get_reading_status(self, book_id: str) -> tuple[bool, Optional[int]]:
+        """(read_ok, status_id) for one book: status_id is None when it isn't on your lists."""
+        # A signed-out book page still loads but shows no status, which would read as "not on your lists".
+        cookie_fingerprint = self._session_cookie()
+        if cookie_fingerprint and self._auth_expired_cookie == cookie_fingerprint:
+            return False, None
+        user_book = self.get_user_book(book_id)
+        if not user_book:
+            return False, None
+        return True, user_book.get("status_id")
+
+    def add_to_read_if_untracked(self, book_id: str) -> bool:
+        """Put a newly linked book on To Read, unless it is already on one of your lists.
+
+        Linking used to set To Read unconditionally, which moved books you had read or were reading
+        back to To Read. If the status can't be read, nothing is changed."""
+        ok, status_id = self.get_reading_status(book_id)
+        if not ok:
+            logger.warning("StoryGraph: could not read the status of %s; not setting To Read", book_id)
+            return False
+        if status_id:
+            logger.info("StoryGraph: %s is already on your lists (status %s); status left as is", book_id, status_id)
+            return True
+        return self.update_status(book_id, 1)
+
     def switch_edition(self, from_book_id: str, to_book_id: str) -> bool:
         """
-        Switches the currently tracked edition on StoryGraph.
+        Switches the currently tracked edition on StoryGraph, moving your reading status and history
+        from one edition to the other.
+
+        Only switches when there is something to move: the "from" edition is on your lists and the
+        "to" edition isn't. Otherwise StoryGraph would copy the empty state of an edition you don't have
+        over the one you do. Returns True when nothing needed switching.
         """
         if not from_book_id or not to_book_id or from_book_id == to_book_id:
+            return True
+
+        to_ok, to_status = self.get_reading_status(to_book_id)
+        from_ok, from_status = self.get_reading_status(from_book_id) if to_ok and not to_status else (to_ok, None)
+        if not (to_ok and from_ok):
+            logger.warning("StoryGraph: could not read edition statuses; not switching %s -> %s",
+                           from_book_id, to_book_id)
+            return False
+        if to_status:
+            logger.info("StoryGraph: %s is already on your lists; not switching editions", to_book_id)
+            return True
+        if not from_status:
+            logger.info("StoryGraph: %s isn't on your lists; no edition switch needed", from_book_id)
             return True
 
         # First get the editions page to extract a fresh CSRF token
@@ -448,7 +560,8 @@ class StorygraphClient:
                 "X-Requested-With": "XMLHttpRequest",
                 "Referer": f"{self.base_url}/books/{from_book_id}/editions",
             },
-            allow_redirects=False
+            allow_redirects=False,
+            fresh_cookies=self._rotated_cookies(page),
         )
 
         return bool(resp and resp.status_code in (200, 204, 302, 303))
@@ -486,14 +599,16 @@ class StorygraphClient:
         title = ""
         author = ""
 
-        for selector in ("h1", "[data-testid='book-title']", ".book-title"):
+        # The book page puts the title in an h3 inside the title/author/series block.
+        for selector in (".book-title-author-and-series h3", "h1", "[data-testid='book-title']", ".book-title"):
             node = soup.select_one(selector)
             if node:
                 title = node.get_text(" ", strip=True)
                 if title:
                     break
 
-        for selector in ("a[href^='/authors/']", ".book-author a", ".contributors a"):
+        for selector in (".book-title-author-and-series a[href^='/authors/']", "a[href^='/authors/']",
+                         ".book-author a", ".contributors a"):
             node = soup.select_one(selector)
             if node:
                 author = node.get_text(" ", strip=True)
@@ -538,7 +653,9 @@ class StorygraphClient:
         candidates = []
         if isbn:
             candidates.extend(self.search_books(isbn, ""))
-        candidates.extend(self.search_books(title, author))
+        # An ISBN hit is trusted; a title hit must also be the same volume.
+        candidates.extend(item for item in self.search_books(title, author)
+                          if same_volume(title, item.get("title", "")))
 
         if not candidates:
             return None
@@ -661,6 +778,7 @@ class StorygraphClient:
             "Referer": f"{self.base_url}/books/{book_id}",
         }
         payload = {"authenticity_token": csrf}
+        fresh_cookies = self._rotated_cookies(page)
 
         def post_status(status_name: str):
             return self._request(
@@ -669,6 +787,7 @@ class StorygraphClient:
                 data=payload,
                 headers=headers,
                 allow_redirects=False,
+                fresh_cookies=fresh_cookies,
             )
 
         resp = post_status(status)
@@ -737,6 +856,7 @@ class StorygraphClient:
                 "Referer": f"{self.base_url}/books/{book_id}",
             },
             allow_redirects=False,
+            fresh_cookies=self._rotated_cookies(page),
         )
 
         ok = bool(resp and resp.status_code in (200, 204, 302, 303) and not self._is_sign_in_redirect(resp))

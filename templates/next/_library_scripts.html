@@ -301,8 +301,25 @@
                 if (!filterPanel || filterPanel.hidden) return;
                 filterPanel.hidden = true;
                 if (filterBackdrop) filterBackdrop.hidden = true;
+                setFilterSheetModal(false);
                 filterButton?.setAttribute('aria-expanded', 'false');
                 if (restoreFocus) filterButton?.focus();
+            }
+
+            // On a phone the panel is a modal bottom sheet: the page around it is inert while it is open
+            // (the backdrop stays live, since tapping it closes the sheet).
+            let filterSheetInert = [];
+            function setFilterSheetModal(open) {
+                filterSheetInert.forEach(element => { element.inert = false; });
+                filterSheetInert = [];
+                if (!open || typeof window === 'undefined' || window.innerWidth > 760) return;
+                for (let node = filterPanel; node?.parentElement && node !== document.body; node = node.parentElement) {
+                    Array.from(node.parentElement.children).forEach(sibling => {
+                        if (sibling === node || sibling === filterBackdrop || sibling.inert) return;
+                        sibling.inert = true;
+                        filterSheetInert.push(sibling);
+                    });
+                }
             }
 
             function positionLibraryFilterPopover() {
@@ -318,6 +335,7 @@
                 if (!filterPanel) return;
                 filterPanel.hidden = false;
                 if (filterBackdrop) filterBackdrop.hidden = false;
+                setFilterSheetModal(true);
                 filterButton?.setAttribute('aria-expanded', 'true');
                 positionLibraryFilterPopover();
                 filterPanel.querySelector('[data-filter-close]')?.focus();
@@ -505,6 +523,8 @@
             }
 
             function filterBooks() {
+                // Unpile stacked books first, so every visible book is a direct grid child while counting.
+                clearShelfProps();
                 const filterValues = groupValues(filterSelect);
                 const statusValues = groupValues(statusFilter);
                 const groupedStatus = new Map();
@@ -591,6 +611,7 @@
                 updateFilterButtonLabel();
                 updateFilteredCount();
                 updateSearchHandoff(dashboardSearch ? dashboardSearch.value.trim() : '');
+                placeShelfProps();
 
                 // The first grouping pass must not overwrite saved filters before restore.
                 if (filterInitialized) {
@@ -816,8 +837,46 @@
                 sorted.forEach(el => grid.appendChild(el));
             }
 
+            // Props are decoration: take them out so the sort only orders books, then put them back.
+            function shelfPropsOn() {
+                return !!libraryGrid?.closest('.library-page[data-view="spines"][data-shelf-props="true"]');
+            }
+            function placeShelfProps() {
+                if (shelfPropsOn()) window.bbShelfProps?.place(libraryGrid);
+            }
+            function clearShelfProps() {
+                if (shelfPropsOn()) window.bbShelfProps?.clear(libraryGrid);
+            }
+
+            function flatLibraryView() {
+                return !!libraryGrid?.closest('.library-page:not([data-view="covers"])');
+            }
+            // Shelves and List cannot show stacks, so a grouped series sits together, in reading
+            // order, where its (hidden) stack sorted.
+            function gatherSeries() {
+                const bySeries = new Map();
+                libraryGrid.querySelectorAll(':scope > .book-card[data-series-container-id]').forEach(card => {
+                    const group = document.getElementById(card.dataset.seriesContainerId)?.closest('.series-group');
+                    if (!group || group.parentNode !== libraryGrid) return;
+                    if (!bySeries.has(group)) bySeries.set(group, []);
+                    bySeries.get(group).push(card);
+                });
+                const sequence = card => {
+                    const number = parseFloat(card.dataset.seriesSequence);
+                    return Number.isFinite(number) ? number : Infinity;
+                };
+                bySeries.forEach((cards, group) => {
+                    cards.sort((a, b) => (sequence(a) - sequence(b))
+                        || (Number(a.dataset.seriesOrder || 0) - Number(b.dataset.seriesOrder || 0)));
+                    group.after(...cards);
+                });
+            }
+
             function sortBooks(sortBy, direction) {
+                if (shelfPropsOn()) window.bbShelfProps?.clear(libraryGrid);
                 sortCards(libraryGrid, sortBy, direction);
+                if (seriesGroupingToggle?.checked && flatLibraryView()) gatherSeries();
+                placeShelfProps();
             }
 
             function applySorting(sortBy) {
@@ -910,8 +969,10 @@
             }
 
             function applySeriesGrouping(enabled) {
-                document.body.classList.toggle('series-grouping-off', !enabled);
-                if (enabled) restoreSeriesGroups();
+                // Only Cards shows series stacks; the flat views keep each series together instead.
+                const stacks = enabled && !flatLibraryView();
+                document.body.classList.toggle('series-grouping-off', !stacks);
+                if (stacks) restoreSeriesGroups();
                 else flattenSeriesGroups();
 
                 if (sortSelect) sortBooks(sortSelect.value, sortState[sortSelect.value]);
@@ -1192,6 +1253,17 @@
                 cover.querySelector('.hero-cover-backdrop')?.remove();
                 cover.classList.remove('is-square');
                 const image = cover.querySelector('.cover-image');
+                const page = document.getElementById('library-page');
+                if (page?.dataset.background === 'cover' && !image) page.style.removeProperty('--library-wallpaper');
+                if (page?.dataset.background === 'cover' && image) {
+                    // Follow the hero to a new book; the server rendered the first one.
+                    const wallpaper = () => {
+                        const src = image.isConnected && !image.hidden && image.naturalWidth && (image.currentSrc || image.src);
+                        if (src) page.style.setProperty('--library-wallpaper', 'url(' + JSON.stringify(src) + ')');
+                    };
+                    image.addEventListener('load', wallpaper, {once: true});
+                    if (image.complete) wallpaper();
+                }
                 if (!image) return;
                 const fit = () => {
                     if (!image.isConnected || !image.naturalWidth || cover.querySelector('.hero-cover-backdrop')) return;
@@ -1478,7 +1550,7 @@
                             if (!cards) return;
                             cards.forEach(card => {
                                 updateCtcAlignmentStatus(card, book.ctc_aligned === true);
-                                updateReadalongStatus(card, book.readalong_ready === true);
+                                updateReadalongStatus(card, book.readalong_ready === true, book.readalong_generated === true);
 
                             // Clear progress leaves 0% reset snapshots, so only a state above 0 counts as a position.
                             const hasPosition = Object.values(book.states || {}).some(s => s.percentage > 0);
@@ -1618,8 +1690,8 @@
         const ink = 0.299 * main[0] + 0.587 * main[1] + 0.114 * main[2] > 150 ? '#1c1a17' : '#f3eee4';
         return [hex(main), hex(mean(ranked[1] || ranked[0])), ink];
     }
-    /* Colour each card from its cover. `eager` (Spines) forces hidden lazy covers to load; Covers samples them as they arrive. */
-    function paintSpines(eager) {
+    /* Colour each card from its cover as its lazy image arrives; until then a spine keeps its shelf colour. */
+    function paintSpines() {
         document.querySelectorAll('.library-book-card:not([data-spine-painted])').forEach(card => {
             const img = card.querySelector('.cover-image');
             if (!img) { card.dataset.spinePainted = ''; return; }
@@ -1642,7 +1714,6 @@
                 card.dataset.spineWaiting = '';
                 img.addEventListener('load', sample, { once: true });
             }
-            if (eager) img.loading = 'eager';
         });
     }
     // The server chooses the view before paint; initialize its dependent controls once.
@@ -1652,9 +1723,8 @@
         const selectable = initialLibraryView !== 'spines' || libraryPage.dataset.libraryStyle === 'faceout';
         if (!selectable) setBookSelectMode(false);
         if (selectModeButton) selectModeButton.hidden = !selectable;
-        applySeriesGrouping(initialLibraryView === 'covers' && seriesGroupingToggle.checked);
-        seriesGroupingToggle.disabled = initialLibraryView !== 'covers';
-        paintSpines(initialLibraryView === 'spines');
+        applySeriesGrouping(seriesGroupingToggle.checked);
+        paintSpines();
     }
     function selectedBookIds() {
         return Array.from(new Set(Array.from(document.querySelectorAll('[data-select-book]:checked'), input => input.value)));

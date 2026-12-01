@@ -18,6 +18,8 @@ import glob
 import posixpath
 import threading
 import urllib.parse
+
+from src.utils.config_loader import env_truthy
 import rapidfuzz
 import zipfile
 import shutil
@@ -118,8 +120,8 @@ _GENERATED_CACHE_FILENAME_RE = re.compile(r"^.+_(?:direct|cwa|abs_search)\.[A-Za
 def is_managed_cache_filename(filename: str) -> bool:
     """True when ``filename`` is one the bridge generates into the epub cache.
 
-    Covers provider downloads (``bookfusion_*``, ``storyteller_*``) and the
-    ABS-item acquisition names. Such a file lives in the cache, not the library,
+    Covers provider downloads (``bookfusion_*``, ``storyteller_*``, CWA's
+    ``cwa_*``) and the ABS-item acquisition names. Such a file lives in the cache, not the library,
     so ``EbookParser.resolve_book_path`` checks the cache before walking the
     library for it.
     """
@@ -127,6 +129,7 @@ def is_managed_cache_filename(filename: str) -> bool:
     return (
         name.startswith("bookfusion_")
         or name.startswith("storyteller_")
+        or name.startswith("cwa_")
         or bool(_GENERATED_CACHE_FILENAME_RE.match(name))
     )
 
@@ -171,14 +174,6 @@ class EbookParser:
         "li", "header", "footer", "aside",
         "td", "th", "dt", "dd", "figcaption", "pre"
     }
-    # Direct-child tags whose presence inside a <p> splits its direct text nodes
-    # so that /p[M]/text().0 resolves to only the first fragment. Union of
-    # CRENGINE_FRAGILE_INLINE_TAGS and the extra tags rejected by
-    # kosync_sync_client._FRAGILE_INLINE_SEGMENT_RE — keeps the generator
-    # and the downstream sanitizer in agreement on what counts as fragile.
-    KOREADER_FRAGMENTING_P_CHILD_TAGS = CRENGINE_FRAGILE_INLINE_TAGS | {
-        "mark", "abbr", "cite", "code", "q", "time", "s", "del", "ins"
-    }
     # BeautifulSoup inserts a separator between every text node. That is correct
     # for block boundaries but corrupts inline markup such as ``<b>T</b>he``.
     # ``src.utils.ebook_dom_map.joined_text`` keeps one character at inline
@@ -209,7 +204,7 @@ class EbookParser:
         self._media_overlay_ids_cache = LRUCache(capacity=cache_size)
         self.fuzzy_threshold = int(os.getenv("FUZZY_MATCH_THRESHOLD", 80))
         self.hash_method = os.getenv("KOSYNC_HASH_METHOD", "content").lower()
-        self.useXpathSegmentFallback = os.getenv("XPATH_FALLBACK_TO_PREVIOUS_SEGMENT", "false").lower() == "true"
+        self.useXpathSegmentFallback = env_truthy("XPATH_FALLBACK_TO_PREVIOUS_SEGMENT", "false")
         self.locator_roundtrip_tolerance = int(os.getenv("LOCATOR_ROUNDTRIP_TOLERANCE_CHARS", 2))
 
         # Path-resolution cache: filename -> resolved Path. Avoids repeated 6-7s
@@ -256,6 +251,17 @@ class EbookParser:
     def search_dirs(self) -> list:
         """All directories to search for ebook files: BOOKS_DIR + extra libraries."""
         return [self.books_dir, *self.extra_book_dirs]
+
+    def cached_book_path(self, filename):
+        """Resolve a known local file without scanning a mounted library."""
+        if not is_plain_basename(filename):
+            return None
+        with self._path_cache_lock:
+            cached = self._path_cache.get(filename)
+        if cached is not None and cached.is_file():
+            return cached
+        candidate = safe_cache_path(self.epub_cache_dir, filename)
+        return candidate if candidate and candidate.is_file() else None
 
     def resolve_book_path(self, filename):
         # 0. A name carrying a folder ("Author/Book.epub") is looked up only at that
@@ -636,7 +642,11 @@ class EbookParser:
             filepath = Path(filepath)
             with zipfile.ZipFile(filepath) as archive:
                 def read_entry(name, limit):
-                    if archive.getinfo(name).file_size > limit:
+                    try:
+                        info = archive.getinfo(name)
+                    except KeyError:
+                        raise zipfile.BadZipFile(f"no {name} entry") from None
+                    if info.file_size > limit:
                         raise ValueError(f"Cover extraction entry exceeds {limit} bytes")
                     with archive.open(name) as entry:
                         data = entry.read(limit + 1)
@@ -667,6 +677,7 @@ class EbookParser:
                 candidates = [item for item in images if 'cover-image' in item.get('properties', '').split()]
                 candidates += [item for item in images if item.get('id') in cover_ids]
                 candidates += [item for item in images if 'cover' in item.get('href', '').lower()]
+                found = False
                 for item in candidates:
                     href = urlsplit(item.get('href', ''))
                     if href.scheme or href.netloc:
@@ -684,8 +695,21 @@ class EbookParser:
                     os.replace(temporary_path, output_path)
                     temporary_path = None
                     logger.debug(f"Extracted cover for {filepath.name}")
-                    return True
-                return False
+                    found = True
+                    break
+                # Only after the image read: a corrupt cover entry fails there, not in the OPF.
+                get_persistent_condition_logger().resolve(
+                    logger, f"cover-not-epub:{filepath}", "✅ Cover extraction can read '%s' again", filepath,
+                )
+                return found
+        except zipfile.BadZipFile as e:
+            # A corrupt file or one missing its EPUB entries is a data problem, not a bridge fault.
+            get_persistent_condition_logger().warn(
+                logger, f"cover-not-epub:{filepath}",
+                "⚠️ Error extracting cover from '%s': not a valid EPUB archive (%s: %s)",
+                filepath, type(e).__name__, e, exc_info=True,
+            )
+            return False
         except Exception as e:
             logger.error(f"❌ Error extracting cover from '{filepath}': {e}", exc_info=True)
             return False
@@ -1635,66 +1659,6 @@ class EbookParser:
             current = self._get_parent_node(current)
         return node
 
-    def _p_has_fragmenting_inline_children(self, p_element) -> bool:
-        if p_element is None:
-            return False
-        iterchildren = getattr(p_element, "iterchildren", None)
-        if callable(iterchildren):
-            children = iterchildren()
-        else:
-            children = getattr(p_element, "children", [])
-        for child in children:
-            if self._local_tag_name(child) in self.KOREADER_FRAGMENTING_P_CHILD_TAGS:
-                return True
-        return False
-
-    def _iter_siblings(self, element, forward: bool):
-        if element is None:
-            return
-        itersiblings = getattr(element, "itersiblings", None)
-        if callable(itersiblings):
-            for sib in itersiblings(preceding=not forward):
-                yield sib
-            return
-        attr = "next_sibling" if forward else "previous_sibling"
-        sib = getattr(element, attr, None)
-        while sib is not None:
-            yield sib
-            sib = getattr(sib, attr, None)
-
-    def _element_text_length(self, element) -> int:
-        if element is None:
-            return 0
-        text_content = getattr(element, "text_content", None)
-        if callable(text_content):
-            try:
-                return len((text_content() or "").strip())
-            except Exception:
-                return 0
-        get_text = getattr(element, "get_text", None)
-        if callable(get_text):
-            try:
-                return len(get_text(strip=True) or "")
-            except Exception:
-                return 0
-        return 0
-
-    def _is_clean_p_substitute(self, element) -> bool:
-        if self._local_tag_name(element) != "p":
-            return False
-        if self._p_has_fragmenting_inline_children(element):
-            return False
-        return self._element_text_length(element) > 10
-
-    def _find_clean_p_substitute(self, p_element):
-        for sib in self._iter_siblings(p_element, forward=False):
-            if self._is_clean_p_substitute(sib):
-                return sib
-        for sib in self._iter_siblings(p_element, forward=True):
-            if self._is_clean_p_substitute(sib):
-                return sib
-        return None
-
     def _first_non_empty_direct_text_suffix(self, element) -> Optional[str]:
         if element is None:
             return None
@@ -1737,15 +1701,6 @@ class EbookParser:
     def _build_crengine_safe_text_xpath(self, element, spine_index, html_content) -> str:
         el_tag = self._local_tag_name(element)
         anchor = self._nearest_crengine_anchor(element)
-
-        if self._local_tag_name(anchor) == "p" and self._p_has_fragmenting_inline_children(anchor):
-            substitute = self._find_clean_p_substitute(anchor)
-            if substitute is not None:
-                logger.debug(
-                    f"KOReader XPath: <p> in DocFragment[{spine_index}] has fragmenting "
-                    f"inline children; substituting nearest clean <p> sibling"
-                )
-                anchor = substitute
 
         suffix = self._first_non_empty_direct_text_suffix(anchor)
 
@@ -2012,22 +1967,6 @@ class EbookParser:
                     current_occurrence += 1
 
             logger.warning(f"⚠️ Hybrid Anchor mapping failed for '{search_text}'. Falling back to BS4 structural path.")
-
-            ancestor_p = target_tag
-            while ancestor_p is not None and getattr(ancestor_p, "name", None) not in ("p", "body", "[document]", None):
-                ancestor_p = getattr(ancestor_p, "parent", None)
-            if (
-                ancestor_p is not None
-                and getattr(ancestor_p, "name", None) == "p"
-                and self._p_has_fragmenting_inline_children(ancestor_p)
-            ):
-                substitute = self._find_clean_p_substitute(ancestor_p)
-                if substitute is not None:
-                    logger.debug(
-                        f"KOReader XPath (BS4 fallback): <p> in DocFragment[{target_item['spine_index']}] "
-                        f"has fragmenting inline children; substituting nearest clean <p> sibling"
-                    )
-                    target_tag = substitute
 
             # Build KOReader-compatible strictly positional XPath using BS4 (Fallback)
             path_segments = []

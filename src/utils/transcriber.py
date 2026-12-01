@@ -335,7 +335,8 @@ class AudioTranscriber:
 
         return True, match_ratio
 
-    def transcribe_from_smil(self, abs_id: str, epub_path: Path, abs_chapters: list, full_book_text: str = None, progress_callback=None) -> Optional[list]:
+    def transcribe_from_smil(self, abs_id: str, epub_path: Path, abs_chapters: list, full_book_text: str = None,
+                             progress_callback=None, *, verified_single_track: bool = False) -> Optional[list]:
         """
         Attempts to extract a transcript directly from the EPUB's SMIL overlay data.
         Returns RAW SEGMENTS (list of dicts) if successful, None otherwise.
@@ -348,7 +349,8 @@ class AudioTranscriber:
         logger.info(f"⚡ Fast-Path: Extracting transcript from SMIL for {abs_id}...")
 
         try:
-            transcript = self.smil_extractor.extract_transcript(str(epub_path), abs_chapters)
+            kwargs = {"verified_single_track": True} if verified_single_track else {}
+            transcript = self.smil_extractor.extract_transcript(str(epub_path), abs_chapters, **kwargs)
             if not transcript:
                 return None
 
@@ -691,9 +693,11 @@ class AudioTranscriber:
         progress_callback=None,
         cancellation_token: Optional[CancellationToken] = None,
         expected_duration: Optional[float] = None,
+        language: Optional[str] = None,
     ) -> Optional[list]:
         """
         Main transcription pipeline.
+        ``language`` is the ebook's language code, passed to the provider as a hint.
         Returns: List of segment dicts [{'start': 0.0, 'end': 1.0, 'text': 'foo'}, ...]
         """
         # Note: We no longer check for 'output_file.exists()' here as the primary cache check.
@@ -924,8 +928,12 @@ class AudioTranscriber:
                             # Split if needed
                             downloaded_files.extend(self.split_audio_file(normalized_path, MAX_DURATION_SECONDS))
 
+                    # Every part above either adds a file or raises, so only an empty track list lands here.
                     if not downloaded_files:
-                        raise ValueError("No audio files were successfully downloaded and normalized")
+                        raise ValueError(
+                            "No audio files were successfully downloaded and normalized: "
+                            "the audio source listed no tracks for this book"
+                        )
 
                     # Attribute a shortfall to the source before any later stage can be
                     # blamed for it: this fires when the audio the library served is
@@ -989,7 +997,7 @@ class AudioTranscriber:
 
                 try:
                     # Use the transcription provider
-                    segments = provider.transcribe(local_path)
+                    segments = provider.transcribe(local_path, language=language)
                     vad_used = vad_used or getattr(provider, 'last_vad_filter', False) is True
                     raise_if_cancelled()
                     
@@ -1437,4 +1445,3 @@ class AudioTranscriber:
         except Exception as e:
             logger.error(f"❌ {title_prefix}Error searching transcript '{transcript_path}': {e}", exc_info=True)
         return None
-

@@ -105,6 +105,38 @@ def clone_migrated_database(request, monkeypatch, migrated_database_template):
 
 
 @pytest.fixture(autouse=True)
+def no_kosync_debounce_thread(monkeypatch):
+    """Never start the real KoSync debounce loop: it outlives the test that starts it
+    and its 10 s ticks finalize later tests' open sessions (fixed timestamps). Every
+    PUT also finalizes stale sessions inline, so no test inherits another's either."""
+    from src.api import kosync_server
+
+    def clear_kosync_queues():
+        with kosync_server._kosync_open_sessions_lock:
+            kosync_server._kosync_open_sessions.clear()
+        with kosync_server._kosync_debounce_lock:
+            kosync_server._kosync_debounce.clear()
+
+    monkeypatch.setattr(kosync_server, "_start_kosync_debounce_thread", lambda: None)
+    clear_kosync_queues()
+    yield
+    clear_kosync_queues()
+
+
+@pytest.fixture(autouse=True)
+def fresh_linked_readalong_cache():
+    """Tests reuse EPUB names, so no test may see another's remembered read-along answer."""
+    def clear():
+        web_server = sys.modules.get("src.web_server")
+        if web_server is not None:
+            web_server._linked_readalong_seen.clear()
+
+    clear()
+    yield
+    clear()
+
+
+@pytest.fixture(autouse=True)
 def fast_password_hashing(request, monkeypatch):
     """Use a valid low-cost password hash except in the security contract test."""
     if request.node.get_closest_marker("production_password_hash"):

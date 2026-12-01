@@ -10,8 +10,8 @@
     'failed_retry_later': pgettext('book state', 'failed_retry_later'),
     'failed_permanent': pgettext('book state', 'failed_permanent')
 }.get(mapping.status, mapping.status) %}
-{% set app_labels = {'abs': _('Audiobookshelf'), 'absebook': _('Audiobookshelf Ebook'), 'kosync': _('KoSync'), 'storyteller': _('Storyteller'), 'booklore': _('Grimmory'), 'bookloreaudio': _('Grimmory Audio'), 'bookorbit': _('BookOrbit'), 'bookorbitaudio': _('BookOrbit Audio'), 'kavita': _('Kavita'), 'cwa': _('CWA Kobo Sync'), 'hardcover': _('Hardcover'), 'storygraph': _('StoryGraph'), 'goodreads': _('Goodreads'), 'bookfusion': _('BookFusion')} %}
-{% macro app(key, label, url=none, tracker=false, action=none, linked=false) %}
+{% set app_labels = {'abs': _('Audiobookshelf'), 'absebook': _('Audiobookshelf Ebook'), 'kosync': _('KoSync'), 'storyteller': _('Storyteller'), 'booklore': _('Grimmory'), 'bookloreaudio': _('Grimmory Audio'), 'bookorbit': _('BookOrbit'), 'bookorbitaudio': _('BookOrbit Audio'), 'kavita': _('Kavita'), 'cwa': _('CWA Kobo Sync'), 'hardcover': _('Hardcover'), 'storygraph': _('StoryGraph'), 'goodreads': _('Goodreads'), 'fable': _('Fable'), 'bookfusion': _('BookFusion')} %}
+{% macro app(key, label, url=none, tracker=false, action=none, linked=false, audio_provider=none) %}
 {% if integrations.get(key) %}
 {% set state = mapping.states.get(key, {}) %}
 {% set raw = book_states.get(key) %}
@@ -25,6 +25,10 @@
 {% if action %}<button type="button" data-abs-id="{{ mapping.abs_id }}" data-title="{{ mapping.display_title }}" data-hash="{{ mapping.kosync_doc_id }}" data-has-local-epub="{{ 'true' if mapping.has_local_epub else 'false' }}" data-has-storyteller="{{ 'true' if mapping.storyteller_uuid else 'false' }}" onclick="{{ action }}(event)">{{ _('Change link') if linked else _('Link') }}</button>{% endif %}
 {% if key == 'storyteller' %}<button type="button" onclick='openStorytellerModal({{ mapping.abs_id|tojson }}, {{ mapping.display_title|tojson }})'>{{ _('Fix Link') if mapping.storyteller_legacy_link else (_('Change link') if mapping.storyteller_uuid else _('Link')) }}</button>{% endif %}
 {% if key == 'bookfusion' and linked %}<button type="button" data-bookfusion-unlink>{{ _('Unlink') }}</button>{% endif %}
+{% if audio_provider and mapping.ebook_filename and mapping.sync_mode == 'audiobook' and mapping.audio_source in ('ABS', 'BookOrbit', 'BookLore') and mapping.audio_source != audio_provider %}
+{% if audio_provider in mapping.linked_audio_providers|default({}) %}<button type="button" onclick='unlinkCompanionAudio({{ mapping.abs_id|tojson }}, {{ audio_provider|tojson }}, this)'>{{ _('Unlink') }}</button>
+{% else %}<button type="button" onclick='openCompanionAudio({{ mapping.abs_id|tojson }}, {{ audio_provider|tojson }})'>{{ _('Create link') }}</button>{% endif %}
+{% endif %}
 </div>
 {% endif %}
 {% endmacro %}
@@ -39,9 +43,10 @@
 {% macro chip(url=none) %}{% if url %}<a href="{{ url }}" target="_blank" rel="noopener noreferrer">{{ caller() }}</a>{% else %}<span>{{ caller() }}</span>{% endif %}{% endmacro %}
 <div class="book-chips">{% call chip(mapping.audio_url) %}{{ _('Audio') if mapping.sync_mode != 'ebook_only' else _('Ebook only') }}{% endcall %}{% if mapping.ebook_filename %}{% call chip(mapping.bookorbit_url or mapping.kavita_url or mapping.booklore_url) %}{{ _('Ebook') }}{% endcall %}{% endif %}<span>{{ status_text }}{% if mapping.job_progress is defined %} {{ mapping.job_progress }}%{% endif %}</span>
 <span class="ctc-alignment-badge" {% if not mapping.ctc_aligned %}hidden{% endif %}>{{ _('CTC') }}</span><span class="readalong-badge" {% if not mapping.readalong_ready %}hidden{% endif %}>{{ _('Read-along EPUB ready') }}</span>
-{% for source, label in [('storygraph', _('StoryGraph')), ('goodreads', _('Goodreads'))] %}{% if mapping.get(source ~ '_rating') is not none %}{% call chip(mapping.get(source ~ '_url')) %}{{ label }} {{ mapping.get(source ~ '_rating') }}{% if mapping.get(source ~ '_review_count') %} · {{ ngettext('%(num)s review', '%(num)s reviews', mapping.get(source ~ '_review_count'), num=mapping.get(source ~ '_review_count')) }}{% endif %}{% endcall %}{% endif %}{% endfor %}</div>
+{% for source, label in [('storygraph', _('StoryGraph')), ('goodreads', _('Goodreads')), ('fable', _('Fable'))] %}{% if mapping.get(source ~ '_rating') is not none %}{% call chip(mapping.get(source ~ '_url')) %}{{ label }} {{ mapping.get(source ~ '_rating') }}{% if mapping.get(source ~ '_review_count') %} · {{ ngettext('%(num)s review', '%(num)s reviews', mapping.get(source ~ '_review_count'), num=mapping.get(source ~ '_review_count')) }}{% endif %}{% endcall %}{% endif %}{% endfor %}</div>
 </div></header>
 <section class="book-section book-about" data-book-about{% if not synopsis %} data-synopsis-url="/api/book/{{ mapping.abs_id|urlencode }}/synopsis" hidden{% endif %}><h2>{{ _('About this book') }}</h2><p class="book-about-text is-clamped" data-about-text>{{ synopsis or '' }}</p><button type="button" class="book-about-toggle" data-about-toggle aria-expanded="false" data-more="{{ _('More') }}" data-less="{{ _('Less') }}" hidden>{{ _('More') }}</button></section>
+{% if story_recap %}<section class="book-section book-recap" data-book-recap data-recap-url="/api/book/{{ mapping.abs_id|urlencode }}/recap" hidden><h2>{{ _('Story so far') }}</h2><p class="book-recap-meta" data-recap-meta></p><div class="book-recap-text" data-recap-text></div><details class="book-recap-more" data-recap-characters-wrap hidden><summary>{{ _('Characters') }}</summary><ul class="book-recap-characters" data-recap-characters></ul></details><details class="book-recap-more" data-recap-parts-wrap hidden><summary>{{ _('Part by part') }}</summary><ol class="book-recap-parts" data-recap-parts></ol></details></section>{% endif %}
 <section class="book-section"><h2>{{ _('Where you are') }}</h2><div class="book-thread" aria-label="{{ _('App positions') }}">{% for key,state in mapping.states.items() %}<span style="--position:{{ state.percentage }}%" title="{{ app_labels.get(key,key) }} {{ state.percentage }}%">{{ app_labels.get(key,key) }} {{ state.percentage }}%</span>{% endfor %}</div>
 <progress max="100" value="{{ mapping.unified_progress }}">{{ mapping.unified_progress }}%</progress><p class="your-place">{{ '%.1f'|format(mapping.unified_progress) }}%{% if mapping.last_leader_service %} · {{ _('Last: %(app)s', app=app_labels.get(mapping.last_leader_service, mapping.last_leader)) }}{% endif %}</p>
 {% if mapping.is_out_of_sync %}<p class="sync-warning">{{ _('Out of sync by %(pct)s%%', pct=mapping.sync_warning_pct) }}</p>{% endif %}
@@ -58,9 +63,11 @@
 <div class="book-info"></div>
 </section>
 <section class="book-section"><h2>{{ _('Your apps') }}</h2>
-{% if mapping.audio_source == 'BookLore' %}{{ app('bookloreaudio', _('Grimmory Audio'), mapping.audio_url) }}{% endif %}
-{% if mapping.audio_source == 'BookOrbit' %}{{ app('bookorbitaudio', _('BookOrbit Audio'), mapping.bookorbit_audio_url) }}{% endif %}
-{% if mapping.sync_mode != 'ebook_only' %}{{ app('abs', _('Audiobookshelf'), mapping.abs_url) }}{% endif %}
+{% if mapping.sync_mode != 'ebook_only' %}
+{{ app('bookloreaudio', _('Grimmory Audio'), mapping.audio_url if mapping.audio_source == 'BookLore' else mapping.grimmory_audio_url, audio_provider='BookLore') }}
+{{ app('bookorbitaudio', _('BookOrbit Audio'), mapping.bookorbit_audio_url, audio_provider='BookOrbit') }}
+{{ app('abs', _('Audiobookshelf'), mapping.abs_url, audio_provider='ABS') }}
+{% endif %}
 {{ app('absebook', _('Audiobookshelf Ebook'), get_val('ABS_WEB_URL') or get_user_val('ABS_SERVER')) }}
 {{ app('kosync', _('KoSync'), action='updateKoSyncHash', linked=true) }}
 {{ app('storyteller', _('Storyteller'), get_user_val('STORYTELLER_API_URL') if mapping.storyteller_uuid else none) }}
@@ -71,6 +78,7 @@
 {{ app('hardcover', _('Hardcover'), mapping.hardcover_url, true, 'linkHardcover', mapping.hardcover_book_id) }}
 {{ app('storygraph', _('StoryGraph'), mapping.storygraph_url, true, 'linkStorygraph', mapping.storygraph_book_id) }}
 {{ app('goodreads', _('Goodreads'), mapping.goodreads_url, true, 'linkGoodreads', mapping.goodreads_book_id) }}
+{{ app('fable', _('Fable'), mapping.fable_url, true, 'linkFable', mapping.fable_book_id) }}
 {{ app('bookfusion', _('BookFusion'), 'https://www.bookfusion.com', true, 'linkBookFusion', mapping.bookfusion_linked) }}
 </section>
 <section class="book-section"><h2>{{ _('Recent syncs') }}</h2><p>{{ _('Synced %(when)s', when=mapping.last_sync) }}</p>
@@ -83,8 +91,8 @@
 <button type="button" onclick='markComplete({{ mapping.abs_id|tojson }}, {{ mapping.display_title|tojson }})'>{{ _('Mark Complete') }}</button>
 <button type="button" onclick='clearPosition({{ mapping.abs_id|tojson }})'>{{ _('Clear position') }}</button>
 <button type="button" class="remap-alignment-btn" data-ctc-aligned="{{ 'true' if mapping.ctc_aligned else 'false' }}" {% if mapping.ctc_aligned %}disabled{% endif %} onclick='remapAlignment({{ mapping.abs_id|tojson }}, this)'>{{ _('Already using CTC') if mapping.ctc_aligned else _('Remap alignment') }}</button>
-<button type="button" class="readalong-generate-btn" {% if mapping.readalong_ready %}disabled {% endif %}title="{{ mapping.readalong_ineligible_reason or '' }}" onclick='generateReadalongEpub({{ mapping.abs_id|tojson }}, this)'>{{ _('Create read-along EPUB') }}</button>
-{% if mapping.readalong_audio_ok %}<button type="button" class="readalong-remove-btn" {% if not mapping.readalong_ready %}disabled {% endif %}onclick='removeReadalongEpub({{ mapping.abs_id|tojson }}, this)'>{{ _('Remove read-along EPUB') }}</button>{% endif %}
+<button type="button" class="readalong-generate-btn" {% if mapping.readalong_ready %}hidden {% endif %}title="{{ mapping.readalong_ineligible_reason or '' }}" onclick='generateReadalongEpub({{ mapping.abs_id|tojson }}, this)'>{{ _('Create read-along EPUB') }}</button>
+{% if mapping.readalong_audio_ok %}<button type="button" class="readalong-remove-btn" {% if not mapping.readalong_generated %}hidden {% endif %}onclick='removeReadalongEpub({{ mapping.abs_id|tojson }}, this)'>{{ _('Remove read-along EPUB') }}</button>{% endif %}
 <form class="book-delete" method="POST" target="_top" action="/delete/{{ mapping.abs_id }}"><button type="submit" onclick='return confirm({{ _("Delete this mapping?")|tojson }})'>{{ _('Delete Mapping') }}</button></form>
 </div>{% if mapping.job_last_error %}<div class="book-alert"><h3>{{ _('Alignment needs attention') }}</h3><p>{{ mapping.job_last_error }}</p></div>{% endif %}</section>
 {% if current_user and current_user.is_admin %}<section class="book-section"><h2>{{ _('Technical details') }}</h2><dl><dt>{{ _('Book ID') }}</dt><dd>{{ mapping.abs_id }}</dd><dt>{{ _('KoSync hash') }}</dt><dd>{{ mapping.kosync_doc_id }}</dd><dt>{{ _('Transcript') }}</dt><dd>{{ mapping.transcript_file }}</dd>{% for key,state in mapping.states.items() %}<dt>{{ key }}</dt><dd>{{ state.xpath or state.get('cfi') or '' }}</dd>{% endfor %}</dl></section>{% endif %}</article>

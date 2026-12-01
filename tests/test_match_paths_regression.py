@@ -203,6 +203,60 @@ class TestMatchPathsRegression(unittest.TestCase):
             web_server.reset_current_user_id(token)
 
     @patch("src.web_server.get_kosync_id_for_ebook", return_value="hash-match-1")
+    def test_match_rejects_existing_bookorbit_audio_without_replacing_it(self, _mock_hash):
+        from src.db.models import Book
+
+        db = self.mock_container.mock_database_service
+        db.get_book_by_kosync_id.return_value = Book(abs_id="bookorbit:42", audio_source="BookOrbit")
+        result = self.client.post("/match", data={"audiobook_id": "ab-1", "ebook_filename": "book.epub"})
+        self.assertEqual(result.status_code, 409)
+        db.save_book.assert_not_called()
+        db.migrate_book_data.assert_not_called()
+        db.delete_book.assert_not_called()
+
+    @patch("src.web_server.get_kosync_id_for_ebook", return_value="hash-match-1")
+    def test_bookfusion_match_rejects_an_ebook_paired_with_another_audiobook(self, _mock_hash):
+        from src.db.models import Book
+
+        db = self.mock_container.mock_database_service
+        db.get_book.return_value = None
+        db.get_book_by_kosync_id.return_value = Book(abs_id="bookorbit:42", audio_source="BookOrbit",
+                                                     sync_mode="audiobook")
+
+        def link(book, _bookfusion_id):
+            book.kosync_doc_id = "hash-bf-1"
+
+        with patch("src.web.mapping_creation._link_bookfusion_ebook_source", side_effect=link):
+            saved, message, code = web_server._create_or_update_bookfusion_progress_mapping(
+                audio_source_id="ab-1", audio_title="Example", bookfusion_id="bf-77")
+        self.assertEqual((saved, code), (None, 409))
+        self.assertEqual(message, web_server._AUDIO_MATCH_CONFLICT)
+        db.save_book.assert_not_called()
+        db.delete_book.assert_not_called()
+
+    @patch("src.web_server.get_kosync_id_for_ebook", return_value="hash-match-1")
+    def test_batch_abs_rematch_keeps_ready_alignment_only_for_same_epub(self, _mock_hash):
+        from src.db.models import Book
+
+        db = self.mock_container.mock_database_service
+        for filename, expected in (("book.epub", "active"), ("other.epub", "pending")):
+            with self.subTest(filename=filename):
+                db.get_book.return_value = Book(
+                    abs_id="ab-1", audio_source="ABS", audio_source_id="ab-1",
+                    ebook_filename="book.epub", kosync_doc_id="hash-match-1", status="active",
+                    transcript_source="smil", transcript_file="DB_MANAGED",
+                )
+                db.has_alignment.return_value = True
+                web_server._process_batch_queue([dict(
+                    abs_id="ab-1", audio_source="ABS", duration=42, ebook_filename=filename,
+                    abs_title="Example",
+                )])
+                saved = db.save_book.call_args.args[0]
+                self.assertEqual(saved.status, expected)
+                if expected == "active":
+                    self.assertEqual(saved.transcript_file, "DB_MANAGED")
+
+    @patch("src.web_server.get_kosync_id_for_ebook", return_value="hash-match-1")
     def test_match_route_creates_mapping(self, _mock_kosync):
         response = self.client.post(
             "/match",
@@ -228,6 +282,7 @@ class TestMatchPathsRegression(unittest.TestCase):
         self.mock_container.mock_booklore_client.add_to_shelf.assert_called_once_with("book.epub", "Kobo")
 
     def _merge_into_audiobook(self, existing):
+        existing.sync_mode = "ebook_only"
         db = self.mock_container.mock_database_service
         db.get_book_by_kosync_id.return_value = existing
         with patch("src.web_server.get_kosync_id_for_ebook", return_value="e0262d5cceb927d0aa"):
@@ -1584,6 +1639,7 @@ class TestMatchPathsRegression(unittest.TestCase):
             session_data["suggestions_state_id"] = "state-bulk"
         with web_server.SUGGESTIONS_STATE_LOCK:
             web_server.SUGGESTIONS_STATE_STORE["state-bulk"] = {
+                "owner": web_server._suggestions_cache_scope_key(),
                 "scan_results": [],
                 "scan_cache_by_abs": {
                     "ab-1": {
@@ -1651,6 +1707,7 @@ class TestMatchPathsRegression(unittest.TestCase):
             session_data["suggestions_state_id"] = "state-guard"
         with web_server.SUGGESTIONS_STATE_LOCK:
             web_server.SUGGESTIONS_STATE_STORE["state-guard"] = {
+                "owner": web_server._suggestions_cache_scope_key(),
                 "scan_results": [],
                 "scan_cache_by_abs": {
                     "ok": suggestion("ok", dict(evidence, ebook_filename="ok.epub", display_name="Ok",
@@ -1780,6 +1837,32 @@ class TestMatchPathsRegression(unittest.TestCase):
         self.assertEqual(item2["ebook_source"], "Grimmory")
         self.assertEqual(item2["ebook_source_path"], "/books/cached_exact_two.epub")
 
+    def test_suggestions_state_is_not_handed_to_the_next_reader_on_the_same_session(self):
+        # A reader opening Discover for the first time saw the admin's pairs: login
+        # keeps the browser session, so its state id still pointed at the admin's
+        # newer scan, which the page then saved into the reader's own cache file.
+        def as_user(user_id, fn):
+            token = web_server.set_current_user_id(user_id)
+            try:
+                return fn()
+            finally:
+                web_server.reset_current_user_id(token)
+
+        with self.app.test_request_context("/suggestions"):
+            web_server.session["suggestions_state_id"] = "shared-browser"
+            _, admin_state = as_user(1, web_server._get_suggestions_state)
+            admin_state["scan_cache_by_abs"] = {"bookorbit:5111": {"bridge_key": "bookorbit:5111"}}
+            admin_state["scanned_at"] = time.time()
+
+            _, reader_state = as_user(2, web_server._get_suggestions_state)
+            as_user(2, lambda: web_server._persist_suggestions_state(reader_state))
+            reader_cache = as_user(2, web_server._load_persisted_suggestions_cache)
+            _, admin_again = as_user(1, web_server._get_suggestions_state)
+
+        self.assertEqual(reader_state["scan_cache_by_abs"], {})
+        self.assertEqual(reader_cache["scan_cache_by_abs"], {})
+        self.assertEqual(admin_again["scan_cache_by_abs"], {})
+
     def test_suggestions_add_many_to_queue_prefers_live_state_over_persisted_cache(self):
         # #351 fix: rehydrate must never clobber a fresh in-memory scan. Seed both
         # an in-memory state and a persisted cache for the same bridge key with
@@ -1790,6 +1873,7 @@ class TestMatchPathsRegression(unittest.TestCase):
         # In-memory state has ab-1 pointing at ebook A.
         with web_server.SUGGESTIONS_STATE_LOCK:
             web_server.SUGGESTIONS_STATE_STORE["state-live-wins"] = {
+                "owner": web_server._suggestions_cache_scope_key(),
                 "scan_results": [],
                 "scan_cache_by_abs": {
                     "ab-1": {
@@ -1886,6 +1970,7 @@ class TestMatchPathsRegression(unittest.TestCase):
             session_data["suggestions_state_id"] = "state-open"
         with web_server.SUGGESTIONS_STATE_LOCK:
             web_server.SUGGESTIONS_STATE_STORE["state-open"] = {
+                "owner": web_server._suggestions_cache_scope_key(),
                 "scan_results": [live],
                 "scan_cache_by_abs": {"ab-live": live},
                 "scan_cache_no_match_abs_ids": [],
@@ -2162,6 +2247,7 @@ class TestMatchPathsRegression(unittest.TestCase):
 
         with web_server.SUGGESTIONS_STATE_LOCK:
             web_server.SUGGESTIONS_STATE_STORE["state-dedupe"] = {
+                "owner": web_server._suggestions_cache_scope_key(),
                 "scan_results": [
                     {
                         "bridge_key": "ab-duplicate-1",
@@ -2228,6 +2314,7 @@ class TestMatchPathsRegression(unittest.TestCase):
 
         with web_server.SUGGESTIONS_STATE_LOCK:
             web_server.SUGGESTIONS_STATE_STORE["state-legacy"] = {
+                "owner": web_server._suggestions_cache_scope_key(),
                 "scan_results": [
                     {
                         "bridge_key": "booklore:8655",

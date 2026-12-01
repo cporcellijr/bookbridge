@@ -52,6 +52,9 @@ def generate_readalong_epub(abs_id: str):
     if not web._user_may_modify_book(user, abs_id):
         return web._forbidden_book_response(json_response=True)
 
+    if web._has_linked_readalong(book, resolve_local=True) or abs_id in (web.database_service.get_readalong_ready_book_ids() or ()):
+        return web.jsonify({"success": True, "status": "existing"})
+
     if getattr(book, "sync_mode", "audiobook") == "ebook_only":
         return web.jsonify({
             "success": False,
@@ -211,7 +214,7 @@ def remove_readalong_epub_route(abs_id: str):
     except FileNotFoundError:
         return web.jsonify({"success": True, "removed": False, "message": "Source EPUB not found on disk."})
 
-    resolved = web.resolve_audiobook_folder(clients.bookorbit_client, audio_book_id)
+    resolved = web.resolve_audiobook_folder(clients.bookorbit_client, audio_book_id, require_readable=False)
     output_name = web._readalong_filename(web.Path(epub_path))
     output_path = resolved.folder / output_name if resolved else web.Path(output_name)
     ok = web._remove_readalong_epub_file(clients.bookorbit_client, audio_book_id, output_path)

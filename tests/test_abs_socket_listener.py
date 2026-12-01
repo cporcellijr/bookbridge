@@ -278,6 +278,28 @@ class TestABSSocketListenerDebounce(unittest.TestCase):
             target_abs_id="owned-book", user_id=3
         )
 
+    def test_companion_progress_routes_to_link_owner_and_suppresses_remote_id_echo(self):
+        from src.services.write_tracker import record_write
+
+        self.listener._user_id = 7
+        self.mock_db.get_book.return_value = None
+        self.mock_db.find_book_by_companion_audio.return_value = self._make_active_book('bridge-id', user_id=3)
+        event = {'id': 'progress', 'data': {'libraryItemId': 'abs-copy', 'currentTime': 20}}
+        self.listener._handle_progress_event(event)
+        self.mock_db.find_book_by_companion_audio.assert_called_once_with(7, 'ABS', 'abs-copy')
+        self.mock_sync.queue_suggestion.assert_not_called()
+        self.assertIn('abs-copy', self.listener._pending)
+        self.listener._pending['abs-copy'] = time.time() - 2
+        self.listener._check_and_fire()
+        self.mock_sync.sync_cycle.assert_called_once_with(target_abs_id='bridge-id', user_id=7)
+
+        record_write('ABS', 'abs-copy', user_id=7)
+        self.listener._handle_progress_event(event)
+        self.assertIn('abs-copy', self.listener._pending)
+        self.listener._pending['abs-copy'] = time.time() - 2
+        self.listener._check_and_fire()
+        self.mock_sync.sync_cycle.assert_called_once()
+
     def test_global_listener_suppresses_owner_scoped_self_write(self):
         """A self-write recorded under the resolved owner is suppressed by the
         global listener (the is_own_write check uses the same owner namespace)."""
@@ -437,14 +459,22 @@ class TestKosyncPutInstantSync(unittest.TestCase):
             ks._manager = original_manager
 
     def test_instant_sync_disabled_skips_debounce(self):
-        """PUT should NOT record a debounce event when INSTANT_SYNC_ENABLED=false."""
+        """PUT should NOT record a debounce event when INSTANT_SYNC_ENABLED is off, in any spelling."""
+        for value in ('false', '0', 'off', 'no'):
+            with self.subTest(value=value):
+                self._assert_put_skips_debounce_with_instant_sync(value)
+
+    def _assert_put_skips_debounce_with_instant_sync(self, value):
         import os
         import src.api.kosync_server as ks
         from src.db.models import KosyncDocument
 
-        os.environ['INSTANT_SYNC_ENABLED'] = 'false'
+        os.environ['INSTANT_SYNC_ENABLED'] = value
         mock_db = MagicMock()
         mock_db.get_user_kosync_progress.return_value = None
+        # As in the enabled test: a bare MagicMock State reads as 100% and holds the
+        # push before the instant-sync check, which made this test pass vacuously.
+        mock_db.get_state.return_value = None
         original_db = ks._database_service
         ks._database_service = mock_db
         original_manager = ks._manager

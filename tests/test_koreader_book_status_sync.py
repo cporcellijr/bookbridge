@@ -15,7 +15,6 @@ are taken verbatim from that scan.
 
 import hashlib
 import os
-import shutil
 import unittest
 
 import pytest
@@ -208,7 +207,6 @@ def test_upload_without_device_identity_is_rejected(database):
 # ---------------------------------------------------------------------------
 
 from tests._tmpdirs import process_test_dir
-TEST_DIR = process_test_dir('test_koreader_book_status_sync')
 _LEAKY_ENV = ('DATA_DIR', 'KOSYNC_USER', 'KOSYNC_KEY')
 
 
@@ -221,12 +219,11 @@ class TestKoreaderStatusEndpoints(unittest.TestCase):
         # restored: the next file to build an app would otherwise get this
         # class's database and see the wrong rows (failure mode #17).
         cls._prior_env = {key: os.environ.get(key) for key in _LEAKY_ENV}
-        os.environ['DATA_DIR'] = TEST_DIR
+        # A fresh folder per entry: a shuffled run can re-enter this class while the
+        # previous app still holds its log file open, which Windows will not delete.
+        os.environ['DATA_DIR'] = process_test_dir('test_koreader_book_status_sync')
         os.environ['KOSYNC_USER'] = 'testuser'
         os.environ['KOSYNC_KEY'] = 'testpass'
-        if os.path.exists(TEST_DIR):
-            shutil.rmtree(TEST_DIR)
-        os.makedirs(TEST_DIR, exist_ok=True)
 
         from src import web_server
         web_server.app, _ = web_server.create_app()
@@ -282,6 +279,70 @@ class TestKoreaderStatusEndpoints(unittest.TestCase):
         entry = next(b for b in body["books"] if b["md5"] == md5)
         self.assertEqual(entry["status"], "complete")
         self.assertEqual(entry["modified"], "2026-09-06")
+
+    def test_upload_with_a_rating_starts_the_bookorbit_push(self):
+        from unittest.mock import patch
+        from src.api import kosync_server
+        md5 = _hex("endpoint-rating")
+        body = {"device": "kobo", "device_id": "kobo",
+                "books": [{"md5": md5, "status": "complete", "modified": "2026-11-30", "rating": 4}]}
+        try:
+            with kosync_server._koreader_rating_workers_lock:
+                kosync_server._koreader_rating_workers.clear()
+            with patch("src.api.kosync_server.threading.Thread") as thread:
+                post = self.client.post('/koreader/device-sync/status', headers=self.headers, json=body)
+                self.assertEqual(post.status_code, 200, post.get_data(as_text=True))
+                self.assertIs(thread.call_args.kwargs["target"], kosync_server._run_koreader_rating_worker)
+                # A second upload sets one rerun instead of creating an overlapping worker.
+                body["books"][0]["rating"] = 5
+                second = self.client.post('/koreader/device-sync/status', headers=self.headers, json=body)
+                self.assertEqual(second.status_code, 200, second.get_data(as_text=True))
+                thread.assert_called_once()
+            self.assertEqual(list(kosync_server._koreader_rating_workers.values()), [True])
+        finally:
+            with kosync_server._koreader_rating_workers_lock:
+                kosync_server._koreader_rating_workers.clear()
+
+    def test_serial_rating_worker_flushes_an_upload_arriving_during_a_write(self):
+        from unittest.mock import patch
+
+        from src import web_server
+        from src.api import kosync_server
+        from src.db.models import Book, KosyncDocument
+        from src.utils.user_context import get_current_user_id
+
+        database = web_server.database_service
+        user_id = database._default_user_id()
+        abs_id = "rating-worker-overlap"
+        md5 = _hex(abs_id)
+        database.save_book(Book(abs_id=abs_id, ebook_source="BookOrbit", ebook_source_id="123"))
+        database.save_kosync_document(KosyncDocument(document_hash=md5, linked_abs_id=abs_id, user_id=user_id))
+        written = []
+
+        def upload(stars):
+            response = self.client.post("/koreader/device-sync/status", headers=self.headers, json={
+                "device": "kindle", "books": [{"md5": md5, "status": "complete", "rating": stars}],
+            })
+            self.assertEqual(response.status_code, 200)
+
+        def write_rating(_book_id, stars):
+            self.assertEqual(get_current_user_id(), user_id)
+            if stars == 4:
+                upload(5)
+            written.append(stars)
+            return True
+
+        with patch.dict(getattr(kosync_server, "_koreader_rating_workers", {}), clear=True), \
+             patch("src.api.kosync_server.threading.Thread") as thread, \
+             patch("src.api.kosync_server._discovery_client") as discover:
+            discover.return_value.is_configured.return_value = True
+            discover.return_value.set_personal_rating.side_effect = write_rating
+            upload(4)
+            worker = thread.call_args.kwargs
+            worker["target"](*worker["args"])
+            thread.assert_called_once()
+        self.assertEqual(written, [4, 5])
+        self.assertEqual(database.get_pending_koreader_ratings(user_id), [])
 
     def test_merged_returns_books_the_asking_device_never_reported(self):
         """A device that has never opened a book must still learn its status --

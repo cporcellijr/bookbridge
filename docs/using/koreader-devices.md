@@ -1,5 +1,5 @@
 ---
-description: "KOReader devices with the Bridge Sync plugin: highlights and notes, reading status, History, collections and book delivery."
+description: "KOReader devices with the Bridge Sync plugin: the plugin menu, highlights and notes, reading status, History, collections and book delivery."
 ---
 
 # KOReader devices
@@ -17,7 +17,24 @@ Plain KOReader syncs your reading position with BookBridge. The free **Bridge Sy
 2. **Download plugin (.zip)**, unzip it into `koreader/plugins/` on each device, and restart KOReader.
 </div>
 
-Use the current plugin on every device. After upgrading from an older plugin, close the books you were reading and run **Bridge Sync → Sync Reading Stats** once; your positions and highlights are kept.
+Use the current plugin on every device. After upgrading from an older plugin, close the books you were reading and run **Bridge Sync → Settings → Reading stats & status → Sync stats now** once; your positions and highlights are kept.
+
+## The Bridge Sync menu
+
+In KOReader, **Tools → Bridge Sync** holds:
+
+- **Sync now** syncs every part that is switched on (books, waiting reading sessions, stats and status, highlights) and ends with one message saying how each part went. It is also a gesture action.
+- **This book** (while a book is open) shows where this device is next to each reading app BookBridge syncs the book with, with buttons to send this position or get BookBridge's through KOReader's Progress Sync. With **Story so far** on in BookBridge, it also has **Story so far** and **Characters** buttons.
+- **Sync status** says whether everything is synced, what is waiting to send and when each part last ran.
+- **Settings**, grouped into Connection, Library, Reading stats & status, Highlights, Advanced and About & updates. Long-press an item to see what it does.
+
+**Settings → Library → Get books from BookBridge** turns off every book download, including from Sync now, for readers who get their books through another plugin or USB; sessions, stats and highlights keep syncing. **About & updates → Tell me about updates on wake** checks once a day and offers each new plugin version once.
+
+## Switching between devices and apps
+
+When KOReader opens a book, BookBridge first syncs that book (for up to a second), so a place you reached in another app shows up straight away; if that takes longer, KOReader gets the last known position and the sync finishes in the background. This follows **Instant sync** in Settings. When you close a book, Bridge Sync asks BookBridge to sync it at once; a book closed without Wi-Fi is sent when the device next connects.
+
+A star rating you give on KOReader's end-of-book page is sent with the book's reading status and set as your rating on the BookOrbit book it is linked to.
 
 ## Choose what your devices share
 
@@ -39,15 +56,15 @@ The last two lines are about Audiobookshelf and Storyteller listening time.
 
 ## Highlights and notes
 
-With the plugin installed and the highlights preference on, highlights and notes you make in KOReader sync on their own. In the plugin menu, **Sync Highlights** exchanges them now, and **Sweep All Highlights** sends highlights that were on the device before you installed the plugin.
+With the plugin installed and the highlights preference on, highlights and notes you make in KOReader sync on their own. In the plugin menu, **Settings → Highlights → Sync highlights now** exchanges them now, and **Sweep all highlights** sends highlights that were on the device before you installed the plugin.
 
 Web readers join in when the reader has them set up in **My Integrations**: Grimmory (turn on **Highlight Sync**), BookOrbit (your BookOrbit KOReader sync login), BookFusion (**Highlight Sync**), and Readest or Hardcover.
 
 ## Collections and delivery
 
-- **Sync books** in the plugin downloads your matched books to the device. They arrive identical to the library copy, so they link to BookBridge by themselves.
+- **Settings → Library → Sync library now** in the plugin downloads your matched books to the device. They arrive identical to the library copy, so they link to BookBridge by themselves.
 - **KOReader Collections** (My Integrations) turns your Grimmory shelves or Hardcover lists into KOReader collections. See [KOReader collections](../apps/koreader.md#koreader-collections-optional).
-- **Only download books on these Grimmory shelves** (My Integrations) limits which books **Sync books** puts on the device. Leave it blank for all of them.
+- **Only download books on these Grimmory shelves** (My Integrations) limits which books **Sync library now** puts on the device. Leave it blank for all of them.
 
 ??? info "When two devices disagree about your position"
     Normally the position furthest along wins. **When two KOReader devices disagree** (**Settings → Services →
@@ -58,5 +75,5 @@ Web readers join in when the reader has them set up in **My Integrations**: Grim
 
 ??? info "A book on the device says hash not found"
     The file on the device is not identical to the library copy, for example after a Kindle transfer or a
-    download that changed the file's details. Deliver it with **Sync books** instead, or link it by hand under
+    download that changed the file's details. Deliver it with **Sync library now** instead, or link it by hand under
     **Reader Documents** on Discover's **Search** tab.

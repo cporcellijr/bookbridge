@@ -6,6 +6,228 @@ All notable changes to BookBridge will be documented in this file.
 
 ## [Unreleased]
 
+## [7.15.0] - 2026-12-01
+
+### Added
+
+- **Bridge Sync's menu is easier to find your way around.** In KOReader, Tools → Bridge Sync now holds just
+  **Sync now**, **Sync status** and **Settings**, and Settings is grouped into Connection, Library, Reading stats
+  & status, Highlights, Advanced and About & updates. Each item shows its current value, and long-pressing it says
+  what it does. **Sync now** syncs every part that is switched on (books, waiting reading sessions, stats and
+  status, highlights) and ends with one message saying how each part went. It is also a gesture action. A new
+  **Get books from BookBridge** switch under Library stops every book download, including from Sync now, for
+  readers who get their books through another plugin or USB; sessions, stats and highlights keep syncing. A new install asks about it once while you set it up; an updated device keeps getting no books if all its download options were off.
+  **Sync status** now opens a page that says first whether everything is synced, then what is waiting to send
+  and when each part last ran. While you read, **This book** shows where this device is next to each reading
+  app BookBridge syncs the book with and which one is ahead, with buttons to send this position or get
+  BookBridge's through KOReader's Progress Sync. When Story so far is on in BookBridge, the sheet also has
+  **Story so far** and **Characters** buttons (Story so far is a gesture action too) that show the same recap and
+  characters as the web book page, each on its own page, fetched only when you tap them. Turn on **About & updates → Tell me about updates on wake** and
+  Bridge Sync checks once a day, when the device wakes or Wi-Fi connects, and offers each new version once. Update the Bridge Sync plugin on each
+  device (0.9.26) to get this.
+- **Switching between KOReader and your other reading apps is faster.** When KOReader opens a book, BookBridge
+  first syncs that book (for up to a second), so a place you reached in BookOrbit's reader or player shows up
+  straight away instead of after the next poll. If that takes longer, KOReader gets the last known position as
+  before and the sync finishes in the background. When you close a book, Bridge Sync asks BookBridge to sync it
+  at once, so your other apps have your KOReader position without the usual wait of up to a few minutes.
+  Pausing on a page or putting the device to sleep doesn't trigger it. A book closed without Wi-Fi, or while
+  BookBridge couldn't answer, is sent when the device next connects. Update the Bridge Sync plugin on each
+  device (0.9.26) to get the close part.
+- **Your KOReader star rating reaches BookOrbit.** Rate a book on KOReader's end-of-book page and Bridge Sync
+  (plugin 0.9.26) sends the rating along with the book's reading status; BookBridge then sets it as your rating on
+  the BookOrbit entry the book is linked to. A rating changed on the device is sent again; a rating changed in
+  BookOrbit stays as it is until you change the rating on a device. Ratings in your managed KOReader library
+  are picked up on the plugin's first status sync.
+- **Story so far and characters on the book page.** Turn on Settings → AI → Story so far and the book page shows
+  a "previously on" recap of what you have read, a character list with who each person is and how they are
+  connected, and a part-by-part summary, written by your local Ollama model. It uses completed parts up to
+  your own furthest ebook or aligned audiobook position. Starting at 1%, BookBridge can prepare the part the
+  furthest reader is in. The first recap can take a few minutes if you are already deep into a book. Readers
+  share cached parts when their EPUBs have the same text and section boundaries.
+
+- **Fable is now a tracker.** Like Hardcover, StoryGraph and Goodreads, BookBridge can post your progress and
+  finished books to [Fable](https://fable.co): turn it on under **Settings → Services → Fable**, then enter your
+  Fable email and password under **Account → My Integrations → Fable**. Books move to Currently Reading and
+  Finished as you read, are matched to the copy already on your Fable lists first, and can be
+  relinked from the book's page. The book's Fable rating shows on its card. Fable has no public API, so this uses
+  the same sign-in and app API as Fable's own apps. Contributed by [@jeffhammett](https://github.com/jeffhammett) in #631.
+
+- **Add a second audiobook copy to a book you already have.** If the same audiobook is in more than one of
+  Audiobookshelf, BookOrbit and Grimmory, open the book in the New interface and use **Create link** on the
+  other audio app, or **Link to existing book** on a Discover suggestion. BookBridge checks in the Job Queue
+  that both copies have the same audio files in the same order, then keeps your position in both, so you can
+  listen in either app. Each reader links their own copies, and **Unlink** removes the link without touching
+  the book or its alignment. Contributed by [@monkeCode](https://github.com/monkeCode) in #628.
+
+- **Book requests find and pair what you asked for more often.**
+  - **Search library** under a request that is still waiting for its ebook or audiobook (for example because
+    you added the book to BookOrbit yourself, or its library title is different) lets you look for it by any
+    title and pick the right copy. Copies with the request's author and title (a tagline after the title is
+    fine) are offered, and your pick is paired as the book you asked for. A copy that was delivered but still
+    hasn't been found an hour later shows under **Needs your choice** on the Library page.
+  - A finished BookOrbit request pairs within seconds: BookBridge listens for BookOrbit's request updates and
+    pairs exactly the book BookOrbit says it filed, looked up by its BookOrbit ID. It pairs even when the
+    library title differs from the request (a dropped comma, or a tagline such as "Title: A Space Opera"), and
+    a same-titled copy already in your library is no longer picked while the request is still downloading. A
+    read-along BookBridge generated is never taken as the requested ebook or used for its KOReader link.
+  - **Choose which BookOrbit library your requests go to.** On a shared BookOrbit server, a request that names
+    no library lands in BookOrbit's default library for that format, which may belong to someone else. Your
+    BookOrbit integration now has **Library ID for ebooks I request** and **Library ID for audiobooks I
+    request**; leave them blank to keep BookOrbit's default.
+  - **Requested audiobooks can pair with your Audiobookshelf copy.** If Audiobookshelf scans the folder
+    BookOrbit imports requested audiobooks into, turn on **Pair requested audiobooks with my Audiobookshelf
+    copy of the same files** in your BookOrbit integration. A requested audiobook then pairs the
+    Audiobookshelf item holding the same files, waiting up to 15 minutes ("Waiting for Audiobookshelf to add
+    this audiobook.") and falling back to BookOrbit's copy when no single item matches. Off by default;
+    existing pairings are not moved (#585).
+  - The request dialog asks for the author when there is no ISBN, so BookBridge can recognise the book when it
+    arrives.
+
+- **More ways to make the New interface's Library your own.** Each reader picks their own in Account →
+  Display; Classic is unchanged.
+  - An **Accent colour** (Amber, Teal, Rose, Violet or Blue) for progress bars, highlights and the
+    current-page marker, five more **shelf finishes** (Walnut, Cherry, White, Glass and Pastel), and a
+    **Library background** that shows a soft blur of the book you are reading.
+  - **Shelf props**: plants, candles and stacks of your own books lying flat every few books, with bookends
+    holding up your Spine shelves. Pick which trinkets you want and use **How many trinkets** for fewer or
+    more. Stacked books are still your books: tap one to open it. **Your trinkets** lets you add your own
+    pictures (SVG, PNG or WebP, up to 512 KB each, 12 per reader); only you can see them. Off by default.
+  - **Cover finish** gives face-out books a Hardcover, Paperback or Flat look; Standard keeps today's look.
+
+- **Discover remembers your sort and series grouping.** The sort order and **Group by series** on the Pairs and
+  Ebook Only tabs now stay as you left them after closing the browser, as Library's already do.
+
+- **A read-along made from your exact audiobook file needs no alignment.** When the audiobook is a single file
+  that is byte-for-byte the track inside a read-along EPUB, BookBridge builds its position map from the EPUB's
+  own timings instead of running Whisper or CTC. Contributed by [@monkeCode](https://github.com/monkeCode) in #623.
+
+### Fixed
+
+- **Closing a book sends your reading stats even when Bridge Sync isn't getting books.** With the book
+  download options off, a closed book's stats, reading status and highlights from other devices waited for the
+  next time the device woke. They are now sent a few seconds after you close the book (at most every 5 minutes),
+  with Bridge Sync 0.9.26.
+- **Audiobook progress moves KOReader forward again in books with lots of inline formatting** (#634). In books
+  where most paragraphs carry italics or styling, BookBridge sent KOReader to an earlier, plain paragraph instead
+  of the one you'd reached, and kept sending the same one, so KOReader said the progress was already synchronized.
+  It now points at the paragraph you're actually in.
+
+- **A BookFusion book can be added without an audiobook** (#633). Choosing **No audiobook (ebook only)** with a
+  BookFusion copy, on Discover or the Match page, no longer stops with "BookFusion links require an audio mapping".
+  BookBridge downloads the book from BookFusion and syncs it with KOReader and your other ebook apps.
+
+- **Read-along builds hold up better with BookOrbit audio.** When BookBridge can see your BookOrbit audio files
+  but isn't allowed to read them, it now downloads the audio from BookOrbit instead of failing with
+  "Permission denied". In a long book split into several audio files, the last sentence of each file no longer
+  gets an end time before its start. Ebooks that already carry sentence markup (for example, one previously
+  prepared for read-along elsewhere) no longer fail with "Marker injection changed spine item … text at offset …";
+  BookBridge builds the read-along for them.
+
+- **More of the Classic interface is in Russian.** The request and edition-picker panels, the Job Queue, the Account and
+  integration pages, and the integration field labels added in 7.13 and 7.14 are now translated. Contributed by
+  [@chuzhba1-art](https://github.com/chuzhba1-art) in #636.
+
+- **Builds with the optional CTC aligner install a patched PyTorch.** Building the image with `INSTALL_CTC=true` now
+  requires torch and torchaudio 2.10 or newer, which fixes a high-severity PyTorch advisory. The standard image
+  doesn't include PyTorch and is unchanged. Contributed by [@splitsec2](https://github.com/splitsec2) in #635.
+
+- **Save integrations stays in view and shows when something is unsaved.** On **My Integrations** and an
+  admin's per-user integrations page, in both interfaces, the Save integrations bar now stays at the bottom of
+  the screen while you scroll. It is greyed out until you change something, then lights up with
+  **Unsaved changes**. Undoing every change, or saving, greys it out again, so flipping a switch such as
+  Grimmory's no longer looks saved when it isn't. Linking BookFusion also keeps its switch and saved state
+  in step on both pages. (#632)
+
+- **A sequel no longer links to the first book on Hardcover, StoryGraph or Goodreads.** When BookBridge
+  found a tracker book by title, "Book 2" could match "Book", so progress for book 2 went to book 1. A match
+  by title now has to carry the same volume number; matches by ISBN are unchanged.
+
+- **The StoryGraph link dialog shows the book you linked.** StoryGraph changed its book pages, so BookBridge
+  read every book's title as blank. Reopening the dialog on a linked book then searched again instead of
+  showing your link, and pasting a StoryGraph URL linked a book with no title. Titles read correctly again.
+
+- **A requested book pairs with your Calibre (CWA) copy.** When the other half of a requested book was an
+  ebook in Calibre-Web Automated, the pairing failed with "The pairing could not be saved" once the new file
+  arrived, because BookBridge tried to fetch the ebook from Grimmory. It now fetches it from your CWA.
+- **Discover shows each reader only their own matches.** A reader who signed in on a browser another reader had
+  used could see that reader's Discover pairs, and they were then saved as their own. A new scan replaces them.
+- **Discover recognises an audiobook whose title repeats its series.** An audiobook called "Title: Series,
+  Book 2 (Unabridged)" now counts as the same title as the ebook "Title" when both are Series #2, instead of
+  waiting for review.
+- **Whisper transcribes in the ebook's language.** With **Whisper Language** blank, an audiobook that opens
+  with music could be detected as English, and Whisper then wrote an English translation of the narration that
+  the ebook could never match. When the setting is blank, BookBridge now asks Whisper for the language the
+  ebook names, and detects it only when the ebook names none. A transcript already saved is reused, so for a
+  book that failed this way, delete its saved transcript and retry (see Transcription problems) (#617).
+- **KoSync keeps the newest position across ebook copies.** With furthest-wins off, a newer device update
+  received during a sync cycle survives the cycle's older write, including rewinds and updates on another
+  copy. Contributed by [@jucor](https://github.com/jucor) in #618.
+- **A KOReader device re-sending its last position no longer undoes a newer one.** With furthest-wins off,
+  KOReader re-sends its last position on every sleep, disconnect and close. BookBridge now treats a repeat of
+  the same position from the same device as a re-send, so it no longer outranks a place you reached since on
+  another copy or in another app, or a more recent write to that copy by the sync cycle, another device or
+  **Clear position**. A **Push progress** without turning a page still counts with Bridge Sync 0.9.14 or newer.
+  Contributed by [@jucor](https://github.com/jucor) in #619 and #630.
+- **Linking a book to StoryGraph keeps what you already have there.** Automatch, picking an edition and
+  pasting a URL used to set every linked book to **To Read**, so a book you had read or were reading went
+  back to To Read. Only a book that isn't on your lists is set to To Read now. Automatch links the edition you
+  have already shelved, so the book no longer appears twice, and picking an edition no longer copies an
+  empty edition over yours. Contributed by [@jeffhammett](https://github.com/jeffhammett) in #629.
+- **StoryGraph updates no longer fail as "session expired" while Test passes.** Status, progress and
+  edition changes now send the session StoryGraph re-issues with each page, which its form check requires.
+  Contributed by [@jeffhammett](https://github.com/jeffhammett) in #620.
+- **StoryGraph accepts cookies pasted decoded or URL-encoded.** Cookie-export extensions show the values in
+  different forms; BookBridge now sends them in the encoded form StoryGraph set them in.
+  Contributed by [@jeffhammett](https://github.com/jeffhammett) in #622.
+- **Matching never takes an ebook from another audiobook.** Pairing a second audio copy with an ebook that is
+  already paired with an audiobook used to replace that pairing and its progress. BookBridge now refuses the
+  match and keeps the existing pairing, from every match path; an ebook-only entry is still folded in as
+  before. Contributed by [@monkeCode](https://github.com/monkeCode) in #624.
+- **Match All keeps an Audiobookshelf book's alignment.** Re-matching an aligned audiobook to the same EPUB
+  through **Match All** no longer sends it back to pending, as the single-book Match already did. A changed
+  EPUB is still re-aligned. Contributed by [@monkeCode](https://github.com/monkeCode) in #625.
+- **Read-along EPUBs you already have are recognised.** A linked EPUB that already carries narration (or a
+  BookOrbit entry with read-along on) now shows as a read-along, and **Create read-along** no longer makes a
+  second one. Contributed by [@monkeCode](https://github.com/monkeCode) in #626.
+- **Library covers fall back the same way everywhere.** The hero, the grid and the book page all prefer the
+  EPUB's cover, then the provider's art, then the placeholder, and a renamed EPUB still finds its cover.
+  Contributed by [@monkeCode](https://github.com/monkeCode) in #627.
+- **Bridge Sync accepts the server address as you type it.** A server address with a space around it, a
+  capital `HTTP://`, or no `http://` at all made Bridge Sync report "Server URL is invalid". It now tidies the
+  address and defaults to `http://`, and the message shows the address it tried. Update the Bridge Sync plugin
+  on each device (0.9.13) to get this.
+- **Storyteller read-along files are found in your Storyteller library folder.** When Storyteller was too busy
+  to send a read-along book, BookBridge looked for the file only in a fixed folder and ignored your
+  **Storyteller Library Path** setting. It now looks there first. When the file isn't there either, it says
+  so once and tries again next sync, instead of logging two errors every few minutes.
+- **No second download of a BookOrbit book that has no ebook file.** BookBridge tried the same BookOrbit book
+  twice in each sync and logged an error for the second try; it now tries once.
+- **Fewer repeated warnings for a book whose ebook can't be found.** The "Failed to load ebook text for
+  normalization" warning now appears once per book and app instead of on every change, and BookBridge no
+  longer claims Grimmory isn't configured when Grimmory simply doesn't have the book.
+- **Group series now works on Spine shelves, Face-out shelves and List.** These views showed **Group series**
+  ticked but ignored it. With it on, each series now sits together on the shelf in reading order; turn it off
+  to sort every book on its own.
+- **A newly matched book reaches Bridge Sync right away.** Once a new book finished processing, KOReader's
+  Bridge Sync could take up to 30 minutes to see it, so it didn't download until then. The book list now
+  refreshes as soon as the book is ready. Contributed by [@jucor](https://github.com/jucor) in #615.
+- **KOReader positions near the start of a book sync again.** A KOReader position in the first few percent of
+  a book, such as an Introduction after image-only front matter, was mistaken for a reset to the start and
+  never sent to your other apps. It is now synced; a position further into the book that lands back at the
+  start is still blocked. Contributed by [@jucor](https://github.com/jucor) in #614.
+- **No more phantom jumps from a KOReader update that lands mid-sync.** If KOReader sent a position while a
+  sync was saving the same book, the next sync could measure a far bigger move than you made, or treat a
+  position behind the synced one as reading forward. Contributed by [@jucor](https://github.com/jucor) in #613.
+- **Opening an unstarted book no longer jumps it to the middle.** For a book whose audiobook narrates parts in
+  a different order from the ebook, a KoSync update at 0%, **Sync Now** or Bridge Sync's sync-now on a book
+  nobody had started could move the ebook to mid-book. Zero progress across apps stays put, and early
+  reading progress can still sync when the audiobook and ebook are at different places.
+- **On/off settings accept every spelling.** Settings set in `docker-compose.yml` as `1`, `yes` or `on` now
+  count as on everywhere, and `INSTANT_SYNC_ENABLED` / `ABS_SOCKET_ENABLED` set to `0`, `off` or `no` now turn
+  those features off (only `false` did before).
+- **A book recognised as your Calibre (CWA) copy updates Bridge Sync's book list right away**, instead of up to
+  30 minutes later.
+
 ## [7.14.0] - 2026-11-24
 
 ### Added

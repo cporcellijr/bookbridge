@@ -19,6 +19,7 @@ from .models import (
     HardcoverDetails,
     StorygraphDetails,
     GoodreadsDetails,
+    FableDetails,
     KosyncDocument,
     ReadingSession,
     User,
@@ -33,11 +34,13 @@ from .repositories.booklore import BookloreMixin
 from .repositories.embeddings import EmbeddingsMixin
 from .repositories.suggestions import SuggestionsMixin
 from .repositories.koreader_status import KOReaderStatusMixin
+from .repositories.story_recap import StoryRecapMixin
 from .repositories.credentials import CredentialsMixin
 from .repositories.settings import SettingsMixin
 from .repositories.users import UsersMixin
 from .repositories.jobs import JobsMixin
 from .repositories.goodreads import GoodreadsMixin
+from .repositories.fable import FableMixin
 from .repositories.user_links import UserLinksMixin
 from .repositories.memberships import MembershipsMixin
 from .repositories.kosync_progress import KoSyncProgressMixin
@@ -57,11 +60,13 @@ class DatabaseService(
     EmbeddingsMixin,
     SuggestionsMixin,
     KOReaderStatusMixin,
+    StoryRecapMixin,
     CredentialsMixin,
     SettingsMixin,
     UsersMixin,
     JobsMixin,
     GoodreadsMixin,
+    FableMixin,
     UserLinksMixin,
     MembershipsMixin,
     KoSyncProgressMixin,
@@ -237,6 +242,13 @@ class DatabaseService(
         """True when a book's progress (State or linked KoSync device progress) was written after ``seq``."""
         with DatabaseService._progress_lock:
             return DatabaseService._progress_written_at.get(abs_id, 0) > seq
+
+    @classmethod
+    def progress_written_after(cls, seq: int) -> tuple[list[str], int]:
+        """Books whose progress was written after ``seq``, and the counter's current value."""
+        with DatabaseService._progress_lock:
+            books = [a for a, at in DatabaseService._progress_written_at.items() if at > seq]
+            return books, DatabaseService._progress_seq
 
     @staticmethod
     def _mark_progress_written(session, *abs_ids) -> None:
@@ -627,6 +639,7 @@ class DatabaseService(
                     session.query(HardcoverDetails).filter(HardcoverDetails.abs_id == old_abs_id).delete(synchronize_session=False)
                     session.query(StorygraphDetails).filter(StorygraphDetails.abs_id == old_abs_id).delete(synchronize_session=False)
                     session.query(GoodreadsDetails).filter(GoodreadsDetails.abs_id == old_abs_id).delete(synchronize_session=False)
+                    session.query(FableDetails).filter(FableDetails.abs_id == old_abs_id).delete(synchronize_session=False)
                 except Exception: pass
                 
                 logger.info(f"✅ Migrated data from '{old_abs_id}' to '{new_abs_id}'")

@@ -24,7 +24,7 @@ Search for it on Discover's **Search** tab. When only one half is in your librar
 ![The Get a book dialog](../assets/guide/use-get-dialog.webp){ .bb-shot loading=lazy }
 
 <div class="bb-callouts" markdown>
-1. **Title** and **Author**, filled in for you. **More details** takes an ISBN or series.
+1. **Title** and **Author**, filled in for you. **More details** takes an ISBN or series. Without an ISBN the author is required, so BookBridge can recognise the book when it arrives.
 2. **Existing copy to pair with:** the copy you already have. Choose **Do not pair with a current copy** to just get the book.
 3. **Format:** Ebook, Audiobook or Both.
 4. **Get** sends the request. With Shelfmark you first choose a release from its results.
@@ -36,6 +36,10 @@ Your requests show as **My requests** on Discover and under **Book requests** in
 
 A download with no progress for 30 minutes says so. Nothing is cancelled for you.
 
+## 4. If it isn't found
+
+When a request is still waiting for its ebook or audiobook, for example because you added the book to BookOrbit yourself or its library title is different, use **Search library** under the request. Search by any title; copies with the request's author and title (a tagline after the title is fine) are offered, and the one you pick is paired as the book you asked for. A copy that was delivered but still hasn't been found an hour later shows under **Needs your choice** on the Library page.
+
 ??? info "Setup and options"
     - **Who can use it:** admins always can. Other readers need **Let readers get missing books** turned on in
       **Settings → Library & Matching** (off by default).
@@ -46,5 +50,10 @@ A download with no progress for 30 minutes says so. Nothing is cancelled for you
       library** there so BookBridge asks BookOrbit to scan a new audiobook in.
     - **Follow audiobook requests I make in BookOrbit** also pairs audiobooks you requested inside BookOrbit in the
       last 30 days with your ebook when the title, authors and series match.
+    - **Library ID for ebooks I request** and **Library ID for audiobooks I request** (your BookOrbit
+      integration) send your requests to that BookOrbit library. Blank uses BookOrbit's default library for the
+      format, which on a shared server may belong to someone else.
+    - **Pair requested audiobooks with my Audiobookshelf copy of the same files** links the Audiobookshelf item
+      instead of BookOrbit's copy, for readers who listen in Audiobookshelf and have it scan BookOrbit's folder.
     - New books are found in your BookOrbit library only.
     - See [Shelfmark](../apps/shelfmark.md) and [BookOrbit](../apps/bookorbit.md) for setup.

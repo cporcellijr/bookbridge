@@ -2,6 +2,7 @@
 measure KoSync movement from the position it last saw, not from that write.
 Otherwise the 2,000-character fallback never fires for long books."""
 
+import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -12,6 +13,7 @@ from src.db.database_service import DatabaseService
 from src.db.models import Book, State
 from src.services import write_tracker
 from src.sync_clients.kosync_sync_client import KoSyncSyncClient
+from src.sync_clients.sync_client_interface import LocatorResult, UpdateProgressRequest
 from src.utils.progress_metadata import get_kosync_approved_rewind_at, get_kosync_synced_pct, state_metadata_kwargs
 from src.utils.time_utils import utcnow
 from tests.test_cbz_fixed_page_progress import build_manager, configure_cycle, cycle_client, cycle_state
@@ -81,6 +83,36 @@ def test_2000_chars_at_a_tenth_of_a_percent_syncs_after_put(env, caplog):
     follower.update_progress.assert_called_once()
 
 
+def test_stale_snapshot_skip_preserves_unsynced_delta_for_next_cycle(env):
+    transport = MagicMock()
+    transport.is_configured.return_value = True
+    transport.update_progress.return_value = None
+    transport.get_progress_with_metadata.side_effect = [
+        (0.50, "/body/p[1]", {}),
+        (0.60, "/body/p[2]", {}),
+        (0.60, "/body/p[2]", {}),
+    ]
+    adapter = KoSyncSyncClient(transport, MagicMock())
+    previous = env.db.get_state(env.book.abs_id, "kosync", user_id=env.users[0].id)
+    observed = adapter.get_service_state(env.book, previous)
+    result = adapter.update_progress(env.book, UpdateProgressRequest(
+        LocatorResult(percentage=0.0), current_state=observed,
+    ))
+
+    assert result.success and result.skipped
+    assert result.updated_state["pct"] == 0.60
+    assert result.updated_state["synced_pct"] == START
+    saved = State(
+        abs_id=env.book.abs_id, client_name="kosync", user_id=env.users[0].id,
+        percentage=result.updated_state["pct"], xpath=result.updated_state["xpath"],
+        **state_metadata_kwargs(result.updated_state),
+    )
+    env.db.save_state(saved)
+    next_state = adapter.get_service_state(env.book, saved)
+    assert next_state.previous_pct == START
+    assert next_state.delta == pytest.approx(0.10)
+
+
 def test_page_turns_accumulate_across_puts(env, caplog):
     caplog.set_level('INFO', logger='src.sync_manager')
     first = START + _chars(1_200)
@@ -137,3 +169,37 @@ def test_put_keeps_the_approved_rewind_cutoff(env):
     _put(env, START + _chars(500))
     saved = env.db.get_state('book-1', 'kosync', user_id=env.users[0].id)
     assert get_kosync_approved_rewind_at(saved) == rewind_at
+
+
+def test_a_cycle_save_cannot_land_between_a_puts_read_and_write(env, monkeypatch):
+    # The PUT reads the State for its baseline, then writes. A cycle that saves KoSync
+    # at 70% in between must not be answered with the baseline from before that save.
+    user_id = env.users[0].id
+    real_get_state = env.db.get_state
+    cycle_saved = threading.Event()
+
+    def cycle_saves():
+        env.db.save_state(State(abs_id='book-1', client_name='kosync', user_id=user_id,
+                                percentage=0.70, xpath='/body/p[7]'))
+        cycle_saved.set()
+
+    def read_then_let_the_cycle_in(*args, **kwargs):
+        row = real_get_state(*args, **kwargs)
+        threading.Thread(target=cycle_saves, daemon=True).start()
+        cycle_saved.wait(0.5)
+        return row
+
+    real_save_state = env.db.save_state
+    saves = []
+
+    def recording_save_state(state):
+        saved = real_save_state(state)
+        saves.append(state.percentage)  # in the order the saves completed
+        return saved
+
+    monkeypatch.setattr(env.db, 'get_state', read_then_let_the_cycle_in)
+    monkeypatch.setattr(env.db, 'save_state', recording_save_state)
+    _put(env, 0.71)
+    assert cycle_saved.wait(5)
+    # The PUT's read-modify-write completes first; the cycle's save comes after it.
+    assert saves == [pytest.approx(0.71), pytest.approx(0.70)]

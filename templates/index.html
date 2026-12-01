@@ -41,7 +41,7 @@
             {% if mapping.kosync_doc_id %}
             <img src="/covers/{{ mapping.kosync_doc_id }}.jpg" alt="{{ _('Cover') }}" class="book-cover"
                 loading="lazy" decoding="async"
-                onerror="{% if mapping.cover_url %}this.onerror=null; this.src={{ mapping.cover_url|tojson|forceescape }};{% else %}this.style.display='none'; this.nextElementSibling.classList.remove('hidden');{% endif %}">
+                onerror="{% if mapping.cover_url %}this.onerror=function(){this.style.display='none';this.nextElementSibling.classList.remove('hidden');}; this.src={{ mapping.cover_url|tojson|forceescape }};{% else %}this.style.display='none'; this.nextElementSibling.classList.remove('hidden');{% endif %}">
             <div class="book-cover-placeholder hidden">📖</div>
             {% elif mapping.cover_url %}
             <img src="{{ mapping.cover_url }}" alt="{{ _('Cover') }}" class="book-cover"
@@ -53,7 +53,7 @@
             {% endif %}
             </div>
 
-            {% if mapping.storygraph_rating is not none or mapping.goodreads_rating is not none %}
+            {% if mapping.storygraph_rating is not none or mapping.goodreads_rating is not none or mapping.fable_rating is not none %}
             <div class="rating-badges" aria-label="{{ _('Book ratings') }}">
                 {% if mapping.storygraph_rating is not none %}
                 <span class="rating-badge rating-badge-sg"
@@ -67,6 +67,13 @@
                     title="Goodreads: {{ '%.2f' | format(mapping.goodreads_rating) }}{% if mapping.goodreads_review_count %} {{ ngettext('based on %(num)s review', 'based on %(num)s reviews', mapping.goodreads_review_count, num='{:,}'.format(mapping.goodreads_review_count)) }}{% endif %}">
                     <span class="rating-source">GR</span>
                     <span class="rating-value">{{ '%.1f' | format(mapping.goodreads_rating) }}</span>
+                </span>
+                {% endif %}
+                {% if mapping.fable_rating is not none %}
+                <span class="rating-badge rating-badge-fb"
+                    title="Fable: {{ '%.2f' | format(mapping.fable_rating) }}{% if mapping.fable_review_count %} {{ ngettext('based on %(num)s review', 'based on %(num)s reviews', mapping.fable_review_count, num='{:,}'.format(mapping.fable_review_count)) }}{% endif %}">
+                    <span class="rating-source">FB</span>
+                    <span class="rating-value">{{ '%.1f' | format(mapping.fable_rating) }}</span>
                 </span>
                 {% endif %}
             </div>
@@ -399,6 +406,28 @@
                 </div>
                 {% endif %}
 
+                {% if integrations.fable %}
+                <div class="service-item progress-item-hc">
+                    <a href="{% if mapping.fable_book_id %}{{ mapping.fable_url }}{% else %}#{% endif %}"
+                        {% if mapping.fable_book_id %}target="_blank" rel="noopener noreferrer"{% endif %}
+                        title="{% if mapping.fable_book_id %}Open in Fable{% else %}Link to Fable{% endif %}"
+                        class="hc-link {% if not mapping.fable_book_id %}cursor-pointer{% endif %}"
+                        {% if not mapping.fable_book_id %}data-abs-id="{{ mapping.abs_id }}" onclick="linkFable(event); return false;"{% endif %}>
+                        <img src="/static/fable.svg" alt="FB"
+                            class="service-icon {% if not mapping.fable_book_id %}grayscale-muted{% endif %}">
+                    </a>
+                    <span class="service-name">Fable</span>
+                    <span class="service-value cursor-pointer color-inherit" title="Click to edit Fable link"
+                        data-abs-id="{{ mapping.abs_id }}" onclick="linkFable(event)">
+                        {% if mapping.fable_book_id %}
+                        {% if mapping.states.fable is defined %}
+                        {{ '%.0f' | format(mapping.states.fable.percentage|default(0)) }}%
+                        {% else %}0%{% endif %}
+                        {% else %}<span class="link-icon">+</span>{% endif %}
+                    </span>
+                </div>
+                {% endif %}
+
                 {% if integrations.cwa and (mapping.states.cwa is defined or mapping.ebook_source == 'CWA') %}
                 <div class="service-item" title="{{ _('CWA Kobo Sync') }}">
                     <img src="/static/calibre-web.png" alt="" class="service-icon">
@@ -438,11 +467,11 @@
                                 {% if mapping.ctc_aligned %}disabled title="{{ _('This book already has a CTC alignment map') }}"{% endif %}
                                 onclick='remapAlignment({{ mapping.abs_id|tojson }}, this)'>{% if mapping.ctc_aligned %}✓ {{ _('Already using CTC') }}{% else %}🎯 {{ _('Remap alignment') }}{% endif %}</button>
                             <button type="button" role="menuitem" class="reset-menu-item readalong-generate-btn"
-                                {% if mapping.readalong_ready %}disabled {% endif %}{% if not mapping.readalong_eligible %}title="{{ mapping.readalong_ineligible_reason }}"{% endif %}
+                                {% if mapping.readalong_ready %}hidden {% endif %}{% if not mapping.readalong_eligible %}title="{{ mapping.readalong_ineligible_reason }}"{% endif %}
                                 onclick='generateReadalongEpub({{ mapping.abs_id|tojson }}, this)'>📖 {{ _('Create read-along EPUB') }}</button>
                             {% if mapping.readalong_audio_ok %}
                             <button type="button" role="menuitem" class="reset-menu-item readalong-remove-btn"
-                                {% if not mapping.readalong_ready %}disabled {% endif %}onclick='removeReadalongEpub({{ mapping.abs_id|tojson }}, this)'>🗑️ {{ _('Remove read-along EPUB') }}</button>
+                                {% if not mapping.readalong_generated %}hidden {% endif %}onclick='removeReadalongEpub({{ mapping.abs_id|tojson }}, this)'>🗑️ {{ _('Remove read-along EPUB') }}</button>
                             {% endif %}
                         </div>
                     </div>
@@ -2323,8 +2352,9 @@
                     })
                     .catch(e => console.debug("Forge status check failed", e));
             }
-            // Poll every 5s
-            setInterval(checkForgeStatus, 5000);
+            // Poll every 5s while the tab is visible, and check at once when it is shown again
+            setInterval(() => { if (!document.hidden) checkForgeStatus(); }, 5000);
+            document.addEventListener('visibilitychange', () => { if (!document.hidden) checkForgeStatus(); });
             // Initial check
             document.addEventListener('DOMContentLoaded', checkForgeStatus);
         </script>
@@ -3535,7 +3565,7 @@
                             const card = document.querySelector(`.book-card[data-abs-id="${book.abs_id}"]`);
                             if (!card) return;
                             updateCtcAlignmentStatus(card, book.ctc_aligned === true);
-                            updateReadalongStatus(card, book.readalong_ready === true);
+                            updateReadalongStatus(card, book.readalong_ready === true, book.readalong_generated === true);
 
                             // Update progress percentage text
                             const progressPercent = card.querySelector('.progress-percent');
@@ -3777,6 +3807,43 @@
             </div>
         </div>
         <script src="/static/js/goodreads-modal.js"></script>
+        <div id="fable-modal" class="hc-modal" style="display:none;">
+            <div class="hc-modal-backdrop" onclick="closeFableModal()"></div>
+            <div class="hc-modal-content">
+                <div class="hc-modal-header">
+                    <h3>Link to Fable</h3>
+                    <button class="hc-modal-close" onclick="closeFableModal()" aria-label="Close">×</button>
+                </div>
+                <div class="hc-modal-body">
+                    <div id="fb-loading" class="hc-loading" style="display:none;">
+                        <div class="hc-loading-spinner"></div>
+                        <div class="hc-loading-text">Searching Fable...</div>
+                    </div>
+                    <div id="fb-found" style="display:none;">
+                        <div class="hc-book-info">
+                            <div class="hc-book-title" id="fb-title"></div>
+                            <div class="hc-book-author" id="fb-author"></div>
+                        </div>
+                        <p class="hc-text-muted"><a id="fb-found-url" href="#" target="_blank" rel="noopener noreferrer">Open in Fable</a></p>
+                        <p class="hc-text-muted"><a href="#" onclick="showFableManualInput(); return false;">Wrong book? Enter a URL, ID, or search text</a></p>
+                    </div>
+                    <div id="fb-manual" style="display:none;">
+                        <p>Enter a Fable URL, book ID, or search text:</p>
+                        <input type="text" id="fb-input" placeholder="https://fable.co/book/...">
+                        <button onclick="resolveFableManualInput()">Resolve</button>
+                    </div>
+                    <div id="fb-error" style="display:none;">
+                        <p id="fb-error-msg" class="hc-text-error"></p>
+                        <p class="hc-text-muted"><a href="#" onclick="showFableManualInput(); return false;">Try a URL or search text</a></p>
+                    </div>
+                </div>
+                <div class="hc-modal-footer">
+                    <button class="hc-btn-cancel" onclick="closeFableModal()">Cancel</button>
+                    <button id="fb-link-btn" class="hc-btn-link" onclick="linkSelectedFableBook()" disabled>Link Book</button>
+                </div>
+            </div>
+        </div>
+        <script src="/static/js/fable-modal.js"></script>
         <!-- Storyteller Link Modal -->
         <div id="st-modal" class="hidden">
             <div class="st-modal-content">
@@ -3850,14 +3917,17 @@
                     });
             }
 
-            function updateReadalongStatus(card, ready) {
+            {% include '_companion_audio_script.html' %}
+
+            function updateReadalongStatus(card, ready, generated) {
                 const badge = card && card.querySelector('.readalong-badge');
                 if (badge) badge.hidden = !ready;
-                const menu = card?.querySelector('.reset-menu > button')?._menu || card;
-                // Skip a button mid-action (⏳): its own handler settles it when the request ends.
-                menu?.querySelectorAll('.readalong-generate-btn, .readalong-remove-btn').forEach(b => {
-                    if (!b.textContent.startsWith('⏳')) b.disabled = b.classList.contains('readalong-generate-btn') ? ready : !ready;
-                });
+                const owner = card?.querySelector('.reset-menu > button');
+                const menu = owner?._menu || card?.querySelector('.reset-menu-dropdown');
+                const create = menu?.querySelector('.readalong-generate-btn');
+                if (create) create.hidden = ready;
+                const remove = menu?.querySelector('.readalong-remove-btn');
+                if (remove && generated !== undefined) remove.hidden = !generated;
             }
 
             function _setReadalongBadge(absId, ready) {
@@ -4009,7 +4079,11 @@
                     headers: { 'Content-Type': 'application/json' }
                 }).then(response => response.json())
                     .then(data => {
-                        if (data.success) {
+                        if (data.success && data.status === 'existing') {
+                            _setReadalongBadge(absId, true);
+                            btn.innerHTML = originalText;
+                            btn.disabled = false;
+                        } else if (data.success) {
                             btn.innerHTML = '⏳ ' + {{ _('Generating… (this can take minutes)')|tojson }};
                             setTimeout(() => _pollReadalongEpubStatus(absId, btn, originalText), 5000);
                         } else {

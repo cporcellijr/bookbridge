@@ -6,6 +6,7 @@ import io
 import ipaddress
 import json
 import logging
+import math
 import mimetypes
 import os
 import re
@@ -15,7 +16,8 @@ import unicodedata
 import zipfile
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from contextlib import nullcontext
+from datetime import datetime, timezone
 from functools import wraps
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,6 +27,7 @@ from flask import Blueprint, jsonify, request, send_file, g
 from flask.typing import ResponseReturnValue
 
 from src.api.booklore_client import BookloreClient
+from src.utils.language_key import language_key
 from src.api.hardcover_client import HardcoverClient
 from src.utils.cache_paths import safe_cache_path
 from src.utils.config_loader import env_truthy
@@ -37,6 +40,9 @@ from src.utils.progress_metadata import (
 from src.utils.fixed_page_progress import is_cbz_book, page_from_persisted_state
 from src.utils.time_utils import datetime_to_epoch, utcnow
 from src.utils.user_context import get_current_user_id, set_current_user_id, reset_current_user_id
+from src.services.koreader_rating_push import push_koreader_ratings
+from src.services.story_recap import StoryRecapService, has_recap_text, recap_enabled
+from src.api.ollama_client import OllamaClient
 from src.utils.user_config import (
     _ALLOW_GLOBAL_FALLBACK_KEY,
     global_fallback_allowed,
@@ -46,10 +52,12 @@ from src.utils.user_config import (
 )
 from src.utils.string_utils import calculate_similarity, clean_book_title
 from src.utils.ebook_sources import is_grimmory_source
+from src.utils.service_names import AUDIO_CLIENT_KEYS, SERVICE_DISPLAY_NAMES
 from src.utils.ebook_utils import LRUCache
 from src.services import kosync_device_arbiter, observation_trail
 from src.services.llm_matching import judge_best_candidate
 from src.db.models import State
+from src.db.repositories.koreader_status import koreader_star_rating
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +75,8 @@ _hash_cache = None
 _ebook_dir = None
 _active_scans = set()
 _active_scans_lock = threading.Lock()
+_koreader_rating_workers: dict[int | None, bool] = {}
+_koreader_rating_workers_lock = threading.Lock()
 
 # Bounded auto-discovery: cap concurrent + queued unique scans at 16.
 _MAX_CONCURRENT_DISCOVERY = 2
@@ -112,7 +122,7 @@ _BOOKLORE_SHELF_FILTER_TTL_SECONDS = 120
 # KoSync PUT debounce state
 _kosync_debounce: dict = {}  # {(abs_id, user_id): {'last_event': float, 'title': str, 'synced': bool, 'user_id', 'abs_id'}}
 _kosync_debounce_lock = threading.Lock()
-_device_sync_now_inflight: set = set()  # {(abs_id, user_id)} with a sync-now thread running
+_device_sync_now_inflight: dict = {}  # {(abs_id, user_id): the sync-now or open-refresh thread running}
 _device_sync_now_lock = threading.Lock()
 _debounce_thread_started = False
 _kosync_open_sessions: dict = {}  # {session_key: session_dict}
@@ -792,7 +802,6 @@ def _record_kosync_event(abs_id: str, title: str, user_id=None) -> None:
 
     `user_id` is the BookBridge user the device authenticated as; the debounced
     sync runs for that user only (a device PUT is one person's progress)."""
-    global _debounce_thread_started
     with _kosync_debounce_lock:
         # Key by (abs_id, user_id): two users reading the same shared book must
         # each get their own debounced sync — a bare abs_id key lets the second
@@ -804,9 +813,15 @@ def _record_kosync_event(abs_id: str, title: str, user_id=None) -> None:
             'user_id': user_id,
             'abs_id': abs_id,
         }
+    _start_kosync_debounce_thread()
+
+
+def _start_kosync_debounce_thread() -> None:
+    """Start the debounce loop once per process (the test suite turns this into a no-op)."""
+    global _debounce_thread_started
     if not _debounce_thread_started:
         _debounce_thread_started = True
-        threading.Thread(target=_kosync_debounce_loop, daemon=True).start()
+        threading.Thread(target=_kosync_debounce_loop, daemon=True, name="kosync-debounce").start()
 
 
 def _normalize_kosync_device_value(value: str | None) -> str:
@@ -1011,7 +1026,7 @@ def _persist_grouped_kosync_session(session_data: dict) -> None:
     )
 
     if (
-        os.environ.get("GRIMMORY_READING_SESSIONS", "true").lower() == "true"
+        env_truthy("GRIMMORY_READING_SESSIONS", "true")
         and _manager
         and hasattr(_manager, "booklore_client")
         and _manager.booklore_client
@@ -1096,7 +1111,6 @@ def _update_grouped_kosync_session(book, doc_hash: str, device: str, device_id: 
     if not _database_service or not book or not _supports_estimated_kosync_sessions(device, device_id):
         return
 
-    global _debounce_thread_started
     current_progress = float(percentage or 0.0)
     session_key = _get_kosync_session_key(doc_hash, device, device_id)
     new_session = {
@@ -1154,9 +1168,7 @@ def _update_grouped_kosync_session(book, doc_hash: str, device: str, device_id: 
     if session_to_finalize:
         _persist_grouped_kosync_session(session_to_finalize)
 
-    if not _debounce_thread_started:
-        _debounce_thread_started = True
-        threading.Thread(target=_kosync_debounce_loop, daemon=True).start()
+    _start_kosync_debounce_thread()
 
 
 def _kosync_debounce_loop() -> None:
@@ -1357,11 +1369,13 @@ def authenticate_kosync(username: str, key: str):
     g_user = os.environ.get("KOSYNC_USER")
     g_pw = os.environ.get("KOSYNC_KEY")
     if g_user and username.lower() == g_user.lower() and _kosync_creds_match(key, g_pw):
-        default_uid = None
         try:
             default_uid = _database_service._default_user_id() if _database_service else None
         except Exception:
-            default_uid = None
+            # A failed lookup must not pass as "no users": user_id None skips every book-claim check.
+            logger.warning("KOSync: could not resolve the default user for the global login; refusing it",
+                           exc_info=True)
+            return False, None
         return True, default_uid
     return False, None
 
@@ -1868,13 +1882,14 @@ def _auto_map_ebook_to_audiobook(doc_hash_val, epub_filename, candidate, reason,
     ebook_source, ebook_source_id = _resolve_library_ebook_source(epub_filename, doc_hash_val)
     abs_ebook_item_id = _resolve_abs_ebook_item(epub_filename)
 
+    audio_source = candidate.get("audio_source") or "abs"
     saved = mapping_service.create_audio_mapping_from_match(
-        audio_source="abs",
+        audio_source=audio_source,
         audio_source_id=candidate["abs_id"],
         audio_title=candidate["title"],
         ebook_filename=epub_filename,
         audio_duration=candidate.get("duration") or None,
-        audio_cover_url=f"/api/cover-proxy/{candidate['abs_id']}",
+        audio_cover_url=f"/api/cover-proxy/{candidate['abs_id']}" if audio_source == "abs" else None,
         ebook_source=ebook_source,
         ebook_source_id=ebook_source_id,
         booklore_ebook_id=ebook_source_id if is_grimmory_source(ebook_source) else None,
@@ -1896,7 +1911,7 @@ def _auto_map_ebook_to_audiobook(doc_hash_val, epub_filename, candidate, reason,
 
     ebook_label = f"{saved.ebook_source}:{saved.ebook_source_id}" if saved.ebook_source else "local file"
     logger.info(
-        f"✅ Auto-mapped '{candidate['title']}' (abs {candidate['abs_id']}) ↔ '{epub_filename}' "
+        f"✅ Auto-mapped '{candidate['title']}' ({audio_source} {candidate['abs_id']}) ↔ '{epub_filename}' "
         f"[ebook={ebook_label}] via {reason} (title_sim={candidate.get('title_sim')}, author_sim={candidate.get('author_sim')})"
     )
     if _manager:
@@ -1907,42 +1922,73 @@ def _auto_map_ebook_to_audiobook(doc_hash_val, epub_filename, candidate, reason,
     return saved
 
 
-def _record_user_kosync_state(book, percentage, progress, timestamp, user_id):
+def _bookorbit_edition_audio_candidate(epub_filename, doc_hash=None):
+    """The one unmapped BookOrbit audiobook BookOrbit groups with this EPUB as an edition, else None."""
+    source, source_id = _resolve_library_ebook_source(epub_filename, doc_hash)
+    if source != "BookOrbit":
+        return None
+    try:
+        client = _discovery_client("bookorbit_client")
+        ebook = client.get_book_by_id(int(source_id)) or {}
+    except Exception as e:
+        logger.debug(f"Auto-map: BookOrbit edition lookup failed: {e}")
+        return None
+    audio_ids = ebook.get("editionAudioIds") or []
+    if len(audio_ids) != 1 or (
+            _database_service.get_book(f"bookorbit:{audio_ids[0]}")
+            # A mapping made before BookOrbit was the audio source keeps its old key.
+            or _database_service.get_book_by_audio_source("BookOrbit", str(audio_ids[0]))):
+        return None
+    audio = client.get_book_by_id(int(audio_ids[0]), allow_refresh=False) or {}
+    languages = {language_key(info.get("language")) for info in (ebook, audio)} - {""}
+    if len(languages) > 1:
+        return None
+    return {"audio_source": "BookOrbit", "abs_id": audio_ids[0],
+            "title": audio.get("title") or ebook.get("title") or Path(epub_filename).stem}
+
+
+def _record_user_kosync_state(book, percentage, progress, timestamp, user_id, only_if_missing=False):
     """Persist a KoSync PUT into the per-user State table.
 
     The kosync_documents row is keyed only by document hash, so two users reading
     the same EPUB share that transient row. State is keyed by user and is the
-    durable isolation boundary for subsequent GETs and sync cycles.
+    durable isolation boundary for subsequent GETs and sync cycles. With
+    `only_if_missing` (a re-sent position), it writes only for a reader who has none.
     """
     if not book or user_id is None:
         return
     try:
-        previous = _database_service.get_state(book.abs_id, "kosync", user_id=user_id)
-        # Keep the percentage the cycle last saw, across several PUTs, so the cycle
-        # measures (and accumulates) movement from it instead of seeing a delta of 0.
-        # Keep an approved rewind's cutoff too, as the cycle's own writes do.
-        metadata = state_metadata_kwargs({
-            "synced_pct": get_kosync_synced_pct(previous),
-            "kosync_approved_rewind_at": get_kosync_approved_rewind_at(previous),
-        })
-        if is_cbz_book(book):
-            # PUT updates the wire position immediately. Retain the last synced
-            # page until the cycle consumes it, including across several PUTs,
-            # so a single page turn is still detectable when its pct delta is 0.
+        # Under the lock every KoSync State save takes, so a sync cycle's save cannot
+        # land between this read and write and be answered with a stale baseline.
+        with getattr(_database_service, "kosync_state_lock", None) or nullcontext():
+            previous = _database_service.get_state(book.abs_id, "kosync", user_id=user_id)
+            if only_if_missing and previous is not None:
+                return
+            # Keep the percentage the cycle last saw, across several PUTs, so the cycle
+            # measures (and accumulates) movement from it instead of seeing a delta of 0.
+            # Keep an approved rewind's cutoff too, as the cycle's own writes do.
             metadata = state_metadata_kwargs({
-                "page": page_from_persisted_state(previous),
+                "synced_pct": get_kosync_synced_pct(previous),
                 "kosync_approved_rewind_at": get_kosync_approved_rewind_at(previous),
             })
-        _database_service.save_state(State(
-            abs_id=book.abs_id,
-            client_name="kosync",
-            percentage=float(percentage or 0),
-            timestamp=int(datetime_to_epoch(timestamp)) if timestamp else int(time.time()),
-            last_updated=int(time.time()),
-            xpath=progress or "",
-            user_id=user_id,
-            **metadata,
-        ))
+            if is_cbz_book(book):
+                # PUT updates the wire position immediately. Retain the last synced
+                # page until the cycle consumes it, including across several PUTs,
+                # so a single page turn is still detectable when its pct delta is 0.
+                metadata = state_metadata_kwargs({
+                    "page": page_from_persisted_state(previous),
+                    "kosync_approved_rewind_at": get_kosync_approved_rewind_at(previous),
+                })
+            _database_service.save_state(State(
+                abs_id=book.abs_id,
+                client_name="kosync",
+                percentage=float(percentage or 0),
+                timestamp=int(datetime_to_epoch(timestamp)) if timestamp else int(time.time()),
+                last_updated=int(time.time()),
+                xpath=progress or "",
+                user_id=user_id,
+                **metadata,
+            ))
     except Exception as exc:
         logger.warning(
             "KOSync: failed to persist user-scoped state for '%s' user_id=%s: %s",
@@ -1974,6 +2020,59 @@ def _reader_progress_row(doc_hash: str, kosync_doc, user_id):
         if user_id is None or doc_user_id in (None, user_id):
             progress_row = kosync_doc
     return progress_row
+
+
+def _resent_position_time(doc_hash: str, user_id, device_id, progress, percentage):
+    """The time a device's position was first reported, when the device re-sends it.
+
+    KOReader pushes on every suspend, network disconnect and close, moved or not. Dated
+    on arrival, a re-sent position would outrank one the reader reached since on another
+    copy. Rows keep 6 decimals of the percentage, so it is compared within that."""
+    row = _reader_progress_row(doc_hash, _database_service.get_kosync_document(doc_hash), user_id)
+    if (
+        row is not None and device_id and getattr(row, "device_id", None) == device_id
+        and str(getattr(row, "progress", None) or "") == str(progress or "")  # a client may send a page number
+        and getattr(row, "percentage", None) is not None
+        and abs(float(row.percentage) - float(percentage)) < 1e-6
+    ):
+        return getattr(row, "timestamp", None)
+    return None
+
+
+def _resent_over_newer_report(user_id, doc_hash: str, device_id, progress, percentage) -> bool:
+    """Whether a device re-sends its last report (kept in kosync_device_reports) on a copy
+    that another device or the sync cycle has written since: called when the reader's row
+    no longer shows that report. A copy not linked yet, or a reader with no KoSync State,
+    is handled as any PUT (it gets one), and so is a report that cannot be read."""
+    try:
+        last = _database_service.get_kosync_device_report(doc_hash, device_id, user_id)
+    except Exception as e:
+        logger.warning("KOSync: Could not read the last report of '%s' for doc %s: %s", device_id, doc_hash, e,
+                       exc_info=True)
+        return False
+    if last is None or last[0] != str(progress or "") or abs(last[1] - float(percentage)) >= 1e-6:
+        return False
+    doc = _database_service.get_kosync_document(doc_hash)
+    book_id = getattr(doc, "linked_abs_id", None)
+    row_device = getattr(_reader_progress_row(doc_hash, doc, user_id), "device_id", None)
+    return bool(
+        book_id and row_device and row_device != device_id
+        and _database_service.get_state(book_id, "kosync", user_id=user_id) is not None
+    )
+
+
+def _record_device_report(user_id, doc_hash: str, device_id, progress, percentage) -> None:
+    if device_id:
+        # The position is saved by now. If this fails, the table keeps the device's previous
+        # report until its next one is kept: this one is not recognised when re-sent, and the
+        # device going back to exactly the previous one is ignored while the reader's row for
+        # that copy was last written by another device or the sync cycle.
+        try:
+            _database_service.upsert_kosync_device_report(doc_hash, device_id, str(progress or ""),
+                                                          float(percentage), user_id)
+        except Exception as e:
+            logger.warning("KOSync: Could not keep the last report of '%s' for doc %s: %s", device_id, doc_hash, e,
+                           exc_info=True)
 
 
 def _forward_reading_threshold() -> float:
@@ -2115,6 +2214,21 @@ def kosync_put_progress():
     kosync_doc = _database_service.get_kosync_document(doc_hash)
     request_user_id = getattr(g, 'kosync_user_id', None)
     is_internal = _is_internal_kosync_device(device, device_id)
+    read_started_at = data.get("_bridge_observed_at")
+    if read_started_at is not None and (
+        not is_internal
+        or isinstance(read_started_at, bool)
+        or not isinstance(read_started_at, (int, float))
+        or read_started_at < 946684800
+        or read_started_at > now_ts + 300
+        or not math.isfinite(float(read_started_at))
+    ):
+        logger.warning("KOSync: PUT progress with invalid bridge observation time for doc %s", doc_hash)
+        return jsonify({"error": "Invalid bridge observation time"}), 400
+    progress_timestamp = (
+        datetime.fromtimestamp(read_started_at, timezone.utc).replace(tzinfo=None)
+        if is_internal and read_started_at is not None else now
+    )
     device_key = _get_kosync_device_key(device, device_id)
     may_match = is_internal or _discovery_anchor_may_match(
         request_user_id, doc_hash, device_key, percentage,
@@ -2126,10 +2240,12 @@ def kosync_put_progress():
         put_book = _database_service.get_book(kosync_doc.linked_abs_id)
     if put_book and not _kosync_user_may_access_book(put_book):
         if not is_internal:
-            _database_service.upsert_user_kosync_progress(
-                doc_hash, percentage, progress=progress, device=device,
-                device_id=device_id, timestamp=now, user_id=request_user_id,
-            )
+            with getattr(_database_service, "kosync_state_lock", None) or nullcontext():
+                _database_service.upsert_user_kosync_progress(
+                    doc_hash, percentage, progress=progress, device=device,
+                    device_id=device_id, timestamp=now, user_id=request_user_id,
+                )
+                _record_device_report(request_user_id, doc_hash, device_id, progress, percentage)
         return _defer_kosync_book_access(doc_hash, put_book, source="put", discover=may_match)
 
     # Optional "furthest wins" protection
@@ -2218,10 +2334,12 @@ def kosync_put_progress():
                     doc_hash, put_book, user_id=request_user_id,
                     exact=getattr(put_book, "kosync_doc_id", None) == doc_hash,
                 )
-            _database_service.upsert_user_kosync_progress(
-                doc_hash, percentage, progress=progress, device=device,
-                device_id=device_id, timestamp=now, user_id=request_user_id,
-            )
+            with getattr(_database_service, "kosync_state_lock", None) or nullcontext():
+                if _database_service.upsert_user_kosync_progress(
+                    doc_hash, percentage, progress=progress, device=device,
+                    device_id=device_id, timestamp=now, user_id=request_user_id,
+                ) is not None:  # Kept nowhere without accounts: then it is no report to compare with.
+                    _record_device_report(request_user_id, doc_hash, device_id, progress, percentage)
             logger.info(
                 "KOSync: Held progress from '%s' for doc %s (%.2f%%): '%s' is at %.2f%% and "
                 "this copy hasn't been sent that position yet",
@@ -2279,6 +2397,9 @@ def kosync_put_progress():
                     "(user has higher: %.2f%% vs new %.2f%%): awaiting fresh forward reading",
                     device, doc_hash, baseline_pct * 100, new_pct * 100,
                 )
+                # Still this device's last report: a later re-send must be compared with it.
+                with getattr(_database_service, "kosync_state_lock", None) or nullcontext():
+                    _record_device_report(request_user_id, doc_hash, device_id, progress, percentage)
                 return jsonify({
                     "document": doc_hash,
                     "timestamp": int(datetime_to_epoch(baseline.timestamp)) if baseline and baseline.timestamp else int(datetime_to_epoch(now))
@@ -2297,7 +2418,7 @@ def kosync_put_progress():
             percentage=percentage,
             device=device,
             device_id=device_id,
-            timestamp=now,
+            timestamp=progress_timestamp,
             user_id=request_user_id,
         )
         logger.info(f"KOSync: New document tracked: {doc_hash} from device '{device}'")
@@ -2321,23 +2442,62 @@ def kosync_put_progress():
         else:
             kosync_doc.device = device
             kosync_doc.device_id = device_id
-        kosync_doc.timestamp = now
+        kosync_doc.timestamp = progress_timestamp
         if request_user_id is not None and not is_internal:
             kosync_doc.user_id = request_user_id
 
-    if not foreign_row:
-        _database_service.save_kosync_document(kosync_doc)
-    if not is_internal:
+    # Serialize accepted progress persistence with the snapshot check. A device update that
+    # arrives after the cycle read must not be overwritten by that cycle's push.
+    resent_at = None
+    with getattr(_database_service, "kosync_state_lock", None) or nullcontext():
+        if not is_internal:
+            # Dated when it becomes readable: a cycle read that missed it started earlier.
+            # With latest-wins, a position the device re-sends keeps the time it was first reported, unless marked deliberate.
+            if not (furthest_wins or isinstance(data.get("metadata"), dict) and data["metadata"].get("deliberate") is True):
+                resent_at = _resent_position_time(doc_hash, request_user_id, device_id, progress, percentage)
+                if resent_at is None and _resent_over_newer_report(
+                    request_user_id, doc_hash, device_id, progress, percentage,
+                ):
+                    # The row no longer shows this report: what the copy holds now is more recent.
+                    logger.info(
+                        "KOSync: Ignored progress re-sent by '%s' for doc %s (%.2f%%): this copy has "
+                        "been written since that device reported it", device, doc_hash, float(percentage) * 100,
+                    )
+                    return jsonify({"document": doc_hash, "timestamp": int(datetime_to_epoch(now))}), 200
+            progress_timestamp = kosync_doc.timestamp = resent_at or utcnow()
+        if is_internal and read_started_at is not None and put_book and not furthest_wins:
+            rows = _database_service.get_user_kosync_progress_for_book(
+                put_book.abs_id, user_id=request_user_id,
+            )
+            if not rows:
+                rows = _database_service.get_kosync_documents_for_book(put_book.abs_id)
+                if request_user_id is not None:
+                    rows = [row for row in rows if getattr(row, "user_id", None) in (None, request_user_id)]
+            # Rows are dated to the microsecond, so compare against the snapshot rounded the
+            # same way: the raw float can sit just below the bridge's own row from it.
+            snapshot_at = parse_service_timestamp(progress_timestamp) or read_started_at
+            newer_device_row = any(
+                (parse_service_timestamp(row.timestamp) or 0) > snapshot_at
+                for row in rows
+            )
+            if newer_device_row:
+                logger.info(
+                    "KOSync: Ignored stale bridge write for doc %s; device progress arrived after the cycle read",
+                    doc_hash,
+                )
+                return jsonify({"document": doc_hash, "message": "Newer device progress was received"}), 409
+        if not foreign_row:
+            _database_service.save_kosync_document(kosync_doc)
+        # Every accepted write is recorded for the user who made it, including
+        # bridge pushes; the per-user row is the GET isolation boundary.
+        _database_service.upsert_user_kosync_progress(
+            doc_hash, percentage, progress=progress, device=device,
+            device_id=device_id, timestamp=progress_timestamp, user_id=request_user_id,
+        )
+        if not is_internal:
+            _record_device_report(request_user_id, doc_hash, device_id, progress, percentage)
+    if not is_internal and not resent_at:
         _record_recent_external_kosync_put(doc_hash, device, device_id, percentage, now_ts, request_user_id)
-    # Every accepted write is recorded for the user who made it, the bridge's own
-    # pushes included: the shared row is one slot that changes owner whenever another
-    # user's device writes to it, so a position kept only there is lost the moment
-    # that happens. The per-user row is what a GET reads first. No-op for a
-    # no-accounts install, which keeps using the shared row.
-    _database_service.upsert_user_kosync_progress(
-        doc_hash, percentage, progress=progress, device=device,
-        device_id=device_id, timestamp=now, user_id=request_user_id,
-    )
 
     # Update linked book if exists
     linked_book = None
@@ -2368,8 +2528,12 @@ def kosync_put_progress():
             return _defer_kosync_book_access(doc_hash, linked_book, source="put", discover=may_match)
         # A match route may have linked this hash itself, skipping _register_hash_for_book.
         _adopt_cwa_identity(doc_hash, linked_book)
-        _record_user_kosync_state(linked_book, percentage, progress, now, request_user_id)
-        if linked_book.kosync_doc_id and linked_book.kosync_doc_id != doc_hash:
+        # A re-send is no new position: the State and the sync cycle keep theirs (a State
+        # is written only for a reader who has none).
+        _record_user_kosync_state(
+            linked_book, percentage, progress, now, request_user_id, only_if_missing=bool(resent_at),
+        )
+        if not resent_at and linked_book.kosync_doc_id and linked_book.kosync_doc_id != doc_hash:
             # The sync cycle reads that State back with a GET on the book's own hash.
             _record_recent_external_kosync_put(
                 linked_book.kosync_doc_id, device, device_id, percentage, now_ts, request_user_id,
@@ -2398,8 +2562,9 @@ def kosync_put_progress():
                 )
 
     if linked_book:
-        # _record_user_kosync_state already wrote the per-user State; it keeps the
-        # cycle's last-seen position as the baseline so delta detection still works.
+        # _record_user_kosync_state already wrote the per-user State (a re-send only when
+        # there was none); it keeps the cycle's last-seen position as the baseline so
+        # delta detection still works.
         logger.debug(f"KOSync: Updated linked book '{linked_book.abs_title}' to {percentage:.2%}")
 
         # Debounce sync trigger — wait until the reader stops turning pages
@@ -2418,12 +2583,14 @@ def kosync_put_progress():
             except Exception as e:
                 logger.warning(f"KOSync session grouping failed for '{linked_book.abs_id}': {e}", exc_info=True)
 
-        instant_sync_enabled = os.environ.get('INSTANT_SYNC_ENABLED', 'true').lower() != 'false'
+        instant_sync_enabled = env_truthy('INSTANT_SYNC_ENABLED', 'true')
         if is_internal:
             # Internal writes (sync/reset flows) should cancel any pending user debounce
             # event for this book so we don't replay stale progress right after a reset.
             with _kosync_debounce_lock:
-                cleared = [k for k in _kosync_debounce if k[0] == linked_book.abs_id]
+                # Only this reader's: another reader's pending device progress still needs its sync.
+                own_key = (linked_book.abs_id, getattr(g, 'kosync_user_id', None))
+                cleared = [k for k in _kosync_debounce if k == own_key]
                 for k in cleared:
                     del _kosync_debounce[k]
                 if cleared:
@@ -2660,6 +2827,97 @@ def device_sync_book_lookup() -> ResponseReturnValue:
     return jsonify({"books": books})
 
 
+@kosync_sync_bp.route('/device-sync/books/by-hash', methods=['GET'])
+@kosync_sync_bp.route('/koreader/device-sync/books/by-hash', methods=['GET'])
+@kosync_auth_required
+def device_sync_book_by_hash() -> ResponseReturnValue:
+    """The reader's book for a KOReader document hash, with each reading app's position.
+
+    For the plugin's "This book" sheet. Pass ``hash`` once or more (KOSync's own
+    digest, the file's partial MD5); the first one linked to a book the device's
+    user has wins. Read-only: an unknown hash is not resolved or registered here,
+    so the sheet shows "not matched yet" until KOSync has synced the book once.
+    Trackers are left out; ``pct`` is a 0-1 fraction, ``seconds`` set for audio.
+    """
+    if _database_service is None:
+        return jsonify({"error": "Database unavailable"}), 503
+    db = _database_service
+    book = None
+    for doc_hash in request.args.getlist('hash')[:4]:
+        doc_hash = (doc_hash or '').strip().lower()
+        if not doc_hash:
+            continue
+        doc = db.get_kosync_document(doc_hash)
+        abs_id = getattr(doc, "linked_abs_id", None) or getattr(db.get_book_by_kosync_id(doc_hash), "abs_id", None)
+        book = _device_claimed_book(abs_id) if abs_id else None
+        if book is not None:
+            break
+    if book is None:
+        return jsonify({"error": "Book not matched"}), 404, _NO_STORE
+
+    positions = []
+    for state in db.get_states_for_book(book.abs_id, user_id=getattr(g, "kosync_user_id", None)):
+        key = (state.client_name or "").lower()
+        name = SERVICE_DISPLAY_NAMES.get(key)
+        if name is None or state.percentage is None:
+            continue
+        audio = key in AUDIO_CLIENT_KEYS
+        positions.append({
+            "service": key,
+            "name": name,
+            "audio": audio,
+            "pct": min(max(float(state.percentage), 0.0), 1.0),
+            "seconds": float(state.timestamp) if audio and state.timestamp is not None else None,
+            "updated_at": state.service_updated_at or state.last_updated,
+        })
+    positions.sort(key=lambda item: item["updated_at"] or 0, reverse=True)
+    return jsonify({
+        "abs_id": book.abs_id,
+        "title": getattr(book, "abs_title", None),
+        "status": getattr(book, "status", None),
+        "positions": positions,
+        "recap": recap_enabled() and has_recap_text(book),
+    }), 200, _NO_STORE
+
+
+# Per-reader answers behind custom auth headers: no shared cache may keep them.
+_NO_STORE = {"Cache-Control": "private, no-store"}
+
+
+@kosync_sync_bp.route('/device-sync/books/<path:abs_id>/recap', methods=['GET'])
+@kosync_sync_bp.route('/koreader/device-sync/books/<path:abs_id>/recap', methods=['GET'])
+@kosync_auth_required
+def device_sync_book_recap(abs_id: str) -> ResponseReturnValue:
+    """The reader's story so far and characters, as on the web book page, for the plugin.
+
+    Same position rule and background build as ``/api/book/<abs_id>/recap``; the
+    per-part summaries are left out to keep the answer small.
+    """
+    book = _device_claimed_book(abs_id)
+    if book is None:
+        return jsonify({"error": "Book not available"}), 404, _NO_STORE
+    if not recap_enabled():
+        return jsonify({"state": "off"}), 404, _NO_STORE
+    try:
+        states = _database_service.get_states_for_book(abs_id, user_id=getattr(g, "kosync_user_id", None))
+        service = StoryRecapService(_database_service, _container.ebook_parser(), OllamaClient(),
+                                    getattr(_manager, "alignment_service", None))
+        view = service.reader_view(book, states)
+    except Exception as exc:
+        logger.warning("Story recap unavailable for %s: %s", abs_id, exc, exc_info=True)
+        return jsonify({"state": "unavailable"}), 200, _NO_STORE
+    return jsonify({
+        "state": view.get("state"),
+        "recap": view.get("recap"),
+        "through": view.get("through"),
+        "building": bool(view.get("building")),
+        "characters": [
+            {key: person.get(key) for key in ("name", "role", "description", "connections")}
+            for person in view.get("characters") or []
+        ],
+    }), 200, _NO_STORE
+
+
 @kosync_sync_bp.route('/device-sync/books/<path:abs_id>/word-map', methods=['GET'])
 @kosync_sync_bp.route('/koreader/device-sync/books/<path:abs_id>/word-map', methods=['GET'])
 @kosync_auth_required
@@ -2714,14 +2972,18 @@ def device_sync_now(abs_id: str) -> ResponseReturnValue:
     key = (abs_id, user_id)
     with _device_sync_now_lock:
         already_running = key in _device_sync_now_inflight
-        _device_sync_now_inflight.add(key)
+        if already_running:
+            # One thread per book and reader; a repeat while it runs becomes one queued follow-up.
+            # Queued under the lock so the running thread's exit always dispatches it.
+            _manager._queue_pending_sync(abs_id, user_id=user_id)
+        else:
+            worker = threading.Thread(target=_run_device_sync_now, args=(key, target, kwargs), daemon=True)
+            _device_sync_now_inflight[key] = worker
+            worker.start()
     if already_running:
-        # One thread per book and reader; a repeat while it runs becomes one queued follow-up.
-        _manager._queue_pending_sync(abs_id, user_id=user_id)
         logger.info(f"⚡ Device sync-now: '{getattr(book, 'abs_title', abs_id)}' already syncing, queued a follow-up")
         return jsonify({"started": True, "abs_id": abs_id}), 202
     logger.info(f"⚡ Device sync-now: syncing '{getattr(book, 'abs_title', abs_id)}'")
-    threading.Thread(target=_run_device_sync_now, args=(key, target, kwargs), daemon=True).start()
     return jsonify({"started": True, "abs_id": abs_id}), 202
 
 
@@ -2731,7 +2993,11 @@ def _run_device_sync_now(key: tuple, target, kwargs: dict) -> None:
         target(**kwargs)
     finally:
         with _device_sync_now_lock:
-            _device_sync_now_inflight.discard(key)
+            _device_sync_now_inflight.pop(key, None)
+        # A follow-up queued while this ran may have missed the cycle's own dispatch.
+        dispatch = getattr(_manager, "_dispatch_pending_syncs", None)
+        if dispatch is not None:
+            dispatch()
 
 
 @kosync_sync_bp.route('/device-sync/statistics', methods=['POST'])
@@ -2919,6 +3185,7 @@ def koreader_upload_book_status():
             "md5": book.get("md5"),
             "status": status,
             "modified": book.get("modified"),
+            "rating": koreader_star_rating(book.get("rating")),
         })
 
     user_id = getattr(g, "kosync_user_id", None)
@@ -2936,7 +3203,49 @@ def koreader_upload_book_status():
         )
         return jsonify({"error": "Failed to persist status upload"}), 500
 
+    if accepted and any(row["rating"] is not None for row in accepted_rows):
+        _schedule_koreader_rating_push(user_id)
     return jsonify({"enabled": True, "accepted": int(accepted or 0), "rejected": rejected}), 200
+
+
+def _push_koreader_ratings(user_id: int | None) -> None:
+    """Write the device's changed star ratings to the reader's BookOrbit."""
+    token = set_current_user_id(user_id)
+    try:
+        push_koreader_ratings(_database_service, _discovery_client("bookorbit_client"), user_id)
+    except Exception as e:
+        logger.error("KOReader rating push to BookOrbit failed for user %s: %s", user_id, e, exc_info=True)
+    finally:
+        reset_current_user_id(token)
+
+
+def _schedule_koreader_rating_push(user_id: int | None) -> None:
+    """Coalesce this user's rating uploads onto one worker plus one rerun."""
+    with _koreader_rating_workers_lock:
+        if user_id in _koreader_rating_workers:
+            _koreader_rating_workers[user_id] = True
+            return
+        _koreader_rating_workers[user_id] = False
+    try:
+        threading.Thread(target=_run_koreader_rating_worker, args=(user_id,), daemon=True,
+                         name="koreader-rating-push").start()
+    except RuntimeError as exc:
+        with _koreader_rating_workers_lock:
+            _koreader_rating_workers.pop(user_id, None)
+        logger.warning("⭐ KOReader rating: could not start push worker for user %s: %s",
+                       user_id, exc, exc_info=True)
+
+
+def _run_koreader_rating_worker(user_id: int | None) -> None:
+    """Run a user's rating push serially and consume uploads that arrived meanwhile."""
+    while True:
+        _push_koreader_ratings(user_id)
+        with _koreader_rating_workers_lock:
+            if _koreader_rating_workers.get(user_id):
+                _koreader_rating_workers[user_id] = False
+                continue
+            _koreader_rating_workers.pop(user_id, None)
+            return
 
 
 @kosync_sync_bp.route('/device-sync/status/merged', methods=['GET'])
@@ -3363,7 +3672,7 @@ def kosync_upload_sessions():
         # Forward to Grimmory if configured
         if (
             book
-            and os.environ.get("GRIMMORY_READING_SESSIONS", "true").lower() == "true"
+            and env_truthy("GRIMMORY_READING_SESSIONS", "true")
             and _manager
             and hasattr(_manager, 'booklore_client')
             and _manager.booklore_client
@@ -4034,8 +4343,59 @@ def _adopt_cwa_identity(doc_id: str, book) -> None:
 
 # ---------------- GET Fallback Helpers ----------------
 
+_OPEN_REFRESH_SECONDS = 1.0
+
+
+def _refresh_book_before_answer(book) -> None:
+    """Sync the reader's book before answering a device's GET, for up to one second.
+
+    A position saved in another app (BookOrbit's reader or player) then reaches the
+    device on this open instead of after the next poll. A sync that takes longer keeps
+    running in the background and the device gets the stored position, as before.
+    """
+    user_id = getattr(g, "kosync_user_id", None)
+    if (not _manager or user_id is None or getattr(book, "status", None) != 'active'
+            or request.headers.get(BRIDGE_INTERNAL_HEADER)
+            or not env_truthy('INSTANT_SYNC_ENABLED', 'true')):
+        return
+    title = getattr(book, 'abs_title', book.abs_id)
+    key = (book.abs_id, user_id)
+    started = time.monotonic()
+    worker = running = None
+    try:
+        worker = threading.Thread(
+            target=_run_device_sync_now,
+            args=(key, _manager.sync_cycle, {'target_abs_id': book.abs_id, 'user_id': user_id}),
+            daemon=True,
+        )
+        with _device_sync_now_lock:
+            running = _device_sync_now_inflight.get(key)
+            if running is None:
+                # Started under the lock: a thread anyone can find here is always joinable.
+                _device_sync_now_inflight[key] = worker
+                worker.start()
+    except Exception:
+        # The device still gets the stored position; a refresh is never worth a failed open.
+        with _device_sync_now_lock:
+            if worker is not None and _device_sync_now_inflight.get(key) is worker:
+                _device_sync_now_inflight.pop(key, None)
+        logger.warning(f"KOSync open refresh: could not start a sync for '{title}'", exc_info=True)
+        return
+    if running is not None:
+        # A sync of this book is already running: wait on it within this open's own budget.
+        worker = running
+    worker.join(_OPEN_REFRESH_SECONDS)
+    elapsed = time.monotonic() - started
+    if worker.is_alive():
+        logger.info(f"⚡ KOSync open refresh: '{title}' still syncing after {elapsed:.1f}s - "
+                    "answered the stored position, the sync finishes in the background")
+    else:
+        logger.info(f"⚡ KOSync open refresh: '{title}' synced in {elapsed:.1f}s before answering")
+
+
 def _respond_from_book_states(doc_id, book):
     """Build a GET response from a book's state data. Returns (response, status_code)."""
+    _refresh_book_before_answer(book)
     response, status = _book_states_response(doc_id, book)
     # A 404 sends the copy nothing, and BookBridge's own read sends no device anything.
     if status == 200 and not request.headers.get(BRIDGE_INTERNAL_HEADER):
@@ -4049,7 +4409,12 @@ def _book_states_response(doc_id, book):
     """The GET response for a book's state data, as (response, status_code)."""
     # get_states_for_book resolves the authenticated user from the ambient context
     # (set by kosync_auth_required), so states are already user-scoped.
-    states = _database_service.get_states_for_book(book.abs_id)
+    user_id = getattr(g, "kosync_user_id", None)
+    # Read under the lock PUTs save under, so a cycle's read cannot miss a save in progress.
+    with getattr(_database_service, "kosync_state_lock", None) or nullcontext():
+        states = _database_service.get_states_for_book(book.abs_id)
+        progress_rows = _database_service.get_user_kosync_progress_for_book(book.abs_id, user_id)
+        sibling_docs = None if progress_rows else _database_service.get_kosync_documents_for_book(book.abs_id)
 
     # The bridge-synced KoSync position for this book — where ABS/Storyteller/etc.
     # have placed it. A device's own reported position is only honored when it is
@@ -4065,12 +4430,9 @@ def _book_states_response(doc_id, book):
     # device position that advanced past the synced State (e.g. a different EPUB
     # build of the same title) is honored, without leaking another user's
     # position on the same shared title.
-    user_id = getattr(g, "kosync_user_id", None)
-    progress_rows = _database_service.get_user_kosync_progress_for_book(book.abs_id, user_id)
     if not progress_rows:
         # Fallback: shared sibling docs (legacy / pre-migration), scoped to this
         # user's own or unstamped (legacy) rows so no cross-user position leaks.
-        sibling_docs = _database_service.get_kosync_documents_for_book(book.abs_id)
         if user_id is not None:
             sibling_docs = [d for d in sibling_docs if getattr(d, "user_id", None) in (None, user_id)]
         progress_rows = sibling_docs
@@ -4094,6 +4456,17 @@ def _book_states_response(doc_id, book):
             else:
                 eligible_docs.append(device_doc)
         docs_with_progress = eligible_docs
+    # Latest-wins uses only the reader's newest row across copies. Internal
+    # snapshots retain the cycle's read time; other PUTs use their arrival time,
+    # so a device that persists late still outranks an older cycle snapshot.
+    # State.last_updated is its save time, not the position's observation time.
+    # An unusable newest row (such as a 0% push without a locator) falls back to State.
+    latest_wins = not user_preference_enabled('KOSYNC_FURTHEST_WINS', 'true', _database_service)
+    if progress_rows and latest_wins:
+        newest = max(progress_rows, key=lambda d: (
+            parse_service_timestamp(getattr(d, "timestamp", None)) or 0.0, float(d.percentage or 0),
+        ))
+        docs_with_progress = [d for d in docs_with_progress if d is newest]
     if docs_with_progress:
         best_doc = max(docs_with_progress, key=lambda d: float(d.percentage))
         # Furthest-wins is the default answer, but a second device the reader is
@@ -4280,7 +4653,7 @@ def _book_states_response(doc_id, book):
             abs(sibling_pct - synced_pct) <= 0.0001
             and not synced_has_locator
         )
-        if sibling_is_ahead or sibling_is_equal_fallback:
+        if sibling_is_ahead or sibling_is_equal_fallback or latest_wins:
             logger.info(f"KOSync: Resolved {doc_id} to '{book.abs_title}' via sibling hash {best_doc.document_hash} ({float(best_doc.percentage):.2%})")
             poison_pill = _suppress_empty_progress_response(doc_id, float(best_doc.percentage), best_doc.progress)
             if poison_pill is not None:
@@ -4914,6 +5287,11 @@ def _run_put_auto_discovery_inner(doc_hash_val: str, user_id=None, *, epub_filen
         logger.debug("Auto-discovery: EPUB metadata read failed: %s", exc)
         ebook_meta = {}
     ebook_meta.setdefault("title", title)
+    if env_truthy('KOSYNC_AUTO_MAP_ON_AGREEMENT', default=True):
+        edition = _bookorbit_edition_audio_candidate(epub_filename, doc_hash_val)
+        if edition and _auto_map_ebook_to_audiobook(
+                doc_hash_val, epub_filename, edition, "BookOrbit edition", user_id=user_id):
+            return
     candidates = _autodiscovery_audiobook_candidates(epub_filename, ebook_meta)
     if candidates and env_truthy('KOSYNC_AUTO_MAP_ON_AGREEMENT', default=True):
         chosen, reason = _select_auto_map_candidate(ebook_meta, candidates)

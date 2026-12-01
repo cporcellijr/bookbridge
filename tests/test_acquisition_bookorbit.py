@@ -90,6 +90,40 @@ class TestBookOrbitRequestClient(unittest.TestCase):
         self.assertEqual((method, endpoint), ("POST", "/api/v1/book-requests/pairs"))
         self.assertEqual(body, {"title": "Example Book", "authors": ["A. Writer"], "ebook": {}, "audiobook": {}})
 
+    def _client_with(self, creds):
+        client = BookOrbitClient(credentials=creds)
+        mock = patch.object(client, "_make_request", return_value=_response(201, {"request": {"id": 1}})).start()
+        self.addCleanup(patch.stopall)
+        return client, mock
+
+    def test_create_names_the_readers_own_library_for_each_medium(self):
+        client, mock = self._client_with({
+            "BOOKORBIT_REQUEST_LIBRARY_EBOOK": "3", "BOOKORBIT_REQUEST_LIBRARY_AUDIOBOOK": " 7 "})
+        client.create_request("Example Book", "ebook")
+        self.assertEqual(mock.call_args.args[2]["targetLibraryId"], 3)
+        client.create_request("Example Book", "audiobook")
+        self.assertEqual(mock.call_args.args[2]["targetLibraryId"], 7)
+
+    def test_pair_names_a_library_per_half(self):
+        client, mock = self._client_with({
+            "BOOKORBIT_REQUEST_LIBRARY_EBOOK": "3", "BOOKORBIT_REQUEST_LIBRARY_AUDIOBOOK": "7"})
+        client.create_request_pair("Example Book")
+        body = mock.call_args.args[2]
+        self.assertEqual((body["ebook"], body["audiobook"]), ({"targetLibraryId": 3}, {"targetLibraryId": 7}))
+
+    def test_unusable_library_value_leaves_bookorbits_default(self):
+        for value in ("", "  ", "Ebooks", "0", "-2"):
+            client, mock = self._client_with({"BOOKORBIT_REQUEST_LIBRARY_EBOOK": value})
+            client.create_request("Example Book", "ebook")
+            self.assertNotIn("targetLibraryId", mock.call_args.args[2], value)
+
+    def test_regular_reader_never_inherits_the_admins_library(self):
+        from src.utils.user_config import _ALLOW_GLOBAL_FALLBACK_KEY
+        with patch.dict(os.environ, {"BOOKORBIT_REQUEST_LIBRARY_EBOOK": "3"}):
+            client, mock = self._client_with({"BOOKORBIT_API_KEY": "reader-key", _ALLOW_GLOBAL_FALLBACK_KEY: False})
+            client.create_request("Example Book", "ebook")
+        self.assertNotIn("targetLibraryId", mock.call_args.args[2])
+
     def test_sources_is_none_on_403(self):
         self.mock_request.return_value = _response(403)
         self.assertIsNone(self.client.request_sources())
@@ -327,6 +361,22 @@ class TestCreate(AcquisitionBase):
         admin = self.svc.get_user_by_username("admin")
         self.assertEqual(len(self.svc.get_acquisition_requests(admin.id)), 1)
         self.assertEqual(len(self.svc.get_acquisition_requests(self.reg.id)), 1)
+
+    def test_owned_bookorbit_entry_uses_real_ebook_even_when_generated_readalong_is_primary(self):
+        self.bo.check_request_availability.side_effect = None
+        self.bo.check_request_availability.return_value = [{"ownedBookId": 99}]
+        self.bo.get_book_detail.return_value = {
+            "id": 99, "title": "Example Book", "authors": [{"name": "A. Writer"}],
+            "files": [
+                {"format": "epub", "role": "primary", "filename": "Example Book.readalong.epub"},
+                {"format": "epub", "role": "supplementary", "filename": "Example Book.epub"},
+            ],
+        }
+
+        data = self.create(authors="A. Writer").get_json()
+
+        self.assertEqual(data["already_owned"], [{"format": "ebook", "book_id": 99}])
+        self.assertEqual(data["job"]["ebook_filename"], "Example Book.epub")
 
     def test_already_owned_format_is_not_requested(self):
         self.bo.check_request_availability.side_effect = None
@@ -579,7 +629,7 @@ class TestAcquisitionMigration(unittest.TestCase):
             self._run(engine, module, module.upgrade)
             inspector = sa.inspect(engine)
             columns = {c["name"] for c in inspector.get_columns("acquisition_requests")}
-            self.assertEqual(columns, {c.name for c in AcquisitionRequest.__table__.columns} - {"progress_mark", "progress_changed_at", "adopted", "decision_code", "decision_action"})
+            self.assertEqual(columns, {c.name for c in AcquisitionRequest.__table__.columns} - {"progress_mark", "progress_changed_at", "adopted", "decision_code", "decision_action", "delivered_at"})
             self.assertIn("ix_acquisition_requests_user_id", {i["name"] for i in inspector.get_indexes("acquisition_requests")})
             self._run(engine, module, module.downgrade)
             self.assertNotIn("acquisition_requests", sa.inspect(engine).get_table_names())
@@ -603,7 +653,7 @@ class TestAcquisitionMigration(unittest.TestCase):
 
         cfg = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
         cfg.set_main_option("script_location", str(Path(__file__).resolve().parents[1] / "alembic"))
-        self.assertEqual(ScriptDirectory.from_config(cfg).get_heads(), ["d3f1a7c9e2b5"])
+        self.assertEqual(ScriptDirectory.from_config(cfg).get_heads(), ["d2a6f1c8e3b4"])
 
 
 class TestSettingRegistration(unittest.TestCase):

@@ -20,6 +20,8 @@ local socket = require("socket")
 local json = require("json")
 local APIClient = require("bridge_api_client")
 local BridgeAnnotations = require("bridge_annotations")
+local BridgeMenu = require("bridge_menu")
+local BridgePages = require("bridge_pages")
 local BridgeSweep = require("bridge_sweep")
 local BridgeSyncCoordinator = require("bridge_sync_coordinator")
 local BridgeStatsBatches = require("bridge_stats_batches")
@@ -74,6 +76,9 @@ local live_subprocess_pids = {}
 -- copy of the after-wake job set; a shared coordinator collapses those by
 -- family instead of replaying them.
 local shared_coordinator = nil
+-- Closed books' KOSync hashes waiting for a sync-now, oldest first. Module-wide because each
+-- book closes in its own reader instance; one job sends them all, and offline ones wait for WiFi.
+local closed_books_waiting = {}
 
 local BridgeSync = WidgetContainer:extend{
     name = "bridgesync",
@@ -81,6 +86,24 @@ local BridgeSync = WidgetContainer:extend{
 }
 
 function BridgeSync:onDispatcherRegisterActions()
+    Dispatcher:registerAction("bridgesync_sync_all", {
+        category = "none",
+        event = "BridgeSyncSyncAll",
+        title = _("Bridge Sync: Sync now"),
+        general = true,
+    })
+    Dispatcher:registerAction("bridgesync_this_book", {
+        category = "none",
+        event = "BridgeSyncThisBook",
+        title = _("Bridge Sync: This book"),
+        reader = true,
+    })
+    Dispatcher:registerAction("bridgesync_story_so_far", {
+        category = "none",
+        event = "BridgeSyncStorySoFar",
+        title = _("Bridge Sync: Story so far"),
+        reader = true,
+    })
     Dispatcher:registerAction("bridgesync_sync_books", {
         category = "none",
         event = "BridgeSyncSyncBooks",
@@ -163,11 +186,19 @@ function BridgeSync:init()
         return value
     end
 
-    self.server_url = get_setting("server_url") or ""
+    self.server_url = APIClient.normalizeServerUrl(get_setting("server_url"))
     self.username = get_setting("username") or ""
     self.key = get_setting("key") or ""
     self.download_dir = get_setting("download_dir") or self:_detectDefaultDownloadDir()
     self.is_enabled = get_setting("is_enabled") or false
+    self.notify_update_on_wake = get_setting("notify_update_on_wake") or false
+    local library_sync_enabled = get_setting("library_sync_enabled")
+    local library_choice_asked = get_setting("library_choice_asked")
+    if library_choice_asked == nil then
+        -- Bridge Sync 0.9.17 to 0.9.20 saved the switch without this marker: that device already chose.
+        library_choice_asked = library_sync_enabled ~= nil
+    end
+    self.library_choice_asked = library_choice_asked
     self.auto_sync_on_resume = get_setting("auto_sync_on_resume") or false
     self.auto_sync_on_network = get_setting("auto_sync_on_network") or false
     local auto_sync_on_close = get_setting("auto_sync_on_close")
@@ -179,6 +210,21 @@ function BridgeSync:init()
     self.delete_removed_books = get_setting("delete_removed_books") or false
     self.max_downloads_per_sync = tonumber(get_setting("max_downloads_per_sync")) or 0
     self.manual_only = get_setting("manual_only") or false
+    if library_sync_enabled == nil and self.server_url ~= "" then
+        -- An upgrade keeps what the device already did: books came down only through a
+        -- download trigger or by hand (manual only). With all of those off, the switch starts off.
+        library_sync_enabled = (self.manual_only or self.auto_sync_on_resume or self.auto_sync_on_network
+            or self.auto_sync_on_close) and true or false
+        self.library_choice_asked = true
+        self:_saveSetting("library_sync_enabled", library_sync_enabled)
+        self:_saveSetting("library_choice_asked", true)
+        self:logInfo("Get books from BookBridge set", library_sync_enabled and "on" or "off",
+            "from this device's earlier download settings")
+    end
+    if library_sync_enabled == nil then
+        library_sync_enabled = true
+    end
+    self.library_sync_enabled = library_sync_enabled
     local do_not_sync_while_book_open = get_setting("do_not_sync_while_book_open")
     if do_not_sync_while_book_open == nil then
         self.do_not_sync_while_book_open = true
@@ -500,6 +546,9 @@ function BridgeSync:_saveSettings()
     self:_saveSetting("key", self.key)
     self:_saveSetting("download_dir", self.download_dir)
     self:_saveSetting("is_enabled", self.is_enabled)
+    self:_saveSetting("library_sync_enabled", self.library_sync_enabled)
+    self:_saveSetting("library_choice_asked", self.library_choice_asked)
+    self:_saveSetting("notify_update_on_wake", self.notify_update_on_wake)
     self:_saveSetting("auto_sync_on_resume", self.auto_sync_on_resume)
     self:_saveSetting("auto_sync_on_network", self.auto_sync_on_network)
     self:_saveSetting("auto_sync_on_close", self.auto_sync_on_close)
@@ -536,7 +585,7 @@ function BridgeSync:_preflightNetwork(allow_dns_retry)
 
     local host = self:_extractHost()
     if not host or host == "" then
-        return false, _("Server URL is invalid")
+        return false, T(_("Server URL is invalid: %1"), self.server_url ~= "" and self.server_url or _("Not set"))
     end
 
     if host:match("^%d+%.%d+%.%d+%.%d+$") then
@@ -934,8 +983,11 @@ function BridgeSync:_hasWakeWork()
         and (os.time() - (self.last_stats_sync_time or 0)) >= 300 then
         return true
     end
-    if not self.manual_only and not self:_isCooldownActive()
+    if self.library_sync_enabled and not self.manual_only and not self:_isCooldownActive()
         and (self.auto_sync_on_resume or self.auto_sync_on_network or self.needs_wake_sync) then
+        return true
+    end
+    if self.notify_update_on_wake and self:_pluginUpdateCheckDue() then
         return true
     end
     return false
@@ -945,6 +997,9 @@ end
 -- stats are flushed unconditionally (safe while reading); the manifest/book pull stays
 -- deferred while a document is open and respects the auto-sync toggles + cooldown.
 function BridgeSync:_runScheduledWork(silent)
+    if self.notify_update_on_wake then
+        self:_maybeCheckForPluginUpdate()
+    end
     self:_maybeUploadPendingSessions("wake")
     self:_maybeUploadPendingAnnotationCloses("wake")
     self:_maybeAutoSyncStats("wake")
@@ -964,6 +1019,14 @@ function BridgeSync:_runScheduledWork(silent)
         return
     end
     self:_scheduleAutoBookSync("wake", 1, silent == nil and true or silent)
+end
+
+-- The last result overall and per job family (the Sync status page reads the latter).
+function BridgeSync:_recordSyncJob(record)
+    self:_saveStateScalarJSON("last_sync_job", record)
+    local jobs = self:_getStateScalarJSON("last_sync_jobs", {}) or {}
+    jobs[record.family] = record
+    self:_saveStateScalarJSON("last_sync_jobs", jobs)
 end
 
 function BridgeSync:_submitSyncJob(family, label, source, priority, silent, action)
@@ -987,14 +1050,14 @@ function BridgeSync:_submitSyncJob(family, label, source, priority, silent, acti
                     self:logErr(label, "failed:", tostring(outcome))
                 end
                 if not self.sync_coordinator:isActiveCancelled() then
-                    self:_saveStateScalarJSON("last_sync_job", {
+                    self:_recordSyncJob{
                         family = family,
                         label = label,
                         source = source,
                         at = os.time(),
                         success = ok and outcome ~= false,
                         error = not ok and tostring(outcome) or nil,
-                    })
+                    }
                 end
                 done()
             end)
@@ -1055,7 +1118,7 @@ function BridgeSync:_cancelAutomaticTasks()
     if self.close_book_sync_scheduled then self.needs_wake_sync = true end
     for _, name in ipairs({
         "wake_sync", "book_sync", "annotation_sync", "stats_sync",
-        "close_annotations", "plugin_update",
+        "close_annotations", "close_sync_now", "plugin_update",
     }) do
         self:_cancelTask(name)
     end
@@ -1093,7 +1156,7 @@ function BridgeSync:_scheduleSync(delay_seconds, silent, retries_left)
 end
 
 function BridgeSync:_scheduleAutoBookSync(reason, delay_seconds, silent, retries_left)
-    if not self.is_enabled or self.manual_only then
+    if not self.is_enabled or self.manual_only or not self.library_sync_enabled then
         return
     end
     if self.close_book_sync_scheduled then
@@ -1108,7 +1171,7 @@ function BridgeSync:_scheduleAutoBookSync(reason, delay_seconds, silent, retries
     self.close_book_sync_scheduled = true
     self:_scheduleTask("book_sync", delay_seconds or 1, function()
         self.close_book_sync_scheduled = false
-        if not self.is_enabled or self.manual_only then
+        if not self.is_enabled or self.manual_only or not self.library_sync_enabled then
             return
         end
         if self:_isCooldownActive() then
@@ -1152,6 +1215,73 @@ function BridgeSync:_scheduleBookSyncAfterClose(delay_seconds)
         return
     end
     self:_scheduleAutoBookSync("close", delay_seconds or 5, true)
+end
+
+-- Closing a book asks BookBridge to sync it at once, so BookOrbit and the other apps
+-- have this position now, not after the server's quiet period for KOSync pushes.
+-- The delay lets KOReader's Progress Sync send its close position first.
+function BridgeSync:_scheduleSyncNowAfterClose(hashes, delay_seconds)
+    -- Not gated on manual_only: that is the library's "Only when I tap Sync now", for book downloads.
+    if not self.is_enabled or not self:_isConfigured() or #(hashes or {}) == 0 then
+        return
+    end
+    closed_books_waiting[#closed_books_waiting + 1] = hashes
+    self:_scheduleTask("close_sync_now", delay_seconds or 5, function() self:_syncClosedBooksNow() end)
+end
+
+function BridgeSync:_syncClosedBooksNow()
+    if #closed_books_waiting == 0 then
+        return
+    end
+    if not NetworkMgr:isConnected() then
+        self:logInfo("Closed book not synced now: no WiFi; it is sent when WiFi connects")
+        return
+    end
+    self:_submitSyncJob("sync_now", _("Sync this book"), "close",
+        BridgeSyncCoordinator.PRIORITY.lifecycle, true, function()
+            local batch = closed_books_waiting
+            closed_books_waiting = {}
+            if #batch == 0 then
+                return true
+            end
+            local subprocess_ok, results = self:_runInSubprocess(function()
+                local out = {}
+                for _i, hashes in ipairs(batch) do
+                    local found, code, book = self.api:getBookByHashes(hashes)
+                    if found then
+                        local ok, sync_code, detail = self.api:syncBookNow(book.abs_id)
+                        out[#out + 1] = { ok = ok, code = sync_code, detail = detail }
+                    else
+                        out[#out + 1] = { ok = false, code = code, detail = book }
+                    end
+                end
+                return out
+            end)
+            if not subprocess_ok or type(results) ~= "table" then
+                self:logWarn("Closed book sync-now failed:", tostring(results))
+                -- Sent again when WiFi next connects or another book closes.
+                for _i, hashes in ipairs(batch) do
+                    closed_books_waiting[#closed_books_waiting + 1] = hashes
+                end
+                return false
+            end
+            local all_ok = true
+            for i, result in ipairs(results) do
+                if result.ok then
+                    self:logInfo("Closed book: BookBridge is syncing it now")
+                elseif result.code == 404 then
+                    self:logInfo("Closed book is not matched in BookBridge; nothing to sync")
+                else
+                    all_ok = false
+                    self:logWarn("Closed book sync-now failed:", tostring(result.code), tostring(result.detail))
+                    -- A dropped connection or a server error is worth another try; a refusal is not.
+                    if type(result.code) ~= "number" or result.code >= 500 then
+                        closed_books_waiting[#closed_books_waiting + 1] = batch[i]
+                    end
+                end
+            end
+            return all_ok
+        end)
 end
 
 function BridgeSync:_maybeUploadPendingSessions(reason)
@@ -1250,6 +1380,11 @@ function BridgeSync:_scheduleAutoStatsSync(reason, delay_seconds, silent, retrie
             BridgeSyncCoordinator.PRIORITY.automatic,
             true,
             function()
+            -- A second timer can queue this job while the first upload runs; check again now.
+            if (os.time() - (self.last_stats_sync_time or 0)) < 300 then
+                self:logInfo("Reading stats sync after", tostring(reason or "auto"), "skipped: synced moments ago")
+                return true
+            end
             self.stats_sync_in_flight = true
             local ok = self:syncReadingStats(silent == nil and true or silent)
             self.stats_sync_in_flight = false
@@ -1280,6 +1415,8 @@ function BridgeSync:_maybeAutoSyncStats(reason)
     if not self.session_tracking_enabled then return skip("session tracking is off") end
     if not self.auto_sync_stats then return skip("auto stats sync is off") end
     if not NetworkMgr:isConnected() then return skip("no network") end
+    if self.sync_all_running then return skip("Sync now runs stats itself") end
+    if self.stats_sync_in_flight then return skip("a stats sync is already running") end
     local since = os.time() - (self.last_stats_sync_time or 0)
     if since < 300 then
         return skip(string.format("cooldown, last sync %ds ago (need 300)", since))
@@ -1470,6 +1607,10 @@ function BridgeSync:onNetworkConnected()
 
     if self.auto_sync_on_network and not self:_isCooldownActive() then
         self.needs_wake_sync = true
+    end
+    if #closed_books_waiting > 0 then
+        -- Books closed offline: give KOReader's Progress Sync time to send its queued pushes first.
+        self:_scheduleTask("close_sync_now", 10, function() self:_syncClosedBooksNow() end)
     end
     -- Run the one connectivity-gated job after a short settle delay. The sync_scheduled guard
     -- collapses a resume+connect pair into a single job, so onResume's wake delay still wins.
@@ -1980,9 +2121,21 @@ function BridgeSync:_updateCollections(items)
     end
 end
 
-function BridgeSync:syncFromBridge(silent)
+--- silent: no messages. refresh_browser: redraw the managed folder even when silent (Sync now).
+-- Returns false on failure; self.last_book_sync_errors holds the last run's failed downloads.
+function BridgeSync:syncFromBridge(silent, refresh_browser)
     if silent == nil then
         silent = false
+    end
+    self.last_book_sync_errors = 0
+
+    -- Checked here, when the job runs: a sync queued before the switch went off must not download.
+    if self.library_sync_enabled == false then
+        self:logInfo("Book sync skipped: Get books from BookBridge is off")
+        if not silent then
+            self:_showMessage(_("Getting books from BookBridge is off (Settings → Library)."), 4)
+        end
+        return true
     end
 
     if self.sync_in_progress then
@@ -2077,10 +2230,11 @@ function BridgeSync:syncFromBridge(silent)
     if not silent then
         self:_showMessage(message, 5)
     end
+    self.last_book_sync_errors = tonumber(result.errors) or 0
 
     local FileManager = require("apps/filemanager/filemanager")
     local current_filemanager_path = self:_currentFileManagerPath()
-    if not silent
+    if (not silent or refresh_browser)
         and FileManager.instance
         and current_filemanager_path ~= nil
         and current_filemanager_path == self:_normalizePath(self.download_dir)
@@ -3303,7 +3457,73 @@ end
 
 function BridgeSync:onReaderReady()
     self:startSession()
+    self:_markDeliberateKOSyncPushes()
     return false
+end
+
+-- Runs f(...) with target[key] set, puts it back afterwards, also when f raises; returns what f returns.
+local function withFlag(target, key, f, ...)
+    if not target then return f(...) end
+    local was = target[key]
+    target[key] = true
+    local results = table.pack(pcall(f, ...))
+    target[key] = was
+    if not results[1] then error(results[2], 0) end
+    return table.unpack(results, 2, results.n)
+end
+
+-- KOSync's interactive pushes (its menu, a gesture) carry metadata.deliberate, so BookBridge takes a
+-- position the reader chose even when it repeats this device's last report. Only the request is marked,
+-- a copy: KOSync queues its own metadata when the push fails, and a retry sent later may be older than
+-- what was reported meanwhile. One pass-through wrapper per session, never removed (a wrapper another
+-- patch puts over it stays), marks while Client._bridgesync_deliberate is set.
+local function deliberateKOSyncClient()
+    local found, Client = pcall(require, "KOSyncClient")
+    if not found or type(Client) ~= "table" then return nil end
+    if not Client._bridgesync_marking then
+        local update_progress = Client.update_progress
+        Client._bridgesync_marking = true
+        Client.update_progress = function(client, user, key, document, metadata, ...)
+            if Client._bridgesync_deliberate and (metadata == nil or type(metadata) == "table") then
+                local marked = {}
+                for name, value in pairs(metadata or {}) do marked[name] = value end
+                marked.deliberate = true
+                metadata = marked
+            end
+            return update_progress(client, user, key, document, metadata, ...)
+        end
+    end
+    return Client
+end
+
+-- The push KOSync makes when its automatic sync is switched off keeps the place rather than choosing
+-- one: NetworkMgr._bridgesync_keeping is set while it runs, also when KOSync re-runs it once online
+-- (one pass-through wrapper on willRerunWhenOnline per session, never removed).
+local function keepingKOSyncPushes()
+    if not NetworkMgr._bridgesync_rerun_keeping then
+        local will_rerun = NetworkMgr.willRerunWhenOnline
+        NetworkMgr._bridgesync_rerun_keeping = true
+        NetworkMgr.willRerunWhenOnline = function(manager, callback, ...)
+            local rerun = NetworkMgr._bridgesync_keeping and callback
+            if rerun then callback = function(...) return withFlag(NetworkMgr, "_bridgesync_keeping", rerun, ...) end end
+            return will_rerun(manager, callback, ...)
+        end
+    end
+    return NetworkMgr
+end
+
+function BridgeSync:_markDeliberateKOSyncPushes()
+    local kosync = self.ui and self.ui.kosync
+    -- KOReader before v2026.07 sends no metadata (KOSync:getMetadata came with it): nothing to mark.
+    if not kosync or type(kosync.getMetadata) ~= "function" then return end
+    local update_progress, toggle = kosync.updateProgress, kosync.onKOSyncToggleAutoSync
+    kosync.updateProgress = function(k, ensure_networking, interactive, ...)
+        local Client = interactive and not NetworkMgr._bridgesync_keeping and self.is_enabled and deliberateKOSyncClient()
+        return withFlag(Client, "_bridgesync_deliberate", update_progress, k, ensure_networking, interactive, ...)
+    end
+    kosync.onKOSyncToggleAutoSync = toggle and function(...)
+        return withFlag(self.is_enabled and keepingKOSyncPushes(), "_bridgesync_keeping", toggle, ...)
+    end
 end
 
 function BridgeSync:onCloseDocument()
@@ -3319,6 +3539,9 @@ function BridgeSync:onCloseDocument()
     self:endSession({ force_queue = false })
     self:_syncAnnotationsAfterClose(closed_file, captured)
     self:_scheduleBookSyncAfterClose(5)
+    self:_scheduleSyncNowAfterClose(self:_currentBookHashes(), 5)
+    -- Otherwise stats start only from the tail of a library sync, which may be off.
+    self:_maybeAutoSyncStats("close")
     return false
 end
 
@@ -3483,7 +3706,85 @@ function BridgeSync:onCloseWidget()
     return false
 end
 
+function BridgeSync:onBridgeSyncSyncAll()
+    self:_submitSyncJob(
+        "sync_all", _("Sync"), "manual",
+        BridgeSyncCoordinator.PRIORITY.manual, false,
+        function() return self:syncAll() end
+    )
+    return true
+end
+
+-- Sync now: each part that is switched on, one after another, then one summary.
+function BridgeSync:syncAll()
+    local steps = {}
+    if self.library_sync_enabled then
+        steps[#steps + 1] = { _("Books"), function() return self:syncFromBridge(true, true) end, family = "books" }
+    end
+    if #self.pending_sessions > 0 then
+        steps[#steps + 1] = { _("Reading sessions"), function() return self:_uploadSessions() end, family = "sessions" }
+    end
+    if self.session_tracking_enabled and self.auto_sync_stats then
+        steps[#steps + 1] = { _("Stats & status"), function() return self:syncReadingStats(true) end,
+            family = "statistics", stats = true }
+    end
+    if self.is_enabled and self.annotation_sync_enabled then
+        steps[#steps + 1] = { _("Highlights"), function() return self:syncAnnotations(true) end, family = "annotations" }
+    end
+    if #steps == 0 then
+        self:_showMessage(_("Nothing to sync: every part is switched off in Settings."), 4)
+        return true
+    end
+    if not NetworkMgr:isConnected() then
+        self:_showMessage(_("No network connection"), 3)
+        return false
+    end
+
+    local info_msg = InfoMessage:new{ text = _("Syncing…"), timeout = 0 }
+    UIManager:show(info_msg)
+    UIManager:forceRePaint()
+    self.sync_all_running = true
+    local lines, all_ok = {}, true
+    for _i, step in ipairs(steps) do
+        -- Suspend cancels the job; a step's subprocess returning afterwards must not start the next one.
+        if self.sync_coordinator:isActiveCancelled() then
+            self:logInfo("Sync now cancelled before", step[1])
+            self.sync_all_running = false
+            UIManager:close(info_msg)
+            return false
+        end
+        local called, result = pcall(step[2])
+        if not called then
+            self:logErr("Sync now:", step[1], "failed:", tostring(result))
+        end
+        local ok = called and result ~= false
+        local line = T(ok and _("%1: done") or _("%1: failed"), step[1])
+        if ok and step.family == "books" and (self.last_book_sync_errors or 0) > 0 then
+            ok = false
+            line = T(_("%1: %2 downloads failed, retried next sync"), step[1], self.last_book_sync_errors)
+        end
+        all_ok = all_ok and ok
+        if step.stats and ok then
+            self.last_stats_sync_time = os.time()
+        end
+        self:_recordSyncJob{ family = step.family, label = step[1], source = "sync_all", at = os.time(),
+            success = ok, error = not called and tostring(result) or nil }
+        lines[#lines + 1] = line
+    end
+    self.sync_all_running = false
+    UIManager:close(info_msg)
+    self:_showMessage(
+        (all_ok and _("Sync complete.") or _("Sync finished with problems.")) .. "\n" .. table.concat(lines, "\n"),
+        all_ok and 4 or 6
+    )
+    return all_ok
+end
+
 function BridgeSync:onBridgeSyncSyncBooks()
+    if not self.library_sync_enabled then
+        self:_showMessage(_("Getting books from BookBridge is off (Settings → Library)."), 4)
+        return true
+    end
     self:_submitSyncJob(
         "books", _("Book sync"), "manual",
         BridgeSyncCoordinator.PRIORITY.manual, false,
@@ -3501,18 +3802,26 @@ function BridgeSync:onBridgeSyncSyncStats()
     return true
 end
 
+function BridgeSync:_pluginUpdateCheckDue()
+    local last_check = tonumber(self:_getStateScalar("plugin_update_checked_at")) or 0
+    return os.time() - last_check >= 24 * 60 * 60
+end
+
+-- The once-a-day check. Requests stay on the UI loop (a fork per request ran the
+-- Kindle out of memory, 97af099a), so update notices ride this check instead of
+-- asking on every wake.
 function BridgeSync:_maybeCheckForPluginUpdate()
     if self.server_url == "" or self.username == "" or self.key == "" then return end
-    local last_check = tonumber(self:_getStateScalar("plugin_update_checked_at")) or 0
-    if os.time() - last_check < 24 * 60 * 60 then return end
+    if not self:_pluginUpdateCheckDue() then return end
     self:_submitSyncJob(
         "plugin_update", _("Plugin update check"), "automatic",
         BridgeSyncCoordinator.PRIORITY.automatic, true,
-        function() return self:checkForPluginUpdate(true) end
+        function() return self:checkForPluginUpdate(true, self.notify_update_on_wake) end
     )
 end
 
-function BridgeSync:checkForPluginUpdate(silent)
+--- silent: no messages. notify (with silent): still offer a newer version, once per version.
+function BridgeSync:checkForPluginUpdate(silent, notify)
     if not self.server_url or self.server_url == "" then
         if not silent then self:_showMessage(_("Server URL is not configured"), 2) end
         return false
@@ -3572,9 +3881,15 @@ function BridgeSync:checkForPluginUpdate(silent)
         return true
     end
 
-    if silent then
+    -- The highest version offered is kept, so a server rolled back and forward offers nothing twice.
+    local offered = self:_getStateScalar("plugin_update_notified_version")
+    local offer = notify and (not offered or BridgeVersion.isNewer(remote_version, offered))
+    if silent and not offer then
         self:logInfo("Plugin update available:", local_version, "to", remote_version)
         return true
+    end
+    if offer then
+        self:_saveStateScalar("plugin_update_notified_version", remote_version)
     end
 
     UIManager:show(ConfirmBox:new{
@@ -3837,357 +4152,229 @@ function BridgeSync:_installPluginZip(zip_path, expected_version, expected_diges
     return true
 end
 
-function BridgeSync:addToMainMenu(menu_items)
-    menu_items.bridge_sync = {
-        text = _("Bridge Sync"),
-        sorting_hint = "tools",
-        sub_item_table = {
-            {
-                text = _("Enable Sync"),
-                keep_menu_open = true,
-                checked_func = function()
-                    return self.is_enabled
-                end,
-                callback = function(touchmenu_instance)
-                    self.is_enabled = not self.is_enabled
-                    self:_saveSettings()
-                    self:_refreshMenu(touchmenu_instance)
-                    self:_showMessage(
-                        self.is_enabled and _("Bridge Sync enabled") or _("Bridge Sync disabled"),
-                        2
-                    )
-                end,
-            },
-            {
-                text = _("Sync Now"),
-                callback = function()
-                    self:onBridgeSyncSyncBooks()
-                end,
-            },
-            {
-                text = _("Sync Reading Stats"),
-                callback = function()
-                    self:onBridgeSyncSyncStats()
-                end,
-            },
-            {
-                text = _("Sync Highlights"),
-                callback = function()
-                    self:onBridgeSyncSyncAnnotations()
-                end,
-            },
-            {
-                text_func = function()
-                    local status = self.sync_coordinator:status()
-                    if status.current then
-                        return T(_("Sync Status: %1 (%2 queued)"), status.current.label, status.pending_count)
-                    end
-                    return T(_("Sync Status: Idle (%1 queued)"), status.pending_count)
-                end,
-                callback = function()
-                    self:_showMessage(self:_syncStatusSummary(), 6)
-                end,
-            },
-            {
-                text_func = function()
-                    return BridgeSweep.isRunning()
-                        and _("Cancel Highlight Sweep")
-                        or _("Sweep All Highlights")
-                end,
-                keep_menu_open = true,
-                callback = function(touchmenu_instance)
-                    if BridgeSweep.isRunning() then
-                        BridgeSweep.cancel()
-                        self:_showMessage(_("Cancelling highlight sweep…"), 2)
-                    else
-                        self:startAnnotationSweep()
-                    end
-                    self:_refreshMenu(touchmenu_instance)
-                end,
-            },
-            {
-                text = _("Manual Only"),
-                keep_menu_open = true,
-                checked_func = function()
-                    return self.manual_only
-                end,
-                callback = function(touchmenu_instance)
-                    self.manual_only = not self.manual_only
-                    self:_saveSettings()
-                    self:_refreshMenu(touchmenu_instance)
-                end,
-            },
-            {
-                text = _("Auto-Sync on Wake"),
-                keep_menu_open = true,
-                checked_func = function()
-                    return self.auto_sync_on_resume
-                end,
-                callback = function(touchmenu_instance)
-                    self.auto_sync_on_resume = not self.auto_sync_on_resume
-                    self:_saveSettings()
-                    self:_refreshMenu(touchmenu_instance)
-                end,
-            },
-            {
-                text = _("Auto-Sync on Network"),
-                keep_menu_open = true,
-                checked_func = function()
-                    return self.auto_sync_on_network
-                end,
-                callback = function(touchmenu_instance)
-                    self.auto_sync_on_network = not self.auto_sync_on_network
-                    self:_saveSettings()
-                    self:_refreshMenu(touchmenu_instance)
-                end,
-            },
-            {
-                text = _("Auto-Sync Books on Close"),
-                keep_menu_open = true,
-                checked_func = function()
-                    return self.auto_sync_on_close
-                end,
-                callback = function(touchmenu_instance)
-                    self.auto_sync_on_close = not self.auto_sync_on_close
-                    self:_saveSettings()
-                    self:_refreshMenu(touchmenu_instance)
-                end,
-            },
-            {
-                text = _("Do Not Sync While Reading"),
-                keep_menu_open = true,
-                checked_func = function()
-                    return self.do_not_sync_while_book_open
-                end,
-                callback = function(touchmenu_instance)
-                    self.do_not_sync_while_book_open = not self.do_not_sync_while_book_open
-                    self:_saveSettings()
-                    self:_refreshMenu(touchmenu_instance)
-                end,
-            },
-            {
-                text = _("Delete Removed Books"),
-                keep_menu_open = true,
-                checked_func = function()
-                    return self.delete_removed_books
-                end,
-                callback = function(touchmenu_instance)
-                    self.delete_removed_books = not self.delete_removed_books
-                    self:_saveSettings()
-                    self:_refreshMenu(touchmenu_instance)
-                end,
-            },
-            {
-                text_func = function()
-                    return T(_("Max Downloads per Sync: %1"), self.max_downloads_per_sync == 0 and _("Unlimited") or self.max_downloads_per_sync)
-                end,
-                keep_menu_open = true,
-                callback = function(touchmenu_instance)
-                    self:_promptForSetting(
-                        _("Max Downloads per Sync"),
-                        tostring(self.max_downloads_per_sync),
-                        _("Enter max downloads (0 = unlimited)"),
-                        function(value)
-                            local n = tonumber(value)
-                            if not n or n <= 0 then
-                                self.max_downloads_per_sync = 0
-                            else
-                                self.max_downloads_per_sync = math.floor(n)
-                            end
-                            self:_saveSettings()
-                        end,
-                        nil,
-                        function()
-                            self:_refreshMenu(touchmenu_instance)
-                        end
-                    )
-                end,
-            },
-            {
-                text = _("Track Reading Sessions"),
-                keep_menu_open = true,
-                checked_func = function()
-                    return self.session_tracking_enabled
-                end,
-                callback = function(touchmenu_instance)
-                    self.session_tracking_enabled = not self.session_tracking_enabled
-                    self:_saveSettings()
-                    self:_refreshMenu(touchmenu_instance)
-                end,
-            },
-            {
-                text = _("Auto-Sync Reading Stats"),
-                keep_menu_open = true,
-                enabled_func = function()
-                    return self.session_tracking_enabled
-                end,
-                checked_func = function()
-                    return self.auto_sync_stats
-                end,
-                callback = function(touchmenu_instance)
-                    self.auto_sync_stats = not self.auto_sync_stats
-                    self:_saveSettings()
-                    self:_refreshMenu(touchmenu_instance)
-                end,
-            },
-            {
-                text = _("Sync Highlights & Notes"),
-                keep_menu_open = true,
-                checked_func = function()
-                    return self.annotation_sync_enabled
-                end,
-                callback = function(touchmenu_instance)
-                    self.annotation_sync_enabled = not self.annotation_sync_enabled
-                    self:_saveSettings()
-                    self:_refreshMenu(touchmenu_instance)
-                end,
-            },
-            {
-                text_func = function()
-                    return T(_("Pending Sessions: %1"), #self.pending_sessions)
-                end,
-                enabled_func = function()
-                    return #self.pending_sessions > 0
-                end,
-                callback = function()
-                    if #self.pending_sessions > 0 and NetworkMgr:isConnected() then
-                        self:_submitSyncJob(
-                            "sessions", _("Reading session upload"), "manual",
-                            BridgeSyncCoordinator.PRIORITY.manual, false,
-                            function()
-                                local pending_count = #self.pending_sessions
-                                local ok = self:_uploadSessions()
-                                if ok then self:_showMessage(T(_("Uploaded %1 session(s)"), pending_count), 2) end
-                                return ok
-                            end
-                        )
-                    elseif #self.pending_sessions > 0 then
-                        self:_showMessage(_("No network connection"), 2)
-                    end
-                end,
-            },
-            {
-                text_func = function()
-                    return T(_("Server URL: %1"), self.server_url ~= "" and self.server_url or _("Not set"))
-                end,
-                keep_menu_open = true,
-                callback = function(touchmenu_instance)
-                    self:_promptForSetting(
-                        _("Bridge Server URL"),
-                        self.server_url,
-                        _("Enter bridge base URL"),
-                        function(value)
-                            self.server_url = value
-                            self:_saveSettings()
-                        end,
-                        nil,
-                        function()
-                            self:_refreshMenu(touchmenu_instance)
-                        end
-                    )
-                end,
-            },
-            {
-                text_func = function()
-                    return T(_("Username: %1"), self.username ~= "" and self.username or _("Not set"))
-                end,
-                keep_menu_open = true,
-                callback = function(touchmenu_instance)
-                    self:_promptForSetting(
-                        _("Bridge Username"),
-                        self.username,
-                        _("Enter KOSync username"),
-                        function(value)
-                            self.username = value
-                            self:_saveSettings()
-                        end,
-                        nil,
-                        function()
-                            self:_refreshMenu(touchmenu_instance)
-                        end
-                    )
-                end,
-            },
-            {
-                text = _("Configure Key"),
-                keep_menu_open = true,
-                callback = function(touchmenu_instance)
-                    self:_promptForSetting(
-                        _("Bridge Key"),
-                        self.key,
-                        _("Enter KOSync key"),
-                        function(value)
-                            self.key = value
-                            self:_saveSettings()
-                        end,
-                        true,
-                        function()
-                            self:_refreshMenu(touchmenu_instance)
-                        end
-                    )
-                end,
-            },
-            {
-                text_func = function()
-                    return T(_("Wake Sync Delay: %1s"), self.wake_sync_delay_seconds)
-                end,
-                keep_menu_open = true,
-                callback = function(touchmenu_instance)
-                    self:_promptForSetting(
-                        _("Wake Sync Delay"),
-                        tostring(self.wake_sync_delay_seconds),
-                        _("Enter delay in seconds"),
-                        function(value)
-                            local delay = tonumber(value)
-                            if delay and delay >= 5 then
-                                self.wake_sync_delay_seconds = math.floor(delay)
-                                self:_saveSettings()
-                            else
-                                self:_showMessage(_("Wake Sync Delay must be at least 5 seconds"), 3)
-                            end
-                        end,
-                        nil,
-                        function()
-                            self:_refreshMenu(touchmenu_instance)
-                        end
-                    )
-                end,
-            },
-            {
-                text_func = function()
-                    return T(_("Managed Folder: %1"), self.download_dir)
-                end,
-                keep_menu_open = true,
-                callback = function(touchmenu_instance)
-                    self:_showManagedFolderChooser(touchmenu_instance)
-                end,
-            },
-            {
-                text = _("Test Connection"),
-                callback = function()
-                    Trapper:wrap(function()
-                        self:testConnection()
-                    end)
-                end,
-            },
-            {
-                text_func = function()
-                    local latest = self:_getStateScalar("plugin_update_latest_version")
-                    if latest then
-                        return T(_("Check for Plugin Update (latest: v%1)"), tostring(latest))
-                    end
-                    return _("Check for Plugin Update")
-                end,
-                callback = function()
-                    self:_submitSyncJob(
-                        "plugin_update", _("Plugin update check"), "manual",
-                        BridgeSyncCoordinator.PRIORITY.manual, false,
-                        function() return self:checkForPluginUpdate(false) end
-                    )
-                end,
-            },
-        },
+function BridgeSync:_isConfigured()
+    return (self.server_url or "") ~= "" and (self.username or "") ~= "" and (self.key or "") ~= ""
+end
+
+-- A new install chooses once, as soon as the connection is filled in (upgrades were settled in init).
+function BridgeSync:_maybeAskLibraryChoice()
+    if self.library_choice_asked or not self:_isConfigured() then return end
+    local function choose(on)
+        self.library_choice_asked = true
+        self.library_sync_enabled = on
+        self:_saveSettings()
+        self:logInfo("Get books from BookBridge chosen at setup:", on and "on" or "off")
+    end
+    UIManager:show(ConfirmBox:new{
+        text = _("Get books from BookBridge?\n\nBridge Sync can download your BookBridge books to this device and keep them up to date. Choose No if you get books another way, such as another plugin or USB.\n\nReading sessions, stats and highlights sync either way. You can change this later under Settings → Library."),
+        ok_text = _("Get books"),
+        cancel_text = _("No"),
+        ok_callback = function() choose(true) end,
+        cancel_callback = function() choose(false) end,
+    })
+end
+
+function BridgeSync:showSyncStatus()
+    local status = self.sync_coordinator:status()
+    local text = BridgePages.statusText{
+        configured = self:_isConfigured(),
+        online = NetworkMgr:isConnected(),
+        current = status.current and status.current.label,
+        pending_count = status.pending_count,
+        waiting_sessions = #(self.pending_sessions or {}),
+        waiting_highlights = #(self.pending_annotation_closes or {}),
+        jobs = self:_getStateScalarJSON("last_sync_jobs", {}) or {},
+        now = os.time(),
     }
+    BridgePages.show(_("Sync status"), text, {
+        {
+            { _("Sync now"), function() self:onBridgeSyncSyncAll() end },
+            { _("Test connection"), function() Trapper:wrap(function() self:testConnection() end) end },
+        },
+        {
+            { _("Technical details"), function()
+                BridgePages.show(_("Technical details"),
+                    self:_syncStatusSummary() .. "\n\n" .. T(_("Log: %1"), tostring(self.log_path)),
+                    { { { _("Close") } } })
+            end },
+            { _("Close") },
+        },
+    })
+end
+
+-- The open book's KOSync digests: KOSync's own (it follows the binary/filename
+-- setting) and the file's partial MD5, so either link finds the book.
+function BridgeSync:_currentBookHashes()
+    local hashes = {}
+    local kosync = self.ui and self.ui.kosync
+    if kosync and type(kosync.getDocumentDigest) == "function" then
+        local ok, digest = pcall(kosync.getDocumentDigest, kosync)
+        if ok and type(digest) == "string" and digest ~= "" then hashes[#hashes + 1] = digest:lower() end
+    end
+    local doc_settings = self.ui and self.ui.doc_settings
+    local partial = doc_settings and doc_settings.readSetting and doc_settings:readSetting("partial_md5_checksum")
+    if type(partial) == "string" and partial ~= "" and partial:lower() ~= hashes[1] then
+        hashes[#hashes + 1] = partial:lower()
+    end
+    return hashes
+end
+
+function BridgeSync:_currentBookPercent()
+    local ui = self.ui
+    local view = ui and ui.document and (ui.document.info and ui.document.info.has_pages and ui.paging or ui.rolling)
+    if view and type(view.getLastPercent) == "function" then
+        local ok, value = pcall(view.getLastPercent, view)
+        if ok then return tonumber(value) end
+    end
+    return nil
+end
+
+function BridgeSync:onBridgeSyncThisBook()
+    Trapper:wrap(function() self:showThisBook() end)
+    return true
+end
+
+function BridgeSync:onBridgeSyncStorySoFar()
+    Trapper:wrap(function() self:showStorySoFar() end)
+    return true
+end
+
+-- Asks BookBridge about the open book; fills info (found, title, positions or problem)
+-- and returns the by-hash answer when the book is matched.
+function BridgeSync:_lookUpThisBook(info)
+    local hashes = self:_currentBookHashes()
+    if not self:_isConfigured() then
+        info.problem = _("Not set up yet: add your server under Settings → Connection.")
+    elseif #hashes == 0 then
+        info.problem = _("KOReader has no checksum for this book yet.")
+    else
+        local network_ok, network_err = self:_preflightNetwork()
+        if not network_ok then
+            info.problem = network_err
+        else
+            local checking = InfoMessage:new{ text = _("Asking BookBridge…"), timeout = 0 }
+            UIManager:show(checking)
+            UIManager:forceRePaint()
+            local subprocess_ok, ok, code, data = self:_runInSubprocess(function()
+                return self.api:getBookByHashes(hashes)
+            end, { inline = true })
+            UIManager:close(checking)
+            if subprocess_ok and ok and type(data) == "table" then
+                info.found, info.title, info.positions = true, data.title, data.positions
+                return data
+            elseif subprocess_ok and code == 404 then
+                info.found = false
+            else
+                self:logWarn("This book lookup failed:", tostring(code), tostring(data))
+                info.problem = T(_("Could not reach BookBridge: %1"), tostring(data or code or _("unknown error")))
+            end
+        end
+    end
+    return nil
+end
+
+function BridgeSync:showThisBook()
+    if not (self.ui and self.ui.document) then
+        self:_showMessage(_("Open a book first."), 2)
+        return
+    end
+    local info = { device_pct = self:_currentBookPercent(), now = os.time() }
+    local book = self:_lookUpThisBook(info)
+
+    local rows = {}
+    if book and book.recap and book.abs_id then
+        rows[#rows + 1] = {
+            { _("Story so far"), function()
+                Trapper:wrap(function() self:showStorySoFar(book.abs_id, book.title) end)
+            end },
+            { _("Characters"), function()
+                Trapper:wrap(function() self:showStorySoFar(book.abs_id, book.title, "characters") end)
+            end },
+        }
+    end
+    local kosync = self.ui.kosync
+    if kosync then
+        local Event = require("ui/event")
+        rows[#rows + 1] = {
+            { _("Send this position"), function() self.ui:handleEvent(Event:new("KOSyncPushProgress")) end },
+            { _("Get BookBridge's position"), function() self.ui:handleEvent(Event:new("KOSyncPullProgress")) end },
+        }
+    else
+        info.note = _("Turn on KOReader's Progress Sync to send and get positions.")
+    end
+    rows[#rows + 1] = {
+        { _("Refresh"), function() self:onBridgeSyncThisBook() end },
+        { _("Close") },
+    }
+    BridgePages.show(_("This book"), BridgePages.bookText(info), rows)
+end
+
+-- Fetched only when asked for (about 2-6 KB); nothing waits or polls on the device.
+-- which: "characters" opens the Characters page, otherwise Story so far.
+function BridgeSync:showStorySoFar(abs_id, title, which)
+    if not abs_id then
+        if not (self.ui and self.ui.document) then
+            self:_showMessage(_("Open a book first."), 2)
+            return
+        end
+        local info = {}
+        local book = self:_lookUpThisBook(info)
+        if not book then
+            self:_showMessage(info.problem or _("BookBridge doesn't know this book yet."), 4)
+            return
+        end
+        if not (book.recap and book.abs_id) then
+            self:_showMessage(_("Story so far is off in BookBridge, or this book has no EPUB there."), 4)
+            return
+        end
+        abs_id, title = book.abs_id, book.title
+    end
+
+    local view
+    local network_ok, network_err = self:_preflightNetwork()
+    if not network_ok then
+        view = { problem = network_err }
+    else
+        local asking = InfoMessage:new{ text = _("Asking BookBridge…"), timeout = 0 }
+        UIManager:show(asking)
+        UIManager:forceRePaint()
+        local subprocess_ok, ok, code, data = self:_runInSubprocess(function()
+            return self.api:getBookRecap(abs_id)
+        end, { inline = true })
+        UIManager:close(asking)
+        if subprocess_ok and ok and type(data) == "table" then
+            view = data
+        elseif subprocess_ok and code == 404 then
+            view = { state = "off" }
+        else
+            self:logWarn("Story so far lookup failed:", tostring(code), tostring(data))
+            view = { problem = T(_("Could not reach BookBridge: %1"), tostring(data or code or _("unknown error"))) }
+        end
+    end
+    view.title = title
+    self:_showRecapPage(view, abs_id, which)
+end
+
+-- One recap answer, two pages: switching between them needs no new request.
+function BridgeSync:_showRecapPage(view, abs_id, which)
+    local characters = which == "characters"
+    local other = characters and "story" or "characters"
+    BridgePages.show(characters and _("Characters") or _("Story so far"),
+        characters and BridgePages.charactersText(view) or BridgePages.recapText(view), {
+        {
+            { characters and _("Story so far") or _("Characters"), function()
+                self:_showRecapPage(view, abs_id, other)
+            end },
+            { _("Refresh"), function()
+                Trapper:wrap(function() self:showStorySoFar(abs_id, view.title, which) end)
+            end },
+            { _("Close") },
+        },
+    })
+end
+
+function BridgeSync:addToMainMenu(menu_items)
+    menu_items.bridge_sync = BridgeMenu.build(self)
 end
 
 return BridgeSync

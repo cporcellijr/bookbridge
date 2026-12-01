@@ -40,6 +40,7 @@
     'providerUnavailable': _('Connect or configure BookOrbit or Shelfmark under My Integrations to request this format.'),
     'providerOptionsUnavailable': _('Provider availability could not be checked right now.'),
     'myIntegrations': _('My Integrations'),
+    'librarySearchEmpty': _('Nothing in your library matched that search.'),
     'errors': {
         'not_found': _('This request is no longer available.'), 'job_dismissed': _('This saved request was dismissed.'),
         'format_not_requested': _('That format is not part of this saved request.'),
@@ -76,6 +77,12 @@
         'cancel_failed': _('The provider could not confirm cancellation. Check its status before trying again.'),
         'not_open': _('This request is no longer open.'), 'invalid_release': _('That choice is no longer available. Search for current choices.'),
         'catalog_unavailable': _('The library could not be checked. Try again later.'),
+        'already_found': _('This copy is already in your library.'),
+        'candidate_not_current': _('That library copy is no longer available. Refresh and review again.'),
+        'candidate_metadata_conflict': _('That copy does not match this request’s title and author.'),
+        'no_matching_copy': _('Copies were found, but none matches this request’s title and author.'),
+        'invalid_query': _('Enter a title to search for.'),
+        'reader_library_unavailable': _('Your library could not be reached. Check My Integrations.'),
         'candidate_not_found': _('That library copy is no longer available. Refresh and review again.'),
         'scan_server_scope_changed': _('The configured library changed. Restore the original library before retrying the scan.'),
         'scan_server_scope_unavailable': _('The configured library could not be checked. Try again later.'),
@@ -202,6 +209,22 @@
                             {{ library_labels.get(job[prefix ~ '_library_state'], _('Not checked') if not job[prefix ~ '_library_state'] else _('Check in progress')) }}
                             {% if job[prefix ~ '_library_state'] == 'needs_review' and not job.review_candidates[kind] %}
                             <small class="job-queue-detail">{{ _('The library copy needs review before this request can be paired.') }}</small>
+                            {% endif %}
+                            {% if kind in job.formats and not job[prefix ~ '_source_id'] and not job.linked_abs_id %}
+                            {% if kind in (job.unfound_deliveries or []) %}
+                            <small class="job-queue-detail">{{ _('Delivered, but not found in your library yet. If it is filed under another title, search for it.') }}</small>
+                            {% endif %}
+                            <button type="button" class="job-queue-action" data-acquisition-action="library-search-open"
+                                    data-job-id="{{ job.id }}" data-media-kind="{{ kind }}">{{ _('Search library') }}</button>
+                            <div class="acquisition-provider-editor" data-provider-editor data-library-search hidden>
+                                <label for="library-search-{{ job.id }}-{{ kind }}">{{ _('Title to search for') }}</label>
+                                <input type="search" id="library-search-{{ job.id }}-{{ kind }}" data-library-search-query
+                                       value="{{ job.title }}" maxlength="200" autocomplete="off">
+                                <button type="button" class="job-queue-action" data-acquisition-action="library-search"
+                                        data-job-id="{{ job.id }}" data-media-kind="{{ kind }}">{{ _('Search') }}</button>
+                                <button type="button" class="job-queue-action" data-acquisition-action="library-search-close"
+                                        data-job-id="{{ job.id }}">{{ _('Close choices') }}</button>
+                            </div>
                             {% endif %}
                         </dd></div>
                     </dl>

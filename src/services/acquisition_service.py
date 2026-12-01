@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import logging
 import math
-import re
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
-from pathlib import PurePath
+from pathlib import PurePath, PurePosixPath
 from types import SimpleNamespace
 from threading import Lock
 from typing import Any, Optional
 
 from src.api.bookorbit_client import BookOrbitClient
-from src.services.acquisition_library_catalog import search_reader_library
+from src.services.acquisition_library_catalog import (
+    lookup_bookorbit_book, search_reader_library, without_generated_readalongs,
+)
 from src.services.suggestions_service import SuggestionsService
 from src.utils.config_loader import env_truthy
 from src.utils.time_utils import utcnow
@@ -34,6 +36,11 @@ ADOPTION_SCAN_INTERVAL = timedelta(minutes=10)
 ADOPTION_PAGE_SIZE = 100
 ADOPTION_MAX_PAGES = 20
 ADOPT_SETTING = "BOOKORBIT_ADOPT_REQUESTS"
+PAIR_ABS_SETTING = "BOOKORBIT_PAIR_ABS_COPY"
+# BookOrbit can say "available" before Audiobookshelf's folder watcher has added the item.
+ABS_COPY_WAIT = timedelta(minutes=15)
+# The reader's client bundle for the refresh in progress; a context variable keeps concurrent readers apart.
+_READER_CLIENTS: ContextVar[Any] = ContextVar("acquisition_reader_clients", default=None)
 STALLED_AFTER = timedelta(minutes=30)
 OPEN_STATUSES = ("waiting", "in_progress", "needs_look")
 STATUS_MAP = {
@@ -63,12 +70,15 @@ SHELFMARK_STATUS_MAP = {
 _ARRIVED_REMOTE = ("available", "complete")
 _DEAD_RECEIPT = ("failed", "cancelled", "declined")
 _BOOKORBIT_REVIEW_PREFIX = "BookOrbit confirmed an item, but "
+READER_SEARCH_REASON = "The reader searched the library for this copy"
 # A task that is still running decides a Shelfmark request's state, else a finished one, else a failed one.
 _SHELFMARK_TASK_PRECEDENCE = {"queued": 3, "resolving": 3, "locating": 3, "downloading": 3, "complete": 2, "error": 1, "cancelled": 1}
 _DOWNLOADED = "Downloaded, waiting for the library"
 _AUDIO_SOURCES = {"abs": "ABS", "bookorbit": "BookOrbit", "booklore": "BookLore"}
 _UNIDENTIFIED = "The arrived book could not be identified yet."
 _AUDIO_PAIRED = "That audiobook is already paired with another ebook."
+_WAITING_FOR_ABS = "Waiting for Audiobookshelf to add this audiobook."
+_ABS_COPY_PENDING: tuple = ("", None)
 _NO_EBOOK = "No single matching ebook was found in your library."
 
 
@@ -129,25 +139,32 @@ class AcquisitionService:
         self._adoption_claim_lock = Lock()
         self._job_reconciled: dict[tuple[int, str], datetime] = {}
         self.job_reconcile_interval = JOB_RECONCILE_INTERVAL
+        # shortcut: in memory, so a restart restarts the wait; persist it if restarts mid-wait matter.
+        self._abs_copy_waits: dict[tuple[int, str], datetime] = {}
 
     def _pending_jobs(self, user_id: int) -> list[dict]:
         """Unpaired jobs and outstanding scans; jobs older than ``GIVE_UP_AFTER`` are dropped."""
         return self.database_service.get_unpaired_acquisition_jobs(user_id, utcnow() - GIVE_UP_AFTER)
 
-    def has_work(self, user_id: int) -> bool:
-        """Work can exist without any provider receipt (both halves already owned)."""
+    def has_work(self, user_id: int, force: bool = False) -> bool:
+        """Work can exist without any provider receipt (both halves already owned).
+
+        ``force`` (BookOrbit announced a change) makes an opted-in reader's adoption scan due now.
+        """
         pending = getattr(self.database_service, "get_unpaired_acquisition_jobs", None)
-        return bool(self._refreshable(user_id)) or (bool(self._pending_jobs(user_id)) if pending else False) or self._adoption_due(user_id)
+        return (bool(self._refreshable(user_id)) or (bool(self._pending_jobs(user_id)) if pending else False)
+                or self._adoption_due(user_id, force=force))
 
     def _refreshable(self, user_id: int) -> list[dict]:
         return self.database_service.get_refreshable_acquisition_requests(user_id, utcnow() - GIVE_UP_AFTER)
 
     def refresh_user(self, user_id: int, client: Any, shelfmark: Any = None,
-                     library_clients: Any = None) -> list[dict]:
+                     library_clients: Any = None, force: bool = False) -> list[dict]:
         """Refresh the user's due requests (each at most once per 30 s) and return all their rows.
 
         ``library_clients`` is the same reader's authenticated client bundle used
         by Discover. No global fallback is used when the bundle is unavailable.
+        ``force`` checks every open request now: BookOrbit just said one changed.
         """
         # The caller may pass only the reader-scoped library bundle. Use that
         # bundle's own provider client for receipt polling too; never globalize.
@@ -156,7 +173,8 @@ class AcquisitionService:
             if client is not None and not client.is_configured():
                 client = None
         now = utcnow()
-        claimed = client is not None and self._claim_adoption(user_id)
+        clients_token = _READER_CLIENTS.set(library_clients)
+        claimed = client is not None and self._claim_adoption(user_id, force=force)
         try:
             if claimed:
                 try:
@@ -165,8 +183,10 @@ class AcquisitionService:
                     logger.warning("📥 Acquisition: user %s BookOrbit requests could not be adopted", user_id, exc_info=True)
             due = [
                 row for row in self._refreshable(user_id)
-                if row["last_checked_at"] is None or now - row["last_checked_at"] >= (
-                    ARRIVED_REFRESH_INTERVAL if row["remote_status"] in _ARRIVED_REMOTE else REFRESH_INTERVAL
+                if force or row["last_checked_at"] is None or now - row["last_checked_at"] >= (
+                    ARRIVED_REFRESH_INTERVAL
+                    if row["remote_status"] in _ARRIVED_REMOTE and row["status_detail"] != _WAITING_FOR_ABS
+                    else REFRESH_INTERVAL
                 )
             ]
             shelfmark_rows = [row for row in due if row["service"] == "Shelfmark"]
@@ -187,11 +207,12 @@ class AcquisitionService:
             if library_clients is None and client is not None:
                 library_clients = SimpleNamespace(bookorbit_client=client)
             try:
-                self._reconcile_jobs(user_id, library_clients)
+                self._reconcile_jobs(user_id, library_clients, force=force)
             except Exception:
                 logger.warning("📥 Acquisition: user %s job reconciliation failed", user_id, exc_info=True)
             return self.database_service.get_acquisition_requests(user_id)
         finally:
+            _READER_CLIENTS.reset(clients_token)
             if claimed:
                 with self._adoption_claim_lock:
                     self._adoption_active.pop(user_id, None)
@@ -202,40 +223,48 @@ class AcquisitionService:
         return bool(group_key and hasattr(self.database_service, "get_acquisition_job")
                     and self.database_service.get_acquisition_job(user_id, group_key))
 
-    @staticmethod
-    def _candidate_title_matches(
-        job: dict, candidate: dict, *, provider_confirmed: bool = False,
-        shelfmark_delivered: bool = False,
-    ) -> bool:
-        norm = BookOrbitClient._normalize_string
-        title = str(job.get("title") or "")
-        candidate_title = str(candidate.get("title") or "")
-        return norm(candidate_title) == norm(title) or bool(
-            (provider_confirmed and candidate.get("source") == "BookOrbit" or shelfmark_delivered)
-            and AcquisitionService._delivered_title_matches(job, candidate)
-        )
+    @classmethod
+    def _with_title_series(cls, job: dict, hit: dict, name: str, index: Any) -> dict:
+        """Give a copy without series metadata the job's (or verified ebook's) series
+        when its own title names that series and part."""
+        if hit.get("series_name") or cls._delivered_title_matches(job, hit):
+            return hit
+        named = {**hit, "series_name": name, "series_index": index}
+        return named if cls._delivered_title_matches(job, named) else hit
 
     @staticmethod
     def _delivered_title_matches(job: dict, candidate: dict) -> bool:
-        """Match titles the way Discover does: case, punctuation, "(Unabridged)" and a bare
-        ": A Novel" don't count; an edition credit or a different volume number does."""
-        title = str(job.get("title") or "")
-        candidate_title = str(candidate.get("title") or "")
-        norm = BookOrbitClient._normalize_string
-        if not title or norm(candidate_title) == norm(title):
-            return bool(title)
-        if any(SuggestionsService._has_edition_credit(text) for text in (title, candidate_title)):
+        """Whether the copy's title names the requested book (``SuggestionsService.same_book_title``),
+        knowing the copy's and the request's series. A copy whose subtitle is kept apart
+        (BookOrbit) also matches under its full "Title: Subtitle"."""
+        title = str(candidate.get("title") or "")
+        subtitle = str(candidate.get("subtitle") or "").strip()
+        series = [(item.get("series_name") or item.get("seriesName"),
+                   item.get("series_index", item.get("seriesIndex"))) for item in (candidate, job)]
+        return any(
+            SuggestionsService.same_book_title(str(job.get("title") or ""), name, series=series)
+            for name in ([title, f"{title}: {subtitle}"] if title and subtitle else [title])
+        )
+
+    @staticmethod
+    def _title_with_tagline(job: dict, candidate: dict) -> bool:
+        """Whether a copy by exactly the requested authors is titled "<requested title>: <tagline>"
+        or "<requested title> (<Series>, Book N)", with no edition credit and no other volume."""
+        authors = _author_set(job.get("authors"))
+        if not authors or authors != _author_set(candidate.get("authors")):
             return False
-
-        def fold(text: str) -> tuple:
-            plain = re.sub(r"\s*(?:[\(\[]\s*(?:unabridged|audiobook)(?:\s*,\s*(?:unabridged|audiobook))*\s*[\)\]]"
-                           r"|:\s*a novel(?=\s*(?:[\(\[]|$)))", "", text, flags=re.I)
-            # Any other parenthetical ("(Part 2)", "(Movie Tie-In)") stays part of the title.
-            plain = re.sub(r"[\(\[]([^\)\]]*)[\)\]]", r" \1", plain)
-            plain = SuggestionsService._normalize_title_for_match(plain, strip_volume=False)
-            return norm(plain), SuggestionsService._title_number(text, plain.casefold())
-
-        return fold(candidate_title) == fold(title)
+        title = SuggestionsService._LISTENING_CREDIT_RE.sub("", str(candidate.get("title") or "")).strip()
+        if not title or SuggestionsService._has_edition_credit(title):
+            return False
+        requested = str(job.get("title") or "").strip()
+        heads = {title.split("(", 1)[0].strip(), title.split(":", 1)[0].strip()} - {title, ""}
+        if not any(SuggestionsService.same_book_title(requested, head) for head in heads):
+            return False
+        index, number = job.get("series_index"), SuggestionsService._volume_number(title)
+        try:
+            return index in (None, "") or number is None or float(index) == float(number)
+        except (TypeError, ValueError):
+            return False
 
     @staticmethod
     def _shelfmark_delivered(job: dict, media_kind: str) -> bool:
@@ -251,17 +280,15 @@ class AcquisitionService:
         )
 
     @staticmethod
-    def _candidate_matches(
-        job: dict, candidate: dict, *, explicit: bool = False, provider_confirmed: bool = False,
-        shelfmark_delivered: bool = False,
-    ) -> bool:
-        """Require positive edition identity, not just a filename or similar title."""
+    def _candidate_matches(job: dict, candidate: dict, *, explicit: bool = False, tagline: bool = False) -> bool:
+        """Require positive edition identity, not just a filename or similar title.
+
+        ``tagline`` also accepts "<title>: <tagline>" by the same authors; only for a copy BookOrbit
+        named for this request or the reader picked, since a title alone can't tell it from a sequel."""
         if not candidate.get("source_id") or not candidate.get("source"):
             return False
-        if not AcquisitionService._candidate_title_matches(
-            job, candidate, provider_confirmed=provider_confirmed,
-            shelfmark_delivered=shelfmark_delivered,
-        ):
+        if not (AcquisitionService._delivered_title_matches(job, candidate)
+                or (tagline and AcquisitionService._title_with_tagline(job, candidate))):
             return False
         authors = _author_set(job.get("authors"))
         found = _author_set(candidate.get("authors"))
@@ -339,30 +366,45 @@ class AcquisitionService:
         source_id = str(selection.get("source_id") or "")
         filename = str(selection.get("filename") or "") if media_kind == "ebook" else ""
         persisted = job.get("review_candidates", {}).get(media_kind, [])
-        offered = any(
-            candidate.get("source") == source
+        offered = next((
+            candidate for candidate in persisted if isinstance(candidate, dict)
+            and candidate.get("source") == source
             and str(candidate.get("source_id")) == source_id
             and (media_kind != "ebook" or candidate.get("filename") == filename)
-            for candidate in persisted if isinstance(candidate, dict)
-        )
+        ), None)
         if not offered or not source or not source_id or (media_kind == "ebook" and not filename):
             return None, "candidate_not_offered"
 
-        candidates, errors = search_reader_library(clients, media_kind, job["title"])
-        if source in errors:
-            return None, "catalog_unavailable"
+        reader_pick = job.get(f"{prefix}_library_reason") == READER_SEARCH_REASON
+        # The reader found this copy under its own title, which the request title may not reach.
+        query = str(offered.get("title") or "").strip() if reader_pick else ""
+        candidates, errors = search_reader_library(clients, media_kind, query or job["title"])
+        if source == "BookOrbit" and not any(
+            hit.get("source") == source and str(hit.get("source_id")) == source_id for hit in candidates
+        ):
+            # Reconcile may have offered a copy the title search misses; re-read it by its ID.
+            hit, error = lookup_bookorbit_book(clients, media_kind, source_id)
+            if error:
+                errors = {**errors, source: error}
+            elif hit:
+                candidates.append(hit)
         matches = [candidate for candidate in candidates if (
             candidate.get("source") == source
             and str(candidate.get("source_id")) == source_id
             and (media_kind != "ebook" or candidate.get("filename") == filename)
         )]
+        # A chosen copy read back fresh is enough; an error elsewhere (or a capped page) only matters if it is missing.
         if len(matches) != 1:
-            return None, "candidate_not_current"
+            return None, "catalog_unavailable" if source in errors else "candidate_not_current"
         selected = matches[0]
-        if not self._candidate_matches(
-            job, selected, explicit=True,
-            shelfmark_delivered=self._shelfmark_delivered(job, media_kind),
-        ):
+        # Only an offer that is the book BookOrbit named skips the metadata check; a search pick never does.
+        named_review = None if reader_pick else next((r for r in job["requests"] if (
+            source == "BookOrbit" and r["media_kind"] == media_kind and r["service"] == "BookOrbit"
+            and r["status"] == "needs_look" and not r.get("dismissed")
+            and r["remote_status"] in _ARRIVED_REMOTE
+            and str(r.get("status_detail") or "").startswith(_BOOKORBIT_REVIEW_PREFIX)
+        )), None)
+        if named_review is None and not self._candidate_matches(job, selected, explicit=True, tagline=True):
             return None, "candidate_metadata_conflict"
 
         identity = {"source": selected["source"], "source_id": str(selected["source_id"])}
@@ -376,13 +418,54 @@ class AcquisitionService:
         )]
         saved = None
         try:
-            for receipt_id in unattributed or [None]:
+            for receipt_id in ([named_review["id"]] if named_review else unattributed) or [None]:
                 saved = self.database_service.confirm_acquisition_arrival(
                     user_id, job_id, media_kind, identity, receipt_id=receipt_id,
                 )
         except ValueError:
             return None, "identity_conflict"
+        if saved and named_review:
+            self.database_service.update_acquisition_request(
+                user_id, named_review["id"], status="arrived", status_detail=None,
+            )
+            saved = self.database_service.get_acquisition_job(user_id, job_id)
         return (saved, None) if saved else (None, "not_found")
+
+    def search_library_for_half(
+        self, user_id: int, job_id: str, media_kind: str, query: Optional[str], clients: Any,
+    ) -> tuple[Optional[dict], int, Optional[str]]:
+        """Offer the reader's own library search results as choices for a half not found yet.
+
+        Returns the job, how many copies were offered, and an error code.
+        """
+        if media_kind not in ("ebook", "audiobook"):
+            return None, 0, "invalid_format"
+        job = self.database_service.get_acquisition_job(user_id, job_id)
+        if job is None:
+            return None, 0, "not_found"
+        if job.get("dismissed") or media_kind not in job.get("formats", []):
+            return job, 0, "not_allowed"
+        prefix = "ebook" if media_kind == "ebook" else "audio"
+        if job.get(f"{prefix}_source_id") or job.get("linked_abs_id"):
+            return job, 0, "already_found"
+        query = str(query or job["title"]).strip()[:200]
+        if not query:
+            return job, 0, "invalid_query"
+        hits, errors = search_reader_library(clients, media_kind, query)
+        if not hits:
+            return job, 0, "catalog_unavailable" if errors else None
+        # Offer only copies a pick can keep: the refresh re-checks a saved half the same way.
+        offers = [hit for hit in hits if self._candidate_matches(job, hit, explicit=True, tagline=True)][:20]
+        if not offers:
+            return job, 0, "no_matching_copy"
+        if not self.database_service.set_acquisition_library_state(
+            user_id, job_id, media_kind, "needs_review", READER_SEARCH_REASON, candidates=offers,
+            unfound_only=True,
+        ):
+            return self.database_service.get_acquisition_job(user_id, job_id), 0, "already_found"
+        logger.info("📥 Acquisition: user %s job %s %s library search offered %d of %d copies",
+                    user_id, job_id, media_kind, len(offers), len(hits))
+        return self.database_service.get_acquisition_job(user_id, job_id), len(offers), None
 
     def retry_acquisition_scan(self, user_id: int, job_id: str, clients: Any) -> tuple[dict, Optional[str]]:
         """Retry only a settled/refused scan after validating its reader scope and history."""
@@ -478,14 +561,10 @@ class AcquisitionService:
         return updated, (None if result.get("state") == "accepted" else result.get("reason") or result.get("state"))
 
     @staticmethod
-    def _candidate_reviewable(
-        job: dict, candidate: dict, *, shelfmark_delivered: bool = False,
-    ) -> bool:
+    def _candidate_reviewable(job: dict, candidate: dict) -> bool:
         """Keep plausible same-title editions for reader review when proof is incomplete."""
         if (not candidate.get("source") or not candidate.get("source_id")
-                or not AcquisitionService._candidate_title_matches(
-                    job, candidate, shelfmark_delivered=shelfmark_delivered,
-                )):
+                or not AcquisitionService._delivered_title_matches(job, candidate)):
             return False
         expected_authors, found_authors = _author_set(job.get("authors")), _author_set(candidate.get("authors"))
         if expected_authors and found_authors and expected_authors != found_authors:
@@ -496,7 +575,7 @@ class AcquisitionService:
             return False
         return AcquisitionService._series_matches(job, candidate, explicit=True)
 
-    def _reconcile_jobs(self, user_id: int, clients: Any) -> None:
+    def _reconcile_jobs(self, user_id: int, clients: Any, force: bool = False) -> None:
         """Reconcile each saved half independent of receipt timing and page lifetime.
 
         The authenticated per-reader catalog is queried again before pairing;
@@ -508,10 +587,11 @@ class AcquisitionService:
         jobs = self._pending_jobs(user_id)
         for job in jobs:
             requests = job.get("requests") or []
-            if requests and all(r["status"] in _DEAD_RECEIPT for r in requests) and not job.get("scan_state"):
-                continue  # every provider request ended without a delivery; nothing can arrive
+            if (requests and all(r["status"] in _DEAD_RECEIPT for r in requests) and not job.get("scan_state")
+                    and not (job.get("ebook_source_id") or job.get("audio_source_id"))):
+                continue  # every provider request ended without a delivery and nothing was picked; nothing can arrive
             last = self._job_reconciled.get((user_id, job["id"]))
-            if last is not None and now - last < self.job_reconcile_interval:
+            if not force and last is not None and now - last < self.job_reconcile_interval:
                 continue
             self._job_reconciled[(user_id, job["id"])] = now
             try:
@@ -548,12 +628,7 @@ class AcquisitionService:
                 # don't rescan all catalogs on every background tick.
                 continue
             candidates, _errors = search_reader_library(clients, kind, job["title"])
-            shelfmark_delivered = self._shelfmark_delivered(job, kind)
-            eligible = [
-                hit for hit in candidates
-                if self._candidate_matches(job, hit, explicit=True,
-                                           shelfmark_delivered=shelfmark_delivered)
-            ]
+            eligible = [hit for hit in candidates if self._candidate_matches(job, hit, explicit=True)]
             self.database_service.set_acquisition_library_state(
                 user_id, job["id"], kind, "needs_review",
                 review_reason,
@@ -567,6 +642,14 @@ class AcquisitionService:
             self._reconcile_audio_scan(user_id, job, clients, already_indexed=True)
             return
         verified: dict[str, dict] = {}
+
+        def set_state(kind: str, state: str, reason: str, **kwargs: Any) -> None:
+            prefix = "ebook" if kind == "ebook" else "audio"
+            if (job.get(f"{prefix}_library_state") == "needs_review" and not job.get(f"{prefix}_source_id")
+                    and job.get(f"{prefix}_library_reason") == READER_SEARCH_REASON):
+                return  # the reader's search offer stands until a copy pairs on its own or the reader picks
+            self.database_service.set_acquisition_library_state(user_id, job["id"], kind, state, reason, **kwargs)
+
         for kind in ("ebook", "audiobook"):
             prefix = "ebook" if kind == "ebook" else "audio"
             known_source = job.get(f"{prefix}_source")
@@ -581,13 +664,50 @@ class AcquisitionService:
                 and str(r.get("status_detail") or "").startswith(_BOOKORBIT_REVIEW_PREFIX)
             )), None)
             if metadata_review and not (known_source or known_id):
-                self.database_service.set_acquisition_library_state(
-                    user_id, job["id"], kind, "needs_review", metadata_review["status_detail"],
-                    candidates=[],
+                # Keeps the copy the arrival offered (the book BookOrbit named), if any.
+                set_state(
+                    kind, "needs_review", metadata_review["status_detail"],
+                    candidates=None,
+                )
+                continue
+            if not (known_source or known_id or has_confirmed_handle) and any(
+                r["service"] == "BookOrbit" and (
+                    (r["status"] in OPEN_STATUSES and r["remote_status"] not in _ARRIVED_REMOTE)
+                    # Available, but the book it named could not be read yet.
+                    or r["status"] == "in_progress"
+                ) for r in receipts
+            ):
+                # BookOrbit names the book it files (matchedBookId), even one it already had;
+                # a same-title copy found before then may be an older or broken edition.
+                set_state(
+                    kind, "waiting_import", "Waiting for library import",
                 )
                 continue
             # A reader-selected half needs revalidation just like a provider arrival.
             candidates, errors = search_reader_library(clients, kind, job["title"])
+            handles = {(r.get("arrived_source"), r.get("arrived_source_id")) for r in confirmed}
+            # A title search can miss the copy BookOrbit named (subtitle filed apart, punctuation
+            # dropped), so read each confirmed handle, and a saved BookOrbit half, by its ID.
+            found = {(hit.get("source"), hit.get("source_id")) for hit in candidates}
+            by_id = handles | ({("BookOrbit", str(known_id))} if known_source == "BookOrbit" and known_id else set())
+            answered_by_id = set()
+            for _source, book_id in sorted(h for h in by_id if h[0] == "BookOrbit" and h[1] and h not in found):
+                hit, error = lookup_bookorbit_book(clients, kind, book_id)
+                if error:
+                    errors = {**errors, "BookOrbit": error}
+                    continue
+                answered_by_id.add(("BookOrbit", book_id))
+                if hit:
+                    candidates.append(hit)
+                    found.add((hit["source"], hit["source_id"]))
+            title = str(job["title"]).strip()
+            short_title = title.split(":", 1)[0].strip()
+            if (short_title and short_title != title
+                    and any(h[0] and h[1] and h not in found for h in handles)):
+                # Other libraries have no ID lookup here: one that files the subtitle apart
+                # finds the reader-confirmed copy only by its short title.
+                more, _ = search_reader_library(clients, kind, short_title)
+                candidates += [hit for hit in more if (hit.get("source"), hit.get("source_id")) in handles]
             eligible = []
             receipt_eligible = []
             saved_conflict = False
@@ -595,13 +715,17 @@ class AcquisitionService:
             corroborated_job = None
             other = verified.get("ebook")
             other_authors = _author_set(other.get("authors")) if other else frozenset()
+            series_hint = next(((source.get("series_name"), source.get("series_index"))
+                                for source in (job, other or {}) if source.get("series_name")), None)
+            if series_hint:
+                candidates = [self._with_title_series(job, hit, *series_hint) for hit in candidates]
             if (shelfmark_delivered and not _author_set(job.get("authors")) and other_authors):
                 candidate_job = {**job, "authors": other["authors"]}
                 # Only a suffixed delivered copy may borrow the verified ebook's author.
                 if any(
-                    not self._candidate_title_matches(job, hit)
-                    and self._delivered_title_matches(job, hit)
-                    and self._candidate_matches(candidate_job, hit, shelfmark_delivered=True)
+                    BookOrbitClient._normalize_string(hit.get("title") or "")
+                    != BookOrbitClient._normalize_string(job.get("title") or "")
+                    and self._candidate_matches(candidate_job, hit)
                     for hit in candidates
                 ):
                     corroborated_job = candidate_job
@@ -616,9 +740,10 @@ class AcquisitionService:
                     for receipt in confirmed
                 )
                 match_job = corroborated_job if corroborated_job and not (exact_saved or exact_receipt) else job
-                matches = self._candidate_matches(
-                    match_job, hit, explicit=exact_saved or exact_receipt,
-                    provider_confirmed=exact_receipt, shelfmark_delivered=shelfmark_delivered,
+                # BookOrbit named this book for the request and the job holds it (its arrival
+                # check or the reader's review accepted it), so later metadata cannot unpick it.
+                matches = (exact_saved and exact_receipt and hit.get("source") == "BookOrbit") or self._candidate_matches(
+                    match_job, hit, explicit=exact_saved or exact_receipt, tagline=exact_saved or exact_receipt,
                 )
                 if exact_saved and not matches:
                     saved_conflict = True
@@ -628,14 +753,16 @@ class AcquisitionService:
                     eligible.append(hit)
                     if exact_receipt:
                         receipt_eligible.append(hit)
-            reviewable = [hit for hit in candidates if self._candidate_reviewable(
-                job, hit, shelfmark_delivered=shelfmark_delivered,
+            reviewable = [hit for hit in candidates if self._candidate_reviewable(job, hit) or (
+                # A delivered copy titled "<title>: <tagline>" is offered, never taken on its own.
+                confirmed and self._title_with_tagline(job, hit)
+                and self._series_matches(job, hit, explicit=True)
             )]
             if has_confirmed_handle and not (known_source or known_id):
                 eligible = receipt_eligible
             if receipt_conflict:
-                self.database_service.set_acquisition_library_state(
-                    user_id, job["id"], kind, "needs_review",
+                set_state(
+                    kind, "needs_review",
                     "The provider-confirmed copy has conflicting library metadata",
                     candidates=[],
                 )
@@ -651,36 +778,44 @@ class AcquisitionService:
                         hit.get("source") == known_source and hit.get("source_id") == str(known_id)
                     )]
                     if reviewable_saved:
-                        self.database_service.set_acquisition_library_state(
-                            user_id, job["id"], kind, "needs_review",
+                        set_state(
+                            kind, "needs_review",
                             "Saved edition is present but current metadata needs review",
                             candidates=reviewable_saved,
                         )
                         continue
                     if saved_conflict:
-                        self.database_service.set_acquisition_library_state(
-                            user_id, job["id"], kind, "needs_review",
+                        set_state(
+                            kind, "needs_review",
                             "The saved library copy has conflicting metadata",
                             candidates=[],
                         )
                         continue
-                    state = "catalog_unavailable" if known_source in errors or clients is None else "waiting_import"
-                    self.database_service.set_acquisition_library_state(
-                        user_id, job["id"], kind, state, "Saved edition not currently verified in its library",
+                    # BookOrbit answering for the saved ID settles it, whatever its title search hit.
+                    unverified = known_source in errors and (known_source, str(known_id)) not in answered_by_id
+                    state = "catalog_unavailable" if unverified or clients is None else "waiting_import"
+                    set_state(
+                        kind, state, "Saved edition not currently verified in its library",
                     )
                     continue
                 selected = matching[0]
             else:
-                if errors:
+                seen = {(hit.get("source"), hit.get("source_id")) for hit in candidates}
+                # The provider named this copy and it was read fresh, so another library being
+                # unreachable cannot make it ambiguous; an unread handle still waits for its library.
+                receipt_verified = has_confirmed_handle and len(eligible) == 1 and not any(
+                    h[0] in errors for h in handles if h[0] and h[1] and h not in seen
+                )
+                if errors and not receipt_verified:
                     if not eligible and reviewable:
-                        self.database_service.set_acquisition_library_state(
-                            user_id, job["id"], kind, "needs_review",
+                        set_state(
+                            kind, "needs_review",
                             "Matching library copy lacks enough current metadata for automatic confirmation",
                             candidates=reviewable,
                         )
                         continue
-                    self.database_service.set_acquisition_library_state(
-                        user_id, job["id"], kind, "catalog_unavailable",
+                    set_state(
+                        kind, "catalog_unavailable",
                         "A configured library could not be checked; edition uniqueness is unverified",
                     )
                     continue
@@ -692,8 +827,8 @@ class AcquisitionService:
                         else "Matching library copy lacks enough edition metadata for automatic confirmation"
                         if reviewable else "Waiting for library import"
                     )
-                    self.database_service.set_acquisition_library_state(
-                        user_id, job["id"], kind, state, reason,
+                    set_state(
+                        kind, state, reason,
                         candidates=eligible or reviewable,
                     )
                     continue
@@ -719,8 +854,8 @@ class AcquisitionService:
                     receipt_id=receipt["id"] if receipt else None,
                 )
             except ValueError:
-                self.database_service.set_acquisition_library_state(
-                    user_id, job["id"], kind, "needs_review",
+                set_state(
+                    kind, "needs_review",
                     "The arrival conflicts with a previously selected edition",
                     candidates=eligible,
                 )
@@ -909,26 +1044,30 @@ class AcquisitionService:
         user = self.database_service.get_user(user_id)
         if user is None or not (user.is_admin or env_truthy("ACQUISITION_ALLOW_READERS")):
             return False
+        return self._reader_opted_in(user_id, user, ADOPT_SETTING)
+
+    def _reader_opted_in(self, user_id: int, user: Any, key: str) -> bool:
+        """A per-reader switch read from the database (regular readers never inherit the admin's value)."""
         credentials = {
-            ADOPT_SETTING: self.database_service.get_user_credential(user_id, ADOPT_SETTING),
+            key: self.database_service.get_user_credential(user_id, key),
             _ALLOW_GLOBAL_FALLBACK_KEY: global_fallback_allowed(self.database_service, user),
         }
-        return str(resolve_setting(credentials, ADOPT_SETTING, "false")).strip().lower() in _TRUTHY_SETTING_VALUES
+        return str(resolve_setting(credentials, key, "false")).strip().lower() in _TRUTHY_SETTING_VALUES
 
-    def _adoption_due(self, user_id: int) -> bool:
+    def _adoption_due(self, user_id: int, force: bool = False) -> bool:
         if not self._adoption_enabled(user_id):
             return False
         with self._adoption_claim_lock:
             if self._adoption_active.get(user_id, False):
                 return False
             last = self._adoption_scanned.get(user_id)
-            return last is None or utcnow() - last >= ADOPTION_SCAN_INTERVAL
+            return force or last is None or utcnow() - last >= ADOPTION_SCAN_INTERVAL
 
-    def _claim_adoption(self, user_id: int) -> bool:
+    def _claim_adoption(self, user_id: int, force: bool = False) -> bool:
         """Atomically claim this user's scan interval before performing any remote calls.
 
         Rejects if a scan is already active for this user regardless of elapsed time,
-        or if the interval has not yet passed.
+        or (unless ``force``) if the interval has not yet passed.
         """
         if not self._adoption_enabled(user_id):
             return False
@@ -937,7 +1076,7 @@ class AcquisitionService:
             if self._adoption_active.get(user_id, False):
                 return False
             last = self._adoption_scanned.get(user_id)
-            if last is not None and now - last < ADOPTION_SCAN_INTERVAL:
+            if not force and last is not None and now - last < ADOPTION_SCAN_INTERVAL:
                 return False
             self._adoption_scanned[user_id] = now
             self._adoption_active[user_id] = True
@@ -1136,12 +1275,39 @@ class AcquisitionService:
         if job is None:
             return
         kind = receipt["media_kind"]
-        detail = client.get_book_detail(matched, force=True, fresh_only=True)
+        prefix = "ebook" if kind == "ebook" else "audio"
+        try:
+            detail = client.get_book_detail(matched, force=True, fresh_only=True, strict=True)
+        except Exception:
+            # Unread is not gone: the half keeps waiting for this copy and is read again next refresh.
+            logger.warning("Acquisition BookOrbit book %s named by request %s could not be read",
+                           matched, receipt.get("id"), exc_info=True)
+            if receipt["status"] != "needs_look" and not receipt.get("arrived_source_id"):
+                self.database_service.update_acquisition_request(user_id, receipt["id"], status="in_progress")
+            return
+        if detail is None:
+            reason = f"{_BOOKORBIT_REVIEW_PREFIX}the book it named is not in its library"
+            self.database_service.update_acquisition_request(
+                user_id, receipt["id"], status="needs_look", status_detail=reason,
+            )
+            if not (job.get(f"{prefix}_source") or job.get(f"{prefix}_source_id")):
+                self.database_service.set_acquisition_library_state(
+                    user_id, job["id"], kind, "needs_review", reason, candidates=[],
+                )
+            return
         detail_id = detail.get("id") if isinstance(detail, dict) else None
         if detail_id is not None and (
             isinstance(detail_id, bool) or str(detail_id) != str(matched)
         ):
+            # A contradictory answer proves nothing: wait for the named book like an unread one,
+            # so the refresh cannot fall back to a title match.
+            logger.warning("Acquisition BookOrbit book %s named by request %s answered as book %s",
+                           matched, receipt.get("id"), detail_id)
+            if receipt["status"] != "needs_look" and not receipt.get("arrived_source_id"):
+                self.database_service.update_acquisition_request(user_id, receipt["id"], status="in_progress")
             return
+        if kind == "ebook" and isinstance(detail, dict):
+            detail = without_generated_readalongs(detail)[0]
         book_file = (BookOrbitClient._primary_file(detail, kind=kind)
                      if isinstance(detail, dict) else None)
         if not isinstance(book_file, dict) or not (
@@ -1152,7 +1318,6 @@ class AcquisitionService:
                 self.database_service.update_acquisition_request(
                     user_id, receipt["id"], status="needs_look", status_detail=reason,
                 )
-                prefix = "ebook" if kind == "ebook" else "audio"
                 if not (job.get(f"{prefix}_source") or job.get(f"{prefix}_source_id")):
                     self.database_service.set_acquisition_library_state(
                         user_id, job["id"], kind, "needs_review", reason, candidates=[],
@@ -1174,31 +1339,33 @@ class AcquisitionService:
         identity = {"source": "BookOrbit", "source_id": str(matched)}
         if kind == "ebook":
             identity["filename"] = str(book_file["filename"])
-        prefix = "ebook" if kind == "ebook" else "audio"
         candidate = {
             **identity,
             "title": detail.get("title") or "",
+            "subtitle": detail.get("subtitle") or "",
             "authors": BookOrbitClient._format_authors(detail.get("authors")),
             "series_name": series_name,
             "series_index": series_index,
             "isbn13": detail.get("isbn13") or detail.get("isbn"),
         }
-        if not self._candidate_matches(job, candidate, explicit=True, provider_confirmed=True):
+        explicit = (job.get(f"{prefix}_source") == "BookOrbit"
+                    and str(job.get(f"{prefix}_source_id")) == str(matched))
+        # Once the reader has confirmed this very book, its metadata is no longer in question.
+        if not explicit and not self._candidate_matches(job, candidate, explicit=True, tagline=True):
             reason = f"{_BOOKORBIT_REVIEW_PREFIX}its metadata conflicts with the request"
             self.database_service.update_acquisition_request(
                 user_id, receipt["id"], status="needs_look", status_detail=reason,
             )
             if not (job.get(f"{prefix}_source") or job.get(f"{prefix}_source_id")):
+                # The reader may confirm the book BookOrbit named; nothing else is offered.
                 self.database_service.set_acquisition_library_state(
-                    user_id, job["id"], kind, "needs_review", reason, candidates=[],
+                    user_id, job["id"], kind, "needs_review", reason, candidates=[candidate],
                 )
             return
         if not self.database_service.record_acquisition_provider_arrival(
             user_id, job["id"], receipt["id"], kind, identity,
         ):
             return
-        explicit = (job.get(f"{prefix}_source") == "BookOrbit"
-                    and str(job.get(f"{prefix}_source_id")) == str(matched))
         # A separately completed job can still receive its later provider
         # provenance, but only when the provider proves it is the same edition.
         if job.get("linked_abs_id") and explicit and (
@@ -1643,6 +1810,69 @@ class AcquisitionService:
                 )
                 self._update(user_id, row, status="paired", linked_abs_id=abs_id, status_detail=None)
 
+    def _abs_copy_of(self, user_id: int, bookorbit_id: str, client: Any) -> Optional[tuple[str, Optional[float]]]:
+        """The reader's one Audiobookshelf item holding a BookOrbit audiobook's files, as (item id, duration).
+
+        Only for a reader who switched on BOOKORBIT_PAIR_ABS_COPY and has their own Audiobookshelf. The two
+        apps usually mount the shared folder at different roots, so paths are compared from the end: the
+        item must share at least two trailing path parts with the BookOrbit files (folder and its parent),
+        or one part plus a duration within 1%. Anything less certain keeps the BookOrbit copy. When no
+        item shares the folder yet, returns ``_ABS_COPY_PENDING`` for up to ``ABS_COPY_WAIT``.
+        """
+        abs_client = getattr(_READER_CLIENTS.get(), "abs_client", None)
+        if client is None or abs_client is None or not abs_client.is_configured():
+            return None
+        user = self.database_service.get_user(user_id)
+        if user is None or not self._reader_opted_in(user_id, user, PAIR_ABS_SETTING):
+            return None
+        info = client.get_audiobook_info(bookorbit_id) or {}
+        track = next((PurePosixPath(str(t["absolute_path"])) for t in info.get("tracks") or []
+                      if t.get("absolute_path")), None)
+        duration = info.get("duration_seconds")
+        scored = []
+        for item in (abs_client.get_all_audiobooks() or []) if track else []:
+            target = track if item.get("isFile") else track.parent
+            shared = 0
+            for item_part, target_part in zip(reversed(PurePosixPath(str(item.get("path") or "")).parts),
+                                              reversed(target.parts)):
+                if item_part != target_part or item_part == "/":
+                    break
+                shared += 1
+            if shared and item.get("id") is not None:
+                scored.append((shared, str(item["id"]), (item.get("media") or {}).get("duration")))
+        scored.sort(key=lambda entry: entry[0], reverse=True)
+        best = scored[0] if scored and (len(scored) == 1 or scored[1][0] < scored[0][0]) else None
+        if best and best[0] < 2:
+            close = duration and best[2] and abs(float(best[2]) - float(duration)) <= 0.01 * float(duration)
+            best = best if close else None
+        wait_key = (user_id, bookorbit_id)
+        if best is None and track is not None and not scored:
+            started = self._abs_copy_waits.get(wait_key)
+            if started is None:
+                self._abs_copy_waits[wait_key] = utcnow()
+                logger.info(
+                    "📥 Acquisition: user %s waits for Audiobookshelf to add BookOrbit audiobook %s "
+                    "(no item shares its folder yet)", user_id, bookorbit_id,
+                )
+                return _ABS_COPY_PENDING
+            if utcnow() - started < ABS_COPY_WAIT:
+                return _ABS_COPY_PENDING
+        self._abs_copy_waits.pop(wait_key, None)
+        if best is None:
+            logger.info(
+                "📥 Acquisition: user %s found no single Audiobookshelf copy of BookOrbit audiobook %s (%s); "
+                "pairing the BookOrbit copy",
+                user_id, bookorbit_id,
+                "BookOrbit gave no file path" if track is None else f"{len(scored)} items share its folder",
+            )
+            return None
+        logger.info(
+            "📥 Acquisition: user %s pairs Audiobookshelf item %s instead of BookOrbit audiobook %s "
+            "(same files, %d matching path parts)",
+            user_id, best[1], bookorbit_id, best[0],
+        )
+        return best[1], best[2]
+
     def _pair_books(self, user_id: int, audio: tuple, ebook: tuple, title: str, client: Any) -> tuple[Optional[str], str]:
         """Map an audiobook to an ebook; (abs_id, '') on success or when already paired, else (None, reason).
 
@@ -1653,6 +1883,14 @@ class AcquisitionService:
         (audio_source, audio_id), (ebook_source, ebook_id, ebook_filename) = audio, ebook
         if not audio_source or not audio_id or not ebook_id or not ebook_filename:
             return None, "The other book's details are incomplete."
+        abs_duration = None
+        # An existing BookOrbit pairing stays as it is; only a new one may move to the reader's ABS copy.
+        if audio_source == "BookOrbit" and self._audio_book(audio_source, str(audio_id)) is None:
+            abs_copy = self._abs_copy_of(user_id, str(audio_id), client)
+            if abs_copy is _ABS_COPY_PENDING:
+                return None, _WAITING_FOR_ABS
+            if abs_copy is not None:
+                audio_source, audio_id, abs_duration = "ABS", abs_copy[0], abs_copy[1]
         audio_book = self._audio_book(audio_source, audio_id)
         ebook_book = self._ebook_book(ebook_source, ebook_id, ebook_filename)
         if audio_book and ebook_book and audio_book.abs_id == ebook_book.abs_id:
@@ -1671,7 +1909,7 @@ class AcquisitionService:
         info = client.get_audiobook_info(audio_id) if audio_source == "BookOrbit" and client is not None else None
         saved = self.book_mapping_service.create_audio_mapping_from_match(
             audio_source=audio_source, audio_source_id=str(audio_id), audio_title=title,
-            audio_duration=(info or {}).get("duration_seconds"),
+            audio_duration=(info or {}).get("duration_seconds") or abs_duration,
             ebook_filename=ebook_filename, ebook_source=ebook_source, ebook_source_id=str(ebook_id),
             user_id=user_id,
         )

@@ -50,6 +50,7 @@ def init_acquisition_routes(app: Any, web_module: Any = None) -> None:
         ("/api/acquisition/jobs/<string:job_id>/dismiss", "acquisition_job_dismiss", acquisition_job_dismiss, ["POST"]),
         ("/api/acquisition/jobs/<string:job_id>/<string:media_kind>/review", "acquisition_job_review", acquisition_job_review, ["POST"]),
         ("/api/acquisition/jobs/<string:job_id>/scan/retry", "acquisition_job_scan_retry", acquisition_job_scan_retry, ["POST"]),
+        ("/api/acquisition/jobs/<string:job_id>/<string:media_kind>/library-search", "acquisition_job_library_search", acquisition_job_library_search, ["POST"]),
         ("/api/acquisition/<int:request_id>/releases", "acquisition_releases", acquisition_releases, ["GET"]),
         ("/api/acquisition/<int:request_id>/grab", "acquisition_grab", acquisition_grab, ["POST"]),
         ("/api/acquisition/<int:request_id>/cancel", "acquisition_cancel", acquisition_cancel, ["POST"]),
@@ -365,6 +366,9 @@ def acquisition_bookorbit():
             book_id = answer["ownedBookId"]
             detail = client.get_book_detail(book_id, force=True) if hasattr(client, "get_book_detail") else None
             from src.api.bookorbit_client import BookOrbitClient
+            from src.services.acquisition_library_catalog import without_generated_readalongs
+            if kind == "ebook" and isinstance(detail, dict):
+                detail = without_generated_readalongs(detail)[0]
             book_file = BookOrbitClient._primary_file(detail, kind=kind) if isinstance(detail, dict) else None
             normalized = BookOrbitClient._normalize_string
             title_matches = (isinstance(detail, dict) and bool(detail.get("title"))
@@ -963,6 +967,36 @@ def acquisition_job_review(job_id: str, media_kind: str) -> Any:
         code = 503 if failure == "catalog_unavailable" else 409
         return _api_error(failure, code)
     return jsonify({"job": _job_public(saved)})
+
+
+def acquisition_job_library_search(job_id: str, media_kind: str) -> Any:
+    """Search the reader's own libraries for a half not found yet and offer the hits as choices."""
+    web = _web_server()
+    user_id = web.get_current_user_id()
+    if user_id is None:
+        return _api_error("authentication_required", 401)
+    if not _is_allowed(web):
+        return _api_error("not_allowed", 403)
+    if media_kind not in _MEDIA_KINDS:
+        return _api_error("invalid_format", 400)
+    _, error = _owned_job(web, user_id, job_id)
+    if error:
+        return error
+    payload = request.get_json(silent=True)
+    query = payload.get("query") if isinstance(payload, dict) else None
+    if query is not None and not isinstance(query, str):
+        return _api_error("invalid_query", 400)
+    try:
+        clients = web._scan_user_clients()
+    except PermissionError:
+        return _api_error("reader_library_unavailable", 409)
+    job, offered, failure = web.container.acquisition_service().search_library_for_half(
+        user_id, job_id, media_kind, query, clients,
+    )
+    if failure:
+        code = 503 if failure == "catalog_unavailable" else 400 if failure == "invalid_query" else 409
+        return _api_error(failure, code)
+    return jsonify({"job": _job_public(job), "offered": offered})
 
 
 def acquisition_job_scan_retry(job_id: str) -> Any:

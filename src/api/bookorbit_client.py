@@ -38,6 +38,7 @@ from src.utils.file_transfers import (
     IncompleteTransferError,
     response_declares_size,
     stream_response_to_path,
+    fingerprint_response,
 )
 from src.utils.logging_utils import get_persistent_condition_logger, sanitize_log_data
 from src.utils.user_config import resolve_setting
@@ -371,6 +372,31 @@ class BookOrbitClient:
             return kind in kinds
         return info.get("kind") == kind
 
+    @staticmethod
+    def _edition_ids(book: dict, kind: str = "audiobook") -> list:
+        """Ids of `kind` ('audiobook'|'ebook') editions BookOrbit groups with this card (v3.7+ `linked`); [] without it."""
+        kind_formats = _AUDIO_FORMATS if kind == "audiobook" else _EBOOK_FORMATS
+        linked = book.get("linked")
+        members = linked.get("books") if isinstance(linked, dict) else None
+        ids = []
+        for member in members if isinstance(members, list) else []:
+            if not isinstance(member, dict) or member.get("bookId") is None:
+                continue
+            formats = member.get("formats") if isinstance(member.get("formats"), list) else []
+            if member.get("mediaKind") == kind or any(str(f).lower() in kind_formats for f in formats):
+                ids.append(str(member["bookId"]))
+        return ids
+
+    def _cached_edition_audio_ids(self, raw: dict) -> list:
+        """Audiobook editions of a non-list card (shelf, scroller), falling back to the list cache."""
+        return self._edition_ids(raw) or (
+            self.get_book_by_id(raw.get("id"), allow_refresh=False) or {}).get("editionAudioIds") or []
+
+    def _card_language(self, raw: dict, detail: Optional[dict]) -> str:
+        """Language of a non-list card (shelf, scroller): the card, its detail, then the list cache."""
+        cached = self.get_book_by_id(raw.get("id"), allow_refresh=False) or {}
+        return str(raw.get("language") or (detail or {}).get("language") or cached.get("language") or "").strip()
+
     def _build_light_info(self, book: dict) -> Optional[dict]:
         """Build a lightweight cache entry from a `/books/query` list row.
 
@@ -416,6 +442,8 @@ class BookOrbitClient:
             "primaryFileId": (primary or {}).get("id"),
             "primaryFormat": (primary_format or "").lower(),
             "kind": self._classify_format(primary_format),
+            "editionAudioIds": self._edition_ids(book),
+            "editionEbookIds": self._edition_ids(book, "ebook"),
         }
 
     # ------------------------------------------------------------------
@@ -570,6 +598,8 @@ class BookOrbitClient:
         series_index = detail.get("seriesIndex")
         from src.utils.provider_ebook_files import ebook_files
 
+        with self._cache_lock:
+            cached = self._book_cache.get(book_id) or {}
         return {
             "id": book_id,
             "title": (light or {}).get("title") or detail.get("title") or "",
@@ -582,6 +612,7 @@ class BookOrbitClient:
             "subtitle": subtitle,
             "seriesName": series_name,
             "seriesIndex": series_index,
+            "editionAudioIds": cached.get("editionAudioIds") or [],
         }
 
     # BookOrbit's GET /books/search rejects limit > 20 with HTTP 400.
@@ -741,6 +772,7 @@ class BookOrbitClient:
                 "sourceFileId": info.get("ebookFileId"),
                 "fileName": None,
                 "ebookFilenames": info.get("ebookFilenames") or [],
+                "editionAudioIds": info.get("editionAudioIds") or [],
             })
         return out
 
@@ -748,8 +780,12 @@ class BookOrbitClient:
     # Book detail (resolves primary file id, filename, duration, chapters)
     # ------------------------------------------------------------------
 
-    def get_book_detail(self, book_id, force: bool = False, fresh_only: bool = False) -> Optional[dict]:
-        """Book detail, TTL-cached. ``fresh_only`` returns None instead of a cached copy when the fetch fails."""
+    def get_book_detail(self, book_id, force: bool = False, fresh_only: bool = False,
+                        *, strict: bool = False) -> Optional[dict]:
+        """Book detail, TTL-cached. ``fresh_only`` returns None instead of a cached copy when the fetch fails.
+
+        ``strict`` raises when the read fails, so None means only that BookOrbit answered 404.
+        """
         if book_id is None:
             return None
         with self._cache_lock:
@@ -758,10 +794,14 @@ class BookOrbitClient:
             return cached[1]
         fallback = None if fresh_only else (cached[1] if cached else None)
         resp = self._make_request("GET", f"/api/v1/books/{book_id}")
-        if not resp or resp.status_code != 200:
-            return fallback
+        if strict and (resp is None or resp.status_code not in (200, 404)):
+            raise RuntimeError("BookOrbit book detail could not be read")
+        if resp is None or resp.status_code != 200:
+            return None if strict else fallback
         detail = self._parse_json(resp)
         if not isinstance(detail, dict):
+            if strict:
+                raise RuntimeError("BookOrbit book detail returned an invalid response")
             return fallback
         with self._cache_lock:
             self._detail_cache[book_id] = (time.time(), detail)
@@ -801,7 +841,7 @@ class BookOrbitClient:
     # Read-along progress sync (BookOrbit v3.0.0+)
     # ------------------------------------------------------------------
 
-    def get_read_aloud_sync(self, book_id, force: bool = False) -> Optional[dict]:
+    def get_read_aloud_sync(self, book_id, force: bool = False, *, cached_only: bool = False) -> Optional[dict]:
         """BookOrbit's own read-along sync status for one book entry, or None.
 
         v3.0.0 added an internal audiobook<->EPUB progress sync that runs within a
@@ -816,7 +856,15 @@ class BookOrbitClient:
         and a caller polling for the result must see fresh data, not whatever
         was cached up to an hour ago.
         """
-        detail = self.get_book_detail(book_id, force=force)
+        if cached_only:
+            keys = [book_id, str(book_id)]
+            if str(book_id).isdigit():
+                keys.append(int(book_id))
+            with self._cache_lock:
+                hits = [self._detail_cache[key] for key in keys if key in self._detail_cache]
+            detail = max(hits, key=lambda entry: entry[0])[1] if hits else None
+        else:
+            detail = self.get_book_detail(book_id, force=force)
         if not isinstance(detail, dict):
             return None
         sync = detail.get("readAloudSync")
@@ -905,6 +953,24 @@ class BookOrbitClient:
             body["seriesIndex"] = int(series_index)
         return body
 
+    def _request_destination(self, media_kind: str) -> dict:
+        """``{"targetLibraryId": n}`` from this account's request-library setting, else ``{}``.
+
+        Without one BookOrbit files the book in its instance default for that medium,
+        which on a shared server may be another reader's library.
+        """
+        key = {"ebook": "BOOKORBIT_REQUEST_LIBRARY_EBOOK",
+               "audiobook": "BOOKORBIT_REQUEST_LIBRARY_AUDIOBOOK"}.get(media_kind)
+        raw = str(resolve_setting(self._creds, key, "") or "").strip() if key else ""
+        if not raw:
+            return {}
+        try:
+            library_id = int(raw)
+        except ValueError:
+            logger.warning("BookOrbit: %s is not a library id; using BookOrbit's default library", key, exc_info=True)
+            return {}
+        return {"targetLibraryId": library_id} if library_id > 0 else {}
+
     def _request_json(self, method: str, endpoint: str, body=None, ok=(200, 201)) -> Optional[object]:
         """Call a book-requests route; the parsed JSON on success, None otherwise."""
         resp = self._make_request(method, endpoint, body)
@@ -919,6 +985,16 @@ class BookOrbitClient:
             return None
         data = self._parse_json(resp)
         return data if data is not None else {}
+
+    def set_personal_rating(self, book_id, rating: float) -> bool:
+        """Set this account's own star rating on a book (``PATCH /books/:id/personal-rating``)."""
+        endpoint = f"/api/v1/books/{int(book_id)}/personal-rating"
+        resp = self._make_request("PATCH", endpoint, {"rating": rating})
+        if resp is None or resp.status_code not in (200, 201, 204):
+            logger.warning("BookOrbit: rating book %s failed: status=%s", book_id,
+                           resp.status_code if resp is not None else "no response")
+            return False
+        return True
 
     def request_sources(self) -> Optional[object]:
         """Whether BookOrbit can search for requests; None when refused (403) or unreachable."""
@@ -940,6 +1016,7 @@ class BookOrbitClient:
         """
         body = self._request_work_fields(title, authors, isbn13, series_name, series_index)
         body["mediaKind"] = media_kind
+        body.update(self._request_destination(media_kind))
         resp = self._make_request("POST", "/api/v1/book-requests", body)
         if resp is not None and resp.status_code in (400, 401, 403, 404, 422):
             logger.warning("BookOrbit: POST /api/v1/book-requests refused: status=%s", resp.status_code)
@@ -957,8 +1034,8 @@ class BookOrbitClient:
                             series_name: Optional[str] = None, series_index=None) -> Optional[dict]:
         """File the ebook and audiobook together; ``{ebook, audiobook}`` results or None."""
         body = self._request_work_fields(title, authors, isbn13, series_name, series_index)
-        body["ebook"] = {}
-        body["audiobook"] = {}
+        body["ebook"] = self._request_destination("ebook")
+        body["audiobook"] = self._request_destination("audiobook")
         data = self._request_json("POST", "/api/v1/book-requests/pairs", body)
         return data if isinstance(data, dict) else None
 
@@ -1914,6 +1991,14 @@ class BookOrbitClient:
         Audio files run to hundreds of MB, so this never buffers the body in
         memory the way download_book does for ebooks.
         """
+        return self._read_book_file(file_id, lambda response: stream_response_to_path(
+            response, output_path, expected_size=response_declares_size(response),
+        ))
+
+    def fingerprint_file(self, file_id):
+        return self._read_book_file(file_id, fingerprint_response) or None
+
+    def _read_book_file(self, file_id, consume):
         token = self._get_fresh_token()
         if not token:
             return False
@@ -1936,9 +2021,8 @@ class BookOrbitClient:
                             file_id, resp.status_code,
                         )
                         return False
-                    expected_size = response_declares_size(resp)
                     try:
-                        return stream_response_to_path(resp, output_path, expected_size=expected_size)
+                        return consume(resp)
                     except IncompleteTransferError as e:
                         logger.error(
                             "BookOrbit file download incomplete: file_id=%s got=%s expected=%s",
@@ -2305,7 +2389,7 @@ class BookOrbitClient:
     def list_books_on_shelf(self, shelf_name: str) -> list:
         """List books on a collection, enriched with the primary ebook filename.
 
-        Returns dicts shaped for ShelfWatchService: ``{id, title, author, fileName}``.
+        Returns dicts shaped for ShelfWatchService: ``{id, title, author, fileName, language, editionAudioIds}``.
         Resolving the filename per book also seeds the filename→id index so a
         subsequent ``move_between_shelves(filename, ...)`` can map back to the id.
         """
@@ -2332,6 +2416,8 @@ class BookOrbitClient:
                 "title": (raw.get("title") or "").strip(),
                 "author": self._format_authors(raw.get("authors")),
                 "fileName": filename,
+                "language": self._card_language(raw, detail),
+                "editionAudioIds": self._cached_edition_audio_ids(raw),
             })
         return out
 
@@ -2346,7 +2432,7 @@ class BookOrbitClient:
         its detail — the same lookup ``list_books_on_shelf`` uses.
 
         Returns dicts shaped for ShelfWatchService's reading-watch pass:
-        ``{id, title, author, fileName, progress}``.
+        ``{id, title, author, fileName, progress, language, editionAudioIds}``.
         """
         resp = self._make_request(
             "GET", f"/api/v1/dashboard/scrollers/continue-reading?limit={limit}"
@@ -2377,6 +2463,34 @@ class BookOrbitClient:
                 "author": self._format_authors(raw.get("authors")),
                 "fileName": filename,
                 "progress": progress,
+                "language": self._card_language(raw, detail),
+                "editionAudioIds": self._cached_edition_audio_ids(raw),
+            })
+        return out
+
+    def list_continue_listening_books(self, limit: int = 100) -> list:
+        """This user's in-progress audiobooks (Continue Listening scroller) with their ebook editions.
+
+        Returns ``{id, title, language, editionEbookIds}``; the ebook ids come from the card's
+        `linked` group, else from the list cache.
+        """
+        resp = self._make_request(
+            "GET", f"/api/v1/dashboard/scrollers/continue-listening?limit={limit}"
+        )
+        if not resp or resp.status_code != 200:
+            return []
+        data = self._parse_json(resp)
+        items = data.get("books") if isinstance(data, dict) else None
+        out = []
+        for raw in items or []:
+            if not isinstance(raw, dict) or raw.get("id") is None:
+                continue
+            cached = self.get_book_by_id(raw["id"], allow_refresh=False) or {}
+            out.append({
+                "id": raw["id"],
+                "title": (raw.get("title") or cached.get("title") or "").strip(),
+                "language": str(raw.get("language") or cached.get("language") or "").strip(),
+                "editionEbookIds": self._edition_ids(raw, "ebook") or cached.get("editionEbookIds") or [],
             })
         return out
 

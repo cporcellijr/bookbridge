@@ -152,6 +152,23 @@ def test_concurrent_requests_extract_once(tmp_path, monkeypatch):
     assert parser.extract_cover.call_count == 1
 
 
+def test_cover_falls_back_to_original_epub_filename_after_rename(tmp_path, monkeypatch):
+    import src.web_server as web
+
+    source, target = tmp_path / 'original.epub', tmp_path / 'abc.jpg'
+    make_epub(source, '<item id="art" href="images/art.jpg" media-type="image/jpeg" properties="cover-image"/>')
+    parser = EbookParser(str(tmp_path))
+    monkeypatch.setattr(web, 'COVERS_DIR', tmp_path, raising=False)
+    monkeypatch.setattr(web, 'database_service', SimpleNamespace(
+        get_book_by_kosync_id=lambda _: SimpleNamespace(
+            ebook_filename='renamed.epub', original_ebook_filename='original.epub')), raising=False)
+    monkeypatch.setattr(web, 'container', SimpleNamespace(ebook_parser=lambda: parser), raising=False)
+    monkeypatch.setattr(web, '_cover_fresh_until', {})
+    monkeypatch.setattr(web, '_send_cover_cached', lambda _: target.read_bytes())
+
+    assert web.serve_cover('abc.jpg') == b'cover bytes'
+
+
 def test_cached_cover_does_not_wait_for_colliding_cold_request(tmp_path, monkeypatch):
     from src.web.routes import covers
 
@@ -173,3 +190,82 @@ def test_cached_cover_does_not_wait_for_colliding_cold_request(tmp_path, monkeyp
         finally:
             lock.release()
     assert response == b'cached cover'
+
+
+@pytest.mark.parametrize('content', ['not_zip', 'no_container'])
+def test_an_invalid_epub_is_a_warning_not_an_error(tmp_path, caplog, content):
+    """Diagnostics findings 10536/10632: '❌ Error extracting cover from ...: File is not
+    a zip file' and a bare KeyError for a missing META-INF/container.xml logged at ERROR."""
+    source, target = tmp_path / 'book.epub', tmp_path / 'cover.jpg'
+    if content == 'not_zip':
+        source.write_bytes(b'<html>not an epub</html>')
+    else:
+        with zipfile.ZipFile(source, 'w') as archive:
+            archive.writestr('OPS/chapter.xhtml', '<html/>')
+    with caplog.at_level('WARNING'):
+        assert not EbookParser(str(tmp_path)).extract_cover(source, target)
+    assert not [r for r in caplog.records if r.levelname == 'ERROR']
+    assert "⚠️ Error extracting cover from" in caplog.text
+    assert not target.exists()
+
+
+def test_a_repaired_epub_warns_again_if_it_breaks_again(tmp_path, caplog):
+    """The not-an-EPUB warning resets once the file reads cleanly, so a later break is not hidden at DEBUG."""
+    source, target = tmp_path / 'book.epub', tmp_path / 'cover.jpg'
+    parser = EbookParser(str(tmp_path))
+    with caplog.at_level('WARNING'):
+        source.write_bytes(b'not an epub')
+        parser.extract_cover(source, target)
+        make_epub(source, '<item id="c" href="images/art.jpg" media-type="image/jpeg" properties="cover-image"/>')
+        assert parser.extract_cover(source, target)
+        source.write_bytes(b'not an epub')
+        parser.extract_cover(source, target)
+    assert caplog.text.count("not a valid EPUB archive") == 2
+
+
+def test_corrupt_cover_member_does_not_resolve_persistent_epub_warning(tmp_path, caplog):
+    """Independent review of e169c011: resolve() ran before the image read, so a corrupt
+    cover entry logged a false recovery and a fresh warning on every scan."""
+    import struct
+    from src.utils.logging_utils import get_persistent_condition_logger
+    source = tmp_path / "synthetic-corrupt-cover.epub"
+    target = tmp_path / "cover.jpg"
+    manifest = (
+        '<item id="art" href="images/art.jpg" media-type="image/jpeg" '
+        'properties="cover-image"/>'
+    )
+    with zipfile.ZipFile(source, "w", compression=zipfile.ZIP_STORED) as archive:
+        archive.writestr(
+            "META-INF/container.xml",
+            '<container><rootfiles><rootfile full-path="OPS/package.opf"/>'
+            '</rootfiles></container>',
+        )
+        archive.writestr(
+            "OPS/package.opf",
+            f'<package><metadata/><manifest>{manifest}</manifest></package>',
+        )
+        archive.writestr("OPS/images/art.jpg", b"synthetic-image-payload")
+
+    with zipfile.ZipFile(source) as archive:
+        cover_info = archive.getinfo("OPS/images/art.jpg")
+    raw = bytearray(source.read_bytes())
+    filename_length, extra_length = struct.unpack_from("<HH", raw, cover_info.header_offset + 26)
+    payload_offset = cover_info.header_offset + 30 + filename_length + extra_length
+    raw[payload_offset] ^= 0x01
+    source.write_bytes(raw)
+
+    conditions = get_persistent_condition_logger()
+    conditions.reset()
+    parser = EbookParser(str(tmp_path))
+    try:
+        with caplog.at_level("INFO", logger="src.utils.ebook_utils"):
+            assert not parser.extract_cover(source, target)
+            assert not parser.extract_cover(source, target)
+
+        warnings = [record for record in caplog.records if record.levelname == "WARNING"]
+        assert len(warnings) == 1
+        assert "not a valid EPUB archive" in warnings[0].getMessage()
+        assert "can read" not in caplog.text
+        assert not target.exists()
+    finally:
+        conditions.reset()

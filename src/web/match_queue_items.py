@@ -21,13 +21,8 @@ def _create_ebook_only_mapping_from_queue_item(item):
     ebook_filename = (item.get('ebook_filename') or '').strip() or None
     ebook_source = item.get('ebook_source')
     ebook_source_id = item.get('ebook_source_id')
-    if web._normalize_text_source_type(ebook_source) == "BookFusion":
-        web.logger.warning(
-            "⚠️ Add Book (ebook-only) skipped '%s': BookFusion links require an audio mapping",
-            web.sanitize_log_data(item.get('abs_title') or ebook_source_id or ebook_filename),
-        )
-        return
-    if not (storyteller_uuid or ebook_filename):
+    is_bookfusion = web._normalize_text_source_type(ebook_source) == "BookFusion" and ebook_source_id
+    if not (storyteller_uuid or ebook_filename or is_bookfusion):
         return
     title = (
         item.get('abs_title')

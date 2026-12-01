@@ -2232,6 +2232,40 @@ def test_audio_split_into_multiple_files_for_a_long_book(monkeypatch):
         assert result.total_duration_seconds == pytest.approx(total_real, abs=1.0)
 
 
+def test_a_split_file_shorter_than_its_cut_never_inverts_a_clip(monkeypatch, caplog):
+    """Diagnostics finding 10228: 'SMIL par c#-s#: clipEnd #.# < clipBegin #.#, clamping'.
+    A split file can probe shorter than its planned cut; a clip starting past that real
+    end got the file-end overshoot as its end, which lands before its own start."""
+    monkeypatch.setattr(_readalong_builder_module, "_target_audio_file_seconds", lambda bitrate: 1.0)
+    real_split = _readalong_builder_module._split_audio_into_files
+
+    def short_split(*args, **kwargs):
+        files = real_split(*args, **kwargs)
+        return [(path, max(0.0, duration - 0.6)) for path, duration in files] if files else files
+
+    monkeypatch.setattr(_readalong_builder_module, "_split_audio_into_files", short_split)
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = Path(tmp_str)
+        parser = _parser(tmp)
+        epub_path = tmp / "books" / "book.epub"
+        _write_epub(epub_path, {
+            "ch1": (
+                b"<html><body><p>Alpha bravo. Charlie delta. Echo foxtrot. "
+                b"Golf hotel. India juliet. Kilo lima. Mike november. "
+                b"Oscar papa. Quebec romeo. Sierra tango.</p></body></html>"
+            ),
+        })
+        combined_text, _ = parser.extract_text_and_map(str(epub_path))
+        audio_path = _make_audio(tmp, duration=5.0)
+
+        with caplog.at_level("WARNING"):
+            result, output_path = _build(tmp, parser, epub_path, audio_path, combined_text, total_seconds=5.0)
+        assert result is not None and len(result.audio_hrefs) > 1
+
+        assert "clamping" not in caplog.text
+        assert all(entry["begin"] <= entry["end"] for entry in _all_pars_with_audio(output_path))
+
+
 def _audio_files_per_overlay(output_path: Path) -> Dict[str, int]:
     """{smil archive path: how many DISTINCT audio files its pars reference}.
 

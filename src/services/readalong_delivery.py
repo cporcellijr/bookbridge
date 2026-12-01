@@ -131,17 +131,28 @@ class ResolvedAudioSource:
     track_paths: List[Path]
 
 
+def _can_read(path: Path) -> bool:
+    """Whether one byte of ``path`` can be read (``os.access`` passes for root on some mounts)."""
+    try:
+        with open(path, "rb") as handle:
+            handle.read(1)
+        return True
+    except OSError:
+        return False
+
+
 def resolve_audiobook_folder(
-    bookorbit_client: "BookOrbitClient", audio_book_id: object,
+    bookorbit_client: "BookOrbitClient", audio_book_id: object, *, require_readable: bool = True,
 ) -> Optional[ResolvedAudioSource]:
     """Resolve a BookOrbit audio entry's real track files and their shared folder.
 
     Returns ``None`` -- never raises -- when the entry has no tracks, a track
     has no ``absolute_path`` (BookOrbit could not resolve one locally, so the
     caller would have to download bytes with no folder to write into), a
-    resolved path is not an existing file, or the tracks disagree about which
+    resolved path is not an existing readable file, or the tracks disagree about which
     folder they live in (unexpected for a normal BookOrbit entry, and not
-    safe to guess a destination from).
+    safe to guess a destination from). ``require_readable=False`` skips the
+    read check, for removal, which only needs the folder.
     """
     info = bookorbit_client.get_audiobook_info(audio_book_id)
     tracks = (info or {}).get("tracks") or []
@@ -155,6 +166,13 @@ def resolve_audiobook_folder(
             return None
         candidate = Path(raw)
         if not candidate.is_file():
+            return None
+        if require_readable and not _can_read(candidate):
+            # Visible but unreadable (mount permissions): ffmpeg would fail, so use the download path.
+            logger.warning(
+                "⚠️ BookOrbit audio entry %s: track '%s' is not readable in this container; "
+                "treating the tracks as not available locally", audio_book_id, candidate,
+            )
             return None
         track_paths.append(candidate)
 
@@ -441,11 +459,14 @@ def _deliver_by_upload(
     confirm_timeout_seconds: float,
     confirm_poll_interval_seconds: float,
     progress_callback: Optional[ReadalongProgressCallback],
+    local_source: Optional[ResolvedAudioSource],
 ) -> Optional["ReadalongDeliveryResult"]:
     """Build in a staging dir and upload into the audio entry via BookOrbit's API.
 
     Used when the audio folder cannot be written directly (mismatched mounts,
-    or a folder inside the shared ebook library). Always removes the staging file.
+    or a folder inside the shared ebook library). ``local_source`` is the caller's
+    track resolution: ``None`` downloads the tracks, otherwise they are re-checked
+    after the destination check. Always removes the staging file.
     """
     abs_id = book.abs_id
     if _upload_destination_is_safe(bookorbit_client, audio_book_id) is None:
@@ -458,7 +479,9 @@ def _deliver_by_upload(
         )
         return None
 
-    resolved = resolve_audiobook_folder(bookorbit_client, audio_book_id)
+    # Re-resolve only tracks that were usable: a vanished track falls back to the download,
+    # and an already-unusable one is not checked (and warned about) a second time.
+    resolved = resolve_audiobook_folder(bookorbit_client, audio_book_id) if local_source is not None else None
     data_dir = Path(os.environ.get("DATA_DIR", "/data"))
     if resolved is not None:
         audio_paths = resolved.track_paths
@@ -688,7 +711,7 @@ def deliver_readalong_epub(
         )
         return None
 
-    resolved = resolve_audiobook_folder(bookorbit_client, audio_book_id)
+    local_source = resolved = resolve_audiobook_folder(bookorbit_client, audio_book_id)
     local_blocker = _local_delivery_blocker(bookorbit_client, audio_book_id, resolved)
     if local_blocker is not None:
         logger.info(
@@ -717,7 +740,7 @@ def deliver_readalong_epub(
         return _deliver_by_upload(
             parser, alignment_service, bookorbit_client, ebook_sync_client, book,
             audio_book_id, Path(epub_path), confirm_timeout_seconds,
-            confirm_poll_interval_seconds, progress_callback,
+            confirm_poll_interval_seconds, progress_callback, local_source,
         )
 
     output_path = resolved.folder / _readalong_filename(Path(epub_path))

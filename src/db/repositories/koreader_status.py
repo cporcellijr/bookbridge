@@ -2,11 +2,24 @@ import time
 from collections import defaultdict
 from datetime import date, datetime
 from typing import Optional
+
+from sqlalchemy import case
+
 from ..models import Book, KosyncDocument, KOReaderBookStatus
 from src.utils.time_utils import utcnow
 import logging
 
 logger = logging.getLogger('src.db.database_service')
+
+
+def koreader_star_rating(value: object) -> Optional[int]:
+    """Parse a whole KOReader star rating between one and five."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 1 <= value <= 5:
+        return None
+    if isinstance(value, float) and not value.is_integer():
+        return None
+    return int(value)
+
 
 class KOReaderStatusMixin:
     """Database operations for koreader status."""
@@ -72,6 +85,7 @@ class KOReaderStatusMixin:
                 "device_key": device_key,
                 "status": status,
                 "modified": modified,
+                "rating": koreader_star_rating(book.get("rating")),
                 "received_at": stamp,
                 "last_updated": utcnow(),
             })
@@ -81,6 +95,10 @@ class KOReaderStatusMixin:
 
         with self.get_session() as session:
             stmt = sqlite_insert(KOReaderBookStatus).values(rows)
+            rating_changed = (
+                stmt.excluded.rating.isnot(None)
+                & stmt.excluded.rating.is_distinct_from(KOReaderBookStatus.rating)
+            )
             stmt = stmt.on_conflict_do_update(
                 index_elements=["md5", "user_id", "device_key"],
                 set_={
@@ -88,12 +106,70 @@ class KOReaderStatusMixin:
                     "device_id": stmt.excluded.device_id,
                     "status": stmt.excluded.status,
                     "modified": stmt.excluded.modified,
+                    "rating": case(
+                        (stmt.excluded.rating.isnot(None), stmt.excluded.rating),
+                        else_=KOReaderBookStatus.rating,
+                    ),
                     "received_at": stmt.excluded.received_at,
-                    "last_updated": utcnow(),
+                    # KOReader only changes summary.modified for status, not rating.
+                    # Keep the rating's observation clock separate from status ordering.
+                    "last_updated": case(
+                        (rating_changed | KOReaderBookStatus.rating.is_(None), stmt.excluded.last_updated),
+                        else_=KOReaderBookStatus.last_updated,
+                    ),
+                    "rating_synced": case(
+                        (rating_changed, None),
+                        else_=KOReaderBookStatus.rating_synced,
+                    ),
                 },
             )
             session.execute(stmt)
         return len(rows)
+
+    def get_pending_koreader_ratings(self, user_id: int = None) -> list[dict]:
+        """Pending ratings and their observation times for this user's document hashes.
+
+        Per md5 the latest observed rating change wins. KOReader does not update
+        ``summary.modified`` for rating-only edits, so ``last_updated`` records that
+        observation separately from the status ordering fields. A first observation
+        cannot reveal when a rating was actually chosen; it is treated as a change
+        observed when the bridge first receives it.
+        """
+        uid = self._resolve_uid(user_id)
+        with self.get_session() as session:
+            query = session.query(
+                KOReaderBookStatus.md5,
+                KOReaderBookStatus.received_at,
+                KOReaderBookStatus.rating,
+                KOReaderBookStatus.rating_synced,
+                KOReaderBookStatus.last_updated,
+            ).filter(KOReaderBookStatus.rating.isnot(None))
+            rows = self._scope_koreader_user(query, KOReaderBookStatus, uid).all()
+        best: dict[str, tuple] = {}
+        for row in rows:
+            current = best.get(row.md5)
+            rating_key = (row.last_updated or datetime.min, row.received_at or 0.0)
+            current_key = ((current.last_updated or datetime.min, current.received_at or 0.0)
+                           if current is not None else None)
+            if current is None or rating_key > current_key:
+                best[row.md5] = row
+        return [
+            {"md5": md5, "rating": row.rating, "observed_at": row.last_updated}
+            for md5, row in sorted(best.items())
+            if row.rating != row.rating_synced
+        ]
+
+    def mark_koreader_rating_synced(self, md5: str, rating: int, user_id: int = None) -> None:
+        """Record that ``rating`` for ``md5`` is now in BookOrbit."""
+        uid = self._resolve_uid(user_id)
+        with self.get_session() as session:
+            query = session.query(KOReaderBookStatus).filter(KOReaderBookStatus.md5 == md5)
+            self._scope_koreader_user(query, KOReaderBookStatus, uid).update(
+                {
+                    KOReaderBookStatus.rating_synced: rating,
+                    KOReaderBookStatus.last_updated: KOReaderBookStatus.last_updated,
+                }, synchronize_session=False,
+            )
 
     def record_koreader_status_for_book(
         self,

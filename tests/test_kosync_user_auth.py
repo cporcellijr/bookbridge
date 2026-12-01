@@ -2,6 +2,7 @@ import os
 import tempfile
 import shutil
 import unittest
+from unittest.mock import patch
 
 from flask import Flask, g
 
@@ -75,6 +76,14 @@ class TestKosyncUserAuth(unittest.TestCase):
         ok, uid = ks.authenticate_kosync("global_ko", "gk")
         self.assertTrue(ok)
         self.assertEqual(uid, admin.id)  # attributed to default (admin) user
+
+    def test_global_fallback_fails_closed_when_the_default_user_lookup_fails(self):
+        """user_id None skips every book-claim check, so a failed lookup must not authenticate."""
+        self.svc.create_user("admin", "pw", role="admin")
+        os.environ["KOSYNC_USER"] = "global_ko"
+        os.environ["KOSYNC_KEY"] = "gk"
+        with patch.object(self.svc, "_default_user_id", side_effect=RuntimeError("database is locked")):
+            self.assertEqual(ks.authenticate_kosync("global_ko", "gk"), (False, None))
 
     def test_no_match_when_unconfigured(self):
         self.assertEqual(ks.authenticate_kosync("nobody", "nope"), (False, None))

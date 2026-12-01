@@ -1,9 +1,10 @@
 import os
 import re
 import unicodedata
-from typing import Callable, List, Set, Any, Dict, Optional
+from typing import Callable, Iterable, List, Set, Any, Dict, Optional
 
 from src.services.ebook_discovery import AudioCandidateIndex, ebook_key
+from src.utils.language_key import language_key
 from src.services.llm_matching import craft_search_terms
 from src.utils.ebook_sources import normalize_ebook_source
 from src.utils.config_loader import env_truthy
@@ -280,6 +281,7 @@ class SuggestionsService:
                 "name": getattr(candidate, 'name', ''),
                 "display_name": getattr(candidate, 'display_name', None) or getattr(candidate, 'name', ''),
                 "abs_identifier": abs_identifier,
+                "edition_audio_ids": list(getattr(candidate, 'edition_audio_ids', None) or []),
                 "path": path,
             })
 
@@ -466,6 +468,33 @@ class SuggestionsService:
                     "match_reason": "authoritative",
                 }
         return None
+
+    def _find_bookorbit_edition_match(self, candidate_pool: List[dict], ab: dict) -> Optional[dict]:
+        """A 100-score match when BookOrbit groups this audiobook with exactly one ebook as editions.
+
+        Two ebook editions (e.g. a translation) or a known language mismatch fall back to scoring.
+        """
+        if self._audio_source(ab).casefold() != "bookorbit":
+            return None
+        target = self._audio_source_id(ab)
+        if not target:
+            return None
+        partners = [
+            candidate_info for candidate_info in candidate_pool
+            if candidate_info.get("source") == "BookOrbit"
+            and target in (candidate_info.get("edition_audio_ids") or ())
+        ]
+        if len({str(candidate_info.get("source_id")) for candidate_info in partners}) != 1:
+            return None
+        partner = partners[0]
+        audio_language = language_key(self._audio_language(ab))
+        ebook_language = language_key(partner.get("language"))
+        if audio_language and ebook_language and audio_language != ebook_language:
+            return None
+        match = self._match_from_pool(partner, 100.0)
+        match["match_reason"] = "authoritative"
+        match["authority"] = "bookorbit_edition"
+        return match
 
     # Candidates with a combined fuzzy score below this floor OR a title score below
     # _SUGGEST_TITLE_STRONG are dropped from the fuzzy pass. The floor is intentionally
@@ -993,6 +1022,14 @@ class SuggestionsService:
             )
             return self._suggestion_shell(ab, [authoritative])
 
+        edition = self._find_bookorbit_edition_match(per_book_pool, ab)
+        if edition is not None:
+            self.logger.info(
+                f"📌 Authoritative match via BookOrbit edition for '{audio_title}' "
+                f"-> {edition.get('display_name')}"
+            )
+            return self._suggestion_shell(ab, [edition])
+
         norm_audio_title = self._normalize_title_for_match(audio_title)
         subtitle = self._audio_subtitle(ab)
         norm_audio_full_title = self._normalize_title_for_match(f"{audio_title}: {subtitle}") if subtitle else ""
@@ -1041,6 +1078,11 @@ class SuggestionsService:
                 # A filename reading with no author can't hide the metadata's credit.
                 scored.append((title_score, subtitle_stripped, names or trusted_names,
                                edition_stripped, exact_title, folded))
+            # Titles that differ only by noise ("(Unabridged)", a restated series) are the same book.
+            if any(self.same_book_title(form, candidate_info.get("title") or "",
+                                        series=(audio_series, candidate_info.get("series")))
+                   for form in (audio_title, f"{audio_title}: {subtitle}" if subtitle else "")):
+                scored.append((100.0, False, scored[0][2], False, True, scored[0][5]))
 
             if self._paths_share_parent(audio_path, candidate_info.get("path")):
                 title_score, _, names, _, _, folded = max(scored, key=lambda s: s[0])
@@ -1156,7 +1198,7 @@ class SuggestionsService:
     @staticmethod
     def _env_true(key: str) -> bool:
         from src.api.llm_settings import llm_setting_truthy
-        return llm_setting_truthy(key, "false") if key.startswith("OLLAMA_") else os.environ.get(key, "false").lower() == "true"
+        return llm_setting_truthy(key, "false") if key.startswith("OLLAMA_") else env_truthy(key, "false")
 
     @staticmethod
     def _env_float(key: str, default: float) -> float:
@@ -1841,6 +1883,49 @@ class SuggestionsService:
             for group in re.findall(r"[\(\[]([^\)\]]*)[\)\]]", title or "")
         )
 
+    _LISTENING_CREDIT_RE = re.compile(
+        r"\s*[\(\[]\s*(?:unabridged|audiobook)(?:\s*,\s*(?:unabridged|audiobook))*\s*[\)\]]", re.IGNORECASE)
+
+    @classmethod
+    def _book_title_key(cls, title: str) -> tuple[str, Optional[float]]:
+        """(letters and digits of the title, the volume it names) for ``same_book_title``."""
+        plain = cls._LISTENING_CREDIT_RE.sub("", title)
+        # Any other parenthetical ("(Part 2)", "(Movie Tie-In)") stays part of the title.
+        plain = re.sub(r"[\(\[]([^\)\]]*)[\)\]]", r" \1", plain)
+        plain = cls._comparable_title(cls._normalize_title_for_match(plain, strip_volume=False))
+        return re.sub(r"[\W_]+", "", plain.casefold()), cls._title_number(title, plain.casefold())
+
+    @classmethod
+    def same_book_title(cls, title: str, other: str, series: Iterable[Optional[tuple]] = ()) -> bool:
+        """Whether two titles name the same book. Case, punctuation, "(Unabridged)", a
+        form-only subtitle (": A Novel") and a subtitle restating a known series and part
+        ("Title: Series, Book 2") don't count; an edition credit, any other parenthetical
+        or a different volume number does. ``series`` holds (name, index) pairs known
+        for either book."""
+        if not title or not other:
+            return False
+        if re.sub(r"[\W_]+", "", title.casefold()) == re.sub(r"[\W_]+", "", other.casefold()):
+            return True
+        if cls._has_edition_credit(title) or cls._has_edition_credit(other):
+            return False
+        keys = cls._book_title_key(title), cls._book_title_key(other)
+        if keys[0] == keys[1]:
+            return bool(keys[0][0])
+        for name, index in (pair for pair in series if pair):
+            name_key = re.sub(r"[\W_]+", "", str(name or "").casefold())
+            try:
+                number = float(index) if index not in (None, "") and not isinstance(index, bool) else None
+            except (TypeError, ValueError):
+                number = None
+            digits = re.sub(r"\W+", "", f"{number:g}") if number is not None else ""
+            parts = {"", *((digits, f"book{digits}", f"volume{digits}", f"vol{digits}") if digits else ())}
+            for (short, short_number), (long, long_number) in (keys, keys[::-1]):
+                if (name_key and short and long.startswith(short + name_key)
+                        and long[len(short + name_key):] in parts
+                        and {short_number, long_number} <= {None, number}):
+                    return True
+        return False
+
     @classmethod
     def _ebook_audio_pair_score(cls, ebook_title: str, ebook_names: List[str],
                                 audio_title: str, audio_author: str) -> Optional[float]:
@@ -1899,6 +1984,14 @@ class SuggestionsService:
                 f"Shelf-watch scan: '{anchor['title']}' — candidate pool empty"
             )
             return self._ebook_scan_status(anchor, [], discovery) if discovery["unknown"] else None
+
+        edition = self._bookorbit_edition_audio_match(ebook, candidate_pool)
+        if edition is not None:
+            self.logger.info(
+                f"📌 Authoritative match via BookOrbit edition for '{anchor['title']}' "
+                f"-> {edition['audio_title']}"
+            )
+            return self._ebook_scan_status(anchor, [edition], discovery)
 
         ebook_title = anchor["title"]
         ebook_author = anchor["author"]
@@ -1992,6 +2085,38 @@ class SuggestionsService:
             "candidate_count": discovery["candidate_count"],
             "visited_count": discovery["visited_count"],
         }
+
+    def _bookorbit_edition_audio_match(self, ebook: dict, candidate_pool: List[dict]) -> Optional[dict]:
+        """A 100 match for the one unmapped BookOrbit audiobook BookOrbit groups with this ebook.
+
+        Two audiobook editions, a known language mismatch or an audiobook already mapped
+        fall back to scoring.
+        """
+        audio_ids = {str(i) for i in ebook.get("edition_audio_ids") or ebook.get("editionAudioIds") or []}
+        if not audio_ids:
+            return None
+        partners = {
+            str(cand.get("audio_source_id")): cand for cand in candidate_pool
+            if str(cand.get("audio_source") or "").casefold() == "bookorbit"
+            and str(cand.get("audio_source_id")) in audio_ids
+        }
+        if len(partners) != 1:
+            return None
+        cand = next(iter(partners.values()))
+        ebook_language = language_key(ebook.get("language"))
+        audio_language = language_key(cand.get("audio_language"))
+        if ebook_language and audio_language and ebook_language != audio_language:
+            return None
+        if (cand.get("bridge_key") and self.database_service.get_book(cand["bridge_key"])
+                or self.database_service.get_book_by_audio_source("BookOrbit", str(cand.get("audio_source_id")))):
+            return None
+        match = {field: cand.get(field, "") for field in (
+            "audio_source", "audio_source_id", "bridge_key", "audio_title", "audio_author",
+            "audio_language", "audio_cover_url", "audio_provider_book_id", "audio_provider_file_id",
+        )}
+        match.update(audio_duration=cand.get("audio_duration"), score=100.0,
+                     match_reason="authoritative", authority="bookorbit_edition")
+        return match
 
     def _scan_single_ebook(self, ebook: dict, candidate_pool: List[dict]) -> Optional[dict]:
         """Compatibility wrapper used by shelf-watch callers."""
@@ -2129,6 +2254,9 @@ class SuggestionsService:
         from src.utils.user_context import get_current_user_id
         scan_user_id = get_current_user_id()
         matched_bridge_keys = set()
+        companion_keys = self.database_service.get_companion_suggestion_keys(scan_user_id)
+        if isinstance(companion_keys, set):
+            matched_bridge_keys.update(companion_keys)
         for book in self.database_service.get_all_books(user_id=scan_user_id):
             abs_id = getattr(book, "abs_id", None)
             if abs_id:

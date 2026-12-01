@@ -10,11 +10,13 @@ from src.utils.file_transfers import (
     IncompleteTransferError,
     response_declares_size,
     stream_response_to_path,
+    fingerprint_response,
 )
 from src.utils.kosync_headers import (
     hash_kosync_key,
     kosync_request_kwargs,
 )
+from src.utils.kosync_url import is_builtin_kosync_url
 from src.utils.logging_utils import get_persistent_condition_logger, sanitize_log_data
 from src.utils.user_config import resolve_setting
 
@@ -31,6 +33,15 @@ def is_abs_disabled_value(value) -> bool:
 _ABS_ALL_ITEMS_PERMISSIONS = ("accessAllLibraries", "accessAllTags", "accessExplicitContent")
 
 _ABS_ITEM_LISTING_TTL_SECONDS = 1800
+
+# Bridge-minted book keys: ebook-only mappings (`ebook-<kosync hash>`, `ebook:<key>`)
+# and library audiobooks served by Grimmory/BookOrbit. None names an ABS item.
+SYNTHETIC_KEY_PREFIXES = ("ebook-", "ebook:", "booklore:", "bookorbit:")
+
+
+def is_synthetic_book_key(item_id) -> bool:
+    """Whether ``item_id`` is a bridge-minted key rather than an ABS item id."""
+    return str(item_id or "").strip().lower().startswith(SYNTHETIC_KEY_PREFIXES)
 
 # ABS closes a user's open sessions on the same device when it starts another, so
 # credited listening gets its own device, apart from the per-push "bookbridge-bot".
@@ -567,6 +578,14 @@ class ABSClient:
 
     def download_file(self, stream_url, output_path):
         """Download file from stream_url to output_path."""
+        return self._read_file(stream_url, lambda response: stream_response_to_path(
+            response, output_path, expected_size=response_declares_size(response), min_size=1024,
+        ), output_path=output_path)
+
+    def fingerprint_file(self, stream_url):
+        return self._read_file(stream_url, lambda response: fingerprint_response(response, min_size=1024)) or None
+
+    def _read_file(self, stream_url, consume, *, output_path=None):
         self._update_session_headers()
         try:
             logger.info(f"⬇️ ABS: Downloading file from {stream_url.split('?', 1)[0]}...")
@@ -574,20 +593,19 @@ class ABSClient:
             headers = {"Accept-Encoding": "identity"}
             with self.session.get(stream_url, headers=headers, stream=True, timeout=120) as r:
                 r.raise_for_status()
-                expected_bytes = response_declares_size(r)
                 try:
-                    # Anything at or below 1 KiB is an error page, not a media file.
-                    return stream_response_to_path(
-                        r, output_path, expected_size=expected_bytes, min_size=1024,
-                    )
+                    return consume(r)
                 except IncompleteTransferError as e:
-                    logger.error(
-                        "❌ ABS Download truncated: got %s bytes, expected %s (%s)",
-                        e.actual_size,
-                        e.expected_size if e.expected_size is not None else "unknown",
-                        output_path,
-                        exc_info=True,
-                    )
+                    if output_path is not None:
+                        logger.error(
+                            "❌ ABS Download truncated: got %s bytes, expected %s (%s)",
+                            e.actual_size,
+                            e.expected_size if e.expected_size is not None else "unknown",
+                            output_path,
+                            exc_info=True,
+                        )
+                    else:
+                        logger.error("ABS audio fingerprint rejected an incomplete response: %s", e, exc_info=True)
                     return False
         except Exception as e:
             error = str(e).replace(stream_url, stream_url.split("?", 1)[0])
@@ -599,9 +617,8 @@ class ABSClient:
             return False
 
     def get_item_details(self, item_id):
-        # Keys BookBridge mints for books with no Audiobookshelf item (see
-        # web_server._is_synthetic_bridge_key); ABS can never serve them.
-        if str(item_id or "").lower().startswith(("ebook-", "ebook:", "booklore:", "bookorbit:")):
+        # ABS can never serve a key BookBridge minted for a book with no ABS item.
+        if is_synthetic_book_key(item_id):
             return None
         if not self.is_configured():
             logger.warning(
@@ -1221,6 +1238,8 @@ class ABSClient:
             collection_name = os.environ.get("ABS_COLLECTION_NAME", "abs-kosync")
         if not isinstance(collection_name, str) or not collection_name.strip():
             return False
+        if not self.is_configured() or is_synthetic_book_key(item_id):
+            return False
 
         self._update_session_headers()
         try:
@@ -1357,7 +1376,7 @@ class ABSClient:
 
     def remove_from_collection(self, item_id, collection_name="abs-kosync"):
         """Remove an audiobook from a collection."""
-        if not self.is_configured():
+        if not self.is_configured() or is_synthetic_book_key(item_id):
             return False
         self._update_session_headers()
         try:
@@ -1526,7 +1545,7 @@ class KoSyncClient:
             logger.error(f"❌ Error fetching KoSync progress for doc '{doc_id}': {e}", exc_info=True)
         return None, None, {}
 
-    def update_progress(self, doc_id, percentage, xpath=None, fill_if_absent=False):
+    def update_progress(self, doc_id, percentage, xpath=None, fill_if_absent=False, read_started_at: float | None = None):
         if not self.is_configured(): return False
 
         request_kwargs = self._request_kwargs()
@@ -1546,16 +1565,25 @@ class KoSyncClient:
             "device": "abs-sync-bot",
             "device_id": "abs-sync-bot",
         }
+        sent_snapshot = False
         if self._is_local_server():
             payload["timestamp"] = int(time.time())
             payload["force"] = True
             if fill_if_absent:
                 payload["fill_if_absent"] = True
+        if read_started_at is not None and is_builtin_kosync_url(self.base_url):
+            payload["_bridge_observed_at"] = read_started_at
+            sent_snapshot = True
         try:
             r = self.session.put(url, json=payload, timeout=10, **request_kwargs)
             if r.status_code in (200, 202, 201, 204):
                 logger.debug(f"   📡 KoSync Updated: {percentage:.1%} with progress '{progress_val}' for doc {doc_id}")
                 return True
+            elif r.status_code == 409 and sent_snapshot and (
+                (r.json() or {}).get("message") == "Newer device progress was received"
+            ):
+                logger.info("KoSync write skipped for doc %s; newer device progress was received during the sync", doc_id)
+                return None
             elif fill_if_absent and r.status_code == 409:
                 logger.info(f"KoSync already holds a position for doc {doc_id}; starting-position fill not applied")
                 return False

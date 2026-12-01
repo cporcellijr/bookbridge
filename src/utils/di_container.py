@@ -8,6 +8,8 @@ import logging
 from pathlib import Path
 import os
 
+from src.utils.config_loader import env_truthy
+
 from dependency_injector import containers, providers
 
 # Import all the classes we'll be using
@@ -23,6 +25,7 @@ from src.api.llm_client import create_llm_client
 from src.api.kavita_client import KavitaClient, KavitaKoSyncClient
 from src.api.storygraph_client import StorygraphClient
 from src.api.goodreads_client import GoodreadsClient
+from src.api.fable_client import FableClient
 from src.api.storyteller_api import StorytellerAPIClient
 from src.db.database_service import DatabaseService
 from src.services.audio_repoint_service import AudioRepointService
@@ -55,6 +58,7 @@ from src.sync_clients.cwa_sync_client import CWASyncClient
 from src.sync_clients.hardcover_sync_client import HardcoverSyncClient
 from src.sync_clients.storygraph_sync_client import StorygraphSyncClient
 from src.sync_clients.goodreads_sync_client import GoodreadsSyncClient
+from src.sync_clients.fable_sync_client import FableSyncClient
 from src.sync_manager import SyncManager
 
 logger = logging.getLogger(__name__)
@@ -90,7 +94,7 @@ class Container(containers.DeclarativeContainer):
     # Lazy load specific config values
     delta_abs_thresh = providers.Factory(lambda: float(os.getenv("SYNC_DELTA_ABS_SECONDS", 60)))
     delta_kosync_thresh = providers.Factory(lambda: float(os.getenv("SYNC_DELTA_KOSYNC_PERCENT", 1)) / 100.0)
-    kosync_use_percentage_from_server = providers.Factory(lambda: os.getenv("KOSYNC_USE_PERCENTAGE_FROM_SERVER", "false").lower() == "true")
+    kosync_use_percentage_from_server = providers.Factory(lambda: env_truthy("KOSYNC_USE_PERCENTAGE_FROM_SERVER", "false"))
 
     # API Clients
     abs_client = providers.Singleton(ABSClient)
@@ -126,6 +130,7 @@ class Container(containers.DeclarativeContainer):
     hardcover_client = providers.Singleton(HardcoverClient)
     storygraph_client = providers.Singleton(StorygraphClient)
     goodreads_client = providers.Singleton(GoodreadsClient, database_service=database_service)
+    fable_client = providers.Singleton(FableClient, database_service=database_service)
     shelfmark_client = providers.Singleton(ShelfmarkClient)
 
     cwa_client = providers.Singleton(CWAClient)
@@ -320,6 +325,18 @@ class Container(containers.DeclarativeContainer):
         kavita_client=kavita_client,
     )
 
+    fable_sync_client = providers.Singleton(
+        FableSyncClient,
+        fable_client,
+        ebook_parser,
+        abs_client,
+        database_service,
+        ollama_client=ollama_client,
+        booklore_client=booklore_client,
+        bookorbit_client=bookorbit_client,
+        kavita_client=kavita_client,
+    )
+
     abs_audio_source_adapter = providers.Singleton(
         ABSAudioSourceAdapter,
         abs_client=abs_client,
@@ -360,6 +377,7 @@ class Container(containers.DeclarativeContainer):
         Hardcover=hardcover_sync_client,
         StoryGraph=storygraph_sync_client,
         Goodreads=goodreads_sync_client,
+        Fable=fable_sync_client,
     )
 
     # Constructed after the sync clients so forge completion can run the same
@@ -380,6 +398,7 @@ class Container(containers.DeclarativeContainer):
             Hardcover=hardcover_sync_client,
             StoryGraph=storygraph_sync_client,
             Goodreads=goodreads_sync_client,
+            Fable=fable_sync_client,
         ),
     )
 
@@ -416,6 +435,7 @@ class Container(containers.DeclarativeContainer):
             Hardcover=hardcover_sync_client,
             StoryGraph=storygraph_sync_client,
             Goodreads=goodreads_sync_client,
+            Fable=fable_sync_client,
         ),
         user_client_registry=user_client_registry,
     )

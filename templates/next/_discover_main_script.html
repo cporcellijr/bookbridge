@@ -1,4 +1,5 @@
 <script>
+    {% include '_companion_audio_script.html' %}
     let selectedSuggestionId = null;
     let selectedSearchIndex = null;
     let pendingForgeOnlySubmit = false;
@@ -94,6 +95,7 @@
     };
     const REASON_LABELS = {
         authoritative: {{ _('Calibre identifier')|tojson }},
+        bookorbit_edition: {{ _('BookOrbit edition')|tojson }},
         subtitle_only: {{ _('Title only partly matches')|tojson }},
         edition: {{ _('Different edition')|tojson }},
         author_missing: {{ _('Author missing, title only')|tojson }},
@@ -875,12 +877,12 @@
     const forgeStageModal = document.getElementById('forgeStageModal');
 
     function openForgeStageModal() {
-        if (forgeStageModal) forgeStageModal.classList.add('open');
+        if (forgeStageModal && !forgeStageModal.open) forgeStageModal.showModal();
     }
 
     function closeForgeStageModal() {
         pendingForgeOnlySubmit = false;
-        if (forgeStageModal) forgeStageModal.classList.remove('open');
+        if (forgeStageModal) forgeStageModal.close();
     }
 
     // The queue partial is re-rendered after every mutation, so look the form up when used.
@@ -894,7 +896,7 @@
         }
         stageInput.value = mode;
         pendingForgeOnlySubmit = true;
-        forgeStageModal.classList.remove('open');
+        forgeStageModal.close();
         form.requestSubmit(button);
     }
 
@@ -904,8 +906,10 @@
             if (option) chooseForgeStageMode(option.dataset.stageMode);
             else if (event.target === forgeStageModal) closeForgeStageModal();
         });
-        document.addEventListener('keydown', (event) => {
-            if (event.key === 'Escape' && forgeStageModal.classList.contains('open')) closeForgeStageModal();
+        // Escape closes through the same path as Cancel.
+        forgeStageModal.addEventListener('cancel', (event) => {
+            event.preventDefault();
+            closeForgeStageModal();
         });
     }
 
@@ -977,7 +981,9 @@
         const params = new URLSearchParams(window.location.search);
         const urlTab = params.get('tab');
         activeTab = TABS.includes(urlTab) ? urlTab : (TABS.includes(saved.active) ? saved.active : TABS[0]);
-        TABS.forEach((tab) => { tabState[tab] = cleanState(tab, (saved.tabs || {})[tab]); });
+        // Sort and series grouping outlive the browser session, as Library's do.
+        const view = readJson(localStore, 'suggestions_view') || {};
+        TABS.forEach((tab) => { tabState[tab] = cleanState(tab, { ...(view[tab] || {}), ...((saved.tabs || {})[tab] || {}) }); });
         if (activeTab === 'search') {
             if (params.has('q')) tabState.search.q = params.get('q') || '';
             const handoff = {};
@@ -990,8 +996,8 @@
                 series_key: params.get('series') || '',
                 status: params.get('status') || 'all',
                 ignored: params.get('ignored') || 'exclude',
-                sort: params.get('sort') || 'series',
-                group: params.get('group') !== 'flat',
+                sort: params.get('sort') || tabState[activeTab].sort,
+                group: params.has('group') ? params.get('group') !== 'flat' : tabState[activeTab].group,
             });
         }
         // Back from Match All: the matched books are already queued, so don't re-run the old search.
@@ -1006,6 +1012,8 @@
 
     function saveState() {
         writeJson(sessionStore, 'suggestions_tab_state', { active: activeTab, tabs: tabState });
+        writeJson(localStore, 'suggestions_view', Object.fromEntries(['pairs', 'ebook_only'].map(
+            (tab) => [tab, { sort: tabState[tab].sort, group: tabState[tab].group }])));
         const st = tabState[activeTab];
         const params = new URLSearchParams({ tab: activeTab });
         if (st.q) params.set('q', st.q);
@@ -1422,7 +1430,8 @@
             chips.push(`<span class="source-badge manual" title="${esc(T.belowThreshold)}">${esc(T.review)}</span>`);
         }
         if (top) {
-            const reason = REASON_LABELS[top.match_reason] ? top.match_reason : (top.author_note || (top.edition_credit ? 'edition' : ''));
+            const reason = top.authority === 'bookorbit_edition' ? top.authority
+                : REASON_LABELS[top.match_reason] ? top.match_reason : (top.author_note || (top.edition_credit ? 'edition' : ''));
             if (REASON_LABELS[reason]) chips.push(`<span class="source-badge reason">${esc(REASON_LABELS[reason])}</span>`);
             if (top.match_reason === 'same_folder') chips.push(`<span class="source-badge samefolder">${esc({{ _('Same folder')|tojson }})}</span>`);
             if (top.match_reason === 'same_folder_ambiguous') chips.push(`<span class="source-badge samefolder">${esc({{ _('Same folder?')|tojson }})}</span>`);
@@ -1464,6 +1473,7 @@
 {% else %}
                 <button type="button" class="btn btn-small btn-muted" data-act="review" title="${esc(T.reviewTitle)}" ${top ? '' : 'disabled'}>${esc(T.review)}</button>
 {% endif %}
+                <button type="button" class="btn btn-small btn-muted" data-act="link-existing">${esc({{ _('Link to existing book')|tojson }})}</button>
                 <button type="button" class="btn btn-small btn-dismiss" data-act="hide" title="${esc(T.hideTitle)}">${esc(T.hide)}</button>
                 <button type="button" class="btn btn-small btn-reject" data-act="ignore" title="${esc(T.ignorePairTitle)}">${esc(T.ignore)}</button>
             </div>
@@ -1541,6 +1551,7 @@
             </div>
             <div class="row-actions">
                 <button type="button" class="btn btn-small btn-muted" data-act="review-search" title="${esc(T.reviewTitle)}">${esc(T.review)}</button>
+                <button type="button" class="btn btn-small btn-muted" data-act="link-existing">${esc({{ _('Link to existing book')|tojson }})}</button>
             </div>
         </div>`;
     }
@@ -1866,6 +1877,15 @@
             if (act === 'show-hidden') { showHidden(); return; }
             if (act === 'clear-filters') { tabState[activeTab] = { ...DEFAULTS[activeTab], sort: tabState[activeTab].sort, group: tabState[activeTab].group }; syncControls(); saveState(); loadView(activeTab); return; }
             if (act === 'review-search') { selectSearchResult(Number(actButton.closest('.sugg-row').dataset.index)); return; }
+            if (act === 'link-existing') {
+                const row = actButton.closest('.sugg-row');
+                const audio = row.classList.contains('search-row') ? views.search?.audiobooks?.[Number(row.dataset.index)] : entryFromRow(row);
+                if (!audio) return;
+                const source = audio.audio_source || audio.source || 'ABS';
+                const id = audio.audio_source_id || audio.source_id || String(audio.bridge_key || audio.abs_id || '').replace(/^(bookorbit|booklore):/i, '');
+                if (id) openCompanionAudio(null, source, {id: String(id), title: audio.audio_title || audio.title}, () => loadView(activeTab));
+                return;
+            }
             const entry = entryFromRow(actButton.closest('.sugg-row'));
             if (!entry) return;
             if (act === 'find-audio') {

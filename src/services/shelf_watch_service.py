@@ -23,6 +23,7 @@ from datetime import datetime, timedelta
 from typing import Optional
 
 from src.db.models import PendingSuggestion
+from src.utils.language_key import language_key
 from src.services.aligned_shelf import defer_shelf_add
 from src.utils.config_loader import env_truthy
 from src.utils.logging_utils import get_persistent_condition_logger
@@ -300,6 +301,63 @@ class ShelfWatchService:
             self._process_reading_watch(user_id=user_id, active_client=active_client)
         except Exception:
             logger.warning("Reading-watch: pass failed", exc_info=True)
+        try:
+            self._process_listening_watch(user_id=user_id, active_client=active_client)
+        except Exception:
+            logger.warning("Listening-watch: pass failed", exc_info=True)
+
+    def _process_listening_watch(self, user_id: int = None, active_client=None) -> int:
+        """Map an in-progress BookOrbit audiobook to the one ebook BookOrbit groups with it as an edition.
+
+        Edition links only: no fuzzy matching, suggestions or audio-only mappings. Returns
+        how many audiobooks were mapped.
+        """
+        if not self._reading_watch_enabled():
+            return 0
+        client = active_client or self._resolve_client_for_user(user_id)
+        if client is None or not client.is_configured() or not hasattr(client, 'list_continue_listening_books'):
+            return 0
+        mapped = 0
+        for audio in client.list_continue_listening_books() or []:
+            audio_id = str(audio.get('id') or '').strip()
+            ebook_ids = audio.get('editionEbookIds') or []
+            if not audio_id or len(ebook_ids) != 1:
+                continue
+            ebook_id = str(ebook_ids[0])
+            if self._audio_mapped_for_reader(audio_id, ebook_id, user_id):
+                continue
+            ebook = client._enrich_ebook(ebook_id, {}) or {}
+            filename = ebook.get('fileName') or ''
+            if not filename or self._is_already_mapped(ebook_id, filename, user_id=user_id):
+                continue
+            audio_language = language_key(audio.get('language'))
+            ebook_language = language_key(ebook.get('language'))
+            if audio_language and ebook_language and audio_language != ebook_language:
+                continue
+            logger.info(
+                "📌 Listening-watch: '%s' (bookorbit:%s) is a BookOrbit edition of '%s'; mapping",
+                audio.get('title'), audio_id, filename,
+            )
+            top = {'audio_source': 'BookOrbit', 'audio_source_id': audio_id,
+                   'audio_title': audio.get('title') or ebook.get('title') or '', 'score': 100.0}
+            self._create_audio_mapping_and_move(ebook, filename, ebook_id, top, None, None, user_id=user_id)
+            mapped += 1
+        return mapped
+
+    def _audio_mapped_for_reader(self, audio_id: str, ebook_id: str, user_id: Optional[int]) -> bool:
+        """True when listening-watch should leave this BookOrbit audiobook alone.
+
+        This reader's own mapping counts. Another reader's mapping of the same ebook
+        does not: the mapping service adds that pairing to this reader's library. One
+        paired with a different ebook would be refused every pass, so it counts too.
+        """
+        existing = (self.database_service.get_book(f"bookorbit:{audio_id}")
+                    or self.database_service.get_book_by_audio_source("BookOrbit", str(audio_id)))
+        if not existing:
+            return False
+        if user_id is None or self.database_service.is_user_linked(user_id, existing.abs_id):
+            return True
+        return str(existing.ebook_source_id or '') != ebook_id
 
     def _process_watch_shelf(self, user_id: int = None, active_client=None) -> dict:
         """Scan the watch shelf and act on each book.
@@ -476,6 +534,8 @@ class ShelfWatchService:
             'authors': self._extract_author(grimmory_book),
             'grimmory_id': grimmory_id,
             'path': grimmory_book.get('filePath') or grimmory_book.get('filepath') or grimmory_book.get('path') or '',
+            'language': grimmory_book.get('language') or '',
+            'edition_audio_ids': grimmory_book.get('editionAudioIds') or [],
         }
 
         same_entry = self._same_entry_audio_match(grimmory_book, grimmory_id, active_client)
@@ -801,6 +861,8 @@ class ShelfWatchService:
             'authors': self._extract_author(book),
             'grimmory_id': source_id,
             'path': book.get('filePath') or book.get('filepath') or book.get('path') or '',
+            'language': book.get('language') or '',
+            'edition_audio_ids': book.get('editionAudioIds') or [],
         }
 
         scan_result = self._get_suggestions_service()._scan_single_ebook(ebook_anchor, candidate_pool)

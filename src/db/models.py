@@ -5,7 +5,7 @@ SQLAlchemy ORM models for abs-kosync-bridge database.
 import logging
 import os
 
-from sqlalchemy import create_engine, Column, Integer, String, Float, Text, DateTime, ForeignKey, Numeric, Index, Boolean, UniqueConstraint
+from sqlalchemy import create_engine, event, Column, Integer, String, Float, Text, DateTime, ForeignKey, Numeric, Index, Boolean, UniqueConstraint, JSON
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker, relationship
 from datetime import datetime
@@ -115,6 +115,18 @@ class KosyncUserProgress(Base):
     def __repr__(self):
         return (f"<KosyncUserProgress(hash='{self.document_hash}', "
                 f"user_id={self.user_id}, pct={self.percentage})>")
+
+
+class KosyncDeviceReport(Base):
+    """The position each KOReader device last reported on a hash, per reader: a re-send is
+    recognised from it once the reader's KosyncUserProgress row no longer shows it."""
+    __tablename__ = 'kosync_device_reports'
+
+    document_hash = Column(String(32), primary_key=True)
+    user_id = Column(Integer, ForeignKey('users.id'), primary_key=True)
+    device_id = Column(String(64), primary_key=True)
+    progress = Column(String(512), nullable=False)  # the locator as text, "" when none was sent
+    percentage = Column(Float, nullable=False)
 
 
 class KosyncXpathOrderCache(Base):
@@ -230,6 +242,7 @@ class Book(Base):
     hardcover_details = relationship("HardcoverDetails", back_populates="book", cascade="all, delete-orphan", uselist=False)
     storygraph_details = relationship("StorygraphDetails", back_populates="book", cascade="all, delete-orphan", uselist=False)
     goodreads_details = relationship("GoodreadsDetails", back_populates="book", cascade="all, delete-orphan", uselist=False)
+    fable_details = relationship("FableDetails", back_populates="book", cascade="all, delete-orphan", uselist=False)
     alignment = relationship("BookAlignment", back_populates="book", uselist=False, cascade="all, delete-orphan")
     reading_sessions = relationship("ReadingSession", back_populates="book", passive_deletes="all")
 
@@ -403,6 +416,43 @@ class GoodreadsDetails(Base):
         self.matched_by = matched_by
 
 
+class FableDetails(Base):
+    """A BookBridge book's Fable match and cached metadata."""
+
+    __tablename__ = 'fable_details'
+
+    abs_id = Column(String(255), ForeignKey('books.abs_id', ondelete='CASCADE'), primary_key=True)
+    fable_book_id = Column(String(255), nullable=False)
+    fable_url = Column(String(1000))
+    fable_pages = Column(Integer)
+    fable_rating = Column(Float)
+    fable_review_count = Column(Integer)
+    fable_rating_updated_at = Column(Float)
+    isbn = Column(String(255))
+    asin = Column(String(255))
+    matched_by = Column(String(50))
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+
+    book = relationship("Book", back_populates="fable_details")
+
+    def __init__(self, abs_id: str, fable_book_id: str, fable_url: str = None,
+                 fable_pages: int = None, fable_rating: float = None,
+                 fable_review_count: int = None,
+                 fable_rating_updated_at: float = None, isbn: str = None,
+                 asin: str = None, matched_by: str = None):
+        self.abs_id = abs_id
+        self.fable_book_id = fable_book_id
+        self.fable_url = fable_url
+        self.fable_pages = fable_pages
+        self.fable_rating = fable_rating
+        self.fable_review_count = fable_review_count
+        self.fable_rating_updated_at = fable_rating_updated_at
+        self.isbn = isbn
+        self.asin = asin
+        self.matched_by = matched_by
+
+
 class State(Base):
     """
     State model storing sync state per book and client.
@@ -464,6 +514,7 @@ class State(Base):
 # an in-flight read-along job as done).
 JOB_KIND_ALIGNMENT = "alignment"
 JOB_KIND_READALONG = "readalong"
+JOB_KIND_AUDIO_LINK = "audio_link"
 
 
 class Job(Base):
@@ -485,6 +536,8 @@ class Job(Base):
     # leaves it NULL, and callers treat
     # None the same as "no stage recorded" rather than an error.
     stage = Column(String(50), nullable=True)
+    audio_link_user_id = Column(Integer, nullable=True)
+    audio_link_inputs = Column(JSON, nullable=True)
     recovery_identity = Column(String(64), nullable=True)
     # Remote alignment worker lease (see src/services/alignment_workers.py). Set
     # only on the job row a remote worker claimed; every later job row for the
@@ -603,6 +656,18 @@ class AcquisitionRequest(Base):
     progress_changed_at = Column(DateTime, nullable=True)
     decision_code = Column(String(100), nullable=True)
     decision_action = Column(String(40), nullable=True)
+    # First seen delivered; updated_at moves on every poll, so it cannot date a delivery.
+    delivered_at = Column(DateTime, nullable=True)
+
+
+@event.listens_for(AcquisitionRequest, "before_insert")
+@event.listens_for(AcquisitionRequest, "before_update")
+def _stamp_acquisition_delivery(_mapper, _connection, row: AcquisitionRequest) -> None:
+    """Stamp ``delivered_at`` the first time any write path saves a delivered request."""
+    if row.delivered_at is None and (
+        row.status in ("arrived", "paired") or row.remote_status in ("complete", "available")
+    ):
+        row.delivered_at = utcnow()
 
 
 class AcquisitionJob(Base):
@@ -1037,6 +1102,30 @@ class KOReaderPageStat(Base):
         self.uploaded_at = utcnow()
 
 
+class StoryRecapEntry(Base):
+    """A cached LLM story-recap result for one book text (``services/story_recap.py``).
+
+    ``kind`` 'section' holds one section's summary and characters (``idx`` = section
+    number); 'rollup' holds the "story so far" written from sections ``0..idx-1``.
+    Keyed by the text's hash, not a book or user, so readers of the same EPUB share it.
+    """
+    __tablename__ = 'story_recap_entries'
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    text_key = Column(String(64), nullable=False)
+    kind = Column(String(16), nullable=False)
+    idx = Column(Integer, nullable=False)
+    start_char = Column(Integer, nullable=True)
+    end_char = Column(Integer, nullable=True)
+    model = Column(String(128), nullable=True)
+    payload = Column(Text, nullable=False)
+    created_at = Column(DateTime, default=utcnow)
+
+    __table_args__ = (
+        UniqueConstraint('text_key', 'kind', 'idx', name='uq_story_recap_entry'),
+    )
+
+
 class KOReaderBookStatus(Base):
     """
     Per-device KOReader reading status, read from each device's ``.sdr`` sidecar.
@@ -1064,6 +1153,9 @@ class KOReaderBookStatus(Base):
     status = Column(String(16), nullable=False)
     modified = Column(String(10), nullable=True)      # KOReader's summary.modified, "YYYY-MM-DD"
     received_at = Column(Float, nullable=False)       # bridge clock, epoch seconds
+    rating = Column(Integer, nullable=True)           # KOReader's summary.rating, 1-5 stars
+    rating_synced = Column(Integer, nullable=True)    # last BookOrbit write for this user and hash
+    # For a rated row, the bridge stamps only actual rating changes here.
     last_updated = Column(DateTime, default=utcnow, onupdate=utcnow, index=True)
 
     __table_args__ = (
@@ -1396,6 +1488,19 @@ class UserBookFusionLink(Base):
 
     def __repr__(self):
         return f"<UserBookFusionLink(user_id={self.user_id}, abs_id='{self.abs_id}', bookfusion_id='{self.bookfusion_id}')>"
+
+
+class UserCompanionAudio(Base):
+    """Verified audio links per user and provider, bound to the primary item."""
+
+    __tablename__ = 'user_companion_audio'
+    user_id = Column(Integer, ForeignKey('users.id', ondelete='CASCADE'), primary_key=True)
+    abs_id = Column(String(255), ForeignKey('books.abs_id', ondelete='CASCADE'), primary_key=True)
+    provider = Column(String(32), primary_key=True)
+    item_id = Column(String(255), nullable=False)
+    primary_provider = Column(String(32), nullable=False)
+    primary_item_id = Column(String(255), nullable=False)
+    __table_args__ = (Index('ix_user_companion_audio_item', 'user_id', 'provider', 'item_id', unique=True),)
 
 
 class UserBookOrbitLink(Base):

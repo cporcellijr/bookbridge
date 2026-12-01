@@ -501,8 +501,13 @@ def _test_shelfmark(user: str, pwd: str) -> dict:
 
 
 def _test_storygraph(enabled: bool, session_cookie: str, remember_user_token: str) -> dict:
+    from src.api.storygraph_client import normalize_cookie_value
+
     if not enabled:
         return {"ok": False, "message": "StoryGraph is disabled"}
+    # Test what the sync client will send: a URL-encoded paste is decoded there too.
+    session_cookie = normalize_cookie_value(session_cookie)
+    remember_user_token = normalize_cookie_value(remember_user_token)
     if not session_cookie or not remember_user_token:
         return {"ok": False, "message": "Missing StoryGraph session cookies"}
 
@@ -524,6 +529,28 @@ def _test_storygraph(enabled: bool, session_cookie: str, remember_user_token: st
     if r.status_code in (302, 303) and "/users/sign_in" in location:
         return {"ok": False, "message": "Invalid StoryGraph session cookies"}
     return {"ok": False, "message": f"StoryGraph returned {r.status_code}"}
+
+
+def _test_fable(enabled: bool, email: str, password: str) -> dict:
+    """Test a Fable login by signing in, without posting anything."""
+    from src.api.fable_client import FableClient
+
+    if not enabled:
+        return {"ok": False, "message": "Fable is disabled"}
+    if not email or not password:
+        return {"ok": False, "message": "Missing Fable email or password"}
+    credentials = {
+        "FABLE_ENABLED": "true",
+        "FABLE_EMAIL": email,
+        "FABLE_PASSWORD": password,
+        "__allow_global_fallback__": False,
+    }
+    client = FableClient(credentials, user_id=-1, enforce_global_gate=False)
+    try:
+        client.check_connection()
+    except RuntimeError:
+        return {"ok": False, "message": "Fable sign-in failed; check the email and password"}
+    return {"ok": True, "message": "Fable login accepted"}
 
 
 def _test_goodreads(enabled: bool, cookie: str, refresher_url: str, token: str, browser_url: str = "") -> dict:

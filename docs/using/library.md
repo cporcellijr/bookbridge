@@ -40,6 +40,15 @@ Opening a book shows everything about it in one place. In Classic, the same acti
 2. **Link:** connect this book to an app it is not linked to yet, such as a Storyteller title.
 </div>
 
+**Create link** on another audio app (Audiobookshelf, BookOrbit or Grimmory) adds a second copy of the same
+audiobook, so you can listen in either app. BookBridge checks in the Job Queue that both copies have the same
+audio files in the same order, then keeps your position in both. Each reader links their own copies; **Unlink**
+removes the link without touching the book or its alignment. On Discover, **Link to existing book** does the
+same for a suggested audiobook.
+
+With **Story so far** on (**Settings → AI**), the book page also shows a recap of what you have read and a
+character list, up to your own furthest position. See [Configuration](../configuration.md#ai-llm-providers-optional).
+
 ![Tools, in the book drawer](../assets/guide/use-drawer-tools.webp){ .bb-shot loading=lazy }
 
 | Tool | What it does |
