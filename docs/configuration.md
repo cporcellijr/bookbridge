@@ -640,7 +640,9 @@ Found under **Settings → Library & Matching**.
 
 BookOrbit readers can also turn on **Follow audiobook requests I make in BookOrbit and pair
 them with my ebook** (`BOOKORBIT_ADOPT_REQUESTS`, per reader, off by default) in their BookOrbit
-integration.
+integration. **Library ID for ebooks I request** and **Library ID for audiobooks I request**
+(`BOOKORBIT_REQUEST_LIBRARY_EBOOK`, `BOOKORBIT_REQUEST_LIBRARY_AUDIOBOOK`, per reader, empty) send that
+reader's requests to a BookOrbit library; empty uses BookOrbit's default library for the format.
 
 **Pair requested audiobooks with my Audiobookshelf copy of the same files** (`BOOKORBIT_PAIR_ABS_COPY`,
 per reader, off by default) is for readers who listen in Audiobookshelf while BookOrbit imports requested
@@ -997,8 +999,11 @@ settings read only at startup, which restart the app when saved in Settings.
 | [`BOOKORBIT_API_KEY`](#bookorbit) | empty | each reader |  |
 | [`BOOKORBIT_SHELF_NAME`](#bookorbit) | `Kobo` | each reader |  |
 | `BOOKORBIT_ADOPT_REQUESTS` | `false` | each reader |  |
+| `BOOKORBIT_PAIR_ABS_COPY` | `false` | each reader |  |
 | [`BOOKORBIT_POLL_MODE`](#bookorbit) | `global` | server |  |
 | [`BOOKORBIT_POLL_SECONDS`](#bookorbit) | `300` | server |  |
+| `BOOKORBIT_REQUEST_LIBRARY_EBOOK` | empty | each reader |  |
+| `BOOKORBIT_REQUEST_LIBRARY_AUDIOBOOK` | empty | each reader |  |
 | [`BOOKORBIT_POLL_WAIT_FOR_SETTLE`](#bookorbit) | `false` | server |  |
 | [`BOOKORBIT_AUDIO_POLL_MODE`](#bookorbit) | `global` | server |  |
 | [`BOOKORBIT_AUDIO_POLL_SECONDS`](#bookorbit) | `300` | server |  |

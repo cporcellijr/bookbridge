@@ -43,6 +43,7 @@ GROUPS = {
     "Hardcover": "Hardcover",
     "StoryGraph": "StoryGraph",
     "Goodreads": "Goodreads",
+    "Fable": "Fable",
     "LLM providers (Ollama, OpenAI, OpenAI-compatible local servers)": "AI",
     "Ollama (legacy/local LLM settings, still honored)": "AI",
     "One-time boot markers (no UI field; never in bool_keys)": "Set by BookBridge",

@@ -45,7 +45,7 @@ Forced alignment matches each audiobook against its ebook on the CPU and finds e
 <td valign="top">
 
 **Works with your apps**<br>
-Audiobookshelf, KOReader, BookOrbit, Grimmory, Storyteller, Kavita, Calibre-Web Automated and BookFusion, with Hardcover and StoryGraph for tracking. Discover scans them for audiobook and ebook pairs you can link in bulk.
+Audiobookshelf, KOReader, BookOrbit, Grimmory, Storyteller, Kavita, Calibre-Web Automated and BookFusion, with Hardcover, StoryGraph, Goodreads and Fable for tracking. Discover scans them for audiobook and ebook pairs you can link in bulk.
 
 </td>
 <td valign="top">
@@ -170,7 +170,7 @@ Shown with a demo library of public-domain classics.
 | **Kavita** | Ebooks, progress both ways, collection-based matching |
 | **BookFusion** | Ebook progress, highlights, uploading your EPUBs |
 | **Readest** | Highlight relay and uploading books into a group |
-| **Hardcover, StoryGraph** | Reading trackers: progress, status, and Hardcover lists as KOReader collections |
+| **Hardcover, StoryGraph, Goodreads, Fable** | Reading trackers: progress, status, and Hardcover lists as KOReader collections |
 
 Every app is optional. Turn on the ones you use and add more later.
 

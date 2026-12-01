@@ -6,6 +6,8 @@ All notable changes to BookBridge will be documented in this file.
 
 ## [Unreleased]
 
+## [7.15.0] - 2026-12-01
+
 ### Added
 
 - **Bridge Sync's menu is easier to find your way around.** In KOReader, Tools → Bridge Sync now holds just
@@ -57,46 +59,47 @@ All notable changes to BookBridge will be documented in this file.
   listen in either app. Each reader links their own copies, and **Unlink** removes the link without touching
   the book or its alignment. Contributed by [@monkeCode](https://github.com/monkeCode) in #628.
 
-- **Requested books pair as soon as BookOrbit files them.** BookBridge now listens for BookOrbit's request
-  updates, so a finished request pairs within seconds instead of at the next sync. It pairs exactly the book
-  BookOrbit says it filed for the request: a same-titled copy already in your library is no longer picked while
-  the request is still downloading. BookBridge looks that book up by its BookOrbit ID, so it pairs even when its
-  library title differs from the request (a dropped comma, or a tagline such as "Title: A Space Opera"), and a
-  read-along BookBridge generated is never taken as the requested ebook or used for its KOReader link.
+- **Book requests find and pair what you asked for more often.**
+  - **Search library** under a request that is still waiting for its ebook or audiobook (for example because
+    you added the book to BookOrbit yourself, or its library title is different) lets you look for it by any
+    title and pick the right copy. Copies with the request's author and title (a tagline after the title is
+    fine) are offered, and your pick is paired as the book you asked for. A copy that was delivered but still
+    hasn't been found an hour later shows under **Needs your choice** on the Library page.
+  - A finished BookOrbit request pairs within seconds: BookBridge listens for BookOrbit's request updates and
+    pairs exactly the book BookOrbit says it filed, looked up by its BookOrbit ID. It pairs even when the
+    library title differs from the request (a dropped comma, or a tagline such as "Title: A Space Opera"), and
+    a same-titled copy already in your library is no longer picked while the request is still downloading. A
+    read-along BookBridge generated is never taken as the requested ebook or used for its KOReader link.
+  - **Choose which BookOrbit library your requests go to.** On a shared BookOrbit server, a request that names
+    no library lands in BookOrbit's default library for that format, which may belong to someone else. Your
+    BookOrbit integration now has **Library ID for ebooks I request** and **Library ID for audiobooks I
+    request**; leave them blank to keep BookOrbit's default.
+  - **Requested audiobooks can pair with your Audiobookshelf copy.** If Audiobookshelf scans the folder
+    BookOrbit imports requested audiobooks into, turn on **Pair requested audiobooks with my Audiobookshelf
+    copy of the same files** in your BookOrbit integration. A requested audiobook then pairs the
+    Audiobookshelf item holding the same files, waiting up to 15 minutes ("Waiting for Audiobookshelf to add
+    this audiobook.") and falling back to BookOrbit's copy when no single item matches. Off by default;
+    existing pairings are not moved (#585).
+  - The request dialog asks for the author when there is no ISBN, so BookBridge can recognise the book when it
+    arrives.
 
-- **Choose which BookOrbit library your requests go to.** On a shared BookOrbit server, a request that
-  names no library lands in BookOrbit's default library for that format, which may belong to someone else.
-  Your BookOrbit integration now has **Library ID for ebooks I request** and **Library ID for audiobooks I
-  request**. Leave them blank to keep BookOrbit's default.
+- **More ways to make the New interface's Library your own.** Each reader picks their own in Account →
+  Display; Classic is unchanged.
+  - An **Accent colour** (Amber, Teal, Rose, Violet or Blue) for progress bars, highlights and the
+    current-page marker, five more **shelf finishes** (Walnut, Cherry, White, Glass and Pastel), and a
+    **Library background** that shows a soft blur of the book you are reading.
+  - **Shelf props**: plants, candles and stacks of your own books lying flat every few books, with bookends
+    holding up your Spine shelves. Pick which trinkets you want and use **How many trinkets** for fewer or
+    more. Stacked books are still your books: tap one to open it. **Your trinkets** lets you add your own
+    pictures (SVG, PNG or WebP, up to 512 KB each, 12 per reader); only you can see them. Off by default.
+  - **Cover finish** gives face-out books a Hardcover, Paperback or Flat look; Standard keeps today's look.
 
-- **Requested audiobooks can pair with your Audiobookshelf copy.** If you listen in Audiobookshelf and it
-  scans the folder BookOrbit imports requested audiobooks into, turn on **Pair requested audiobooks with my
-  Audiobookshelf copy of the same files** in your BookOrbit integration. A requested audiobook then pairs the
-  Audiobookshelf item holding the same files instead of BookOrbit's copy. If Audiobookshelf hasn't added the
-  new folder yet, BookBridge waits for it for up to 15 minutes, showing "Waiting for Audiobookshelf to add
-  this audiobook." It falls back to BookOrbit's copy when no single item matches. Off by default; existing
-  pairings are not moved (#585).
-- **More ways to make the New interface's Library your own.** Account → Display now has an **Accent colour**
-  (Amber, Teal, Rose, Violet or Blue) for progress bars, highlights and the current-page marker; five more
-  **shelf finishes** for the shelf styles (Walnut, Cherry, White, Glass and Pastel); and a **Library
-  background** that shows a soft blur of the book you are reading behind your Library. Each reader picks their
-  own; Classic is unchanged.
-- **Shelf props.** Turn on **Shelf props** in Account → Display and the shelf styles gain plants, candles and
-  stacks of your own books lying flat every few books, with bookends holding up your Spine shelves. Pick which
-  trinkets you want and use **How many trinkets** for fewer or more. Stacked books are still your books: tap one
-  to open it. **Your trinkets** lets you add your own pictures to the shelf (SVG, PNG or WebP, up to 512 KB each,
-  12 per reader); only you can see them. Everything moves with your sorting and filters. Off by default.
-- **Cover finish for Face-out shelves.** Account → Display → **Cover finish** gives face-out books a Hardcover,
-  Paperback or Flat look; Standard keeps today's look.
 - **Discover remembers your sort and series grouping.** The sort order and **Group by series** on the Pairs and
   Ebook Only tabs now stay as you left them after closing the browser, as Library's already do.
-- **Search your library for a book you asked for.** When a book request is still waiting for its ebook or
-  audiobook, for example because you added the book to BookOrbit yourself or its library title is different,
-  **Search library** under the request lets you look for it by any title and pick the right copy. Copies with
-  the request's author and title (a tagline after the title is fine) are offered, and your pick is paired as the
-  book you asked for. A copy that was delivered but still hasn't been found an hour later shows under
-  **Needs your choice** on the Library page. The request dialog now asks for the author when there is no ISBN,
-  so BookBridge can recognise the book when it arrives.
+
+- **A read-along made from your exact audiobook file needs no alignment.** When the audiobook is a single file
+  that is byte-for-byte the track inside a read-along EPUB, BookBridge builds its position map from the EPUB's
+  own timings instead of running Whisper or CTC. Contributed by [@monkeCode](https://github.com/monkeCode) in #623.
 
 ### Fixed
 
@@ -159,15 +162,12 @@ All notable changes to BookBridge will be documented in this file.
 - **KoSync keeps the newest position across ebook copies.** With furthest-wins off, a newer device update
   received during a sync cycle survives the cycle's older write, including rewinds and updates on another
   copy. Contributed by [@jucor](https://github.com/jucor) in #618.
-- **A KOReader device going to sleep no longer undoes a newer position.** With furthest-wins off, KOReader
-  re-sends its last position on every sleep, disconnect and close; BookBridge now treats a repeat of the same
-  position from the same device as a re-send, so it no longer outranks a place you reached since on another
-  copy or in another app. A **Push progress** without turning a page counts as a re-send too, unless the
-  device runs Bridge Sync 0.9.14 (see below). Contributed by [@jucor](https://github.com/jucor) in #619.
-- **A re-sent position no longer undoes a more recent one on the same copy.** With furthest-wins off, a
-  KOReader device re-sending its last position no longer overrides a more recent write to that copy by the
-  sync cycle, another device or **Clear position**. A **Push progress** still counts: update the Bridge Sync
-  plugin on each device (0.9.14) to get this. Contributed by [@jucor](https://github.com/jucor) in #630.
+- **A KOReader device re-sending its last position no longer undoes a newer one.** With furthest-wins off,
+  KOReader re-sends its last position on every sleep, disconnect and close. BookBridge now treats a repeat of
+  the same position from the same device as a re-send, so it no longer outranks a place you reached since on
+  another copy or in another app, or a more recent write to that copy by the sync cycle, another device or
+  **Clear position**. A **Push progress** without turning a page still counts with Bridge Sync 0.9.14 or newer.
+  Contributed by [@jucor](https://github.com/jucor) in #619 and #630.
 - **Linking a book to StoryGraph keeps what you already have there.** Automatch, picking an edition and
   pasting a URL used to set every linked book to **To Read**, so a book you had read or were reading went
   back to To Read. Only a book that isn't on your lists is set to To Read now. Automatch links the edition you
@@ -192,9 +192,6 @@ All notable changes to BookBridge will be documented in this file.
 - **Library covers fall back the same way everywhere.** The hero, the grid and the book page all prefer the
   EPUB's cover, then the provider's art, then the placeholder, and a renamed EPUB still finds its cover.
   Contributed by [@monkeCode](https://github.com/monkeCode) in #627.
-- **A read-along made from your exact audiobook file needs no alignment.** When the audiobook is a single file
-  that is byte-for-byte the track inside a read-along EPUB, BookBridge builds its position map from the EPUB's
-  own timings instead of running Whisper or CTC. Contributed by [@monkeCode](https://github.com/monkeCode) in #623.
 - **Bridge Sync accepts the server address as you type it.** A server address with a space around it, a
   capital `HTTP://`, or no `http://` at all made Bridge Sync report "Server URL is invalid". It now tidies the
   address and defaults to `http://`, and the message shows the address it tried. Update the Bridge Sync plugin

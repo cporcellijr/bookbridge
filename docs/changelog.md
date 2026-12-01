@@ -4,6 +4,55 @@ For the full history of changes, please refer to the **[GitHub Releases](https:/
 
 ---
 
+## [7.15.0]
+
+Switching between KOReader and your other reading apps is faster, Bridge Sync gets a grouped
+menu with Sync now and a This book sheet, and the book page can show a "story so far" and
+character list from your local AI model. Fable joins the trackers. Update Bridge Sync to
+0.9.26 on every device.
+
+### What's New
+
+- **Faster KOReader hand-off**: BookBridge syncs a book before answering KOReader when it
+  opens it, and Bridge Sync asks for a sync when you close it (sent later if offline).
+- **Bridge Sync menu**: Sync now, Sync status, grouped Settings, a **This book** sheet,
+  **Get books from BookBridge**, and update notices on wake.
+- **Story so far and characters** on the book page and in Bridge Sync, from your local
+  Ollama model, up to your own furthest position. Off by default.
+- **KOReader star ratings** reach the linked BookOrbit book.
+- **Fable** as a tracker. Contributed by [@jeffhammett](https://github.com/jeffhammett).
+- **A second audiobook copy** in another audio app keeps your position in both. Contributed
+  by [@monkeCode](https://github.com/monkeCode).
+- **Book requests**: **Search library**, BookOrbit arrivals paired by the book ID BookOrbit
+  names, a chosen BookOrbit library per format, and pairing with your Audiobookshelf copy.
+- **New interface Library**: accent colour, more shelf finishes, a blurred background, shelf
+  props with your own trinkets, and a cover finish.
+- Discover remembers its sort and series grouping; a read-along made from your exact
+  audiobook file needs no alignment ([@monkeCode](https://github.com/monkeCode)).
+
+### Fixed
+
+- KOReader positions: a re-sent position no longer undoes a newer one (#619, #630), newer
+  updates survive a cycle's older write (#618), positions near the start sync (#614), no
+  phantom jumps mid-sync (#613), new books reach Bridge Sync at once (#615). Contributed by
+  [@jucor](https://github.com/jucor).
+- Audiobook progress moves KOReader forward in heavily formatted books (#634); an unstarted
+  book with out-of-order narration no longer jumps to the middle.
+- StoryGraph: linking keeps your shelf (#629), no false "session expired" (#620), cookies in
+  either form (#622), the link dialog shows the book. Contributed by
+  [@jeffhammett](https://github.com/jeffhammett).
+- A sequel no longer links to the first book on Hardcover, StoryGraph or Goodreads.
+- Matching keeps existing pairings and alignments, recognises existing read-alongs and
+  falls back to the same cover everywhere (#624-#627). Contributed by
+  [@monkeCode](https://github.com/monkeCode).
+- BookFusion books without an audiobook (#633); Whisper uses the ebook's language (#617);
+  read-along builds with unreadable BookOrbit audio or pre-marked ebooks.
+- Save integrations stays in view (#632); a requested book pairs with your CWA copy;
+  Discover shows only your own matches; Group series on every shelf style; on/off settings
+  accept every spelling; more of Classic in Russian
+  ([@chuzhba1-art](https://github.com/chuzhba1-art)); patched PyTorch for CTC builds
+  ([@splitsec2](https://github.com/splitsec2)).
+
 ## [7.14.0]
 
 BookBridge can get the half of a book you're missing and pair it when it arrives, spread
