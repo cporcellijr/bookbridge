@@ -1,6 +1,6 @@
 # Plan: BridgeSync menu, status, This book, recap
 
-Status: phases 1-2 built 2026-11-30 (branch `feature/bridgesync-menu`); phases 1-2 merged to dev + verified on device; phase 3 built 2026-11-30 (0.9.18). Owner approved the shape; phases run in order.
+Status: phases 1-2 built 2026-11-30 (branch `feature/bridgesync-menu`); phases 1-2 merged to dev + verified on device; phase 3 built 2026-11-30 (0.9.19: story and characters on separate pages, owner ask after first device try). Owner approved the shape; phases run in order.
 
 ## Why
 
