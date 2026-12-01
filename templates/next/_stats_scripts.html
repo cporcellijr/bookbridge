@@ -61,7 +61,7 @@
             title: {{ _('Reading activity')|tojson }},
             subtitle: {{ _('Derived from KOReader page-level statistics uploads and grouped into approximate dashboard sessions.')|tojson }},
             emptyTitle: {{ _('No reading stats yet')|tojson }},
-            emptyBody: {{ _('Use the Bridge Sync plugin menu item “Sync Reading Stats” to populate this view with KOReader reading activity.')|tojson }},
+            emptyBody: {{ _('In the Bridge Sync plugin, tap Settings → Reading stats & status → Sync stats now to fill this view with KOReader reading activity.')|tojson }},
             cards: [
                 [{{ _('Books Tracked')|tojson }}, d => d.stats?.booksTracked ?? 0, {{ _('All KOReader books with activity')|tojson }}],
                 [{{ _('Days Read')|tojson }}, d => d.stats?.daysRead ?? 0, {{ _('Days with reading events')|tojson }}],

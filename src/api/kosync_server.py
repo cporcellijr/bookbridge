@@ -50,6 +50,7 @@ from src.utils.user_config import (
 )
 from src.utils.string_utils import calculate_similarity, clean_book_title
 from src.utils.ebook_sources import is_grimmory_source
+from src.utils.service_names import AUDIO_CLIENT_KEYS, SERVICE_DISPLAY_NAMES
 from src.utils.ebook_utils import LRUCache
 from src.services import kosync_device_arbiter, observation_trail
 from src.services.llm_matching import judge_best_candidate
@@ -2818,6 +2819,58 @@ def device_sync_book_lookup() -> ResponseReturnValue:
             "has_word_map": has_map,
         })
     return jsonify({"books": books})
+
+
+@kosync_sync_bp.route('/device-sync/books/by-hash', methods=['GET'])
+@kosync_sync_bp.route('/koreader/device-sync/books/by-hash', methods=['GET'])
+@kosync_auth_required
+def device_sync_book_by_hash() -> ResponseReturnValue:
+    """The reader's book for a KOReader document hash, with each reading app's position.
+
+    For the plugin's "This book" sheet. Pass ``hash`` once or more (KOSync's own
+    digest, the file's partial MD5); the first one linked to a book the device's
+    user has wins. Read-only: an unknown hash is not resolved or registered here,
+    so the sheet shows "not matched yet" until KOSync has synced the book once.
+    Trackers are left out; ``pct`` is a 0-1 fraction, ``seconds`` set for audio.
+    """
+    if _database_service is None:
+        return jsonify({"error": "Database unavailable"}), 503
+    db = _database_service
+    book = None
+    for doc_hash in request.args.getlist('hash')[:4]:
+        doc_hash = (doc_hash or '').strip().lower()
+        if not doc_hash:
+            continue
+        doc = db.get_kosync_document(doc_hash)
+        abs_id = getattr(doc, "linked_abs_id", None) or getattr(db.get_book_by_kosync_id(doc_hash), "abs_id", None)
+        book = _device_claimed_book(abs_id) if abs_id else None
+        if book is not None:
+            break
+    if book is None:
+        return jsonify({"error": "Book not matched"}), 404
+
+    positions = []
+    for state in db.get_states_for_book(book.abs_id, user_id=getattr(g, "kosync_user_id", None)):
+        key = (state.client_name or "").lower()
+        name = SERVICE_DISPLAY_NAMES.get(key)
+        if name is None or state.percentage is None:
+            continue
+        audio = key in AUDIO_CLIENT_KEYS
+        positions.append({
+            "service": key,
+            "name": name,
+            "audio": audio,
+            "pct": min(max(float(state.percentage), 0.0), 1.0),
+            "seconds": float(state.timestamp) if audio and state.timestamp is not None else None,
+            "updated_at": state.service_updated_at or state.last_updated,
+        })
+    positions.sort(key=lambda item: item["updated_at"] or 0, reverse=True)
+    return jsonify({
+        "abs_id": book.abs_id,
+        "title": getattr(book, "abs_title", None),
+        "status": getattr(book, "status", None),
+        "positions": positions,
+    })
 
 
 @kosync_sync_bp.route('/device-sync/books/<path:abs_id>/word-map', methods=['GET'])

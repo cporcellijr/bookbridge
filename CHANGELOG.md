@@ -8,6 +8,19 @@ All notable changes to BookBridge will be documented in this file.
 
 ### Added
 
+- **Bridge Sync's menu is easier to find your way around.** In KOReader, Tools → Bridge Sync now holds just
+  **Sync now**, **Sync status** and **Settings**, and Settings is grouped into Connection, Library, Reading stats
+  & status, Highlights, Advanced and About & updates. Each item shows its current value, and long-pressing it says
+  what it does. **Sync now** syncs every part that is switched on (books, waiting reading sessions, stats and
+  status, highlights) and ends with one message saying how each part went. It is also a gesture action. A new
+  **Get books from BookBridge** switch under Library stops every book download, including from Sync now, for
+  readers who get their books through another plugin or USB; sessions, stats and highlights keep syncing.
+  **Sync status** now opens a page that says first whether everything is synced, then what is waiting to send
+  and when each part last ran. While you read, **This book** shows where this device is next to each reading
+  app BookBridge syncs the book with and which one is ahead, with buttons to send this position or get
+  BookBridge's through KOReader's Progress Sync. Turn on **About & updates → Tell me about updates on wake** and
+  Bridge Sync checks once a day, when the device wakes or Wi-Fi connects, and offers each new version once. Update the Bridge Sync plugin on each
+  device (0.9.17) to get this.
 - **Your KOReader star rating reaches BookOrbit.** Rate a book on KOReader's end-of-book page and Bridge Sync
   (plugin 0.9.16) sends the rating along with the book's reading status; BookBridge then sets it as your rating on
   the BookOrbit entry the book is linked to. A rating changed on the device is sent again; a rating changed in
@@ -68,6 +81,10 @@ All notable changes to BookBridge will be documented in this file.
 
 ### Fixed
 
+- **Closing a book sends your reading stats even when Bridge Sync isn't getting books.** With the book
+  download options off, a closed book's stats, reading status and highlights from other devices waited for the
+  next time the device woke. They are now sent a few seconds after you close the book (at most every 5 minutes),
+  with Bridge Sync 0.9.17.
 - **Audiobook progress moves KOReader forward again in books with lots of inline formatting** (#634). In books
   where most paragraphs carry italics or styling, BookBridge sent KOReader to an earlier, plain paragraph instead
   of the one you'd reached, and kept sending the same one, so KOReader said the progress was already synchronized.

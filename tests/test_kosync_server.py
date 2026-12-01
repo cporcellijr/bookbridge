@@ -2361,6 +2361,46 @@ class TestKosyncEndpoints(unittest.TestCase):
         manager.sync_cycle.assert_called_once_with(target_abs_id="abs-now", user_id=user_id)
         self.assertNotIn(key, kosync_server._device_sync_now_inflight)
 
+    def test_device_book_by_hash_lists_each_reading_apps_position(self):
+        """The plugin's This book sheet: a linked hash gives the reader's per-app positions, trackers left out."""
+        from src import web_server
+        svc = web_server.database_service
+        me = svc._default_user_id()
+        self._save_claimed_book("abs-sheet", title="Sheet Book", ebook_filename="s.epub")
+        svc.save_kosync_document(KosyncDocument(document_hash="a" * 32, linked_abs_id="abs-sheet"))
+        now = time.time()
+        for client, pct, ts, updated in (("kosync", 0.42, None, now - 60), ("bookorbit", 0.45, None, now - 10),
+                                         ("bookorbitaudio", 0.44, 3600.0, now - 30), ("hardcover", 0.40, None, now)):
+            svc.save_state(State(abs_id="abs-sheet", client_name=client, percentage=pct, timestamp=ts,
+                                 last_updated=updated, user_id=me))
+        svc.save_state(State(abs_id="abs-sheet", client_name="storyteller", percentage=1.2,
+                             last_updated=now - 3600, user_id=me))
+        other = svc.create_user(f"sheet_other_{time.time_ns()}", "pw", role="user")
+        # Another reader's progress on the same book must never show on this reader's sheet.
+        svc.save_state(State(abs_id="abs-sheet", client_name="cwa", percentage=0.9,
+                             last_updated=now, user_id=other.id))
+        svc.save_book(Book(abs_id="abs-sheet-theirs", abs_title="Theirs", ebook_filename="t.epub",
+                           status="active", user_id=other.id))
+        svc.save_kosync_document(KosyncDocument(document_hash="b" * 32, linked_abs_id="abs-sheet-theirs"))
+
+        found = self.client.get(f'/koreader/device-sync/books/by-hash?hash={"c" * 32}&hash={"A" * 32}',
+                                headers=self.auth_headers)
+        theirs = self.client.get(f'/koreader/device-sync/books/by-hash?hash={"b" * 32}', headers=self.auth_headers)
+        unknown = self.client.get(f'/koreader/device-sync/books/by-hash?hash={"d" * 32}', headers=self.auth_headers)
+
+        self.assertEqual(found.status_code, 200)
+        data = found.get_json()
+        self.assertEqual((data["abs_id"], data["title"]), ("abs-sheet", "Sheet Book"))
+        self.assertEqual([(p["service"], p["name"], p["audio"]) for p in data["positions"]],
+                         [("bookorbit", "BookOrbit", False), ("bookorbitaudio", "BookOrbit", True),
+                          ("kosync", "KOReader", False), ("storyteller", "Storyteller", False)])
+        self.assertAlmostEqual(data["positions"][0]["pct"], 0.45)
+        self.assertEqual(data["positions"][3]["pct"], 1.0, "an out-of-range percentage is clamped to 0-1")
+        self.assertEqual(data["positions"][1]["seconds"], 3600.0)
+        self.assertIsNone(data["positions"][0]["seconds"])
+        self.assertEqual(theirs.status_code, 404)
+        self.assertEqual(unknown.status_code, 404)
+
     def test_device_book_lookup_finds_a_grimmory_pair_by_either_id(self):
         self._save_claimed_book("abs-pair", title="Technopoly", ebook_filename="t.epub",
                                 ebook_source="BookLore", ebook_source_id="110",
