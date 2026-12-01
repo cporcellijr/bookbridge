@@ -35,7 +35,7 @@ SECTION_CHARS = 16000
 PROMPT_VERSION = 4
 _RETRY_AFTER_SECONDS = 600
 _PREFETCH_FROM = 0.01
-# Each waiting build holds its book's whole text; more books queue on the next request.
+# Each running build holds its book's whole text; more books wait by id and start as builds finish.
 _MAX_PENDING_BUILDS = 3
 _AUDIO_CLIENTS = {"ABS": "abs", "BookLore": "bookloreaudio", "BookOrbit": "bookorbitaudio"}
 _MAX_CHARACTERS = 40
@@ -360,6 +360,7 @@ class StoryRecapService:
 
     _build_lock = threading.Lock()
     _building: dict[str, dict] = {}
+    _waiting: dict[str, tuple[str, Optional[float], int]] = {}
     _failed_at: dict[str, float] = {}
     _unreadable = LRUCache(capacity=256)
 
@@ -424,7 +425,7 @@ class StoryRecapService:
         through = sections[done - 1][1] / len(text) if done else 0.0
         ready = done == wanted and bool(rollup)
         with self._build_lock:
-            building = key in self._building
+            building = key in self._building or key in self._waiting
         return {
             "state": "ready" if ready else "building",
             "recap": rollup,
@@ -483,9 +484,19 @@ class StoryRecapService:
                 self._building[key]["rollups"] |= rollups
                 return True
             if len(self._building) >= _MAX_PENDING_BUILDS:
-                logger.info("📖 Story recap: '%s' waits, %d books already being written",
-                            getattr(book, "abs_title", ""), len(self._building))
-                return False
+                abs_id = getattr(book, "abs_id", None)
+                if not abs_id:
+                    return False
+                queued = self._waiting.get(key)
+                if queued is None:
+                    logger.info("📖 Story recap: '%s' waits, %d books already being written",
+                                getattr(book, "abs_title", ""), len(self._building))
+                else:
+                    fraction = max(fraction or 0, queued[1] or 0)
+                    ahead = max(ahead, queued[2])
+                self._waiting[key] = (abs_id, fraction, ahead)
+                return True
+            self._waiting.pop(key, None)
             self._failed_at.pop(key, None)
             build = {"wanted": wanted, "rollups": rollups, "title": getattr(book, "abs_title", "")}
             self._building[key] = build
@@ -549,6 +560,22 @@ class StoryRecapService:
                 if self._building.get(key) is build:
                     self._failed_at[key] = time.monotonic()
                     self._building.pop(key)
+            self._start_waiting()
+
+    def _start_waiting(self) -> None:
+        """Start books that waited for a free build slot, oldest first, until the slots are full again."""
+        while True:
+            with self._build_lock:
+                if not self._waiting or len(self._building) >= _MAX_PENDING_BUILDS:
+                    return
+                key = next(iter(self._waiting))
+                abs_id, fraction, ahead = self._waiting.pop(key)
+            try:
+                book = self.db.get_book(abs_id)
+                if book is not None:
+                    self.ensure_built(book, fraction, ahead=ahead)
+            except Exception as e:
+                logger.warning("📖 Story recap: waiting book %s could not start: %s", abs_id, e, exc_info=True)
 
 
 class StoryRecapPrefetcher:

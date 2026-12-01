@@ -32,14 +32,16 @@ local function toggle(plugin, key, text, help_text, enabled_func)
     }
 end
 
-local function prompt(plugin, title, current, hint, setter, is_password)
+local function prompt(plugin, title, current, hint, setter, is_password, is_connection)
     return function(touchmenu_instance)
         plugin:_promptForSetting(title, current(), hint, function(value)
             setter(value)
             plugin:_saveSettings()
-            plugin:_maybeAskLibraryChoice()
         end, is_password, function()
             plugin:_refreshMenu(touchmenu_instance)
+            if is_connection then
+                plugin:_maybeAskLibraryChoice()
+            end
         end)
     end
 end
@@ -54,7 +56,7 @@ local function connectionItems(plugin)
             keep_menu_open = true,
             callback = prompt(plugin, _("BookBridge server"), function() return plugin.server_url end,
                 _("Enter BookBridge address"),
-                function(value) plugin.server_url = APIClient.normalizeServerUrl(value) end),
+                function(value) plugin.server_url = APIClient.normalizeServerUrl(value) end, nil, true),
         },
         {
             text_func = function()
@@ -64,7 +66,7 @@ local function connectionItems(plugin)
             keep_menu_open = true,
             callback = prompt(plugin, _("Username"), function() return plugin.username end,
                 _("Enter KOSync username"),
-                function(value) plugin.username = value end),
+                function(value) plugin.username = value end, nil, true),
         },
         {
             text_func = function()
@@ -74,7 +76,7 @@ local function connectionItems(plugin)
             keep_menu_open = true,
             callback = prompt(plugin, _("Key"), function() return plugin.key end,
                 _("Enter KOSync key"),
-                function(value) plugin.key = value end, true),
+                function(value) plugin.key = value end, true, true),
             separator = true,
         },
         {
@@ -90,10 +92,16 @@ end
 local function libraryItems(plugin)
     local function library_on() return plugin.library_sync_enabled end
     local function automatic_on() return plugin.library_sync_enabled and not plugin.manual_only end
+    local get_books = toggle(plugin, "library_sync_enabled", _("Get books from BookBridge"),
+        _("Downloads the books BookBridge sends to this device into the managed folder, renames and moves them when they change, and updates their collections. Turn it off if you get books another way (another plugin, USB): reading sessions, stats and highlights keep syncing.")
+            .. "\n\n" .. POSITIONS_NOTE)
+    local flip = get_books.callback
+    get_books.callback = function(touchmenu_instance)
+        plugin.library_choice_asked = true
+        flip(touchmenu_instance)
+    end
     return {
-        toggle(plugin, "library_sync_enabled", _("Get books from BookBridge"),
-            _("Downloads the books BookBridge sends to this device into the managed folder, renames and moves them when they change, and updates their collections. Turn it off if you get books another way (another plugin, USB): reading sessions, stats and highlights keep syncing.")
-                .. "\n\n" .. POSITIONS_NOTE),
+        get_books,
         toggle(plugin, "auto_sync_on_resume", _("Download when the device wakes"),
             _("Checks BookBridge for new or changed books after the device wakes, once the wake delay has passed."),
             automatic_on),

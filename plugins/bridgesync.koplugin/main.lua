@@ -190,7 +190,12 @@ function BridgeSync:init()
     self.is_enabled = get_setting("is_enabled") or false
     self.notify_update_on_wake = get_setting("notify_update_on_wake") or false
     local library_sync_enabled = get_setting("library_sync_enabled")
-    self.library_choice_asked = get_setting("library_choice_asked") or false
+    local library_choice_asked = get_setting("library_choice_asked")
+    if library_choice_asked == nil then
+        -- Bridge Sync 0.9.17 to 0.9.20 saved the switch without this marker: that device already chose.
+        library_choice_asked = library_sync_enabled ~= nil
+    end
+    self.library_choice_asked = library_choice_asked
     self.auto_sync_on_resume = get_setting("auto_sync_on_resume") or false
     self.auto_sync_on_network = get_setting("auto_sync_on_network") or false
     local auto_sync_on_close = get_setting("auto_sync_on_close")

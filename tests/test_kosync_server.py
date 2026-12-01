@@ -2400,6 +2400,8 @@ class TestKosyncEndpoints(unittest.TestCase):
         self.assertIsNone(data["positions"][0]["seconds"])
         self.assertEqual(theirs.status_code, 404)
         self.assertEqual(unknown.status_code, 404)
+        for response in (found, theirs, unknown):
+            self.assertEqual(response.headers.get("Cache-Control"), "private, no-store")
 
     def test_device_book_recap_gives_story_and_characters_without_parts(self):
         """The plugin's Story so far: the web recap flow, parts left out, off with the web switch."""
