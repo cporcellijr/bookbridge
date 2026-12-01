@@ -6,6 +6,14 @@ All notable changes to BookBridge will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Reading or listening in BookOrbit now reaches your other apps within about 10 seconds.** While
+  **Instant Sync** is on, BookBridge checks BookOrbit's list of your recently read books every 10 seconds, with
+  one request per reader, and only reads the books on it that changed. You no longer need BookOrbit on its own
+  poll timer, which read every book one by one, to get quick hand-offs. With **Wait until you pause** on, the
+  sync runs once you have stopped for about 90 seconds, not after every position BookOrbit saves while you listen.
+
 ### Changed
 
 - **Story so far works with any AI provider and follows the main AI switch.** It used to talk only to an

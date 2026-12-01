@@ -1302,6 +1302,23 @@ class BookOrbitClient:
     # Resolution
     # ------------------------------------------------------------------
 
+    def get_recently_read(self, limit: int = 20) -> Optional[list]:
+        """This account's most recently read or listened books, newest first.
+
+        One ``POST /books/query`` sorted by BookOrbit's own last-read time (ebook
+        progress, audio progress and reading sessions). Rows carry no timestamp, only
+        the merged ``readingProgress`` and ``readStatus``. None when the request fails.
+        """
+        resp = self._make_request("POST", "/api/v1/books/query", {
+            "pagination": {"page": 0, "size": limit},  # pages count from 0 (offset = page*size)
+            "sort": [{"field": "lastReadAt", "dir": "desc"}],
+        })
+        if resp is None or resp.status_code not in (200, 201):
+            return None
+        data = self._parse_json(resp)
+        items = data.get("items") if isinstance(data, dict) else None
+        return items if isinstance(items, list) else None
+
     def get_book_by_id(self, book_id, allow_refresh: bool = True) -> Optional[dict]:
         if book_id is None:
             return None
