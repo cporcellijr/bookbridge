@@ -35,6 +35,8 @@ SECTION_CHARS = 16000
 PROMPT_VERSION = 4
 _RETRY_AFTER_SECONDS = 600
 _PREFETCH_FROM = 0.01
+# Each waiting build holds its book's whole text; more books queue on the next request.
+_MAX_PENDING_BUILDS = 3
 _AUDIO_CLIENTS = {"ABS": "abs", "BookLore": "bookloreaudio", "BookOrbit": "bookorbitaudio"}
 _MAX_CHARACTERS = 40
 _MANIFEST_CHARACTERS = 25
@@ -124,6 +126,17 @@ _ROLLUP_SHAPE = {
 def recap_enabled() -> bool:
     """Whether story recaps are switched on (read per call)."""
     return env_truthy("STORY_RECAP_ENABLED", "false")
+
+
+def _recap_filenames(book: Any) -> list[str]:
+    """The book's EPUB files a recap can be read from, original first."""
+    names = (getattr(book, "original_ebook_filename", None), getattr(book, "ebook_filename", None))
+    return [name for name in names if name and str(name).lower().endswith(".epub")]
+
+
+def has_recap_text(book: Any) -> bool:
+    """Whether the book has an EPUB a recap can be written from."""
+    return bool(_recap_filenames(book))
 
 
 def recap_model() -> str:
@@ -357,10 +370,7 @@ class StoryRecapService:
         self.alignment = alignment
 
     def _book_text(self, book: Any) -> Optional[tuple[str, list[dict]]]:
-        filenames = (getattr(book, "original_ebook_filename", None), getattr(book, "ebook_filename", None))
-        for filename in filenames:
-            if not filename or not str(filename).lower().endswith(".epub"):
-                continue
+        for filename in _recap_filenames(book):
             retry_after = self._unreadable.get(filename)
             if retry_after is not None and time.monotonic() < retry_after:
                 continue
@@ -472,6 +482,10 @@ class StoryRecapService:
                 self._building[key]["wanted"] = max(self._building[key]["wanted"], wanted)
                 self._building[key]["rollups"] |= rollups
                 return True
+            if len(self._building) >= _MAX_PENDING_BUILDS:
+                logger.info("📖 Story recap: '%s' waits, %d books already being written",
+                            getattr(book, "abs_title", ""), len(self._building))
+                return False
             self._failed_at.pop(key, None)
             build = {"wanted": wanted, "rollups": rollups, "title": getattr(book, "abs_title", "")}
             self._building[key] = build

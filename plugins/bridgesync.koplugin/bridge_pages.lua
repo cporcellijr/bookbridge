@@ -170,15 +170,22 @@ function Pages.recapText(view)
     if notice then
         lines[#lines + 1] = notice
     elseif not view.recap or view.recap == "" then
-        lines[#lines + 1] = _("Being written, check back in a minute.")
+        lines[#lines + 1] = Pages.waitingText(view)
     else
         lines[#lines + 1] = view.recap
         if view.state == "building" then
             lines[#lines + 1] = ""
-            lines[#lines + 1] = _("The next part is being written, check back in a minute.")
+            lines[#lines + 1] = view.building and _("The next part is being written, check back in a minute.")
+                or _("The next part isn't being written right now. Check back later.")
         end
     end
     return table.concat(lines, "\n")
+end
+
+--- What to say while a part is missing: written now, or stalled (another book first, or a retry later).
+function Pages.waitingText(view)
+    if view.building then return _("Being written, check back in a minute.") end
+    return _("Not being written right now. Check back later.")
 end
 
 --- The Characters page: one short block per person, a blank line between them.
@@ -189,8 +196,7 @@ function Pages.charactersText(view)
     if notice then
         lines[#lines + 1] = notice
     elseif #characters == 0 then
-        lines[#lines + 1] = view.state == "building" and _("Being written, check back in a minute.")
-            or _("No characters yet.")
+        lines[#lines + 1] = view.state == "building" and Pages.waitingText(view) or _("No characters yet.")
     end
     if not notice then
         for i, person in ipairs(characters) do
