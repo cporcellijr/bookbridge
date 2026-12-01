@@ -192,7 +192,7 @@ The bridge **is** a KoSync server — KOReader devices sync directly with it. De
 | KOReader: wait after the last page turn | `KOSYNC_PUT_DEBOUNCE_SECONDS` | `300` | Under **Reading & Sync → When BookBridge syncs**. Wait this long after KOReader stops pushing before running the sync cycle. |
 | Use Percentage from Server | `KOSYNC_USE_PERCENTAGE_FROM_SERVER` | `false` | Uses raw percentage instead of text matching. |
 | Highlight Sync | `KOREADER_ANNOTATION_SYNC` | `true` | Enables bridge-side annotation exchange for the Bridge Sync KOReader plugin. Requires the current Bridge Sync plugin on each device. |
-| Sync Reading Status Between Devices | `KOREADER_STATUS_SYNC_ENABLED` | `true` | Shares each book's KOReader status (reading / finished / abandoned) across your devices — including filling it in from your reading position, marking a book finished when the bridge decides it is complete, and clearing it when you clear progress. Requires the **BridgeSync 0.9.6** plugin (or newer) on each device. |
+| Sync Reading Status Between Devices | `KOREADER_STATUS_SYNC_ENABLED` | `true` | Shares each book's KOReader status (reading / finished / abandoned) across your devices — including filling it in from your reading position, marking a book finished when the bridge decides it is complete, and clearing it when you clear progress. Requires the **BridgeSync 0.9.6** plugin (or newer) on each device. With **BridgeSync 0.9.16** or newer, the star rating you give a book on KOReader's end-of-book page also goes to the BookOrbit entry the book is linked to (one way: a rating changed in BookOrbit is not sent back to the device). |
 | KOReader: share recently-read books between devices | `KOREADER_SYNC_READ_HISTORY` | `false` | Under **Reading & Sync → Reading history & stats**. Adds a book you read on one device into KOReader's History on your others, so views built from History (like a "Recent" shelf) look the same everywhere. Bounded per sync: only books whose file is already on the device, nothing read more than 30 days ago, and at most 25 books. Requires the **BridgeSync 0.9.6** plugin (or newer) on each device. |
 | Target KOSync URL | `KOSYNC_SERVER` | empty | Under **Advanced** on the card. An empty value uses the built-in server at `http://127.0.0.1:<KOSYNC_PORT or 5757>`, including installs configured only through environment variables. Set another URL only to relay through a separate external KoSync instance. |
 | Split-Port Listener | `KOSYNC_PORT` | empty | Optional dedicated KOSync port for internet-safe exposure. |
@@ -672,7 +672,7 @@ Connection:
 | API Key | `LLM_API_KEY` | empty | Optional for local OpenAI-compatible servers. OpenAI cloud uses `OPENAI_API_KEY` or this value. |
 | Generic Embedding Model | `LLM_EMBED_MODEL` | empty | Overrides the legacy Ollama embedding model setting for all providers. |
 | Generic Chat / Judge Model | `LLM_CHAT_MODEL` | empty | Overrides the legacy Ollama chat model setting for all providers. |
-| Enable | `OLLAMA_ENABLED` | `false` | Master switch for all Ollama features. |
+| Enable | `OLLAMA_ENABLED` | `false` | Master switch for the matching and alignment features below. **Story so far** has its own switch. |
 | Server URL | `OLLAMA_URL` | `http://ollama:11434` | Your Ollama server. Use container DNS (`http://ollama:11434`) or `http://localhost:11434`. |
 | Embedding Model | `OLLAMA_EMBED_MODEL` | `nomic-embed-text` | Used for similarity. Pull it first: `ollama pull nomic-embed-text`. |
 | Chat / Judge Model | `OLLAMA_CHAT_MODEL` | `qwen2.5:14b` | Used to judge ambiguous matches. Thinking models such as qwen3 work too: BookBridge turns thinking off for these calls. |
@@ -693,9 +693,28 @@ What it can do — each is a separate toggle, and the defaults below only take e
 | Tracker match verify | `OLLAMA_TRACKER_MATCH` | `true` | Double-checks Hardcover/StoryGraph matches before writing. |
 | Library match rescue | `OLLAMA_LIBRARY_MATCH` | `true` | When a Grimmory/BookOrbit ebook won't match by name, shortlists the library and lets the model pick the right book. |
 
+Story so far — a recap and character list on each book page, written by your Ollama server:
+
+| Setting | Env Var | Default | Notes |
+| --- | --- | --- | --- |
+| Show a "Story so far" recap | `STORY_RECAP_ENABLED` | `false` | Works without **Enable** above. Uses the Ollama server URL above, whatever the provider. |
+| Model for recaps | `STORY_RECAP_MODEL` | empty | An Ollama model name as `ollama list` shows it. Empty uses **Chat / Judge Model**. Give the model at least 12,288 tokens of context; long books may need more for the recap. |
+
+??? note "How Story so far works"
+
+    - The EPUB is read in parts of about 16,000 characters, cut at chapter breaks where possible. Each part
+      is summarised once with the characters in it; then a short "previously on" recap is written from those
+      summaries.
+    - Each reader sees only the parts they have finished, going by their own furthest ebook position, or their
+      audiobook position when the book has an audio-to-text alignment. Nothing past that point is shown.
+    - After a sync moves someone's position, BookBridge prepares the part the furthest reader of that book is
+      in, so the next recap is ready when they finish it. It starts once a reader is past 1%.
+    - Parts are cached and shared by every reader of an EPUB with the same text. A first recap for a book you
+      are deep into takes a few minutes (about 25 seconds per part on a home GPU).
+
 ??? note "More about Ollama"
 
-    - The model never runs on hot sync paths — only on linking, suggestion scans, and alignment work — so day-to-day syncing stays fast.
+    - The model never runs on hot sync paths — only on linking, suggestion scans, alignment work and, with Story so far on, recap building in the background after a sync — so day-to-day syncing stays fast.
     - Use the **Test** button to confirm the server is reachable. It reports each model's context length and capabilities, and warns if your embedding model can't actually embed.
     - OpenAI-compatible providers are tested with `/v1/models`; embeddings and chat calls are still lazy so local servers can load models on first real use.
     - Existing `OLLAMA_*` feature toggles remain supported. Generic `LLM_*` connection/model settings take precedence when present.
@@ -1137,6 +1156,8 @@ settings read only at startup, which restart the app when saved in Settings.
 | `OLLAMA_SUGGEST_AUTOKEEP_SCORE` | `90` | server |  |
 | [`OLLAMA_TRACKER_MATCH`](#ai-llm-providers-optional) | `true` | server |  |
 | [`OLLAMA_LIBRARY_MATCH`](#ai-llm-providers-optional) | `true` | server |  |
+| [`STORY_RECAP_ENABLED`](#ai-llm-providers-optional) | `false` | server |  |
+| [`STORY_RECAP_MODEL`](#ai-llm-providers-optional) | empty | server |  |
 
 ### Diagnostics { #every-setting-diagnostics }
 

@@ -13,7 +13,7 @@ Every app is optional. Turn on the ones you use in **Settings**, and add more la
 | [**Audiobookshelf**](configuration.md#audiobookshelf) | Audiobooks, plus its built-in ebook reader | Two-way (ebook side opt-in) | No | Listening stats; files matched books into a collection |
 | [**KOReader**](configuration.md#koreader-kosync) | Ebook reader on Kobo, PocketBook, Android or a jailbroken Kindle | Two-way | Two-way, with the Bridge Sync plugin | Reading status, History, reading stats, book delivery and collections, all through the plugin |
 | [**Calibre-Web Automated**](configuration.md#calibre-web-automated-cwa) | Ebook library; progress for stock Kobo readers through Kobo sync | Two-way (opt-in) | No | Ebook source; reading status |
-| [**BookOrbit**](configuration.md#bookorbit) | Audiobooks and ebooks | Two-way | Two-way (opt-in) | Reading sessions, watched shelf, read-along EPUBs |
+| [**BookOrbit**](configuration.md#bookorbit) | Audiobooks and ebooks | Two-way | Two-way (opt-in) | Reading sessions, watched shelf, read-along EPUBs, your KOReader star rating (with the Bridge Sync plugin) |
 | [**Grimmory**](configuration.md#grimmory) | Audiobooks and ebooks | Two-way | Two-way (opt-in) | Reading sessions, watched shelf, shelves as KOReader collections |
 | [**Storyteller**](configuration.md#storyteller) | Read-along reader | Two-way | No | Better alignment for books you built there |
 | [**Kavita**](configuration.md#kavita) | Ebook library and reader | Two-way (not comics) | No | Ebook source; watched collection (opt-in) |
