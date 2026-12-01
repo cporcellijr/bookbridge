@@ -87,6 +87,12 @@ All notable changes to BookBridge will be documented in this file.
   Paperback or Flat look; Standard keeps today's look.
 - **Discover remembers your sort and series grouping.** The sort order and **Group by series** on the Pairs and
   Ebook Only tabs now stay as you left them after closing the browser, as Library's already do.
+- **Search your library for a book you asked for.** When a book request is still waiting for its ebook or
+  audiobook, for example because you added the book to BookOrbit yourself or its library title is different,
+  **Search library** under the request lets you look for it by any title and pick the right copy. Copies with
+  the request's author and title (a tagline after the title is fine) are offered, and your pick is paired as the
+  book you asked for. A copy that was delivered but still hasn't been found an hour later shows under
+  **Needs your choice** on the Library page.
 
 ### Fixed
 

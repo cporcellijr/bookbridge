@@ -387,8 +387,12 @@ class AcquisitionMixin:
     def set_acquisition_library_state(
         self, user_id: int, job_id: str, media_kind: str, state: str,
         reason: Optional[str] = None, *, candidates: Optional[list[dict]] = None,
+        unfound_only: bool = False,
     ) -> bool:
-        """Persist why a requested half is waiting, indexed, or needs edition review."""
+        """Persist why a requested half is waiting, indexed, or needs edition review.
+
+        ``unfound_only`` writes nothing once the half has a saved copy or the job is paired.
+        """
         if media_kind not in ("ebook", "audiobook") or state not in (
             "waiting_import", "indexed", "needs_review", "catalog_unavailable",
         ):
@@ -398,6 +402,8 @@ class AcquisitionMixin:
             session.connection().exec_driver_sql("BEGIN IMMEDIATE")
             job = session.query(AcquisitionJob).filter_by(id=job_id, user_id=user_id).first()
             if job is None or job.dismissed:
+                return False
+            if unfound_only and (getattr(job, f"{prefix}_source_id") or job.linked_abs_id):
                 return False
             old = getattr(job, f"{prefix}_library_state")
             # A transient outage cannot revoke a prior verified identity. A

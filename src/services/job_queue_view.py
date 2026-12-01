@@ -3,8 +3,15 @@
 This deliberately does not schedule work: the Add Book staging list, in-process
 batch handoffs and database jobs have different lifetimes and no global FIFO.
 """
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from math import isfinite
+
+from src.utils.time_utils import utcnow
+
+# A delivered copy still not found this long after its request asks the reader to search for it.
+_UNFOUND_DELIVERY_GRACE = timedelta(hours=1)
+# A scan in flight; "scheduled" is left out because it can wait forever without a scan destination.
+_SCAN_PENDING = ("claimed", "accepted", "coalesced", "waiting_scope", "uncertain")
 
 
 def _title(item: dict) -> str:
@@ -193,16 +200,33 @@ def build_job_queue_view(staged_items: list[dict], batches: list[dict],
     return sections
 
 
+def acquisition_unfound_deliveries(job: dict) -> list[str]:
+    """Halves delivered an hour ago or more that the library check still has not found."""
+    unfound = []
+    for kind, prefix in (("ebook", "ebook"), ("audiobook", "audio")):
+        if (job.get(f"{prefix}_library_state") == "waiting_import" and not job.get(f"{prefix}_source_id")
+                and not job.get("linked_abs_id")
+                and not (kind == "audiobook" and job.get("scan_state") in _SCAN_PENDING)
+                and any(r.get("media_kind") == kind and isinstance(r.get("delivered_at"), datetime)
+                        and utcnow() - r["delivered_at"] >= _UNFOUND_DELIVERY_GRACE
+                        for r in job.get("requests") or [])):
+            unfound.append(kind)
+    return unfound
+
+
 def acquisition_job_needs_choice(job: dict) -> bool:
-    """True when a saved book request waits on the reader: a release pick, an edition choice or a failed request."""
+    """True when a saved book request waits on the reader: a release pick, an edition choice,
+    a failed request or a delivered copy the library check has not found."""
     requests = job.get("requests") or []
+    if acquisition_unfound_deliveries(job):
+        return True
     for kind, prefix in (("ebook", "ebook"), ("audiobook", "audio")):
         if job.get(f"{prefix}_submission_state") in ("needs_release", "failed"):
             return True
         if job.get(f"{prefix}_library_state") == "needs_review" and (job.get("review_candidates") or {}).get(kind):
             return True
-        # Accepted, then the provider failed or declined it: the panel offers a new request.
         half = [r for r in requests if r.get("media_kind") == kind]
+        # Accepted, then the provider failed or declined it: the panel offers a new request.
         if (kind in (job.get("formats") or []) and not job.get(f"{prefix}_source_id") and half
                 and all(r.get("status") in ("failed", "declined", "cancelled") for r in half)
                 and any(r.get("status") in ("failed", "declined") and not r.get("dismissed") for r in half)):
@@ -218,5 +242,6 @@ def order_acquisition_jobs(jobs: list[dict], bridge_statuses: dict) -> list[dict
     """Flag each job ``needs_choice``/``done`` and order: needs a choice, in progress, done (newest first within each)."""
     for job in jobs:
         job["needs_choice"] = acquisition_job_needs_choice(job)
+        job["unfound_deliveries"] = acquisition_unfound_deliveries(job)
         job["done"] = bool(job.get("linked_abs_id")) and bridge_statuses.get(job["linked_abs_id"]) == "active"
     return sorted(jobs, key=lambda job: 0 if job["needs_choice"] else 2 if job["done"] else 1)

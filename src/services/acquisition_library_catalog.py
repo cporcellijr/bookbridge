@@ -32,6 +32,8 @@ def _ebook(source: str, row: dict, *, filename: str = "") -> dict | None:
     name = str(filename or row.get("fileName") or row.get("filename") or "").strip()
     if not name or not name.lower().endswith((".epub", ".mobi", ".azw", ".azw3", ".pdf", ".fb2")):
         return None
+    if is_generated_readalong_epub(name):
+        return None  # BookBridge's own read-along is never the ebook that arrived
     series_name, series_index = extract_series_from_library_detail(row)
     raw_authors = row.get("authors") or row.get("author") or ""
     authors = BookOrbitClient._format_authors(raw_authors) if isinstance(raw_authors, list) else str(raw_authors)

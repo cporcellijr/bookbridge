@@ -984,7 +984,11 @@ class TestPhaseDArrivals(unittest.TestCase):
             "id": "request-1", "mediaKind": "audiobook", "status": "available", "matchedBookId": 6509,
         }, self.bo)
         self.bo.get_book_detail.assert_called_once_with(6509, force=True, fresh_only=True, strict=True)
-        self.assertIsNone(self.db.get_acquisition_request(self.reader.id, receipt["id"])["arrived_source_id"])
+        saved = self.db.get_acquisition_request(self.reader.id, receipt["id"])
+        self.assertIsNone(saved["arrived_source_id"])
+        # Review 2026-12-01: a contradictory answer waits like an unread one, so the refresh
+        # cannot pair another same-title copy in its place.
+        self.assertEqual(saved["status"], "in_progress")
 
     def test_unresolved_delivery_review_survives_transient_and_contradictory_refreshes(self):
         title = "Love in the Age of Mechanical Reproduction"

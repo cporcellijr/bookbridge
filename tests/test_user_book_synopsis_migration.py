@@ -12,7 +12,7 @@ from alembic.script import ScriptDirectory
 
 pytestmark = pytest.mark.real_database_migrations
 ROOT = Path(__file__).resolve().parents[1]
-HEAD = "c4d8e2f6a1b3"
+HEAD = "d2a6f1c8e3b4"
 PREVIOUS = "d585c20261112"
 
 

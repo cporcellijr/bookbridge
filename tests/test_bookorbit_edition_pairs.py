@@ -413,7 +413,7 @@ def two_readers(tmp_path):
     bob = db.create_user("bob", "pw", role="user")
     orbit = MagicMock()
     orbit.is_configured.return_value = True
-    orbit.download_book.side_effect = lambda ebook_id: f"epub-{ebook_id}".encode()
+    orbit.download_book.side_effect = lambda ebook_id, **_kwargs: f"epub-{ebook_id}".encode()
     parser = MagicMock()
     parser.get_kosync_id_from_bytes.side_effect = lambda _name, data: f"hash-{data.decode()}"
     mapping = BookMappingService(database_service=db, booklore_client=MagicMock(), ebook_parser=parser,

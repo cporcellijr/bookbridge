@@ -1259,10 +1259,14 @@ function BridgeSync:_syncClosedBooksNow()
             end)
             if not subprocess_ok or type(results) ~= "table" then
                 self:logWarn("Closed book sync-now failed:", tostring(results))
+                -- Sent again when WiFi next connects or another book closes.
+                for _i, hashes in ipairs(batch) do
+                    closed_books_waiting[#closed_books_waiting + 1] = hashes
+                end
                 return false
             end
             local all_ok = true
-            for _i, result in ipairs(results) do
+            for i, result in ipairs(results) do
                 if result.ok then
                     self:logInfo("Closed book: BookBridge is syncing it now")
                 elseif result.code == 404 then
@@ -1270,6 +1274,10 @@ function BridgeSync:_syncClosedBooksNow()
                 else
                     all_ok = false
                     self:logWarn("Closed book sync-now failed:", tostring(result.code), tostring(result.detail))
+                    -- A dropped connection or a server error is worth another try; a refusal is not.
+                    if type(result.code) ~= "number" or result.code >= 500 then
+                        closed_books_waiting[#closed_books_waiting + 1] = batch[i]
+                    end
                 end
             end
             return all_ok

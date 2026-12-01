@@ -70,6 +70,7 @@ SHELFMARK_STATUS_MAP = {
 _ARRIVED_REMOTE = ("available", "complete")
 _DEAD_RECEIPT = ("failed", "cancelled", "declined")
 _BOOKORBIT_REVIEW_PREFIX = "BookOrbit confirmed an item, but "
+READER_SEARCH_REASON = "The reader searched the library for this copy"
 # A task that is still running decides a Shelfmark request's state, else a finished one, else a failed one.
 _SHELFMARK_TASK_PRECEDENCE = {"queued": 3, "resolving": 3, "locating": 3, "downloading": 3, "complete": 2, "error": 1, "cancelled": 1}
 _DOWNLOADED = "Downloaded, waiting for the library"
@@ -365,16 +366,19 @@ class AcquisitionService:
         source_id = str(selection.get("source_id") or "")
         filename = str(selection.get("filename") or "") if media_kind == "ebook" else ""
         persisted = job.get("review_candidates", {}).get(media_kind, [])
-        offered = any(
-            candidate.get("source") == source
+        offered = next((
+            candidate for candidate in persisted if isinstance(candidate, dict)
+            and candidate.get("source") == source
             and str(candidate.get("source_id")) == source_id
             and (media_kind != "ebook" or candidate.get("filename") == filename)
-            for candidate in persisted if isinstance(candidate, dict)
-        )
+        ), None)
         if not offered or not source or not source_id or (media_kind == "ebook" and not filename):
             return None, "candidate_not_offered"
 
-        candidates, errors = search_reader_library(clients, media_kind, job["title"])
+        reader_pick = job.get(f"{prefix}_library_reason") == READER_SEARCH_REASON
+        # The reader found this copy under its own title, which the request title may not reach.
+        query = str(offered.get("title") or "").strip() if reader_pick else ""
+        candidates, errors = search_reader_library(clients, media_kind, query or job["title"])
         if source == "BookOrbit" and not any(
             hit.get("source") == source and str(hit.get("source_id")) == source_id for hit in candidates
         ):
@@ -384,23 +388,22 @@ class AcquisitionService:
                 errors = {**errors, source: error}
             elif hit:
                 candidates.append(hit)
-        if source in errors:
-            return None, "catalog_unavailable"
         matches = [candidate for candidate in candidates if (
             candidate.get("source") == source
             and str(candidate.get("source_id")) == source_id
             and (media_kind != "ebook" or candidate.get("filename") == filename)
         )]
+        # A chosen copy read back fresh is enough; an error elsewhere (or a capped page) only matters if it is missing.
         if len(matches) != 1:
-            return None, "candidate_not_current"
+            return None, "catalog_unavailable" if source in errors else "candidate_not_current"
         selected = matches[0]
-        named_review = next((r for r in job["requests"] if (
+        # Only an offer that is the book BookOrbit named skips the metadata check; a search pick never does.
+        named_review = None if reader_pick else next((r for r in job["requests"] if (
             source == "BookOrbit" and r["media_kind"] == media_kind and r["service"] == "BookOrbit"
             and r["status"] == "needs_look" and not r.get("dismissed")
             and r["remote_status"] in _ARRIVED_REMOTE
             and str(r.get("status_detail") or "").startswith(_BOOKORBIT_REVIEW_PREFIX)
         )), None)
-        # Only the BookOrbit-named copy is offered for a metadata review; the reader's word settles it.
         if named_review is None and not self._candidate_matches(job, selected, explicit=True, tagline=True):
             return None, "candidate_metadata_conflict"
 
@@ -427,6 +430,42 @@ class AcquisitionService:
             )
             saved = self.database_service.get_acquisition_job(user_id, job_id)
         return (saved, None) if saved else (None, "not_found")
+
+    def search_library_for_half(
+        self, user_id: int, job_id: str, media_kind: str, query: Optional[str], clients: Any,
+    ) -> tuple[Optional[dict], int, Optional[str]]:
+        """Offer the reader's own library search results as choices for a half not found yet.
+
+        Returns the job, how many copies were offered, and an error code.
+        """
+        if media_kind not in ("ebook", "audiobook"):
+            return None, 0, "invalid_format"
+        job = self.database_service.get_acquisition_job(user_id, job_id)
+        if job is None:
+            return None, 0, "not_found"
+        if job.get("dismissed") or media_kind not in job.get("formats", []):
+            return job, 0, "not_allowed"
+        prefix = "ebook" if media_kind == "ebook" else "audio"
+        if job.get(f"{prefix}_source_id") or job.get("linked_abs_id"):
+            return job, 0, "already_found"
+        query = str(query or job["title"]).strip()[:200]
+        if not query:
+            return job, 0, "invalid_query"
+        hits, errors = search_reader_library(clients, media_kind, query)
+        if not hits:
+            return job, 0, "catalog_unavailable" if errors else None
+        # Offer only copies a pick can keep: the refresh re-checks a saved half the same way.
+        offers = [hit for hit in hits if self._candidate_matches(job, hit, explicit=True, tagline=True)][:20]
+        if not offers:
+            return job, 0, "no_matching_copy"
+        if not self.database_service.set_acquisition_library_state(
+            user_id, job_id, media_kind, "needs_review", READER_SEARCH_REASON, candidates=offers,
+            unfound_only=True,
+        ):
+            return self.database_service.get_acquisition_job(user_id, job_id), 0, "already_found"
+        logger.info("📥 Acquisition: user %s job %s %s library search offered %d of %d copies",
+                    user_id, job_id, media_kind, len(offers), len(hits))
+        return self.database_service.get_acquisition_job(user_id, job_id), len(offers), None
 
     def retry_acquisition_scan(self, user_id: int, job_id: str, clients: Any) -> tuple[dict, Optional[str]]:
         """Retry only a settled/refused scan after validating its reader scope and history."""
@@ -548,8 +587,9 @@ class AcquisitionService:
         jobs = self._pending_jobs(user_id)
         for job in jobs:
             requests = job.get("requests") or []
-            if requests and all(r["status"] in _DEAD_RECEIPT for r in requests) and not job.get("scan_state"):
-                continue  # every provider request ended without a delivery; nothing can arrive
+            if (requests and all(r["status"] in _DEAD_RECEIPT for r in requests) and not job.get("scan_state")
+                    and not (job.get("ebook_source_id") or job.get("audio_source_id"))):
+                continue  # every provider request ended without a delivery and nothing was picked; nothing can arrive
             last = self._job_reconciled.get((user_id, job["id"]))
             if not force and last is not None and now - last < self.job_reconcile_interval:
                 continue
@@ -602,6 +642,14 @@ class AcquisitionService:
             self._reconcile_audio_scan(user_id, job, clients, already_indexed=True)
             return
         verified: dict[str, dict] = {}
+
+        def set_state(kind: str, state: str, reason: str, **kwargs: Any) -> None:
+            prefix = "ebook" if kind == "ebook" else "audio"
+            if (job.get(f"{prefix}_library_state") == "needs_review" and not job.get(f"{prefix}_source_id")
+                    and job.get(f"{prefix}_library_reason") == READER_SEARCH_REASON):
+                return  # the reader's search offer stands until a copy pairs on its own or the reader picks
+            self.database_service.set_acquisition_library_state(user_id, job["id"], kind, state, reason, **kwargs)
+
         for kind in ("ebook", "audiobook"):
             prefix = "ebook" if kind == "ebook" else "audio"
             known_source = job.get(f"{prefix}_source")
@@ -617,8 +665,8 @@ class AcquisitionService:
             )), None)
             if metadata_review and not (known_source or known_id):
                 # Keeps the copy the arrival offered (the book BookOrbit named), if any.
-                self.database_service.set_acquisition_library_state(
-                    user_id, job["id"], kind, "needs_review", metadata_review["status_detail"],
+                set_state(
+                    kind, "needs_review", metadata_review["status_detail"],
                     candidates=None,
                 )
                 continue
@@ -631,8 +679,8 @@ class AcquisitionService:
             ):
                 # BookOrbit names the book it files (matchedBookId), even one it already had;
                 # a same-title copy found before then may be an older or broken edition.
-                self.database_service.set_acquisition_library_state(
-                    user_id, job["id"], kind, "waiting_import", "Waiting for library import",
+                set_state(
+                    kind, "waiting_import", "Waiting for library import",
                 )
                 continue
             # A reader-selected half needs revalidation just like a provider arrival.
@@ -713,8 +761,8 @@ class AcquisitionService:
             if has_confirmed_handle and not (known_source or known_id):
                 eligible = receipt_eligible
             if receipt_conflict:
-                self.database_service.set_acquisition_library_state(
-                    user_id, job["id"], kind, "needs_review",
+                set_state(
+                    kind, "needs_review",
                     "The provider-confirmed copy has conflicting library metadata",
                     candidates=[],
                 )
@@ -730,15 +778,15 @@ class AcquisitionService:
                         hit.get("source") == known_source and hit.get("source_id") == str(known_id)
                     )]
                     if reviewable_saved:
-                        self.database_service.set_acquisition_library_state(
-                            user_id, job["id"], kind, "needs_review",
+                        set_state(
+                            kind, "needs_review",
                             "Saved edition is present but current metadata needs review",
                             candidates=reviewable_saved,
                         )
                         continue
                     if saved_conflict:
-                        self.database_service.set_acquisition_library_state(
-                            user_id, job["id"], kind, "needs_review",
+                        set_state(
+                            kind, "needs_review",
                             "The saved library copy has conflicting metadata",
                             candidates=[],
                         )
@@ -746,8 +794,8 @@ class AcquisitionService:
                     # BookOrbit answering for the saved ID settles it, whatever its title search hit.
                     unverified = known_source in errors and (known_source, str(known_id)) not in answered_by_id
                     state = "catalog_unavailable" if unverified or clients is None else "waiting_import"
-                    self.database_service.set_acquisition_library_state(
-                        user_id, job["id"], kind, state, "Saved edition not currently verified in its library",
+                    set_state(
+                        kind, state, "Saved edition not currently verified in its library",
                     )
                     continue
                 selected = matching[0]
@@ -760,14 +808,14 @@ class AcquisitionService:
                 )
                 if errors and not receipt_verified:
                     if not eligible and reviewable:
-                        self.database_service.set_acquisition_library_state(
-                            user_id, job["id"], kind, "needs_review",
+                        set_state(
+                            kind, "needs_review",
                             "Matching library copy lacks enough current metadata for automatic confirmation",
                             candidates=reviewable,
                         )
                         continue
-                    self.database_service.set_acquisition_library_state(
-                        user_id, job["id"], kind, "catalog_unavailable",
+                    set_state(
+                        kind, "catalog_unavailable",
                         "A configured library could not be checked; edition uniqueness is unverified",
                     )
                     continue
@@ -779,8 +827,8 @@ class AcquisitionService:
                         else "Matching library copy lacks enough edition metadata for automatic confirmation"
                         if reviewable else "Waiting for library import"
                     )
-                    self.database_service.set_acquisition_library_state(
-                        user_id, job["id"], kind, state, reason,
+                    set_state(
+                        kind, state, reason,
                         candidates=eligible or reviewable,
                     )
                     continue
@@ -806,8 +854,8 @@ class AcquisitionService:
                     receipt_id=receipt["id"] if receipt else None,
                 )
             except ValueError:
-                self.database_service.set_acquisition_library_state(
-                    user_id, job["id"], kind, "needs_review",
+                set_state(
+                    kind, "needs_review",
                     "The arrival conflicts with a previously selected edition",
                     candidates=eligible,
                 )
@@ -1251,6 +1299,12 @@ class AcquisitionService:
         if detail_id is not None and (
             isinstance(detail_id, bool) or str(detail_id) != str(matched)
         ):
+            # A contradictory answer proves nothing: wait for the named book like an unread one,
+            # so the refresh cannot fall back to a title match.
+            logger.warning("Acquisition BookOrbit book %s named by request %s answered as book %s",
+                           matched, receipt.get("id"), detail_id)
+            if receipt["status"] != "needs_look" and not receipt.get("arrived_source_id"):
+                self.database_service.update_acquisition_request(user_id, receipt["id"], status="in_progress")
             return
         if kind == "ebook" and isinstance(detail, dict):
             detail = without_generated_readalongs(detail)[0]

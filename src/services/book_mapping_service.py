@@ -95,6 +95,9 @@ class BookMappingService:
                 return hash_selected_ebook(client, self.ebook_parser, source_ebook_id, ebook_filename, ebook_source_file_id)
             elif source_name == 'CWA':
                 content = self._download_cwa_book(client, source_ebook_id)
+            elif source_name == 'BookOrbit' and ebook_filename:
+                # The entry's primary file may be a generated read-along, not the saved filename.
+                content = client.download_book(source_ebook_id, ebook_filename=ebook_filename)
             else:
                 content = client.download_book(source_ebook_id)
         except Exception as e:

@@ -222,6 +222,24 @@ def test_cwa_ebook_hashes_through_the_readers_cwa_client():
     parser.get_kosync_id_from_bytes.assert_called_once_with('cwa_476.epub', b'cwa-epub-bytes')
 
 
+def test_bookorbit_ebook_hashes_the_saved_file_not_the_entrys_primary():
+    """Review 2026-12-01: an entry holding Title.epub and a primary generated Title.readalong.epub
+    saved the plain filename with the read-along's hash, because the download took the primary file."""
+    from types import SimpleNamespace
+
+    orbit = MagicMock()
+    orbit.is_configured.return_value = True
+    orbit.download_book.return_value = b'plain-epub-bytes'
+    registry = MagicMock()
+    registry.get_clients.return_value = SimpleNamespace(bookorbit_client=orbit)
+    svc, _db, _bl, parser, _abs = _build_service(kosync_id='plainhash')
+    svc._user_client_registry = registry
+
+    assert svc._compute_kosync_id('Title.epub', '7280', 'BookOrbit', user_id=2) == 'plainhash'
+    orbit.download_book.assert_called_once_with('7280', ebook_filename='Title.epub')
+    parser.get_kosync_id_from_bytes.assert_called_once_with('Title.epub', b'plain-epub-bytes')
+
+
 def test_audio_mapping_pairs_an_abs_audiobook_with_a_cwa_ebook():
     svc, db, _cwa, _parser = _cwa_reader_service()
 

@@ -74,6 +74,25 @@ class AcquisitionJobActionsTests(SearchTabBase):
         self.bo.get_scan_history.assert_not_called()
         self.bo.start_library_scan_tracked.assert_not_called()
 
+    def test_library_search_offers_the_readers_own_hits_and_is_owner_only(self):
+        job = self.make_job()
+        page = self.client.get("/job-queue").get_data(as_text=True)
+        self.assertIn('data-acquisition-action="library-search-open"', page)
+        hit = {"source": "BookLore", "source_id": "copy-9", "filename": "Title - A Novel.epub",
+               "title": "Title: A Novel", "authors": "Writer"}
+        url = f"/api/acquisition/jobs/{job['id']}/ebook/library-search"
+        with patch("src.services.acquisition_service.search_reader_library", return_value=([hit], {})) as search:
+            stranger = self.app.test_client()
+            stranger.post("/login", data={"username": "admin", "password": "secret"})
+            self.assertEqual(stranger.post(url, json={"query": "Title"}).status_code, 404)
+            search.assert_not_called()
+            self.assertEqual(self.client.post(url, json={"query": 5}).status_code, 400)
+            response = self.client.post(url, json={"query": "Title"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()["offered"], 1)
+        saved = self.svc.get_acquisition_job(self.reg.id, job["id"])
+        self.assertEqual(saved["review_candidates"]["ebook"][0]["source_id"], "copy-9")
+
     def test_fractional_series_index_is_rejected_before_provider_submission(self):
         response = self.client.post("/api/acquisition/bookorbit", json={
             "title": "Title", "authors": "Writer", "formats": ["audiobook"],

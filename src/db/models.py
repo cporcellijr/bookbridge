@@ -5,7 +5,7 @@ SQLAlchemy ORM models for abs-kosync-bridge database.
 import logging
 import os
 
-from sqlalchemy import create_engine, Column, Integer, String, Float, Text, DateTime, ForeignKey, Numeric, Index, Boolean, UniqueConstraint, JSON
+from sqlalchemy import create_engine, event, Column, Integer, String, Float, Text, DateTime, ForeignKey, Numeric, Index, Boolean, UniqueConstraint, JSON
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker, relationship
 from datetime import datetime
@@ -656,6 +656,18 @@ class AcquisitionRequest(Base):
     progress_changed_at = Column(DateTime, nullable=True)
     decision_code = Column(String(100), nullable=True)
     decision_action = Column(String(40), nullable=True)
+    # First seen delivered; updated_at moves on every poll, so it cannot date a delivery.
+    delivered_at = Column(DateTime, nullable=True)
+
+
+@event.listens_for(AcquisitionRequest, "before_insert")
+@event.listens_for(AcquisitionRequest, "before_update")
+def _stamp_acquisition_delivery(_mapper, _connection, row: AcquisitionRequest) -> None:
+    """Stamp ``delivered_at`` the first time any write path saves a delivered request."""
+    if row.delivered_at is None and (
+        row.status in ("arrived", "paired") or row.remote_status in ("complete", "available")
+    ):
+        row.delivered_at = utcnow()
 
 
 class AcquisitionJob(Base):

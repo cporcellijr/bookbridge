@@ -629,7 +629,7 @@ class TestAcquisitionMigration(unittest.TestCase):
             self._run(engine, module, module.upgrade)
             inspector = sa.inspect(engine)
             columns = {c["name"] for c in inspector.get_columns("acquisition_requests")}
-            self.assertEqual(columns, {c.name for c in AcquisitionRequest.__table__.columns} - {"progress_mark", "progress_changed_at", "adopted", "decision_code", "decision_action"})
+            self.assertEqual(columns, {c.name for c in AcquisitionRequest.__table__.columns} - {"progress_mark", "progress_changed_at", "adopted", "decision_code", "decision_action", "delivered_at"})
             self.assertIn("ix_acquisition_requests_user_id", {i["name"] for i in inspector.get_indexes("acquisition_requests")})
             self._run(engine, module, module.downgrade)
             self.assertNotIn("acquisition_requests", sa.inspect(engine).get_table_names())
@@ -653,7 +653,7 @@ class TestAcquisitionMigration(unittest.TestCase):
 
         cfg = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
         cfg.set_main_option("script_location", str(Path(__file__).resolve().parents[1] / "alembic"))
-        self.assertEqual(ScriptDirectory.from_config(cfg).get_heads(), ["c4d8e2f6a1b3"])
+        self.assertEqual(ScriptDirectory.from_config(cfg).get_heads(), ["d2a6f1c8e3b4"])
 
 
 class TestSettingRegistration(unittest.TestCase):

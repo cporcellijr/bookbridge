@@ -1629,6 +1629,31 @@ do
     assert(table.concat(offline_asked, ",") == "lookup:abc,sync-now:book-1",
         "a book closed offline is synced once WiFi connects: " .. table.concat(offline_asked, ","))
 
+    -- Review (Codex, 2026-12-01): a server error after the lookup keeps the book waiting
+    -- for the next connect instead of dropping it.
+    local failures = 1
+    local flaky, _, flaky_asked = closing{
+        fields = { library_sync_enabled = false, auto_sync_on_network = false,
+                   auto_sync_stats = false, annotation_sync_enabled = false },
+        prepare = function(sync, asked_list)
+            sync._scheduleTask = function(_, name, _, callback) close_tasks[name] = callback end
+            sync._maybeCheckForPluginUpdate = function() end
+            sync.api.syncBookNow = function(_, abs_id)
+                asked_list[#asked_list + 1] = "sync-now:" .. abs_id
+                if failures > 0 then
+                    failures = failures - 1
+                    return false, 503, "busy"
+                end
+                return true, 202
+            end
+        end,
+    }
+    run_close_tasks()
+    flaky:onNetworkConnected()
+    run_close_tasks()
+    assert(table.concat(flaky_asked, ",") == "lookup:abc,sync-now:book-1,lookup:abc,sync-now:book-1",
+        "a closed book whose sync-now failed is sent again: " .. table.concat(flaky_asked, ","))
+
     -- Two books closed while another job runs both get a sync-now (one job sends every waiting book).
     local real_coordinator = assert(loadfile(plugin_dir .. "/bridge_sync_coordinator.lua"))():new()
     local finish_manual

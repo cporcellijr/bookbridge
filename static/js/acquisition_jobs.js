@@ -1,6 +1,7 @@
 (function () {
     let actionActive = false;
     let providerOptions = null;
+    let fragmentSequence = 0;
     window.acquisitionJobActionActive = false;
     window.acquisitionJobEditorActive = false;
 
@@ -205,6 +206,8 @@
                 return;
             }
             if (!force && focusedInsidePanel() && !closedStalePicker) return;
+            // Only the latest fragment request may render; an older poll finishing late would undo it.
+            const sequence = ++fragmentSequence;
             const response = await fetch(root.dataset.fragmentUrl, {
                 headers: { Accept: 'text/html', 'X-Requested-With': 'XMLHttpRequest' }, cache: 'no-store',
             });
@@ -213,7 +216,7 @@
             const parsed = new DOMParser().parseFromString(text, 'text/html');
             const updated = parsed.getElementById('acquisition-jobs');
             const current = panel();
-            if (!updated || !current || (!force && activeEditor())) return;
+            if (sequence !== fragmentSequence || !updated || !current || (!force && activeEditor())) return;
             // Keep each finished request expanded or collapsed the way the reader left it.
             const openJobs = new Set([...current.querySelectorAll('details.acquisition-job-more[open]')].map((d) => d.dataset.jobId));
             updated.querySelectorAll('details.acquisition-job-more').forEach((d) => { d.open = openJobs.has(d.dataset.jobId); });
@@ -328,9 +331,22 @@
         const action = button.dataset.acquisitionAction;
         const jobId = button.dataset.jobId;
         if (!jobId) return;
+        if (action === 'library-search-open' || action === 'library-search-close') {
+            const editor = action === 'library-search-open'
+                ? button.parentElement.querySelector('[data-library-search]')
+                : button.closest('[data-library-search]');
+            setEditor(editor, action === 'library-search-open');
+            if (editor && !editor.hidden) editor.querySelector('[data-library-search-query]')?.focus();
+            return;
+        }
         let url;
         let body;
-        if (action === 'dismiss') {
+        if (action === 'library-search') {
+            const query = button.closest('[data-library-search]')?.querySelector('[data-library-search-query]');
+            url = `/api/acquisition/jobs/${encodeURIComponent(jobId)}/${encodeURIComponent(button.dataset.mediaKind)}/library-search`;
+            body = { query: query ? query.value.trim() : '' };
+            if (!body.query) { showFeedback(messages().errors?.invalid_query || ''); return; }
+        } else if (action === 'dismiss') {
             url = `/api/acquisition/jobs/${encodeURIComponent(jobId)}/dismiss`;
         } else if (action === 'review') {
             const kind = button.dataset.mediaKind;
@@ -347,6 +363,7 @@
                 method: 'POST', ...(body ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {}),
             });
             if (!response.ok || !data) showFeedback(explain(data, messages().actionUnconfirmed));
+            else if (action === 'library-search' && !data.offered) showFeedback(messages().librarySearchEmpty || '');
             else await refreshPanel(true);
         } catch (error) {
             console.warn('Acquisition job action failed.', error);
@@ -355,6 +372,12 @@
             actionActive = false;
             window.acquisitionJobActionActive = false;
         }
+    });
+
+    document.addEventListener('keydown', function (event) {
+        if (event.key !== 'Enter' || !event.target.matches('[data-library-search-query]')) return;
+        event.preventDefault();
+        event.target.closest('[data-library-search]')?.querySelector('[data-acquisition-action="library-search"]')?.click();
     });
 
     const requested = document.querySelector('[data-requested-focus="true"]');

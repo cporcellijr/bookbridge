@@ -53,6 +53,7 @@ function makeHarness(decisionAction) {
     };
     const context = {
         actionActive: false,
+        fragmentSequence: 0,
         document: {
             hidden: false,
             activeElement: staleFocusedButton,
@@ -337,6 +338,37 @@ async function verifyProviderRequestGuards() {
     console.log('provider options conditional requests and polling safety guards ok');
 }
 
+// Review 2026-12-01: a poll that started first but answered last replaced fresh search results.
+async function olderPollNeverOverwritesNewerRender() {
+    const releases = [];
+    const node = (body) => ({
+        id: 'acquisition-jobs', body, dataset: { fragmentUrl: '/fragment' },
+        querySelector: () => null, querySelectorAll: () => [], contains: () => false,
+        replaceWith(updated) { currentPanel = updated; },
+    });
+    let currentPanel = node('initial');
+    const context = {
+        actionActive: false, fragmentSequence: 0, window: {}, console,
+        document: { hidden: false, activeElement: null, getElementById: (id) => (id === 'acquisition-jobs' ? currentPanel : null) },
+        jsonFetch: async () => ({ response: { ok: true }, data: { requests: [] } }),
+        fetch: () => new Promise((resolve) => releases.push((body) => resolve({ ok: true, text: async () => body }))),
+        DOMParser: class { parseFromString(text) { return { getElementById: () => node(text) }; } },
+        refreshProviderOptions: async () => {},
+    };
+    vm.runInNewContext(testedSource, context);
+    const settle = async (count) => { while (releases.length < count) await new Promise((r) => setImmediate(r)); };
+    const older = context.runRefresh(false);
+    await settle(1);
+    const newer = context.runRefresh(true);
+    await settle(2);
+    releases[1]('search results');
+    await newer;
+    releases[0]('stale poll');
+    await older;
+    assert.equal(currentPanel.body, 'search results', 'an older poll answering late never replaces a newer render');
+    console.log('late poll ordering ok');
+}
+
 (async () => {
     const stale = makeHarness('wait');
     await stale.run();
@@ -354,6 +386,7 @@ async function verifyProviderRequestGuards() {
         'normal focused editor state still protects the user choice');
     console.log('stale BookOrbit picker refresh and focused editor preservation ok');
     await verifyProviderRequestGuards();
+    await olderPollNeverOverwritesNewerRender();
 })().catch((error) => {
     console.error(error);
     process.exitCode = 1;
