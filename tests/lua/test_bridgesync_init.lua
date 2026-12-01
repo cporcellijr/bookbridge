@@ -1492,4 +1492,412 @@ do
     end
 end
 
+-- The 0.9.17 menu: a "Get books from BookBridge" switch that turns off every
+-- library sync, Sync now running every part that is on, and stats on book close.
+-- Before it, a reader who gets books another way could only stop automatic
+-- downloads, and a closed book's stats waited for the next wake.
+do
+    local Coordinator = require("bridge_sync_coordinator")
+    Coordinator.PRIORITY = Coordinator.PRIORITY or { automatic = 100, manual = 200, lifecycle = 300 }
+    local UI = require("ui/uimanager")
+    UI.show = UI.show or function() end
+    UI.close = UI.close or function() end
+    UI.forceRePaint = UI.forceRePaint or function() end
+    local InfoMessage = require("ui/widget/infomessage")
+    InfoMessage.new = InfoMessage.new or function(_, widget) return widget end
+    local Sweep = require("bridge_sweep")
+    Sweep.isRunning = Sweep.isRunning or function() return false end
+
+    local function has(list, value)
+        for _, item in ipairs(list) do
+            if item == value then return true end
+        end
+        return false
+    end
+    local function count(list, value)
+        local n = 0
+        for _, item in ipairs(list) do
+            if item == value then n = n + 1 end
+        end
+        return n
+    end
+
+    local function recorder(overrides)
+        local sync = BridgeSync:new{
+            is_enabled = true, library_sync_enabled = true, manual_only = false,
+            auto_sync_on_resume = true, auto_sync_on_network = true, auto_sync_on_close = true,
+            session_tracking_enabled = true, auto_sync_stats = true, annotation_sync_enabled = true,
+            pending_sessions = {}, pending_annotation_closes = {}, last_stats_sync_time = 0,
+            calls = {}, messages = {}, store = {},
+            sync_coordinator = { isActiveCancelled = function(self) return self.cancelled == true end },
+        }
+        local calls = sync.calls
+        sync._getStateScalarJSON = function(self, key, default) return self.store[key] or default end
+        sync._saveStateScalarJSON = function(self, key, value) self.store[key] = value end
+        sync._submitSyncJob = function(_, family, _label, _source, _priority, _silent, action)
+            calls[#calls + 1] = "job:" .. family
+            return action()
+        end
+        sync._scheduleTask = function(_, name, _delay, fn)
+            calls[#calls + 1] = "task:" .. name
+            fn()
+        end
+        sync.syncFromBridge = function() calls[#calls + 1] = "books"; return true end
+        sync._uploadSessions = function() calls[#calls + 1] = "sessions"; return true end
+        sync.syncReadingStats = function() calls[#calls + 1] = "stats"; return true end
+        sync.syncAnnotations = function() calls[#calls + 1] = "highlights"; return true end
+        sync._showMessage = function(self, text) self.messages[#self.messages + 1] = text end
+        sync.logInfo = function() end
+        sync.logWarn = function() end
+        sync.logErr = function() end
+        sync._captureAnnotationSnapshot = function() return nil end
+        sync.endSession = function() end
+        for key, value in pairs(overrides or {}) do sync[key] = value end
+        return sync
+    end
+
+    -- Closing a book sends stats (and the highlight exchange after them) with library sync off.
+    local reader = recorder{ library_sync_enabled = false }
+    reader:onCloseDocument()
+    assert(not has(reader.calls, "books"), "library sync off: closing a book must not get books")
+    assert(has(reader.calls, "stats") and has(reader.calls, "highlights"),
+        "closing a book must send stats and highlights with library sync off: " .. table.concat(reader.calls, ","))
+
+    reader = recorder()
+    reader:onCloseDocument()
+    assert(has(reader.calls, "books") and count(reader.calls, "stats") == 1,
+        "library sync on: closing a book gets books and sends stats once: " .. table.concat(reader.calls, ","))
+
+    -- Wake: stats still go, books do not; with nothing else due, a wake has no work.
+    reader = recorder{ library_sync_enabled = false }
+    reader:_runScheduledWork(true)
+    assert(not has(reader.calls, "books") and has(reader.calls, "stats"),
+        "library sync off: a wake sends stats and gets no books: " .. table.concat(reader.calls, ","))
+    reader.last_stats_sync_time = os.time()
+    assert(reader:_hasWakeWork() == false, "library sync off with stats cooled down: a wake has nothing to do")
+    reader.library_sync_enabled = true
+    assert(reader:_hasWakeWork() == true, "library sync on: a wake checks for books")
+
+    -- The library-only action says it is off instead of downloading.
+    reader = recorder{ library_sync_enabled = false }
+    reader:onBridgeSyncSyncBooks()
+    assert(#reader.calls == 0 and reader.messages[1]:find("off", 1, true),
+        "library sync off: Sync library must not run a library sync")
+
+    -- Sync now: every part that is on, in order, one summary.
+    reader = recorder{ pending_sessions = { {} } }
+    assert(reader:onBridgeSyncSyncAll() == true)
+    assert(table.concat(reader.calls, ",") == "job:sync_all,books,sessions,stats,highlights",
+        "Sync now must run books, sessions, stats, highlights: " .. table.concat(reader.calls, ","))
+    assert(reader.messages[1]:find("Sync complete.", 1, true) and reader.last_stats_sync_time > 0
+        and not reader.sync_all_running, "Sync now must report once and start the stats cooldown")
+
+    reader = recorder{ library_sync_enabled = false }
+    reader.syncReadingStats = function() reader.calls[#reader.calls + 1] = "stats"; return false end
+    reader:syncAll()
+    assert(table.concat(reader.calls, ",") == "stats,highlights",
+        "Sync now skips books when off and keeps going after a failed part: " .. table.concat(reader.calls, ","))
+    assert(reader.messages[1]:find("Stats & status: failed", 1, true), "a failed part must be named")
+
+    -- Review fixes (Codex, 2026-11-30).
+    -- A book sync queued before the switch went off must not download when it runs.
+    local gate = BridgeSync:new{ library_sync_enabled = false, messages = {},
+        _preflightNetwork = function() error("a switched-off book sync must not reach the network") end,
+        _showMessage = function(self, text) self.messages[#self.messages + 1] = text end,
+        logInfo = function() end }
+    assert(gate:syncFromBridge(false) == true and gate.messages[1]:find("is off", 1, true),
+        "a queued book sync must check the switch when it runs")
+
+    -- Suspend cancels Sync now: a step returning afterwards starts no further step.
+    reader = recorder()
+    reader.syncFromBridge = function()
+        reader.calls[#reader.calls + 1] = "books"
+        reader.sync_coordinator.cancelled = true
+        return false
+    end
+    assert(reader:syncAll() == false and table.concat(reader.calls, ",") == "books" and not reader.sync_all_running,
+        "a cancelled Sync now must stop between steps: " .. table.concat(reader.calls, ","))
+
+    -- Failed downloads are not "done"; the managed folder is redrawn; each part's status is recorded.
+    local book_args
+    reader = recorder()
+    reader.store.last_sync_jobs = { statistics = { family = "statistics", at = 1, success = false } }
+    reader.syncFromBridge = function(_, silent, refresh)
+        book_args = { silent, refresh }
+        reader.last_book_sync_errors = 2
+        return true
+    end
+    reader:syncAll()
+    assert(book_args[1] == true and book_args[2] == true, "Sync now must redraw the managed folder")
+    assert(reader.messages[1]:find("Sync finished with problems.", 1, true)
+        and reader.messages[1]:find("Books: 2 downloads failed", 1, true), reader.messages[1])
+    local jobs = reader.store.last_sync_jobs
+    assert(jobs.books.success == false and jobs.statistics.success == true and jobs.annotations.success == true,
+        "Sync now must record each part, clearing an older stats failure")
+
+    -- A stats job queued behind another one re-checks the cooldown when it runs.
+    reader = recorder()
+    local queued
+    reader._submitSyncJob = function(_, family, _l, _s, _p, _q, action)
+        reader.calls[#reader.calls + 1] = "job:" .. family
+        queued = action
+    end
+    assert(reader:_maybeAutoSyncStats("close") == true and queued)
+    reader.last_stats_sync_time = os.time()
+    queued()
+    assert(not has(reader.calls, "stats"), "a stats job must not run again inside the 5-minute cooldown")
+
+    -- While Sync now runs, the library sync's own stats follow-up stays out of its way.
+    reader = recorder{ sync_all_running = true }
+    assert(reader:_maybeAutoSyncStats("manifest sync") == false and not has(reader.calls, "stats"),
+        "Sync now must not queue a second stats sync")
+
+    -- Gesture actions: the old ids stay, Sync now is added.
+    local Dispatcher = require("dispatcher")
+    local registered = {}
+    local register = Dispatcher.registerAction
+    Dispatcher.registerAction = function(_, id) registered[id] = true end
+    BridgeSync:new{}:onDispatcherRegisterActions()
+    Dispatcher.registerAction = register
+    for _, id in ipairs({ "bridgesync_sync_all", "bridgesync_sync_books", "bridgesync_sync_stats",
+            "bridgesync_sync_annotations", "bridgesync_sweep_annotations" }) do
+        assert(registered[id], "gesture action missing: " .. id)
+    end
+
+    -- The menu: grouped Settings, help on every item, toggles save.
+    local plugin = recorder{
+        server_url = "", username = "", key = "", download_dir = "/books",
+        max_downloads_per_sync = 0, wake_sync_delay_seconds = 30,
+        sync_coordinator = { status = function() return { pending_count = 0 } end, isActiveCancelled = function() return false end },
+    }
+    plugin._saveSettings = function(self) self.saved = (self.saved or 0) + 1 end
+    plugin._getStateScalar = function() return nil end
+    plugin._pluginVersion = function() return "0.9.17" end
+    local root = require("bridge_menu").build(plugin)
+    local items = {}
+    local function walk(list, path)
+        for _, item in ipairs(list) do
+            local name = path .. "/" .. (item.text or item.text_func())
+            items[name] = item
+            assert(item.help_text, "menu item without help: " .. name)
+            if item.sub_item_table then walk(item.sub_item_table, name) end
+        end
+    end
+    walk(root.sub_item_table, "")
+    for _, name in ipairs({ "/Sync now", "/Settings/Bridge Sync on", "/Settings/Connection/Test connection",
+            "/Settings/Library: on/Get books from BookBridge", "/Settings/Library: on/Sync library now",
+            "/Settings/Reading stats & status/Send stats automatically",
+            "/Settings/Highlights: on/Sweep all highlights", "/Settings/About & updates/Version 0.9.17" }) do
+        assert(items[name], "menu item missing: " .. name)
+    end
+    local wake = items["/Settings/Library: on/Download when the device wakes"]
+    assert(wake.enabled_func() == true)
+    items["/Settings/Library: on/Get books from BookBridge"].callback()
+    assert(plugin.library_sync_enabled == false and plugin.saved == 1, "the library switch must flip and save")
+    assert(wake.enabled_func() == false, "download triggers grey out with the library switch off")
+    items["/Sync now"].callback()
+    assert(plugin.calls[1] == "job:sync_all", "the menu's Sync now must run everything")
+end
+
+-- Phase 2: the Sync status page and the This book sheet (0.9.17).
+do
+    local Pages = require("bridge_pages")
+    local now = 1700000000
+    local function has_text(text, needle)
+        return text:find(needle, 1, true) ~= nil
+    end
+
+    -- Status verdicts: set-up first, then a failure, then offline-with-waiting, else all synced.
+    local text = Pages.statusText{ configured = false, online = true, jobs = {}, now = now }
+    assert(has_text(text, "Not set up yet"), text)
+    text = Pages.statusText{ configured = true, online = true, now = now, jobs = {
+        books = { at = now - 120, success = true },
+        statistics = { at = now - 300, success = false, error = "HTTP 500" },
+    } }
+    assert(has_text(text, "Stats & status failed 5 min ago.") and has_text(text, "HTTP 500")
+        and has_text(text, "  Books: done 2 min ago") and has_text(text, "  Stats & status: failed 5 min ago"), text)
+    text = Pages.statusText{ configured = true, online = false, waiting_sessions = 2, waiting_highlights = 1,
+        jobs = {}, now = now }
+    assert(has_text(text, "Offline: 3 waiting to send"), text)
+    text = Pages.statusText{ configured = true, online = true, jobs = { books = { at = now, success = true } }, now = now }
+    assert(text:sub(1, 12) == "All synced.\n", text)
+
+    -- This book text: positions, audio clock, who is ahead.
+    text = Pages.bookText{ found = true, title = "A Book", device_pct = 0.30, now = now, positions = {
+        { name = "BookOrbit", pct = 0.45, updated_at = now - 30 },
+        { name = "BookOrbit", audio = true, pct = 0.44, seconds = 3725, updated_at = now - 7200 },
+        { name = "KOReader", pct = 0.30, updated_at = now - 90000 },
+    } }
+    assert(has_text(text, "This device: 30%") and has_text(text, "  BookOrbit: 45% · just now")
+        and has_text(text, "  BookOrbit audio: 44% (1:02:05) · 2 h ago")
+        and has_text(text, "BookOrbit is ahead of this device (45%)."), text)
+    assert(Pages.percent(0.054) == "5.4%" and Pages.percent(1) == "100%")
+    text = Pages.bookText{ found = false, device_pct = 0.1, note = "Turn on it." }
+    assert(has_text(text, "doesn't know this book yet") and text:sub(-11) == "Turn on it.", text)
+
+    -- The sheet end to end, with the API and the widget stubbed.
+    local shown = {}
+    local show = Pages.show
+    Pages.show = function(title, body, rows) shown[#shown + 1] = { title = title, text = body, rows = rows } end
+    local Trapper = require("ui/trapper")
+    Trapper.wrap = Trapper.wrap or function(_, fn) fn() end
+    local UI = require("ui/uimanager")
+    UI.show = UI.show or function() end
+    UI.close = UI.close or function() end
+    UI.forceRePaint = UI.forceRePaint or function() end
+    local InfoMessage = require("ui/widget/infomessage")
+    InfoMessage.new = InfoMessage.new or function(_, widget) return widget end
+
+    local events, asked = {}, nil
+    local lookup = { true, 200, { title = "A Book", positions = { { name = "BookOrbit", pct = 0.45, updated_at = os.time() } } } }
+    local function reader(kosync)
+        return BridgeSync:new{
+            server_url = "http://192.168.88.200:5758", username = "reader", key = "secret",
+            logWarn = function() end,
+            api = { getBookByHashes = function(_, hashes) asked = hashes; return table.unpack(lookup) end },
+            ui = {
+                document = { info = { has_pages = false } },
+                rolling = { getLastPercent = function() return 0.30 end },
+                kosync = kosync,
+                doc_settings = { readSetting = function(_, key) return key == "partial_md5_checksum" and "DEF" or nil end },
+                handleEvent = function(_, event) events[#events + 1] = event.name end,
+            },
+        }
+    end
+    local function button(page, label)
+        for _, row in ipairs(page.rows) do
+            for _, item in ipairs(row) do
+                if item[1] == label then return item end
+            end
+        end
+    end
+
+    local sheet = reader({ getDocumentDigest = function() return "ABC" end })
+    sheet:showThisBook()
+    assert(asked[1] == "abc" and asked[2] == "def", "the sheet must ask with KOSync's digest and the partial MD5")
+    local page = shown[#shown]
+    assert(page.title == "This book" and has_text(page.text, "This device: 30%")
+        and has_text(page.text, "BookOrbit is ahead of this device (45%)."), page.text)
+    button(page, "Send this position")[2]()
+    button(page, "Get BookBridge's position")[2]()
+    assert(events[1] == "KOSyncPushProgress" and events[2] == "KOSyncPullProgress",
+        "the sheet's buttons must hand positions to KOReader's Progress Sync")
+
+    lookup = { false, 404, "Book not matched" }
+    sheet:showThisBook()
+    assert(has_text(shown[#shown].text, "doesn't know this book yet"), shown[#shown].text)
+    lookup = { false, 500, "HTTP 500" }
+    sheet:showThisBook()
+    assert(has_text(shown[#shown].text, "Could not reach BookBridge: HTTP 500"), shown[#shown].text)
+
+    lookup = { true, 200, { title = "A Book", positions = {} } }
+    sheet = reader(nil)
+    sheet:showThisBook()
+    page = shown[#shown]
+    assert(asked[1] == "def" and #asked == 1, "without KOSync the partial MD5 alone is asked")
+    assert(not button(page, "Send this position") and has_text(page.text, "Turn on KOReader's Progress Sync"),
+        "without Progress Sync the sheet says so and offers no position buttons")
+
+    -- The status page reads the per-family job record.
+    local store = {}
+    local status_reader = BridgeSync:new{
+        server_url = "http://bridge", username = "u", key = "k", pending_sessions = { {} },
+        pending_annotation_closes = {},
+        sync_coordinator = { status = function() return { pending_count = 0 } end },
+        _getStateScalarJSON = function(_, key, default) return store[key] or default end,
+        _saveStateScalarJSON = function(_, key, value) store[key] = value end,
+    }
+    status_reader:showSyncStatus()
+    assert(shown[#shown].title == "Sync status" and has_text(shown[#shown].text, "1 waiting to send."),
+        shown[#shown].text)
+
+    -- Every finished job is kept per family, so the page shows each part's last run.
+    local Coordinator = dofile(plugin_dir .. "/bridge_sync_coordinator.lua")
+    status_reader.sync_coordinator = Coordinator:new()
+    status_reader.logErr = function() end
+    status_reader:_submitSyncJob("books", "Book sync", "manual", 200, true, function() return true end)
+    status_reader:_submitSyncJob("statistics", "Stats", "manual", 200, true, function() return false end)
+    assert(store.last_sync_jobs.books.success == true and store.last_sync_jobs.statistics.success == false
+        and store.last_sync_job.family == "statistics", "each family's last result must be kept")
+
+    -- This book is in the menu only while a book is open.
+    local menu_plugin = BridgeSync:new{ sync_coordinator = { status = function() return { pending_count = 0 } end } }
+    local function labels(root)
+        local out = {}
+        for _, item in ipairs(root.sub_item_table) do out[#out + 1] = item.text or item.text_func() end
+        return table.concat(out, ",")
+    end
+    menu_plugin.ui = {}
+    assert(labels(require("bridge_menu").build(menu_plugin)) == "Sync now,Sync status: idle (0 queued),Settings")
+    menu_plugin.ui = { document = {} }
+    assert(labels(require("bridge_menu").build(menu_plugin)) == "Sync now,This book,Sync status: idle (0 queued),Settings")
+
+    Pages.show = show
+end
+
+-- "Tell me about updates on wake": a once-a-day check offers each newer plugin version once.
+do
+    require("bridge_version").isNewer = dofile(plugin_dir .. "/bridge_version.lua").isNewer
+    local ConfirmBox = require("ui/widget/confirmbox")
+    local offered = {}
+    ConfirmBox.new = function(_, box) offered[#offered + 1] = box.text; return box end
+    local UI = require("ui/uimanager")
+    UI.show = UI.show or function() end
+
+    local store, submitted = {}, {}
+    local remote = "9.9.9"
+    local updater = BridgeSync:new{
+        path = plugin_dir, server_url = "http://192.168.88.200:5758", username = "u", key = "k",
+        is_enabled = true, notify_update_on_wake = true, manual_only = true,
+        pending_sessions = {}, pending_annotation_closes = {}, last_stats_sync_time = os.time(),
+        logInfo = function() end, logWarn = function() end, logErr = function() end,
+        api = { getPluginVersion = function() return true, { version = remote } end },
+        _getStateScalar = function(_, key) return store[key] end,
+        _saveStateScalar = function(_, key, value) store[key] = value end,
+        _maybeUploadPendingSessions = function() end,
+        _maybeUploadPendingAnnotationCloses = function() end,
+        _maybeAutoSyncStats = function() end,
+    }
+    updater._submitSyncJob = function(self, family, _label, _source, _priority, _silent, action)
+        submitted[#submitted + 1] = family
+        return action()
+    end
+
+    local function next_day() store.plugin_update_checked_at = os.time() - 25 * 60 * 60 end
+
+    assert(updater:_hasWakeWork() == true, "with update notices on and no check yet, a wake has work")
+    updater:_runScheduledWork(true)
+    assert(submitted[1] == "plugin_update" and #offered == 1 and offered[1]:find("9.9.9", 1, true),
+        "the daily check must offer the newer version")
+    submitted = {}
+    assert(updater:_hasWakeWork() == false, "checked today: a wake has no update work")
+    updater:_runScheduledWork(true)
+    assert(#submitted == 0, "the check runs at most once a day")
+
+    next_day()
+    updater:_runScheduledWork(true)
+    assert(#offered == 1, "the same version must be offered only once")
+    remote = "9.9.10"
+    next_day()
+    updater:_runScheduledWork(true)
+    assert(#offered == 2 and offered[2]:find("9.9.10", 1, true), "a newer version is offered the next day")
+    remote = "9.9.9"
+    next_day()
+    updater:_runScheduledWork(true)
+    remote = "9.9.10"
+    next_day()
+    updater:_runScheduledWork(true)
+    assert(#offered == 2, "a server rolled back and forward must not offer a version twice")
+    remote = "9.9.11"
+    assert(updater:checkForPluginUpdate(true) == true and #offered == 2,
+        "a quiet check without notices never prompts")
+
+    updater.notify_update_on_wake = false
+    next_day()
+    submitted = {}
+    assert(updater:_hasWakeWork() == false, "with update notices off and nothing else due, a wake has no work")
+    updater:_runScheduledWork(true)
+    assert(#submitted == 0, "update notices off: a wake asks for no update")
+end
+
 print("BridgeSync Lua init regression test passed")

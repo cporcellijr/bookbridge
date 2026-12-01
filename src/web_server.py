@@ -1321,14 +1321,7 @@ from src.web.dashboard_projection import (
 
 
 _FORMAT_STRIP_EBOOK_CLIENTS = ("bookorbit", "booklore", "kavita", "cwa", "bookfusion", "absebook")
-_FORMAT_STRIP_SERVICE_NAMES = {
-    "abs": "Audiobookshelf", "absebook": "Audiobookshelf", "bookorbit": "BookOrbit",
-    "bookorbitaudio": "BookOrbit", "booklore": "Grimmory", "bookloreaudio": "Grimmory",
-    "kavita": "Kavita", "cwa": "Calibre-Web", "bookfusion": "BookFusion",
-    "storyteller": "Storyteller", "kosync": "KOReader",
-    "BookOrbit": "BookOrbit", "BookLore": "Grimmory", "Booklore": "Grimmory", "Kavita": "Kavita", "CWA": "Calibre-Web",
-    "ABS": "Audiobookshelf", "BookFusion": "BookFusion",
-}
+from src.utils.service_names import SERVICE_DISPLAY_NAMES as _FORMAT_STRIP_SERVICE_NAMES
 
 
 from src.web import library_access as _library_access

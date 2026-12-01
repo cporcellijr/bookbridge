@@ -555,6 +555,25 @@ local function _urlencode(value)
     end)
 end
 
+--- The reader's book for these document hashes, with each reading app's position.
+-- Returns ok, http_code, data (a table) or an error message; 404 means not matched.
+function APIClient:getBookByHashes(hashes)
+    local query = {}
+    for _i, hash in ipairs(hashes or {}) do
+        query[#query + 1] = "hash=" .. _urlencode(hash)
+    end
+    local ok, code, body = self:_request("GET", "/koreader/device-sync/books/by-hash?" .. table.concat(query, "&"),
+        nil, nil, { block_timeout = 5, total_timeout = 10, attempts = 1 })
+    if not ok then
+        return false, code, body or ("HTTP " .. tostring(code))
+    end
+    local parsed, result = pcall(json.decode, body or "{}")
+    if not parsed or type(result) ~= "table" then
+        return false, code, "Invalid book response"
+    end
+    return true, code, scrubJsonNulls(result)
+end
+
 function APIClient:getMergedStatistics(device, device_id, since)
     local path = "/koreader/device-sync/statistics/merged"
         .. "?device=" .. _urlencode(device)
