@@ -122,7 +122,7 @@ _BOOKLORE_SHELF_FILTER_TTL_SECONDS = 120
 # KoSync PUT debounce state
 _kosync_debounce: dict = {}  # {(abs_id, user_id): {'last_event': float, 'title': str, 'synced': bool, 'user_id', 'abs_id'}}
 _kosync_debounce_lock = threading.Lock()
-_device_sync_now_inflight: set = set()  # {(abs_id, user_id)} with a sync-now thread running
+_device_sync_now_inflight: dict = {}  # {(abs_id, user_id): the sync-now or open-refresh thread running}
 _device_sync_now_lock = threading.Lock()
 _debounce_thread_started = False
 _kosync_open_sessions: dict = {}  # {session_key: session_dict}
@@ -2588,7 +2588,9 @@ def kosync_put_progress():
             # Internal writes (sync/reset flows) should cancel any pending user debounce
             # event for this book so we don't replay stale progress right after a reset.
             with _kosync_debounce_lock:
-                cleared = [k for k in _kosync_debounce if k[0] == linked_book.abs_id]
+                # Only this reader's: another reader's pending device progress still needs its sync.
+                own_key = (linked_book.abs_id, getattr(g, 'kosync_user_id', None))
+                cleared = [k for k in _kosync_debounce if k == own_key]
                 for k in cleared:
                     del _kosync_debounce[k]
                 if cleared:
@@ -2970,14 +2972,18 @@ def device_sync_now(abs_id: str) -> ResponseReturnValue:
     key = (abs_id, user_id)
     with _device_sync_now_lock:
         already_running = key in _device_sync_now_inflight
-        _device_sync_now_inflight.add(key)
+        if already_running:
+            # One thread per book and reader; a repeat while it runs becomes one queued follow-up.
+            # Queued under the lock so the running thread's exit always dispatches it.
+            _manager._queue_pending_sync(abs_id, user_id=user_id)
+        else:
+            worker = threading.Thread(target=_run_device_sync_now, args=(key, target, kwargs), daemon=True)
+            _device_sync_now_inflight[key] = worker
+            worker.start()
     if already_running:
-        # One thread per book and reader; a repeat while it runs becomes one queued follow-up.
-        _manager._queue_pending_sync(abs_id, user_id=user_id)
         logger.info(f"⚡ Device sync-now: '{getattr(book, 'abs_title', abs_id)}' already syncing, queued a follow-up")
         return jsonify({"started": True, "abs_id": abs_id}), 202
     logger.info(f"⚡ Device sync-now: syncing '{getattr(book, 'abs_title', abs_id)}'")
-    threading.Thread(target=_run_device_sync_now, args=(key, target, kwargs), daemon=True).start()
     return jsonify({"started": True, "abs_id": abs_id}), 202
 
 
@@ -2987,7 +2993,11 @@ def _run_device_sync_now(key: tuple, target, kwargs: dict) -> None:
         target(**kwargs)
     finally:
         with _device_sync_now_lock:
-            _device_sync_now_inflight.discard(key)
+            _device_sync_now_inflight.pop(key, None)
+        # A follow-up queued while this ran may have missed the cycle's own dispatch.
+        dispatch = getattr(_manager, "_dispatch_pending_syncs", None)
+        if dispatch is not None:
+            dispatch()
 
 
 @kosync_sync_bp.route('/device-sync/statistics', methods=['POST'])
@@ -4333,8 +4343,59 @@ def _adopt_cwa_identity(doc_id: str, book) -> None:
 
 # ---------------- GET Fallback Helpers ----------------
 
+_OPEN_REFRESH_SECONDS = 1.0
+
+
+def _refresh_book_before_answer(book) -> None:
+    """Sync the reader's book before answering a device's GET, for up to one second.
+
+    A position saved in another app (BookOrbit's reader or player) then reaches the
+    device on this open instead of after the next poll. A sync that takes longer keeps
+    running in the background and the device gets the stored position, as before.
+    """
+    user_id = getattr(g, "kosync_user_id", None)
+    if (not _manager or user_id is None or getattr(book, "status", None) != 'active'
+            or request.headers.get(BRIDGE_INTERNAL_HEADER)
+            or not env_truthy('INSTANT_SYNC_ENABLED', 'true')):
+        return
+    title = getattr(book, 'abs_title', book.abs_id)
+    key = (book.abs_id, user_id)
+    started = time.monotonic()
+    worker = running = None
+    try:
+        worker = threading.Thread(
+            target=_run_device_sync_now,
+            args=(key, _manager.sync_cycle, {'target_abs_id': book.abs_id, 'user_id': user_id}),
+            daemon=True,
+        )
+        with _device_sync_now_lock:
+            running = _device_sync_now_inflight.get(key)
+            if running is None:
+                # Started under the lock: a thread anyone can find here is always joinable.
+                _device_sync_now_inflight[key] = worker
+                worker.start()
+    except Exception:
+        # The device still gets the stored position; a refresh is never worth a failed open.
+        with _device_sync_now_lock:
+            if worker is not None and _device_sync_now_inflight.get(key) is worker:
+                _device_sync_now_inflight.pop(key, None)
+        logger.warning(f"KOSync open refresh: could not start a sync for '{title}'", exc_info=True)
+        return
+    if running is not None:
+        # A sync of this book is already running: wait on it within this open's own budget.
+        worker = running
+    worker.join(_OPEN_REFRESH_SECONDS)
+    elapsed = time.monotonic() - started
+    if worker.is_alive():
+        logger.info(f"⚡ KOSync open refresh: '{title}' still syncing after {elapsed:.1f}s - "
+                    "answered the stored position, the sync finishes in the background")
+    else:
+        logger.info(f"⚡ KOSync open refresh: '{title}' synced in {elapsed:.1f}s before answering")
+
+
 def _respond_from_book_states(doc_id, book):
     """Build a GET response from a book's state data. Returns (response, status_code)."""
+    _refresh_book_before_answer(book)
     response, status = _book_states_response(doc_id, book)
     # A 404 sends the copy nothing, and BookBridge's own read sends no device anything.
     if status == 200 and not request.headers.get(BRIDGE_INTERNAL_HEADER):

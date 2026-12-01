@@ -76,6 +76,9 @@ local live_subprocess_pids = {}
 -- copy of the after-wake job set; a shared coordinator collapses those by
 -- family instead of replaying them.
 local shared_coordinator = nil
+-- Closed books' KOSync hashes waiting for a sync-now, oldest first. Module-wide because each
+-- book closes in its own reader instance; one job sends them all, and offline ones wait for WiFi.
+local closed_books_waiting = {}
 
 local BridgeSync = WidgetContainer:extend{
     name = "bridgesync",
@@ -1115,7 +1118,7 @@ function BridgeSync:_cancelAutomaticTasks()
     if self.close_book_sync_scheduled then self.needs_wake_sync = true end
     for _, name in ipairs({
         "wake_sync", "book_sync", "annotation_sync", "stats_sync",
-        "close_annotations", "plugin_update",
+        "close_annotations", "close_sync_now", "plugin_update",
     }) do
         self:_cancelTask(name)
     end
@@ -1212,6 +1215,65 @@ function BridgeSync:_scheduleBookSyncAfterClose(delay_seconds)
         return
     end
     self:_scheduleAutoBookSync("close", delay_seconds or 5, true)
+end
+
+-- Closing a book asks BookBridge to sync it at once, so BookOrbit and the other apps
+-- have this position now, not after the server's quiet period for KOSync pushes.
+-- The delay lets KOReader's Progress Sync send its close position first.
+function BridgeSync:_scheduleSyncNowAfterClose(hashes, delay_seconds)
+    -- Not gated on manual_only: that is the library's "Only when I tap Sync now", for book downloads.
+    if not self.is_enabled or not self:_isConfigured() or #(hashes or {}) == 0 then
+        return
+    end
+    closed_books_waiting[#closed_books_waiting + 1] = hashes
+    self:_scheduleTask("close_sync_now", delay_seconds or 5, function() self:_syncClosedBooksNow() end)
+end
+
+function BridgeSync:_syncClosedBooksNow()
+    if #closed_books_waiting == 0 then
+        return
+    end
+    if not NetworkMgr:isConnected() then
+        self:logInfo("Closed book not synced now: no WiFi; it is sent when WiFi connects")
+        return
+    end
+    self:_submitSyncJob("sync_now", _("Sync this book"), "close",
+        BridgeSyncCoordinator.PRIORITY.lifecycle, true, function()
+            local batch = closed_books_waiting
+            closed_books_waiting = {}
+            if #batch == 0 then
+                return true
+            end
+            local subprocess_ok, results = self:_runInSubprocess(function()
+                local out = {}
+                for _i, hashes in ipairs(batch) do
+                    local found, code, book = self.api:getBookByHashes(hashes)
+                    if found then
+                        local ok, sync_code, detail = self.api:syncBookNow(book.abs_id)
+                        out[#out + 1] = { ok = ok, code = sync_code, detail = detail }
+                    else
+                        out[#out + 1] = { ok = false, code = code, detail = book }
+                    end
+                end
+                return out
+            end)
+            if not subprocess_ok or type(results) ~= "table" then
+                self:logWarn("Closed book sync-now failed:", tostring(results))
+                return false
+            end
+            local all_ok = true
+            for _i, result in ipairs(results) do
+                if result.ok then
+                    self:logInfo("Closed book: BookBridge is syncing it now")
+                elseif result.code == 404 then
+                    self:logInfo("Closed book is not matched in BookBridge; nothing to sync")
+                else
+                    all_ok = false
+                    self:logWarn("Closed book sync-now failed:", tostring(result.code), tostring(result.detail))
+                end
+            end
+            return all_ok
+        end)
 end
 
 function BridgeSync:_maybeUploadPendingSessions(reason)
@@ -1537,6 +1599,10 @@ function BridgeSync:onNetworkConnected()
 
     if self.auto_sync_on_network and not self:_isCooldownActive() then
         self.needs_wake_sync = true
+    end
+    if #closed_books_waiting > 0 then
+        -- Books closed offline: give KOReader's Progress Sync time to send its queued pushes first.
+        self:_scheduleTask("close_sync_now", 10, function() self:_syncClosedBooksNow() end)
     end
     -- Run the one connectivity-gated job after a short settle delay. The sync_scheduled guard
     -- collapses a resume+connect pair into a single job, so onResume's wake delay still wins.
@@ -3465,6 +3531,7 @@ function BridgeSync:onCloseDocument()
     self:endSession({ force_queue = false })
     self:_syncAnnotationsAfterClose(closed_file, captured)
     self:_scheduleBookSyncAfterClose(5)
+    self:_scheduleSyncNowAfterClose(self:_currentBookHashes(), 5)
     -- Otherwise stats start only from the tail of a library sync, which may be off.
     self:_maybeAutoSyncStats("close")
     return false

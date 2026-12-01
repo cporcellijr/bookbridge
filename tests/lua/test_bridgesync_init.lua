@@ -1568,6 +1568,94 @@ do
     assert(has(reader.calls, "books") and count(reader.calls, "stats") == 1,
         "library sync on: closing a book gets books and sends stats once: " .. table.concat(reader.calls, ","))
 
+    -- Closing a book asks BookBridge to sync it now, found by the hash KOSync uses,
+    -- so the other apps get this position without waiting for the server's quiet period.
+    local function closing(overrides)
+        local asked = {}
+        local sync = recorder{
+            server_url = "http://bridge:5758", username = "reader", key = "secret",
+            ui = { kosync = { getDocumentDigest = function() return "ABC" end } },
+        }
+        sync.api = {
+            getBookByHashes = function(_, hashes)
+                asked[#asked + 1] = "lookup:" .. table.concat(hashes, "+")
+                return table.unpack(overrides.lookup or { true, 200, { abs_id = "book-1" } })
+            end,
+            syncBookNow = function(_, abs_id)
+                asked[#asked + 1] = "sync-now:" .. abs_id
+                return true, 202
+            end,
+        }
+        for key, value in pairs(overrides.fields or {}) do sync[key] = value end
+        if overrides.prepare then overrides.prepare(sync, asked) end
+        sync:onCloseDocument()
+        return sync, table.concat(asked, ","), asked
+    end
+    local closed, asked = closing{}
+    assert(asked == "lookup:abc,sync-now:book-1" and has(closed.calls, "task:close_sync_now")
+        and has(closed.calls, "job:sync_now"), "closing a book must sync it now: " .. asked)
+    _, asked = closing{ lookup = { false, 404, "Book not matched" } }
+    assert(asked == "lookup:abc", "an unmatched book is not synced: " .. asked)
+    -- "Only when I tap Sync now" is about book downloads; the closed book still syncs.
+    _, asked = closing{ fields = { manual_only = true, library_sync_enabled = false } }
+    assert(asked == "lookup:abc,sync-now:book-1", "a manual-only library still syncs the closed book: " .. asked)
+    _, asked = closing{ fields = { is_enabled = false } }
+    assert(asked == "", "a disabled Bridge Sync makes no sync-now: " .. asked)
+
+    -- Review (Codex, 2026-12-01): a book closed offline is sent once WiFi connects, after
+    -- KOReader's Progress Sync has had time to replay its queued push.
+    local network = require("ui/network/manager")
+    local saved_connected = network.isConnected
+    local close_tasks = {}
+    local function run_close_tasks()
+        local due = close_tasks
+        close_tasks = {}
+        for _, callback in pairs(due) do callback() end
+    end
+    network.isConnected = function() return false end
+    local offline, _, offline_asked = closing{
+        fields = { library_sync_enabled = false, auto_sync_on_network = false,
+                   auto_sync_stats = false, annotation_sync_enabled = false },
+        prepare = function(sync)
+            sync._scheduleTask = function(_, name, _, callback) close_tasks[name] = callback end
+            sync._maybeCheckForPluginUpdate = function() end
+        end,
+    }
+    run_close_tasks()
+    assert(#offline_asked == 0, "offline: nothing is sent yet")
+    network.isConnected = saved_connected
+    offline:onNetworkConnected()
+    run_close_tasks()
+    assert(table.concat(offline_asked, ",") == "lookup:abc,sync-now:book-1",
+        "a book closed offline is synced once WiFi connects: " .. table.concat(offline_asked, ","))
+
+    -- Two books closed while another job runs both get a sync-now (one job sends every waiting book).
+    local real_coordinator = assert(loadfile(plugin_dir .. "/bridge_sync_coordinator.lua"))():new()
+    local finish_manual
+    real_coordinator:submit{ family = "sync_all", run = function(done) finish_manual = done end }
+    local trapper = require("ui/trapper")
+    local saved_wrap = trapper.wrap
+    trapper.wrap = function(_, fn) fn() end
+    local function close_during_manual(id)
+        local _, _, requests = closing{ prepare = function(sync)
+            sync.sync_coordinator = real_coordinator
+            sync._submitSyncJob = BridgeSync._submitSyncJob
+            sync._recordSyncJob = function() end
+            sync.ui.kosync.getDocumentDigest = function() return id end
+            sync.api.getBookByHashes = function(_, hashes)
+                return true, 200, { abs_id = hashes[1] }
+            end
+        end }
+        return requests
+    end
+    local first_closed = close_during_manual("book-a")
+    local second_closed = close_during_manual("book-b")
+    finish_manual()
+    trapper.wrap = saved_wrap
+    local sent = table.concat(first_closed, ",") .. "|" .. table.concat(second_closed, ",")
+    assert(sent:find("sync-now:book-a", 1, true) and sent:find("sync-now:book-b", 1, true),
+        "two books closed during another job must each get a sync-now: " .. sent)
+
     -- Wake: stats still go, books do not; with nothing else due, a wake has no work.
     reader = recorder{ library_sync_enabled = false }
     reader:_runScheduledWork(true)

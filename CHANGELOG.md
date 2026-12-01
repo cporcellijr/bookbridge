@@ -23,6 +23,13 @@ All notable changes to BookBridge will be documented in this file.
   characters as the web book page, each on its own page, fetched only when you tap them. Turn on **About & updates → Tell me about updates on wake** and
   Bridge Sync checks once a day, when the device wakes or Wi-Fi connects, and offers each new version once. Update the Bridge Sync plugin on each
   device (0.9.22) to get this.
+- **Switching between KOReader and your other reading apps is faster.** When KOReader opens a book, BookBridge
+  first syncs that book (for up to a second), so a place you reached in BookOrbit's reader or player shows up
+  straight away instead of after the next poll. If that takes longer, KOReader gets the last known position as
+  before and the sync finishes in the background. When you close a book, Bridge Sync asks BookBridge to sync it
+  at once, so your other apps have your KOReader position without the usual wait of up to a few minutes.
+  Pausing on a page or putting the device to sleep doesn't trigger it. Update the Bridge Sync plugin on each
+  device (0.9.25) to get the close part.
 - **Your KOReader star rating reaches BookOrbit.** Rate a book on KOReader's end-of-book page and Bridge Sync
   (plugin 0.9.16) sends the rating along with the book's reading status; BookBridge then sets it as your rating on
   the BookOrbit entry the book is linked to. A rating changed on the device is sent again; a rating changed in

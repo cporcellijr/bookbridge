@@ -574,6 +574,12 @@ function APIClient:getBookByHashes(hashes)
     return true, code, scrubJsonNulls(result)
 end
 
+--- Ask BookBridge to sync one of the reader's books now; it answers 202 and syncs in the background.
+function APIClient:syncBookNow(abs_id)
+    return self:_requestJSON("POST", "/koreader/device-sync/books/" .. _urlencode(abs_id) .. "/sync-now", "{}",
+        { block_timeout = 5, total_timeout = 10, attempts = 1 })
+end
+
 --- Story so far and characters for a BookBridge book (abs_id from getBookByHashes).
 function APIClient:getBookRecap(abs_id)
     local ok, code, body = self:_request("GET", "/koreader/device-sync/books/" .. _urlencode(abs_id) .. "/recap",
