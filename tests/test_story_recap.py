@@ -306,20 +306,38 @@ def test_a_failed_part_keeps_what_was_built(database):
 
 
 def test_builds_waiting_for_the_model_are_capped(database):
-    """Each waiting build holds a whole book's text, so taps on many books cannot pile up threads."""
+    """Each build thread holds a whole book's text, so books past the cap wait (by id) for a free slot."""
     text, spine = _book_text(parts=8, size=4000)
     service = StoryRecapService(database, _Parser(text, spine), _Llm())
     book = Book(abs_id="b-cap", abs_title="Example", ebook_filename="example.epub")
+    database.save_book(book)
     pending = {f"other-{n}": {"wanted": 1, "rollups": {1}, "title": "Other"} for n in range(3)}
     with patch.object(StoryRecapService, "_building", dict(pending)), \
+         patch.object(StoryRecapService, "_waiting", {}), \
          patch("src.services.story_recap.threading.Thread") as thread:
-        assert service.ensure_built(book, 1.0) is False
+        assert service.ensure_built(book, 1.0) is True, "a book over the cap waits, it is not dropped"
         thread.assert_not_called()
-        assert len(StoryRecapService._building) == 3, "a refused book takes no slot"
-    with patch.object(StoryRecapService, "_building", dict(list(pending.items())[:2])), \
-         patch("src.services.story_recap.threading.Thread") as thread:
-        assert service.ensure_built(book, 1.0) is True
+        assert len(StoryRecapService._building) == 3, "a waiting book takes no slot"
+        assert service.view(book, 1.0)["building"] is True, "the page keeps polling while it waits"
+        service._start_waiting()
+        thread.assert_not_called()
+        StoryRecapService._building.pop("other-0")
+        service._start_waiting()
         thread.assert_called_once()
+        assert not StoryRecapService._waiting and len(StoryRecapService._building) == 3
+
+
+def test_a_finished_build_starts_a_waiting_book(database):
+    text, spine = _book_text(parts=8, size=4000)
+    llm = _Llm()
+    llm.recap_json = lambda prompt, model: None
+    service = StoryRecapService(database, _Parser(text, spine), llm)
+    build = {"wanted": 1, "rollups": {1}, "title": "Example"}
+    with patch.object(StoryRecapService, "_building", {"k-done": build}), \
+         patch.object(StoryRecapService, "_start_waiting") as start:
+        service._build("k-done", text, plan_sections(text, spine), build)
+        start.assert_called_once()
+    StoryRecapService._failed_at.clear()
 
 
 def test_only_an_epub_can_have_a_recap():
@@ -366,6 +384,14 @@ class TestRecapRoute(unittest.TestCase):
                     response = self.client.get("/api/book/rc-owned/recap")
                 self.assertEqual((response.status_code, response.json), (200, {"state": "not_started"}))
                 self.assertIn("data-book-recap", self.client.get("/book/rc-owned").get_data(as_text=True))
+
+    def test_a_pdf_book_shows_no_recap_on_the_page(self):
+        self._ready()
+        self._with_setting("true")
+        self.service.save_book(Book(abs_id="rc-pdf", abs_title="Scan", ebook_filename="scan.pdf", status="active"))
+        self.service.link_user_book(self.reader.id, "rc-pdf")
+        self.assertIn("data-book-recap", self.client.get("/book/rc-owned").get_data(as_text=True))
+        self.assertNotIn("data-book-recap", self.client.get("/book/rc-pdf").get_data(as_text=True))
 
     def test_another_readers_book_is_404(self):
         self._ready()

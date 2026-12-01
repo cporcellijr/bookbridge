@@ -2014,9 +2014,13 @@ do
         "an upgrade that downloaded on close keeps the switch on")
     plugin = boot(with{ auto_sync_on_close = false, manual_only = true })
     assert(plugin.library_sync_enabled == true, "a manual-only device still gets books by hand")
-    -- A choice already made is never re-derived.
-    plugin = boot(with{ auto_sync_on_close = false, library_sync_enabled = true })
-    assert(plugin.library_sync_enabled == true and plugin.library_choice_asked == false)
+    -- A choice already made is never re-derived, and a device that chose before 0.9.21 is not asked.
+    plugin = boot(with{ auto_sync_on_close = false, library_sync_enabled = false })
+    assert(plugin.library_sync_enabled == false and plugin.library_choice_asked == true,
+        "a switch saved by 0.9.17 to 0.9.20 is a settled choice")
+    -- A new install's saved settings mid-setup still get the question.
+    plugin = boot(with{ library_sync_enabled = true, library_choice_asked = false })
+    assert(plugin.library_choice_asked == false, "a setup still in progress keeps its question")
 
     -- A new install asks once, when the connection is complete.
     local ConfirmBox = require("ui/widget/confirmbox")
@@ -2049,7 +2053,10 @@ do
         pending_sessions = {}, pending_annotation_closes = {}, download_dir = "/books", max_downloads_per_sync = 0,
         wake_sync_delay_seconds = 30,
         sync_coordinator = { status = function() return { pending_count = 0 } end } }
-    hooked._promptForSetting = function(_, _title, _current, _hint, on_save) on_save("secret") end
+    hooked._promptForSetting = function(_, _title, _current, _hint, on_save, _password, after_save)
+        on_save("secret")
+        after_save()
+    end
     hooked._saveSettings = function() end
     hooked._refreshMenu = function() end
     hooked._getStateScalar = function() return nil end
@@ -2058,12 +2065,20 @@ do
     for _, item in ipairs(require("bridge_menu").build(hooked).sub_item_table) do
         if item.text == "Settings" then settings_menu = item.sub_item_table end
     end
-    for _, group in ipairs(settings_menu) do
-        for _, item in ipairs(group.sub_item_table or {}) do
-            if item.text_func and item.text_func() == "Key: not set" then item.callback() end
+    local function settings_item(label)
+        for _, group in ipairs(settings_menu) do
+            for _, item in ipairs(group.sub_item_table or {}) do
+                if item.text == label or (item.text_func and item.text_func() == label) then return item end
+            end
         end
     end
+    settings_item("Max downloads per sync: unlimited").callback()
+    assert(hooked.choice_offered == nil, "only the connection fields offer the library choice")
+    settings_item("Key: not set").callback()
     assert(hooked.choice_offered == "secret", "saving the key must offer the library choice")
+    hooked.library_choice_asked = false
+    settings_item("Get books from BookBridge").callback()
+    assert(hooked.library_choice_asked == true, "turning the switch by hand answers the question")
 end
 
 print("BridgeSync Lua init regression test passed")
