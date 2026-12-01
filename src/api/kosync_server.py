@@ -41,7 +41,7 @@ from src.utils.fixed_page_progress import is_cbz_book, page_from_persisted_state
 from src.utils.time_utils import datetime_to_epoch, utcnow
 from src.utils.user_context import get_current_user_id, set_current_user_id, reset_current_user_id
 from src.services.koreader_rating_push import push_koreader_ratings
-from src.services.story_recap import StoryRecapService, recap_enabled
+from src.services.story_recap import StoryRecapService, has_recap_text, recap_enabled
 from src.api.ollama_client import OllamaClient
 from src.utils.user_config import (
     _ALLOW_GLOBAL_FALLBACK_KEY,
@@ -1369,11 +1369,13 @@ def authenticate_kosync(username: str, key: str):
     g_user = os.environ.get("KOSYNC_USER")
     g_pw = os.environ.get("KOSYNC_KEY")
     if g_user and username.lower() == g_user.lower() and _kosync_creds_match(key, g_pw):
-        default_uid = None
         try:
             default_uid = _database_service._default_user_id() if _database_service else None
         except Exception:
-            default_uid = None
+            # A failed lookup must not pass as "no users": user_id None skips every book-claim check.
+            logger.warning("KOSync: could not resolve the default user for the global login; refusing it",
+                           exc_info=True)
+            return False, None
         return True, default_uid
     return False, None
 
@@ -2849,7 +2851,7 @@ def device_sync_book_by_hash() -> ResponseReturnValue:
         if book is not None:
             break
     if book is None:
-        return jsonify({"error": "Book not matched"}), 404
+        return jsonify({"error": "Book not matched"}), 404, _NO_STORE
 
     positions = []
     for state in db.get_states_for_book(book.abs_id, user_id=getattr(g, "kosync_user_id", None)):
@@ -2872,8 +2874,12 @@ def device_sync_book_by_hash() -> ResponseReturnValue:
         "title": getattr(book, "abs_title", None),
         "status": getattr(book, "status", None),
         "positions": positions,
-        "recap": recap_enabled() and bool(book.original_ebook_filename or book.ebook_filename),
-    })
+        "recap": recap_enabled() and has_recap_text(book),
+    }), 200, _NO_STORE
+
+
+# Per-reader answers behind custom auth headers: no shared cache may keep them.
+_NO_STORE = {"Cache-Control": "private, no-store"}
 
 
 @kosync_sync_bp.route('/device-sync/books/<path:abs_id>/recap', methods=['GET'])
@@ -2887,17 +2893,17 @@ def device_sync_book_recap(abs_id: str) -> ResponseReturnValue:
     """
     book = _device_claimed_book(abs_id)
     if book is None:
-        return jsonify({"error": "Book not available"}), 404
+        return jsonify({"error": "Book not available"}), 404, _NO_STORE
     if not recap_enabled():
-        return jsonify({"state": "off"}), 404
-    states = _database_service.get_states_for_book(abs_id, user_id=getattr(g, "kosync_user_id", None))
-    service = StoryRecapService(_database_service, _container.ebook_parser(), OllamaClient(),
-                                getattr(_manager, "alignment_service", None))
+        return jsonify({"state": "off"}), 404, _NO_STORE
     try:
+        states = _database_service.get_states_for_book(abs_id, user_id=getattr(g, "kosync_user_id", None))
+        service = StoryRecapService(_database_service, _container.ebook_parser(), OllamaClient(),
+                                    getattr(_manager, "alignment_service", None))
         view = service.reader_view(book, states)
     except Exception as exc:
         logger.warning("Story recap unavailable for %s: %s", abs_id, exc, exc_info=True)
-        return jsonify({"state": "unavailable"})
+        return jsonify({"state": "unavailable"}), 200, _NO_STORE
     return jsonify({
         "state": view.get("state"),
         "recap": view.get("recap"),
@@ -2907,7 +2913,7 @@ def device_sync_book_recap(abs_id: str) -> ResponseReturnValue:
             {key: person.get(key) for key in ("name", "role", "description", "connections")}
             for person in view.get("characters") or []
         ],
-    })
+    }), 200, _NO_STORE
 
 
 @kosync_sync_bp.route('/device-sync/books/<path:abs_id>/word-map', methods=['GET'])

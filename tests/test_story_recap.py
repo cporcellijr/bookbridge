@@ -19,6 +19,7 @@ from src.services.story_recap import (
     StoryRecapPrefetcher,
     StoryRecapService,
     furthest_fraction,
+    has_recap_text,
     merge_characters,
     plan_sections,
     recap_model,
@@ -302,6 +303,30 @@ def test_a_failed_part_keeps_what_was_built(database):
     assert service.ensure_built(book, 1.0) is True, "retried once the back-off has passed"
     _join_builds()
     StoryRecapService._failed_at.clear()
+
+
+def test_builds_waiting_for_the_model_are_capped(database):
+    """Each waiting build holds a whole book's text, so taps on many books cannot pile up threads."""
+    text, spine = _book_text(parts=8, size=4000)
+    service = StoryRecapService(database, _Parser(text, spine), _Llm())
+    book = Book(abs_id="b-cap", abs_title="Example", ebook_filename="example.epub")
+    pending = {f"other-{n}": {"wanted": 1, "rollups": {1}, "title": "Other"} for n in range(3)}
+    with patch.object(StoryRecapService, "_building", dict(pending)), \
+         patch("src.services.story_recap.threading.Thread") as thread:
+        assert service.ensure_built(book, 1.0) is False
+        thread.assert_not_called()
+        assert len(StoryRecapService._building) == 3, "a refused book takes no slot"
+    with patch.object(StoryRecapService, "_building", dict(list(pending.items())[:2])), \
+         patch("src.services.story_recap.threading.Thread") as thread:
+        assert service.ensure_built(book, 1.0) is True
+        thread.assert_called_once()
+
+
+def test_only_an_epub_can_have_a_recap():
+    assert has_recap_text(Book(abs_id="e", ebook_filename="Book.EPUB"))
+    assert has_recap_text(Book(abs_id="o", original_ebook_filename="orig.epub", ebook_filename="x.pdf"))
+    assert not has_recap_text(Book(abs_id="p", ebook_filename="demo.pdf"))
+    assert not has_recap_text(Book(abs_id="a", abs_title="Audio"))
 
 
 def test_audiobook_only_book_has_no_recap(database):

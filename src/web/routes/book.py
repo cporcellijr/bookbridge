@@ -3,7 +3,7 @@
 from typing import Any
 
 from src.api.ollama_client import OllamaClient
-from src.services.story_recap import StoryRecapService, recap_enabled
+from src.services.story_recap import StoryRecapService, has_recap_text, recap_enabled
 
 
 _WEB_MODULE = None
@@ -67,7 +67,7 @@ def book_page(abs_id: str) -> object:
         kosync_devices=web.database_service.get_user_kosync_progress_for_book(abs_id, user_id=user_id),
         recent_syncs=sorted(states, key=lambda state: state.last_updated or 0, reverse=True),
         show_diagnostics_modal=False,
-        story_recap=recap_enabled() and bool(book.original_ebook_filename or book.ebook_filename),
+        story_recap=recap_enabled() and has_recap_text(book),
     )
 
 

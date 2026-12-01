@@ -2434,6 +2434,14 @@ class TestKosyncEndpoints(unittest.TestCase):
                                          headers=self.auth_headers)
             with patch.object(StoryRecapService, "view", side_effect=RuntimeError("ollama down")):
                 broken = self.client.get('/koreader/device-sync/books/abs-recap/recap', headers=self.auth_headers)
+            with patch.object(svc, "get_states_for_book", side_effect=RuntimeError("database is locked")):
+                setup_broken = self.client.get('/koreader/device-sync/books/abs-recap/recap',
+                                               headers=self.auth_headers)
+            # A PDF can't be recapped, so its sheet offers no button.
+            self._save_claimed_book("abs-recap-pdf", title="PDF Book", ebook_filename="demo.pdf")
+            svc.save_kosync_document(KosyncDocument(document_hash="f" * 32, linked_abs_id="abs-recap-pdf"))
+            sheet_pdf = self.client.get(f'/koreader/device-sync/books/by-hash?hash={"f" * 32}',
+                                        headers=self.auth_headers).get_json()
         finally:
             if previous is None:
                 os.environ.pop("STORY_RECAP_ENABLED", None)
@@ -2454,6 +2462,11 @@ class TestKosyncEndpoints(unittest.TestCase):
         self.assertEqual(build.call_args.kwargs, {"ahead": 1}, "the device keeps the web's one-part-ahead build")
         self.assertEqual(theirs.status_code, 404)
         self.assertEqual((broken.status_code, broken.get_json()), (200, {"state": "unavailable"}))
+        self.assertEqual((setup_broken.status_code, setup_broken.get_json()), (200, {"state": "unavailable"}))
+        self.assertFalse(sheet_pdf["recap"])
+        # Per-reader answers: a shared cache must not hand one reader's recap to another.
+        for response in (off, found, theirs, broken):
+            self.assertEqual(response.headers.get("Cache-Control"), "private, no-store")
 
     def test_device_book_lookup_finds_a_grimmory_pair_by_either_id(self):
         self._save_claimed_book("abs-pair", title="Technopoly", ebook_filename="t.epub",

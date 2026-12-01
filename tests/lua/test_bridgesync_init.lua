@@ -1842,13 +1842,21 @@ do
                        { name = "Bo" } } }
     assert(text == "A Book\n\nUp to 42% of the book\n\nAnn (protagonist)\nLeads.\nBo's sister\n\nBo",
         "the characters page lists people only, a blank line apart: " .. text)
-    assert(has_text(Pages.charactersText{ state = "building" }, "Being written"))
+    assert(has_text(Pages.charactersText{ state = "building", building = true }, "Being written"))
+    assert(has_text(Pages.charactersText{ state = "building" }, "Not being written right now."))
+    assert(Pages.charactersText{ state = "building", characters = { { name = "Cal" } } } == "Cal",
+        "a stalled build still lists the characters already known")
     assert(has_text(Pages.charactersText{ state = "ready", recap = "x" }, "No characters yet."))
     assert(Pages.charactersText{ problem = "Offline.", characters = { { name = "Ann" } } } == "Offline.")
     assert(has_text(Pages.charactersText{ state = "off" }, "isn't available"))
     assert(not has_text(Pages.recapText{ state = "ready", recap = "x" }, "Up to"), "no position line without one")
-    assert(has_text(Pages.recapText{ state = "building", recap = "Old." }, "Old.\n\nThe next part is being written"))
-    assert(has_text(Pages.recapText{ state = "building" }, "Being written, check back in a minute."))
+    assert(has_text(Pages.recapText{ state = "building", building = true, recap = "Old." },
+        "Old.\n\nThe next part is being written"))
+    assert(has_text(Pages.recapText{ state = "building", building = true }, "Being written, check back in a minute."))
+    -- A stalled build (failure backoff, or other books first) keeps what is cached and says so.
+    assert(has_text(Pages.recapText{ state = "building", building = false, recap = "Old." },
+        "Old.\n\nThe next part isn't being written right now."))
+    assert(has_text(Pages.recapText{ state = "building", building = false }, "Not being written right now."))
     assert(has_text(Pages.recapText{ state = "not_started" }, "Nothing to recap yet"))
     assert(has_text(Pages.recapText{ state = "off" }, "isn't available"))
     assert(has_text(Pages.recapText{ state = "unavailable" }, "isn't available"))
@@ -1867,6 +1875,8 @@ do
 
     lookup = { true, 200, { abs_id = "bookorbit:1", title = "A Book", recap = true, positions = {} } }
     story:showThisBook()
+    assert(recap_asked == nil and button(shown[#shown], "Characters"),
+        "opening the sheet offers the recap buttons without fetching a recap")
     button(shown[#shown], "Story so far")[2]()
     page = shown[#shown]
     assert(recap_asked == "bookorbit:1" and page.title == "Story so far"
