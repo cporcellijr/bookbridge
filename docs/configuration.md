@@ -674,7 +674,7 @@ Connection:
 | API Key | `LLM_API_KEY` | empty | Optional for local OpenAI-compatible servers. OpenAI cloud uses `OPENAI_API_KEY` or this value. |
 | Generic Embedding Model | `LLM_EMBED_MODEL` | empty | Overrides the legacy Ollama embedding model setting for all providers. |
 | Generic Chat / Judge Model | `LLM_CHAT_MODEL` | empty | Overrides the legacy Ollama chat model setting for all providers. |
-| Enable | `OLLAMA_ENABLED` | `false` | Master switch for the matching and alignment features below. **Story so far** has its own switch. |
+| Enable | `OLLAMA_ENABLED` | `false` | Master switch for every AI feature below, including **Story so far**. |
 | Server URL | `OLLAMA_URL` | `http://ollama:11434` | Your Ollama server. Use container DNS (`http://ollama:11434`) or `http://localhost:11434`. |
 | Embedding Model | `OLLAMA_EMBED_MODEL` | `nomic-embed-text` | Used for similarity. Pull it first: `ollama pull nomic-embed-text`. |
 | Chat / Judge Model | `OLLAMA_CHAT_MODEL` | `qwen2.5:14b` | Used to judge ambiguous matches. Thinking models such as qwen3 work too: BookBridge turns thinking off for these calls. |
@@ -695,12 +695,12 @@ What it can do — each is a separate toggle, and the defaults below only take e
 | Tracker match verify | `OLLAMA_TRACKER_MATCH` | `true` | Double-checks Hardcover/StoryGraph matches before writing. |
 | Library match rescue | `OLLAMA_LIBRARY_MATCH` | `true` | When a Grimmory/BookOrbit ebook won't match by name, shortlists the library and lets the model pick the right book. |
 
-Story so far — a recap and character list on each book page, written by your Ollama server:
+Story so far — a recap and character list on each book page, written by the provider above:
 
 | Setting | Env Var | Default | Notes |
 | --- | --- | --- | --- |
-| Show a "Story so far" recap | `STORY_RECAP_ENABLED` | `false` | Works without **Enable** above. Uses the Ollama server URL above, whatever the provider. |
-| Model for recaps | `STORY_RECAP_MODEL` | empty | An Ollama model name as `ollama list` shows it. Empty uses **Chat / Judge Model**. Give the model at least 12,288 tokens of context; long books may need more for the recap. |
+| Show a "Story so far" recap | `STORY_RECAP_ENABLED` | `false` | Needs **Enable** above. Off by default even then, because it is the heaviest AI feature. |
+| Model for recaps | `STORY_RECAP_MODEL` | empty | A model name for the provider above (for Ollama, as `ollama list` shows it). Empty uses **Chat / Judge Model**. Give the model at least 12,288 tokens of context; long books may need more for the recap. Recaps send most of each book to the model, so on a paid provider they cost more than the other AI features. |
 
 ??? note "How Story so far works"
 

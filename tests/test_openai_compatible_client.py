@@ -127,6 +127,12 @@ class TestLLMFactory(_EnvGuard):
         os.environ["LLM_PROVIDER"] = "llama-swap"
         self.assertIsInstance(create_llm_client(), OpenAICompatibleClient)
 
+    def test_factory_selects_openai_compatible_as_settings_saves_it(self):
+        os.environ["LLM_PROVIDER"] = "openai_compatible"
+        client = create_llm_client()
+        self.assertIsInstance(client, OpenAICompatibleClient)
+        self.assertEqual(client.provider, "openai_compatible")
+
     def test_factory_selects_openai(self):
         os.environ["LLM_PROVIDER"] = "openai"
         client = create_llm_client()

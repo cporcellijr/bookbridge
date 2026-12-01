@@ -1,7 +1,7 @@
 """Story so far and characters for a book, never past what the reader has read.
 
 The ebook's text is cut into sections of about ``SECTION_CHARS`` characters, on
-chapter boundaries where possible. The local LLM summarises each section once and
+chapter boundaries where possible. The configured LLM summarises each section once and
 lists the characters in it; readers share results when both the extracted text
 and section boundaries match. A reader sees only the sections that end at or
 before their furthest ebook or aligned audio position, plus one short "story so far"
@@ -26,6 +26,7 @@ import threading
 import time
 from typing import Any, Optional
 
+from src.api.llm_settings import llm_setting_truthy
 from src.utils.config_loader import env_truthy
 from src.utils.ebook_utils import LRUCache
 
@@ -124,8 +125,8 @@ _ROLLUP_SHAPE = {
 }
 
 def recap_enabled() -> bool:
-    """Whether story recaps are switched on (read per call)."""
-    return env_truthy("STORY_RECAP_ENABLED", "false")
+    """Whether story recaps are on: the AI switch and their own (read per call)."""
+    return llm_setting_truthy("OLLAMA_ENABLED", "false") and env_truthy("STORY_RECAP_ENABLED", "false")
 
 
 def _recap_filenames(book: Any) -> list[str]:
@@ -139,11 +140,9 @@ def has_recap_text(book: Any) -> bool:
     return bool(_recap_filenames(book))
 
 
-def recap_model() -> str:
-    """The Ollama model recaps use; falls back to the general chat model."""
-    return (os.environ.get("STORY_RECAP_MODEL", "").strip()
-            or os.environ.get("OLLAMA_CHAT_MODEL", "").strip()
-            or "qwen2.5:14b")
+def recap_model(llm: Any) -> str:
+    """The model recaps use; falls back to the provider's chat model."""
+    return os.environ.get("STORY_RECAP_MODEL", "").strip() or llm.chat_model
 
 
 def text_key(text: str, sections: list[tuple[int, int]]) -> str:
@@ -523,7 +522,7 @@ class StoryRecapService:
                     through = next((n for n in sorted(rollups)
                                     if n <= len(cached) and not self.db.get_story_recap_rollup(key, n)), None)
                     if through is not None:
-                        model = recap_model()
+                        model = recap_model(self.llm)
                         recap = _recap_text(self.llm.recap_json(_rollup_prompt(cached[:through]), model=model))
                         if not recap:
                             logger.warning("📖 Story recap: summary through part %d of '%s' failed", through, title)
@@ -533,7 +532,7 @@ class StoryRecapService:
                     if len(cached) < wanted:
                         index = len(cached)
                         start, end = sections[index]
-                        model = recap_model()
+                        model = recap_model(self.llm)
                         result = self.llm.recap_json(_section_prompt(text[start:end], cached), model=model)
                         if not isinstance(result, dict) or not str(result.get("summary") or "").strip():
                             logger.warning("📖 Story recap: section %d of '%s' failed; stopping for now",

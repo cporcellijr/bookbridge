@@ -8,7 +8,7 @@ import json
 import logging
 import os
 import time
-from typing import List, Optional
+from typing import Any, List, Optional
 
 import requests
 
@@ -139,13 +139,15 @@ class OpenAICompatibleClient:
             return vectors[0]
         return None
 
-    def _chat_payload(self, prompt: str, schema: Optional[dict], use_json_object: bool) -> dict:
+    def _chat_payload(self, prompt: str, schema: Optional[dict], use_json_object: bool,
+                      model: Optional[str] = None, max_tokens: int = _JUDGE_MAX_TOKENS,
+                      temperature: float = 0) -> dict:
         payload = {
-            "model": self.chat_model,
+            "model": model or self.chat_model,
             "messages": [{"role": "user", "content": prompt}],
             "stream": False,
-            "temperature": 0,
-            "max_tokens": _JUDGE_MAX_TOKENS,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
         }
         if schema and not self._schema_format_unsupported:
             payload["response_format"] = {
@@ -160,14 +162,43 @@ class OpenAICompatibleClient:
             payload["response_format"] = {"type": "json_object"}
         return payload
 
-    def _post_chat(self, prompt: str, schema: Optional[dict], use_json_object: bool) -> requests.Response:
+    def _post_chat(self, prompt: str, schema: Optional[dict], use_json_object: bool,
+                   timeout: int = 120, **payload_options: Any) -> requests.Response:
         return self._request(
             "POST",
             f"{self.base_url}/chat/completions",
-            json=self._chat_payload(prompt, schema, use_json_object),
+            json=self._chat_payload(prompt, schema, use_json_object, **payload_options),
             headers=self._headers(),
-            timeout=120,
+            timeout=timeout,
         )
+
+    def recap_json(self, prompt: str, model: str, num_predict: int = 2000) -> Optional[dict]:
+        """Long-form JSON answer for story recaps, or None.
+
+        Gated by the caller (``story_recap.recap_enabled``), not by ``is_configured``,
+        which also needs an embedding model that recaps don't use.
+        """
+        if not self.base_url or not prompt:
+            return None
+        options = {"model": model, "max_tokens": num_predict, "temperature": 0.2, "timeout": 900}
+        try:
+            r = self._post_chat(prompt, None, True, **options)
+            if r.status_code == 400 and not self._json_object_unsupported:
+                self._json_object_unsupported = True
+                logger.info("OpenAI-compatible server rejected JSON object mode; falling back to prompt-only JSON")
+                r = self._post_chat(prompt, None, False, **options)
+            if r.status_code != 200:
+                logger.warning(f"OpenAI-compatible recap /chat/completions returned {r.status_code}")
+                return None
+            choice = ((r.json() or {}).get("choices") or [{}])[0]
+            if choice.get("finish_reason") == "length":
+                logger.warning("OpenAI-compatible recap /chat/completions reached its response length limit")
+                return None
+            parsed = json.loads((choice.get("message") or {}).get("content") or "null")
+            return parsed if isinstance(parsed, dict) else None
+        except Exception as e:
+            logger.warning(f"OpenAI-compatible recap failed: {e}", exc_info=True)
+            return None
 
     def judge(self, prompt: str, schema: Optional[dict] = None) -> Optional[dict]:
         if not self.is_configured() or not prompt:

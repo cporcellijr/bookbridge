@@ -2421,6 +2421,8 @@ class TestKosyncEndpoints(unittest.TestCase):
                 "characters": [{"name": "Ann", "role": "protagonist", "description": "Leads.",
                                 "connections": ["Bo's sister"], "aliases": ["A"], "first": 1, "appearances": 3}]}
         previous = os.environ.get("STORY_RECAP_ENABLED")
+        ai = patch.dict(os.environ, {"OLLAMA_ENABLED": "true"})
+        ai.start()
         try:
             os.environ["STORY_RECAP_ENABLED"] = "false"
             sheet_off = self.client.get(f'/koreader/device-sync/books/by-hash?hash={"e" * 32}',
@@ -2430,8 +2432,9 @@ class TestKosyncEndpoints(unittest.TestCase):
             sheet_on = self.client.get(f'/koreader/device-sync/books/by-hash?hash={"e" * 32}',
                                        headers=self.auth_headers).get_json()
             with patch.object(StoryRecapService, "view", return_value=dict(view)) as seen, \
-                 patch.object(StoryRecapService, "ensure_built", return_value=False) as build:
-                found = self.client.get('/koreader/device-sync/books/abs-recap/recap', headers=self.auth_headers)
+                 patch.object(StoryRecapService, "ensure_built", return_value=False) as build, \
+                 patch("src.api.kosync_server.create_llm_client", return_value=MagicMock()) as llm_factory:
+                found =self.client.get('/koreader/device-sync/books/abs-recap/recap', headers=self.auth_headers)
                 theirs = self.client.get('/koreader/device-sync/books/abs-recap-theirs/recap',
                                          headers=self.auth_headers)
             with patch.object(StoryRecapService, "view", side_effect=RuntimeError("ollama down")):
@@ -2445,6 +2448,7 @@ class TestKosyncEndpoints(unittest.TestCase):
             sheet_pdf = self.client.get(f'/koreader/device-sync/books/by-hash?hash={"f" * 32}',
                                         headers=self.auth_headers).get_json()
         finally:
+            ai.stop()
             if previous is None:
                 os.environ.pop("STORY_RECAP_ENABLED", None)
             else:
@@ -2462,6 +2466,7 @@ class TestKosyncEndpoints(unittest.TestCase):
         self.assertAlmostEqual(seen.call_args.args[1], 0.5, msg="the recap follows the reader's furthest position")
         build.assert_called_once()
         self.assertEqual(build.call_args.kwargs, {"ahead": 1}, "the device keeps the web's one-part-ahead build")
+        self.assertTrue(llm_factory.called, "the device recap uses the configured AI provider")
         self.assertEqual(theirs.status_code, 404)
         self.assertEqual((broken.status_code, broken.get_json()), (200, {"state": "unavailable"}))
         self.assertEqual((setup_broken.status_code, setup_broken.get_json()), (200, {"state": "unavailable"}))

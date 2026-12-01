@@ -2,7 +2,7 @@
 
 from typing import Any
 
-from src.api.ollama_client import OllamaClient
+from src.api.llm_client import create_llm_client
 from src.services.story_recap import StoryRecapService, has_recap_text, recap_enabled
 
 
@@ -150,7 +150,7 @@ def api_book_recap(abs_id: str):
     if not recap_enabled():
         return web.jsonify({"state": "off"}), 404
     states = web.database_service.get_states_for_book(abs_id, user_id=user.id)
-    service = StoryRecapService(web.database_service, web.container.ebook_parser(), OllamaClient(),
+    service = StoryRecapService(web.database_service, web.container.ebook_parser(), create_llm_client(),
                                 getattr(web.manager, "alignment_service", None))
     try:
         view = service.reader_view(book, states)
