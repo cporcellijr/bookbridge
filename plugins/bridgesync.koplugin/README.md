@@ -68,7 +68,7 @@ Reading positions are not part of Bridge Sync: KOReader's own **Progress Sync** 
 | — | Bridge Sync on | Off | Master switch. Off: no reading sessions are recorded, nothing is sent when the device wakes or a book closes, and highlights don't sync |
 | Connection | Server / Username / Key | — | Your BookBridge address (the KOSync port) and KOSync login |
 | Connection | Test connection | — | Signs in with those details and says whether it worked |
-| Library | Get books from BookBridge | On | Downloads the books BookBridge sends this device into the managed folder, renames/moves them when they change, and updates their collections. Turn it off if you get books another way (another plugin, USB): sessions, stats and highlights keep syncing |
+| Library | Get books from BookBridge | Asked at setup | Downloads the books BookBridge sends this device into the managed folder, renames/moves them when they change, and updates their collections. Turn it off if you get books another way (another plugin, USB): sessions, stats and highlights keep syncing. A new install asks once, right after the connection is filled in. An updated device starts with it off when its download triggers (wake, Wi-Fi, close, manual only) were all off, and on otherwise |
 | Library | Download when the device wakes | Off | Checks for new or changed books after a wake, once the wake delay has passed |
 | Library | Download when Wi-Fi connects | Off | Checks for new or changed books when Wi-Fi connects |
 | Library | Download after closing a book | On | Checks for new or changed books a few seconds after you close a book |

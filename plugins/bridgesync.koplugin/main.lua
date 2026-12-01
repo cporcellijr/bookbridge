@@ -190,11 +190,7 @@ function BridgeSync:init()
     self.is_enabled = get_setting("is_enabled") or false
     self.notify_update_on_wake = get_setting("notify_update_on_wake") or false
     local library_sync_enabled = get_setting("library_sync_enabled")
-    if library_sync_enabled == nil then
-        self.library_sync_enabled = true
-    else
-        self.library_sync_enabled = library_sync_enabled
-    end
+    self.library_choice_asked = get_setting("library_choice_asked") or false
     self.auto_sync_on_resume = get_setting("auto_sync_on_resume") or false
     self.auto_sync_on_network = get_setting("auto_sync_on_network") or false
     local auto_sync_on_close = get_setting("auto_sync_on_close")
@@ -206,6 +202,21 @@ function BridgeSync:init()
     self.delete_removed_books = get_setting("delete_removed_books") or false
     self.max_downloads_per_sync = tonumber(get_setting("max_downloads_per_sync")) or 0
     self.manual_only = get_setting("manual_only") or false
+    if library_sync_enabled == nil and self.server_url ~= "" then
+        -- An upgrade keeps what the device already did: books came down only through a
+        -- download trigger or by hand (manual only). With all of those off, the switch starts off.
+        library_sync_enabled = (self.manual_only or self.auto_sync_on_resume or self.auto_sync_on_network
+            or self.auto_sync_on_close) and true or false
+        self.library_choice_asked = true
+        self:_saveSetting("library_sync_enabled", library_sync_enabled)
+        self:_saveSetting("library_choice_asked", true)
+        self:logInfo("Get books from BookBridge set", library_sync_enabled and "on" or "off",
+            "from this device's earlier download settings")
+    end
+    if library_sync_enabled == nil then
+        library_sync_enabled = true
+    end
+    self.library_sync_enabled = library_sync_enabled
     local do_not_sync_while_book_open = get_setting("do_not_sync_while_book_open")
     if do_not_sync_while_book_open == nil then
         self.do_not_sync_while_book_open = true
@@ -528,6 +539,7 @@ function BridgeSync:_saveSettings()
     self:_saveSetting("download_dir", self.download_dir)
     self:_saveSetting("is_enabled", self.is_enabled)
     self:_saveSetting("library_sync_enabled", self.library_sync_enabled)
+    self:_saveSetting("library_choice_asked", self.library_choice_asked)
     self:_saveSetting("notify_update_on_wake", self.notify_update_on_wake)
     self:_saveSetting("auto_sync_on_resume", self.auto_sync_on_resume)
     self:_saveSetting("auto_sync_on_network", self.auto_sync_on_network)
@@ -4062,6 +4074,24 @@ end
 
 function BridgeSync:_isConfigured()
     return (self.server_url or "") ~= "" and (self.username or "") ~= "" and (self.key or "") ~= ""
+end
+
+-- A new install chooses once, as soon as the connection is filled in (upgrades were settled in init).
+function BridgeSync:_maybeAskLibraryChoice()
+    if self.library_choice_asked or not self:_isConfigured() then return end
+    local function choose(on)
+        self.library_choice_asked = true
+        self.library_sync_enabled = on
+        self:_saveSettings()
+        self:logInfo("Get books from BookBridge chosen at setup:", on and "on" or "off")
+    end
+    UIManager:show(ConfirmBox:new{
+        text = _("Get books from BookBridge?\n\nBridge Sync can download your BookBridge books to this device and keep them up to date. Choose No if you get books another way, such as another plugin or USB.\n\nReading sessions, stats and highlights sync either way. You can change this later under Settings → Library."),
+        ok_text = _("Get books"),
+        cancel_text = _("No"),
+        ok_callback = function() choose(true) end,
+        cancel_callback = function() choose(false) end,
+    })
 end
 
 function BridgeSync:showSyncStatus()

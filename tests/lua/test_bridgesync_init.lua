@@ -1985,4 +1985,85 @@ do
     assert(#submitted == 0, "update notices off: a wake asks for no update")
 end
 
+-- "Get books from BookBridge" on upgrade and on a new install.
+do
+    local function boot(stored)
+        for key in pairs(sqlite_values) do sqlite_values[key] = nil end
+        for key, value in pairs(stored) do sqlite_values[key] = value end
+        local plugin = BridgeSync:new{ path = plugin_dir, ui = { menu = { registerToMainMenu = function() end } } }
+        local ok, err = pcall(plugin.init, plugin)
+        assert(ok, "init failed: " .. tostring(err))
+        return plugin
+    end
+    local connected = { server_url = "http://bridge:5758", username = "reader", key = "secret" }
+    local function with(extra)
+        local out = {}
+        for key, value in pairs(connected) do out[key] = value end
+        for key, value in pairs(extra) do out[key] = value end
+        return out
+    end
+
+    -- An upgraded device with every download trigger off keeps getting no books.
+    local plugin = boot(with{ auto_sync_on_resume = false, auto_sync_on_network = false,
+        auto_sync_on_close = false, manual_only = false })
+    assert(plugin.library_sync_enabled == false and sqlite_values.library_sync_enabled == false
+        and sqlite_values.library_choice_asked == true, "an upgrade with downloads off must start with the switch off")
+    -- One that downloaded on close (the old default) or by hand keeps getting books.
+    plugin = boot(connected)
+    assert(plugin.library_sync_enabled == true and sqlite_values.library_sync_enabled == true,
+        "an upgrade that downloaded on close keeps the switch on")
+    plugin = boot(with{ auto_sync_on_close = false, manual_only = true })
+    assert(plugin.library_sync_enabled == true, "a manual-only device still gets books by hand")
+    -- A choice already made is never re-derived.
+    plugin = boot(with{ auto_sync_on_close = false, library_sync_enabled = true })
+    assert(plugin.library_sync_enabled == true and plugin.library_choice_asked == false)
+
+    -- A new install asks once, when the connection is complete.
+    local ConfirmBox = require("ui/widget/confirmbox")
+    local new_box = ConfirmBox.new
+    local asked = {}
+    ConfirmBox.new = function(_, box) asked[#asked + 1] = box; return box end
+    plugin = boot({})
+    assert(plugin.library_sync_enabled == true and plugin.library_choice_asked == false
+        and sqlite_values.library_sync_enabled == nil, "a new install decides nothing before it is set up")
+    plugin.server_url, plugin.username = "http://bridge:5758", "reader"
+    plugin:_maybeAskLibraryChoice()
+    assert(#asked == 0, "no question before the connection is complete")
+    plugin.key = "secret"
+    plugin:_maybeAskLibraryChoice()
+    assert(#asked == 1 and asked[1].text:find("Get books from BookBridge?", 1, true))
+    asked[1].cancel_callback()
+    assert(plugin.library_sync_enabled == false and sqlite_values.library_sync_enabled == false
+        and sqlite_values.library_choice_asked == true, "No must turn the switch off and be kept")
+    plugin:_maybeAskLibraryChoice()
+    assert(#asked == 1, "the question is asked once")
+    plugin = boot({})
+    plugin.server_url, plugin.username, plugin.key = "http://bridge:5758", "reader", "secret"
+    plugin:_maybeAskLibraryChoice()
+    asked[2].ok_callback()
+    assert(plugin.library_sync_enabled == true and sqlite_values.library_choice_asked == true)
+    ConfirmBox.new = new_box
+
+    -- Typing a connection field in the menu is what triggers the question.
+    local hooked = BridgeSync:new{ server_url = "http://bridge:5758", username = "reader", key = "",
+        pending_sessions = {}, pending_annotation_closes = {}, download_dir = "/books", max_downloads_per_sync = 0,
+        wake_sync_delay_seconds = 30,
+        sync_coordinator = { status = function() return { pending_count = 0 } end } }
+    hooked._promptForSetting = function(_, _title, _current, _hint, on_save) on_save("secret") end
+    hooked._saveSettings = function() end
+    hooked._refreshMenu = function() end
+    hooked._getStateScalar = function() return nil end
+    hooked._maybeAskLibraryChoice = function(self) self.choice_offered = self.key end
+    local settings_menu
+    for _, item in ipairs(require("bridge_menu").build(hooked).sub_item_table) do
+        if item.text == "Settings" then settings_menu = item.sub_item_table end
+    end
+    for _, group in ipairs(settings_menu) do
+        for _, item in ipairs(group.sub_item_table or {}) do
+            if item.text_func and item.text_func() == "Key: not set" then item.callback() end
+        end
+    end
+    assert(hooked.choice_offered == "secret", "saving the key must offer the library choice")
+end
+
 print("BridgeSync Lua init regression test passed")
