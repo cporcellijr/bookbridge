@@ -24,6 +24,11 @@ All notable changes to BookBridge will be documented in this file.
 
 ### Fixed
 
+- **Book Requests now adds newly paired BookOrbit ebooks to your configured shelf (Kobo by default).**
+  The exact ebook is added when its audiobook pairing is saved, including when the audio is in
+  Audiobookshelf. Existing pairings are not re-shelved, so books you remove stay removed. A shelf
+  error is logged without undoing the successful pairing. A blank collection name uses Kobo.
+
 - **Library-wide background passes no longer search your whole library for every book.** With more than 100
   books syncing, BookBridge forgot where each ebook file was before it needed it again, so the device-sync
   manifest and the hash check searched the library folders once per book on every pass (minutes per pass on a

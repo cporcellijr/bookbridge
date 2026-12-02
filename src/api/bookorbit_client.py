@@ -2523,8 +2523,8 @@ class BookOrbitClient:
         """Add a known BookOrbit book id to a collection (no filename lookup)."""
         if book_id is None:
             return False
-        shelf_name = shelf_name or resolve_setting(self._creds, "BOOKORBIT_SHELF_NAME", "Kobo")
-        cid = self.ensure_shelf_exists(shelf_name)
+        shelf_name = shelf_name or resolve_setting(self._creds, "BOOKORBIT_SHELF_NAME", "")
+        cid = self.ensure_shelf_exists(shelf_name.strip() or "Kobo")
         if cid is None:
             return False
         resp = self._make_request(
