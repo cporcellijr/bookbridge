@@ -1,3 +1,4 @@
+import base64
 import os
 import requests
 import logging
@@ -302,10 +303,12 @@ class ABSClient:
                     raise RuntimeError("ABS audio search may have reached its result limit")
                 if not strict:
                     # ABS matches books on title/subtitle/ASIN/ISBN only; author and series hits come back separately.
-                    for series_hit in data.get('series') or []:
-                        items.extend((series_hit or {}).get('books') or [])
-                    for author in data.get('authors') or []:
-                        items.extend(self._get_author_items((author or {}).get('id'), lib['id']))
+                    # Their books are re-read through the library filter: series hits embed books with empty authors/series.
+                    series_ids = [((hit or {}).get('series') or {}).get('id') for hit in data.get('series') or []]
+                    author_ids = [(hit or {}).get('id') for hit in data.get('authors') or []]
+                    for group, entity_ids in (('series', series_ids), ('authors', author_ids)):
+                        for entity_id in entity_ids:
+                            items.extend(self._get_filtered_library_items(lib['id'], group, entity_id))
                 hit_count = 0
                 for item in items:
                     lib_item = item.get('libraryItem', item) if isinstance(item, dict) else {}
@@ -335,22 +338,26 @@ class ABSClient:
             logger.error(f"ABS: Error searching audiobooks: {e}", exc_info=True)
             return []
 
-    def _get_author_items(self, author_id: str | None, library_id: str) -> list[dict]:
-        """Library items by one ABS author within one library, or [] when unavailable."""
-        if not author_id:
+    def _get_filtered_library_items(self, library_id: str, group: str, entity_id: str | None) -> list[dict]:
+        """Minified library items in one ABS filter group (``series``/``authors``), or [] when unavailable."""
+        if not entity_id:
             return []
         try:
             r = self.session.get(
-                f"{self.base_url}/api/authors/{author_id}",
-                params={'include': 'items', 'library': library_id},
+                f"{self.base_url}/api/libraries/{library_id}/items",
+                params={
+                    'filter': f"{group}.{base64.b64encode(str(entity_id).encode()).decode()}",
+                    'minified': 1,
+                    'limit': 0,
+                },
                 timeout=self.timeout,
             )
             if r.status_code != 200:
-                logger.warning(f"ABS Audio Search: Failed to get author items (status {r.status_code})")
+                logger.warning(f"ABS Audio Search: Failed to get {group} items (status {r.status_code})")
                 return []
-            return (r.json() or {}).get('libraryItems') or []
+            return (r.json() or {}).get('results') or []
         except Exception as e:
-            logger.warning(f"ABS Audio Search: Error getting author items: {e}", exc_info=True)
+            logger.warning(f"ABS Audio Search: Error getting {group} items: {e}", exc_info=True)
             return []
 
     def get_audio_files(self, item_id):
