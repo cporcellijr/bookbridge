@@ -147,12 +147,49 @@ def test_stale_current_hash_is_not_adopted(setup):
     assert db.get_kosync_document(new) is None
 
 
-def test_unproven_existing_sibling_prevents_new_link(setup):
+def test_older_sibling_without_bytes_does_not_block_current_copy(setup):
     db, reader, other, book, old, new, orbit, parser = setup
     db.save_kosync_document(KosyncDocument("b" * 32, linked_abs_id=book.abs_id, user_id=reader.id))
     discover(reader, new)
-    assert db.get_kosync_document(new) is None
+    assert db.get_kosync_document(new).linked_abs_id == book.abs_id
     assert db.get_kosync_document("b" * 32).linked_abs_id == book.abs_id
+
+
+def rewrite_canonical_in_place(db, book, tmp_path, *, changed=False):
+    """BookOrbit rewrote the shared-library file the bridge reads; old bytes are gone."""
+    (tmp_path / "Old.epub").unlink()
+    make_epub(tmp_path / "Current.epub", zipfile.ZIP_DEFLATED, changed=changed)
+    book.ebook_filename = "Current.epub"
+    db.save_book(book)
+
+
+def test_current_copy_links_after_bookorbit_rewrote_the_canonical_file_in_place(setup, tmp_path):
+    db, reader, other, book, old, new, orbit, parser = setup
+    rewrite_canonical_in_place(db, book, tmp_path)
+    before = snapshot(db, book, old)
+    discover(reader, new)
+    assert db.get_kosync_document(new).linked_abs_id == book.abs_id
+    assert db.get_book(book.abs_id).kosync_doc_id == old
+    assert snapshot(db, book, old) == before
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_managed_download_survives_in_place_bookorbit_rewrite(setup, tmp_path, changed):
+    db, reader, _, book, old, new, orbit, parser = setup
+    rewrite_canonical_in_place(db, book, tmp_path, changed=changed)
+    current = parser.get_kosync_content_id(tmp_path / "Current.epub")
+    orbit.get_book_detail.return_value["files"][0]["fileHash"] = current
+    service = KOReaderDeviceSyncService(db, parser, None, None, None,
+                                       epub_cache_dir=tmp_path / "cache",
+                                       bookorbit_client=orbit, user_id=reader.id)
+    before = snapshot(db, book, old)
+
+    assert service.build_manifest()["books"] == []
+    assert service.reconcile_hashes()["linked"] == 1
+    assert service.build_manifest()["books"][0]["content_hash"] == current
+    assert service.resolve_download(book.abs_id)["content_hash"] == current
+    assert db.get_kosync_document(current).linked_abs_id == book.abs_id
+    assert snapshot(db, book, old) == before
 
 
 def test_stats_hash_pair_cannot_bypass_bookorbit_proof(setup, tmp_path, monkeypatch):

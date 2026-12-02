@@ -1198,3 +1198,29 @@ def test_hash_index_evicts_inaccessible_book(client):
         assert match is not None
         assert client.confirm_ebook_hash_match(match, doc_hash) is None
     assert client.find_ebook_by_hash(doc_hash) is None
+
+
+def _capped_search_requests(match_hash):
+    """20 search hits for a short title (the cap); book 7 holds the device file."""
+    def request(method, path, **kwargs):
+        if "/books/search" in path:
+            return _Resp([{"id": bid, "title": f"Air {bid}"} for bid in range(1, 21)])
+        bid = int(path.rsplit("/", 1)[-1])
+        file_hash = match_hash if bid == 7 else f"{bid:032x}"
+        return _Resp(_hash_detail(bid, (bid * 10, f"Air {bid}.epub", file_hash)))
+    return request
+
+
+def test_capped_search_still_finds_exact_hash_match(client):
+    doc_hash = "a" * 32
+    with patch.object(client, "_make_request", side_effect=_capped_search_requests(doc_hash)):
+        match = client.find_book_by_filename("Air (2025).epub", content_hash=doc_hash)
+    assert (match["id"], match["fileId"]) == (7, 70)
+
+
+def test_capped_search_without_exact_match_is_unresolved(client):
+    from src.api.bookorbit_client import BookOrbitHashUnresolved
+
+    with patch.object(client, "_make_request", side_effect=_capped_search_requests("b" * 32)):
+        with pytest.raises(BookOrbitHashUnresolved):
+            client.find_book_by_filename("Air (2025).epub", content_hash="a" * 32)

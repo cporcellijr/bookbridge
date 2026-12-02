@@ -42,21 +42,26 @@ def _epub_signature(path: Path) -> Optional[tuple]:
 
 
 def compatible_epub_copies(parser, canonical_filename: str, filenames: set[str],
-                           required_hashes: set[str], *,
+                           doc_hash: str, *,
                            candidate: Optional[tuple[Path, str]] = None) -> bool:
-    """Prove all named hashes have locally available position-equivalent EPUBs.
+    """Prove ``doc_hash`` names bytes position-equivalent to the canonical file.
 
-    Only background workers call this. Missing files, non-EPUBs, changed
-    archive members and hash methods other than content are unproven. When
-    publishing a managed download, also check the exact artifact being served.
+    The canonical file (``book.ebook_filename``) is what the bridge reads
+    positions against, so it is the only reference. Older hashes of the same
+    book are not required to have surviving bytes: BookOrbit rewrites files in
+    place on the shared mount, and its own KOReader resolver treats only the
+    current hash as progress-compatible. Only background workers call this.
+    Missing files, non-EPUBs, changed archive members and hash methods other
+    than content are unproven. When publishing a managed download, also check
+    the exact artifact being served.
     """
-    if not canonical_filename or not required_hashes or parser.hash_method != "content":
+    if not canonical_filename or not doc_hash or parser.hash_method != "content":
         return False
     try:
         canonical = Path(parser.resolve_book_path(canonical_filename))
     except (OSError, TypeError, ValueError):
         return False
-    paths = {canonical}
+    paths = set()
     for name in filenames:
         if not name:
             continue
@@ -84,18 +89,13 @@ def compatible_epub_copies(parser, canonical_filename: str, filenames: set[str],
     canonical_hash, canonical_signature = inspect(canonical)
     if not canonical_hash or canonical_signature is None:
         return False
-    found_hashes = {canonical_hash}
     if candidate:
         candidate_path, candidate_hash = candidate
-        if inspect(candidate_path) != (candidate_hash, canonical_signature):
-            return False
-        found_hashes.add(candidate_hash)
-        paths.discard(candidate_path)
-    for path in paths - {canonical}:
-        content_hash, signature = inspect(path)
-        if content_hash in required_hashes and signature == canonical_signature:
-            found_hashes.add(content_hash)
-    return required_hashes <= found_hashes
+        return (candidate_hash == doc_hash
+                and inspect(candidate_path) == (doc_hash, canonical_signature))
+    if canonical_hash == doc_hash:
+        return True
+    return any(inspect(path) == (doc_hash, canonical_signature) for path in paths - {canonical})
 
 
 def reader_bookorbit_ebook_id(database, book, user_id: int) -> Optional[str]:
@@ -134,7 +134,7 @@ def adopt_compatible_bookorbit_sibling(database, parser, client, book, user_id: 
         names.add(doc.filename)
     try:
         candidate = (artifact, doc_hash) if artifact is not None else None
-        if not compatible_epub_copies(parser, book.ebook_filename, names, hashes | {doc_hash},
+        if not compatible_epub_copies(parser, book.ebook_filename, names, doc_hash,
                                       candidate=candidate):
             logger.info("BookOrbit sibling %s not linked: position compatibility unproven", doc_hash)
             return False

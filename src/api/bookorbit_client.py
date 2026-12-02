@@ -637,7 +637,8 @@ class BookOrbitClient:
     # BookOrbit's GET /books/search rejects limit > 20 with HTTP 400.
     _SEARCH_MAX_LIMIT = 20
 
-    def _search_raw(self, query: str, limit: int = 20, *, strict: bool = False) -> list:
+    def _search_raw(self, query: str, limit: int = 20, *, strict: bool = False,
+                    allow_full: bool = False) -> list:
         """BookOrbit metadata search. Uses GET /books/search?q=. POST /books/query
         supports a `q` field; the old `search` field is a no-op. Returns hit dicts
         shaped ``{id, title, authors, libraryName, formats:[...]}`` (no filename)."""
@@ -652,7 +653,7 @@ class BookOrbitClient:
         data = self._parse_json(resp)
         if strict and not isinstance(data, list):
             raise RuntimeError("BookOrbit catalog search returned an invalid response")
-        if strict and len(data) >= limit:
+        if strict and not allow_full and len(data) >= limit:
             raise BookOrbitHashUnresolved("BookOrbit catalog search may have reached its result limit")
         return data if isinstance(data, list) else []
 
@@ -1501,6 +1502,7 @@ class BookOrbitClient:
         stem = Path(ebook_filename).stem
         target_stem_norm = self._normalize_string(stem)
         seen_ids = set()
+        search_capped = False
         hash_matches = []
         legacy_matches = []
         extra_file_ids = {(str(f["id"]), str(f["fileId"])) for f in extra_candidates}
@@ -1559,7 +1561,7 @@ class BookOrbitClient:
         # confirming by the real filename.
         for q in queries:
             try:
-                hits = (self._search_raw(q, limit=20, strict=True) if content_hash
+                hits = (self._search_raw(q, limit=20, strict=True, allow_full=True) if content_hash
                         else self._search_raw(q, limit=20))
             except BookOrbitHashUnresolved:
                 raise
@@ -1568,8 +1570,9 @@ class BookOrbitClient:
                     raise BookOrbitHashUnresolved("candidate search failed") from exc
                 raise
             if content_hash:
-                if not isinstance(hits, list) or len(hits) >= 20:
+                if not isinstance(hits, list):
                     raise BookOrbitHashUnresolved("candidate search incomplete")
+                search_capped = search_capped or len(hits) >= 20
                 if not seen_ids:
                     hits = [*seeds, *hits]
             for hit in hits:
@@ -1618,8 +1621,11 @@ class BookOrbitClient:
                 logger.info("BookOrbit: content hash %s is ambiguous across books; not linking", content_hash)
                 return None
             # A partial index is not proof of uniqueness. All reachable search
-            # candidates have now been inspected, including the cached hit. A
-            # capped/failed search is unknown, not an empty result.
+            # candidates have now been inspected, including the cached hit. An
+            # exact hash in a capped result page is still exact (callers sweep
+            # for rivals); an absent match there is unknown, not empty.
+            if search_capped and not hash_matches:
+                raise BookOrbitHashUnresolved("candidate search incomplete")
             if legacy_matches and verify_missing_hash is None:
                 return None
             verified = []

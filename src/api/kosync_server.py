@@ -4182,17 +4182,21 @@ def _bookorbit_discovery_limit() -> int:
 _BOOKORBIT_DETAIL_CHECK_CAP = 200
 
 
+class _BookOrbitBudgetExhausted(RuntimeError):
+    """This discovery may not download another BookOrbit file."""
+
+
 def _bookorbit_missing_hash_verifier(client, parser, doc_hash: str, budget: _BookOrbitDownloadBudget):
-    """Verify exact unhashed files, reusing bytes only for an identified revision."""
+    """Verify exact unhashed files once per discovery and file revision."""
     verified = {}
 
     def verify(candidate: dict) -> bool:
         version = candidate.get("contentVersion")
         key = (str(candidate["id"]), str(candidate["fileId"]), candidate["filename"], version)
-        if version and key in verified:
+        if key in verified:
             return verified[key]
         if budget.remaining <= 0:
-            raise RuntimeError("BookOrbit content hash verification download budget exhausted")
+            raise _BookOrbitBudgetExhausted("BookOrbit content hash verification download budget exhausted")
         budget.remaining -= 1
         content = client.download_book(
             candidate["id"], ebook_filename=candidate["filename"],
@@ -4204,8 +4208,7 @@ def _bookorbit_missing_hash_verifier(client, parser, doc_hash: str, budget: _Boo
         if not actual:
             raise RuntimeError("BookOrbit exact ebook could not be hashed")
         matches = actual.lower() == doc_hash.lower()
-        if version:
-            verified[key] = matches
+        verified[key] = matches
         return matches
 
     return verify
@@ -4283,15 +4286,24 @@ def _scan_bookorbit_content_hash(client, parser, doc_hash: str, budget: _BookOrb
             budget.unresolved = True
             return None
         matches = []
-        for candidate in candidates:
+        for index, candidate in enumerate(candidates):
             if candidate["fileHash"] is not None:
                 matches.append(candidate)
-            else:
+                continue
+            try:
                 confirmed = client.confirm_ebook_hash_match(
                     candidate, doc_hash, verify_missing_hash=verify,
                 )
-                if confirmed:
-                    matches.append(confirmed)
+            except _BookOrbitBudgetExhausted:
+                if not matches:
+                    raise
+                unchecked = sum(1 for c in candidates[index:] if c["fileHash"] is None)
+                logger.info("BookOrbit: content hash %s matched before the download budget ran out; "
+                            "%d unhashed candidates not checked", doc_hash, unchecked)
+                matches.extend(c for c in candidates[index:] if c["fileHash"] is not None)
+                break
+            if confirmed:
+                matches.append(confirmed)
         if len({str(f["id"]) for f in matches}) > 1:
             logger.info("BookOrbit: content hash %s is ambiguous across books; not linking", doc_hash)
             budget.unresolved = True

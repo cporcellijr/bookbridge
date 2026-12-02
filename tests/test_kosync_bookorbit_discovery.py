@@ -115,10 +115,33 @@ class TestBookOrbitDiscovery(unittest.TestCase):
         orbit.download_book.return_value = b"legacy"
         self.parser.get_kosync_id_from_bytes.return_value = doc_hash
         self.assertEqual(kosync_server._scan_bookorbit_for_hash(doc_hash), "legacy.epub")
+        # One discovery verifies each exact file once, then reuses that result.
         self.assertEqual(orbit.download_book.call_args_list, [
             call(42, ebook_filename="legacy.epub", ebook_file_id=10),
-            call(42, ebook_filename="legacy.epub", ebook_file_id=10),
         ])
+
+    def test_legacy_match_survives_budget_running_out_on_other_unhashed_books(self):
+        doc_hash = "a" * 32
+        details = {bid: [{"id": bid * 10, "filename": f"b{bid}.epub", "format": "epub"}]
+                   for bid in range(1, 51)}
+        orbit = self._content_client(details)
+        orbit.download_book.side_effect = lambda bid, **kw: f"bytes-{bid}".encode()
+        self.parser.get_kosync_id_from_bytes.side_effect = (
+            lambda name, content: doc_hash if content == b"bytes-1" else "f" * 32)
+        with self.assertLogs(kosync_server.logger, level="INFO") as logs:
+            self.assertEqual(kosync_server._scan_bookorbit_for_hash(doc_hash), "b1.epub")
+        self.assertEqual(orbit.download_book.call_count, kosync_server._bookorbit_discovery_limit())
+        self.assertTrue(any("unhashed candidates not checked" in m for m in logs.output))
+
+    def test_budget_running_out_before_any_legacy_match_stays_unresolved(self):
+        doc_hash = "a" * 32
+        details = {bid: [{"id": bid * 10, "filename": f"b{bid}.epub", "format": "epub"}]
+                   for bid in range(1, 51)}
+        orbit = self._content_client(details)
+        orbit.download_book.side_effect = lambda bid, **kw: f"bytes-{bid}".encode()
+        self.parser.get_kosync_id_from_bytes.side_effect = (
+            lambda name, content: doc_hash if content == b"bytes-50" else "f" * 32)
+        self.assertIsNone(kosync_server._scan_bookorbit_for_hash(doc_hash))
 
     def test_filename_mode_hash_skips_hash_matching(self):
         self.parser.hash_method = "filename"
