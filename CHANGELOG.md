@@ -21,6 +21,12 @@ All notable changes to BookBridge will be documented in this file.
 
 ### Changed
 
+- **Cached ebooks are no longer downloaded again when nothing changed.** Books BookBridge keeps its own
+  copy of (for example, BookOrbit ebooks with no local file) used to be fetched again in full every 6 hours.
+  BookBridge then had to re-read the book, which could take over 10 seconds for a large one and made
+  KOReader's position check on open miss. It now asks BookOrbit whether the file changed first, keeps an
+  identical copy as it is, and doesn't rewrite the copy when a check fails.
+
 - **Story so far works with any AI provider and follows the main AI switch.** It used to talk only to an
   Ollama server, whatever you picked under Settings → AI. It now uses the same provider as the other AI
   features (Ollama, OpenAI or an OpenAI-compatible server), and its switch sits with theirs under the main

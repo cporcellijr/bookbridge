@@ -1,3 +1,4 @@
+import filecmp
 import hashlib
 import json
 import logging
@@ -546,6 +547,16 @@ class KOReaderDeviceSyncService:
                 or not self._is_within_cache_dir(path) or not self._hosted_cache_expired(path)):
             return "skipped"
 
+        # BookOrbit stores each file's current KOReader hash: a match means the copy is
+        # current, so skip downloading it again (a 193 MB book every 6 hours, live).
+        detail = self.bookorbit_client.get_book_detail(ebook_id, force=True, fresh_only=True)
+        files = self.bookorbit_client.ebook_hash_files(detail) if detail else []
+        if file_id:
+            files = [f for f in files if str(f["fileId"]) == file_id]
+        if len(files) == 1 and files[0]["fileHash"] == doc_hash:
+            self._mark_cache_checked(path)
+            return "skipped"
+
         # Keep the readable cached copy in place while downloading and proving
         # the replacement. Readers can continue downloading it during the pass.
         with tempfile.TemporaryDirectory(dir=self.epub_cache_dir, prefix=".bookorbit-refresh-") as folder:
@@ -554,7 +565,7 @@ class KOReaderDeviceSyncService:
             if self._download_from_bookorbit(book, filename, staged):
                 staged_hash = self.ebook_parser.get_kosync_content_id(staged)
                 if staged_hash == doc_hash:
-                    path.touch()
+                    self._mark_cache_checked(path)
                     return "skipped"
                 if staged_hash:
                     linked = adopt_compatible_bookorbit_sibling(
@@ -568,7 +579,7 @@ class KOReaderDeviceSyncService:
                         os.replace(staged, path)
                         return "linked" if linked else "skipped"
             # Keep the old cache for a full TTL before trying again.
-            path.touch()
+            self._mark_cache_checked(path)
         return "skipped"
 
     def _build_preferred_filename(self, book, suffix: str) -> str:
@@ -628,6 +639,25 @@ class KOReaderDeviceSyncService:
         except OSError as e:
             logger.debug("KOReader device-sync could not remove refresh temp file: %s", e)
 
+    @staticmethod
+    def _checked_marker(cache_path: Path) -> Path:
+        # A subfolder, so cache cleanup (which removes unknown files) leaves markers alone.
+        return cache_path.parent / ".checked" / cache_path.name
+
+    def _mark_cache_checked(self, cache_path: Path) -> None:
+        """Restart a cached copy's TTL without touching the copy itself.
+
+        The copy's mtime keys the parsed-text, content-hash and cover caches, so
+        touching it after a refresh that found nothing new made every one of them
+        rebuild (a 193 MB book re-parsed for ~12 s, every few hours).
+        """
+        marker = self._checked_marker(cache_path)
+        try:
+            marker.parent.mkdir(exist_ok=True)
+            marker.touch()
+        except OSError as e:
+            logger.debug("KOReader device-sync could not record the cache check: %s", e)
+
     def _hosted_cache_expired(self, cache_path: Path) -> bool:
         """Return True if the cached copy is expired based on TTL setting."""
         if not cache_path.exists() or cache_path.stat().st_size == 0:
@@ -643,8 +673,11 @@ class KOReaderDeviceSyncService:
             return False
 
         try:
-            age_seconds = time.time() - cache_path.stat().st_mtime
-            return age_seconds > ttl_minutes * 60
+            checked = cache_path.stat().st_mtime
+            marker = self._checked_marker(cache_path)
+            if marker.exists():
+                checked = max(checked, marker.stat().st_mtime)
+            return time.time() - checked > ttl_minutes * 60
         except OSError:
             return False
 
@@ -700,6 +733,18 @@ class KOReaderDeviceSyncService:
 
         if downloaded and target != cache_path:
             try:
+                unchanged = filecmp.cmp(target, cache_path, shallow=False)
+            except OSError:
+                unchanged = False
+            if unchanged:
+                self._discard_refresh_file(target)
+                self._mark_cache_checked(cache_path)
+                logger.debug(
+                    "KOReader device-sync cached copy of '%s' is unchanged; kept it",
+                    sanitize_log_data(source_filename),
+                )
+                return cache_path
+            try:
                 os.replace(target, cache_path)
             except OSError as e:
                 logger.warning(
@@ -721,10 +766,7 @@ class KOReaderDeviceSyncService:
             # unauthorized source is retried by every manifest rebuild (60s) for as
             # long as the copy stays expired, which floods the log with download
             # errors and hammers the remote.
-            try:
-                os.utime(cache_path, None)
-            except OSError as e:
-                logger.debug("KOReader device-sync could not defer the next refresh: %s", e)
+            self._mark_cache_checked(cache_path)
             logger.warning(
                 "KOReader device-sync revalidation failed for '%s', reusing previous cached "
                 "copy and retrying no sooner than the next TTL window",

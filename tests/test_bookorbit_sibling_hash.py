@@ -1,6 +1,8 @@
 """Phase 3: only compatible, owned and freshly confirmed BookOrbit copies link."""
 
 import hashlib
+import os
+import time
 import zipfile
 from unittest.mock import MagicMock
 
@@ -237,6 +239,55 @@ def test_managed_reconcile_proves_replacement_without_device_upload(setup, tmp_p
     assert snapshot(db, book, old) == before
 
 
+def test_bookorbit_hosted_refresh_of_an_unchanged_copy_leaves_it_untouched(setup, tmp_path, monkeypatch):
+    db, reader, _, book, old, new, orbit, parser = setup
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir(exist_ok=True)
+    cached = cache_dir / "Current.epub"
+    cached.write_bytes((tmp_path / "Old.epub").read_bytes())
+    (tmp_path / "Current.epub").unlink()  # served from the cache, not the library
+    os.utime(cached, (time.time() - 7 * 3600,) * 2)
+    before = cached.stat().st_mtime_ns
+    monkeypatch.setattr(orbit, "is_configured", lambda: True)
+    monkeypatch.setattr(orbit, "download_ebook_to_path", MagicMock(
+        side_effect=lambda *a, output_path, **k: bool(output_path.write_bytes(cached.read_bytes()))))
+    service = KOReaderDeviceSyncService(db, parser, None, None, None, epub_cache_dir=cache_dir,
+                                       bookorbit_client=orbit, user_id=reader.id)
+
+    assert service.resolve_download(book.abs_id)["content_hash"] == old
+    service.reconcile_hashes()
+    service.reconcile_hashes()
+
+    orbit.download_ebook_to_path.assert_called_once()
+    assert cached.stat().st_mtime_ns == before
+
+
+def test_bookorbit_hosted_refresh_skips_the_download_when_bookorbit_reports_the_same_hash(
+        setup, tmp_path, monkeypatch):
+    db, reader, _, book, old, new, orbit, parser = setup
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir(exist_ok=True)
+    cached = cache_dir / "Current.epub"
+    cached.write_bytes((tmp_path / "Old.epub").read_bytes())
+    (tmp_path / "Current.epub").unlink()
+    os.utime(cached, (time.time() - 7 * 3600,) * 2)
+    before = cached.stat().st_mtime_ns
+    orbit.get_book_detail.return_value["files"][0]["fileHash"] = old.upper()
+    monkeypatch.setattr(orbit, "is_configured", lambda: True)
+    monkeypatch.setattr(orbit, "download_ebook_to_path", MagicMock(side_effect=AssertionError("downloaded")))
+    service = KOReaderDeviceSyncService(db, parser, None, None, None, epub_cache_dir=cache_dir,
+                                       bookorbit_client=orbit, user_id=reader.id)
+
+    assert service.resolve_download(book.abs_id)["content_hash"] == old
+    assert service.reconcile_hashes()["errors"] == 0
+    assert service.reconcile_hashes()["errors"] == 0
+
+    orbit.download_ebook_to_path.assert_not_called()
+    orbit.get_book_detail.assert_called_once()  # the second pass is inside the TTL
+    assert cached.stat().st_mtime_ns == before
+    assert not service._hosted_cache_expired(cached)
+
+
 @pytest.mark.parametrize("changed", [False, True])
 def test_bookorbit_hosted_refresh_checks_staged_bytes_before_swap(setup, tmp_path, monkeypatch, changed):
     db, reader, _, book, old, new, orbit, parser = setup
@@ -264,7 +315,8 @@ def test_bookorbit_hosted_refresh_checks_staged_bytes_before_swap(setup, tmp_pat
     assert service.resolve_download(book.abs_id)["content_hash"] == old
     assert service.reconcile_hashes()["linked"] == (0 if changed else 1)
     orbit.download_ebook_to_path.assert_called_once()
-    assert list(cache_dir.iterdir()) == [cached]
+    # No staging leftovers; the .checked folder holds TTL markers only.
+    assert [p for p in cache_dir.iterdir() if p.name != ".checked"] == [cached]
     assert service.resolve_download(book.abs_id)["content_hash"] == (old if changed else new)
     assert (db.get_kosync_document(remote_hash) is None) == changed
     assert snapshot(db, book, old) == before
