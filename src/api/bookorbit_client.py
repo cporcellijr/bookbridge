@@ -48,6 +48,11 @@ logger = logging.getLogger(__name__)
 _CACHE_TTL = 3600
 _REFRESH_COOLDOWN = 300
 _DETAIL_TTL = 3600
+_MANIFEST_VERSION_CHECK_SECONDS = 600
+_MANIFEST_PAGE_SIZE = 200
+_MANIFEST_MAX_PAGES = 10000
+_manifest_refused_logins: set[tuple] = set()
+_manifest_refused_lock = threading.Lock()
 # Login is throttled to 5/min; the JWT lives 15 min. Cache it for 14 min so a
 # normal poll cadence never re-logs-in, and refresh just ahead of expiry.
 _TOKEN_MAX_AGE = 840
@@ -147,6 +152,12 @@ class BookOrbitClient:
         self._filename_index: dict = {}    # filename.lower() -> id (lazily filled)
         self._hash_index: dict = {}        # current hash -> set of (book id, file id)
         self._hash_files: dict = {}        # book id -> file metadata
+        self._manifest_lock = threading.Lock()
+        self._manifest_identity: Optional[tuple] = None
+        self._manifest_index: Optional[dict] = None
+        self._manifest_version: Optional[str] = None
+        self._manifest_checked_at: float = 0
+        self._manifest_valid = False
         # Memoized LLM rescue verdicts (query -> book id or None); never feeds
         # _filename_index, which is reserved for filename-confirmed matches.
         self._llm_match_cache: dict = {}
@@ -869,7 +880,10 @@ class BookOrbitClient:
     def is_ebook_hash_ambiguous(self, doc_hash: str) -> bool:
         """Whether fetched details associate this hash with multiple books."""
         with self._cache_lock:
-            return len({bid for bid, _ in self._hash_index.get(doc_hash.lower(), set())}) > 1
+            h = doc_hash.lower()
+            books = {str(bid) for bid, _ in self._hash_index.get(h, set())}
+            books.update(str(bid) for bid, _ in (self._manifest_index or {}).get(h, set()))
+            return len(books) > 1
 
     @staticmethod
     def _choose_hash_file(files: list[dict], filename: Optional[str] = None) -> Optional[dict]:
@@ -886,7 +900,7 @@ class BookOrbitClient:
         with self._cache_lock:
             entries = self._hash_index.get(h, set())
             books = {bid for bid, _ in entries}
-            if len(books) > 1:
+            if self.is_ebook_hash_ambiguous(h):
                 logger.info("BookOrbit: content hash %s is ambiguous across books; not linking", h)
                 return None
             if not books:
@@ -2320,6 +2334,147 @@ class BookOrbitClient:
             )
             return None
         return self._parse_json(resp) or {}
+
+    def _manifest_page(self, login: tuple, size: int, cursor: Optional[str] = None) -> dict:
+        """Read one original-variant manifest page using only KOReader auth."""
+        base, _, user, key = login
+        params = {"variant": "original", "size": size}
+        if cursor is not None:
+            params["cursor"] = cursor
+        resp = self.session.get(
+            f"{base}/api/v1/koreader/plugin/catalog/manifest",
+            headers={"x-auth-user": user, "x-auth-key": key},
+            params=params, timeout=30, allow_redirects=False,
+        )
+        if resp.status_code == 401:
+            with _manifest_refused_lock:
+                _manifest_refused_logins.add(login)
+        if resp.status_code != 200:
+            raise RuntimeError(f"manifest HTTP {resp.status_code}")
+        page = resp.json()
+        if (not isinstance(page, dict)
+                or not isinstance(page.get("manifestVersion"), str)
+                or not page["manifestVersion"]
+                or type(page.get("restartRequired")) is not bool
+                or type(page.get("hasNext")) is not bool
+                or not isinstance(page.get("items"), list)):
+            raise ValueError("invalid manifest page contract")
+        if page["hasNext"]:
+            if not isinstance(page.get("nextCursor"), str) or not page["nextCursor"]:
+                raise ValueError("missing manifest cursor")
+        elif page.get("nextCursor") is not None:
+            raise ValueError("unexpected final manifest cursor")
+        return page
+
+    @staticmethod
+    def _add_manifest_page(index: dict, page: dict, seen_books: set) -> None:
+        """Validate and accumulate file identities, retaining every collision."""
+        for book in page["items"]:
+            if (not isinstance(book, dict) or type(book.get("id")) is not int
+                    or book["id"] <= 0 or not isinstance(book.get("files"), list)):
+                raise ValueError("invalid manifest book")
+            bid = book["id"]
+            if bid in seen_books:
+                raise ValueError("duplicate manifest book")
+            seen_books.add(bid)
+            for f in book["files"]:
+                if (not isinstance(f, dict) or type(f.get("id")) is not int or f["id"] <= 0
+                        or not isinstance(f.get("format"), str)):
+                    raise ValueError("invalid manifest file")
+                if f["format"].lower() not in _EBOOK_FORMATS:
+                    continue
+                if f.get("downloadVariant") != "original" or "fileHash" not in f:
+                    raise ValueError("manifest did not return original file hashes")
+                h = f["fileHash"]
+                if h is None:
+                    continue
+                if not isinstance(h, str) or not re.fullmatch(r"[0-9a-fA-F]{32}", h):
+                    raise ValueError("invalid manifest file hash")
+                index.setdefault(h.lower(), set()).add((bid, f["id"]))
+
+    def clear_koreader_hash_index(self) -> None:
+        """Discard a snapshot when its reader no longer has eligible credentials."""
+        with self._manifest_lock, self._cache_lock:
+            self._manifest_identity = None
+            self._manifest_index = None
+            self._manifest_valid = False
+
+    def koreader_hash_index(self, kosync_user: str, kosync_key: str, *,
+                            user_id: Optional[int] = None) -> Optional[dict]:
+        """Build/check a complete reader-scoped manifest in a background worker.
+
+        Never holds the detail-cache lock during network I/O. Unavailable and
+        incomplete manifests are not misses; retain earlier collision evidence
+        for the same login, but do not use stale snapshots to select a hit.
+        """
+        if not kosync_user or not kosync_key:
+            return None
+        login = (self._get_base_url(), user_id, kosync_user, kosync_key)
+        warning = f"bookorbit_manifest_index:{user_id}"
+        conditions = get_persistent_condition_logger()
+        with self._manifest_lock:
+            with self._cache_lock:
+                if self._manifest_identity != login:
+                    self._manifest_identity = login
+                    self._manifest_index = None
+                    self._manifest_valid = False
+                    self._manifest_version = None
+                snapshot = self._manifest_index if self._manifest_valid else None
+            with _manifest_refused_lock:
+                refused = login in _manifest_refused_logins
+            if refused:
+                return None
+            now = time.monotonic()
+            if snapshot is not None and now - self._manifest_checked_at < _MANIFEST_VERSION_CHECK_SECONDS:
+                return snapshot
+            try:
+                if snapshot is not None:
+                    check = self._manifest_page(login, 1)
+                    if not check["restartRequired"]:
+                        self._add_manifest_page({}, check, set())
+                    if (not check["restartRequired"]
+                            and check["manifestVersion"] == self._manifest_version):
+                        self._manifest_checked_at = time.monotonic()
+                        conditions.resolve(logger, warning, "BookOrbit manifest index recovered for reader %s", user_id)
+                        return snapshot
+                # Version changes can occur without restartRequired.
+                for attempt in range(2):
+                    index, seen_books, cursors = {}, set(), set()
+                    cursor, version = None, None
+                    for _ in range(_MANIFEST_MAX_PAGES):
+                        page = self._manifest_page(login, _MANIFEST_PAGE_SIZE, cursor)
+                        current = page["manifestVersion"]
+                        if page["restartRequired"] or (version is not None and current != version):
+                            break
+                        version = current
+                        self._add_manifest_page(index, page, seen_books)
+                        if not page["hasNext"]:
+                            with self._cache_lock:
+                                self._manifest_index = index
+                                self._manifest_version = version
+                                self._manifest_valid = True
+                                self._manifest_checked_at = time.monotonic()
+                            conditions.resolve(logger, warning, "BookOrbit manifest index recovered for reader %s", user_id)
+                            return index
+                        cursor = page["nextCursor"]
+                        if cursor in cursors or not page["items"]:
+                            raise ValueError("manifest cursor did not advance")
+                        cursors.add(cursor)
+                    else:
+                        raise ValueError("manifest page limit exceeded")
+                raise ValueError("manifest changed twice during enumeration")
+            except Exception as exc:
+                with self._cache_lock:
+                    self._manifest_valid = False
+                reason = str(exc) if type(exc) in (ValueError, RuntimeError) else type(exc).__name__
+                conditions.warn(logger, warning, "BookOrbit manifest index unavailable for reader %s: %s",
+                                user_id, reason)
+                return None
+
+    def cached_manifest_hash_entries(self, doc_hash: str) -> set:
+        """Read only in-memory evidence, never refresh the manifest on a request."""
+        with self._cache_lock:
+            return set((self._manifest_index or {}).get(doc_hash.lower(), set()))
 
     def koreader_upload_page_stats(self, kosync_user: str, kosync_key: str, device_id: str,
                                    device_model: str, books: list) -> Optional[dict]:

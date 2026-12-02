@@ -23,10 +23,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Optional
 
-from flask import Blueprint, jsonify, request, send_file, g
+from flask import Blueprint, jsonify, request, send_file, g, has_request_context
 from flask.typing import ResponseReturnValue
 
-from src.api.bookorbit_client import BookOrbitHashUnresolved
+from src.api.bookorbit_client import BookOrbitClient, BookOrbitHashUnresolved
 from src.api.booklore_client import BookloreClient
 from src.utils.language_key import language_key
 from src.api.hardcover_client import HardcoverClient
@@ -41,6 +41,10 @@ from src.utils.progress_metadata import (
 from src.utils.fixed_page_progress import is_cbz_book, page_from_persisted_state
 from src.utils.time_utils import datetime_to_epoch, utcnow
 from src.utils.user_context import get_current_user_id, set_current_user_id, reset_current_user_id
+from src.services.bookorbit_hash_compatibility import (
+    adopt_compatible_bookorbit_sibling,
+    reader_bookorbit_ebook_id,
+)
 from src.services.koreader_rating_push import push_koreader_ratings
 from src.services.story_recap import StoryRecapService, has_recap_text, recap_enabled
 from src.api.llm_client import create_llm_client
@@ -1819,6 +1823,82 @@ class _BookOrbitDownloadBudget:
         self.unresolved = False
 
 
+def _bookorbit_manifest_login(user_id: Optional[int]) -> Optional[tuple[str, str]]:
+    """Use only this reader's stored KOReader credentials and account assertion."""
+    if user_id is None:
+        return None
+    creds = _database_service.get_user_credentials(user_id)
+    if not isinstance(creds, dict):
+        return None
+    creds = {**creds, _ALLOW_GLOBAL_FALLBACK_KEY: False}
+    user = str(resolve_setting(creds, "BOOKORBIT_KOSYNC_USER", "") or "").strip()
+    key = BookOrbitClient.normalize_kosync_key(resolve_setting(creds, "BOOKORBIT_KOSYNC_KEY", ""))
+    if not user or not key:
+        return None
+    # Same explicit ownership rule as AnnotationSyncService._annotation_owner_matches.
+    owner = str(resolve_setting(creds, "BOOKORBIT_KOSYNC_OWNER", "") or "").strip() or user
+    account = str(resolve_setting(creds, "BOOKORBIT_USER", "") or "").strip()
+    if not account or owner.lower() != account.lower():
+        logger.info("BookOrbit manifest skipped for reader %s: KOReader account ownership not established", user_id)
+        return None
+    return user, key
+
+
+def _lookup_bookorbit_manifest_hash(client, doc_hash: str, *,
+                                    filename: Optional[str] = None) -> Optional[dict]:
+    """Background-only lookup; confirm the exact manifest file with regular reader auth."""
+    if has_request_context():
+        return None
+    user_id = get_current_user_id()
+    login = _bookorbit_manifest_login(user_id)
+    if not login:
+        client.clear_koreader_hash_index()
+        return None
+    index = client.koreader_hash_index(*login, user_id=user_id)
+    if client.is_ebook_hash_ambiguous(doc_hash) is True:
+        raise BookOrbitHashUnresolved("known cross-book hash collision")
+    if not isinstance(index, dict):
+        return None
+    entries = index.get(doc_hash.lower(), set())
+    if not entries:
+        return None
+    book_ids = {bid for bid, _ in entries}
+    if len(book_ids) != 1:
+        raise BookOrbitHashUnresolved("manifest hash belongs to multiple books")
+    bid = next(iter(book_ids))
+    try:
+        detail = client.get_book_detail(bid, force=True, strict=True)
+        if not detail or str(detail.get("id")) != str(bid):
+            raise BookOrbitHashUnresolved("manifest book no longer visible")
+        file_ids = {fid for _, fid in entries}
+        files = [f for f in client.ebook_hash_files(detail)
+                 if f["fileId"] in file_ids and f["fileHash"] == doc_hash.lower()]
+        if not files or client.is_ebook_hash_ambiguous(doc_hash) is True:
+            raise BookOrbitHashUnresolved("manifest file or hash no longer confirmed")
+        # Prefer a mapping's exact file when identical hashes occur within one book.
+        preferred = set()
+        if len(files) > 1:
+            for book in _database_service.get_all_books(user_id=user_id):
+                link = _database_service.get_user_bookorbit_link(user_id, book.abs_id)
+                source_id = link.get("ebook_id") if link else None
+                if not source_id and str(book.ebook_source or "").lower() == "bookorbit":
+                    source_id = book.ebook_source_id
+                if str(source_id) == str(bid):
+                    preferred.add(str(book.ebook_source_file_id))
+        selected = min(files, key=lambda f: (
+            str(f["fileId"]) not in preferred,
+            f["filename"].lower() != (Path(filename).name.lower() if filename else ""),
+            f["fileId"],
+        ))
+        logger.info("KOSync: BookOrbit manifest hash %s matched book %s file %s",
+                    doc_hash, bid, selected["fileId"])
+        return {"id": bid, **selected}
+    except BookOrbitHashUnresolved:
+        raise
+    except Exception as exc:
+        raise BookOrbitHashUnresolved("manifest detail confirmation failed") from exc
+
+
 def _resolve_library_ebook_identity(epub_filename: str, doc_hash: Optional[str] = None, *,
                                     download_budget: Optional[_BookOrbitDownloadBudget] = None) -> tuple:
     """Resolve a filesystem EPUB to its library identity.
@@ -1836,6 +1916,9 @@ def _resolve_library_ebook_identity(epub_filename: str, doc_hash: Optional[str] 
                 budget = download_budget or _BookOrbitDownloadBudget(_bookorbit_discovery_limit())
                 if budget.unresolved:
                     raise BookOrbitHashUnresolved("earlier catalog sweep found unresolved evidence")
+                manifest_match = _lookup_bookorbit_manifest_hash(bookorbit, doc_hash, filename=epub_filename)
+                if manifest_match:
+                    return "BookOrbit", str(manifest_match["id"]), str(manifest_match["fileId"]), manifest_match["filename"]
                 parser = _container.ebook_parser()
                 verify = _bookorbit_missing_hash_verifier(bookorbit, parser, doc_hash, budget)
                 match = bookorbit.find_book_by_filename(
@@ -3399,6 +3482,8 @@ def _link_device_hash_pair(content_hash, filename_hash, user_id) -> str:
     current = _database_service.get_kosync_document(content_hash)
     if current and current.linked_abs_id == book.abs_id:
         return "unchanged"
+    if content_hash != book.kosync_doc_id and _bookorbit_mapping_needs_proof(book, user_id):
+        return "unresolved"
     owner = _database_service.get_book_by_kosync_id(content_hash)
     foreign_user = current is not None and current.user_id not in (None, user_id)
     # The same bytes already belong to another book, or are another user's
@@ -4134,6 +4219,14 @@ def _scan_bookorbit_content_hash(client, parser, doc_hash: str, budget: _BookOrb
     Phase 1 cannot prove uniqueness across unseen catalog entries; Phase 2b
     supplies that coverage. Never treat a failed detail as an absent hash.
     """
+    try:
+        manifest_match = _lookup_bookorbit_manifest_hash(client, doc_hash, filename=filename)
+        if manifest_match:
+            return manifest_match
+    except BookOrbitHashUnresolved as exc:
+        budget.unresolved = True
+        logger.info("BookOrbit: content hash %s evidence incomplete; not linking: %s", doc_hash, exc)
+        return None
     if client.is_ebook_hash_ambiguous(doc_hash) is True:
         budget.unresolved = True
         return None
@@ -4950,6 +5043,64 @@ def linked_documents_without_progress(username: str, key: str) -> Optional[dict[
     return _database_service.get_linked_kosync_documents_without_progress(user_id)
 
 
+def _adopt_confirmed_bookorbit_sibling(doc_hash: str, identity: tuple,
+                                       user_id: Optional[int]) -> bool:
+    """Handle an existing owned mapping, including a safe refusal to link.
+
+    Returns True when a mapping already exists so discovery must not create
+    another one. Fresh confirmation and byte comparison occur only in workers.
+    """
+    if user_id is None:
+        return False
+    if get_current_user_id() != user_id:
+        logger.info("BookOrbit sibling %s not linked: reader context mismatch", doc_hash)
+        return True
+    _, ebook_id, file_id, filename = identity
+    books = [book for book in _database_service.get_all_books(user_id=user_id)
+             if reader_bookorbit_ebook_id(_database_service, book, user_id) == ebook_id]
+    if not books:
+        return False
+    if len(books) != 1:
+        logger.info("BookOrbit sibling %s not linked: multiple owned mappings for book %s", doc_hash, ebook_id)
+        return True
+    try:
+        adopt_compatible_bookorbit_sibling(
+            _database_service, _container.ebook_parser(), _discovery_client("bookorbit_client"),
+            books[0], user_id, ebook_id, doc_hash, file_id, filename,
+        )
+    except Exception:
+        logger.info("BookOrbit sibling %s not linked: compatibility or confirmation failed",
+                    doc_hash, exc_info=True)
+    return True
+
+
+def _bookorbit_content_evidence(doc_id: str) -> bool:
+    """Request-path hint only: known content hashes must await worker confirmation."""
+    try:
+        if get_current_user_id() is None or _container.ebook_parser().hash_method != "content":
+            return False
+        client = _discovery_client("bookorbit_client")
+        entries = client.cached_manifest_hash_entries(doc_id)
+        return (isinstance(entries, set) and bool(entries)
+                or client.is_ebook_hash_ambiguous(doc_id) is True
+                or isinstance(client.find_ebook_by_hash(doc_id), dict))
+    except Exception:
+        return False
+
+
+def _bookorbit_mapping_needs_proof(book, user_id: Optional[int]) -> bool:
+    """Filename equality alone cannot prove a BookOrbit content-hash sibling."""
+    try:
+        if _container.ebook_parser().hash_method != "content":
+            return False
+        if str(getattr(book, "ebook_source", "") or "").lower() == "bookorbit":
+            return True
+        return (user_id is not None
+                and reader_bookorbit_ebook_id(_database_service, book, user_id) is not None)
+    except Exception:
+        return False
+
+
 def _resolve_book_by_sibling_hash(doc_id: str, existing_doc=None, *, user_id=None, filename_variants=False):
     """
     Try to resolve an unknown hash to a known book using DB-only lookups.
@@ -4961,25 +5112,25 @@ def _resolve_book_by_sibling_hash(doc_id: str, existing_doc=None, *, user_id=Non
     """
     # Check if this hash has a filename cached (from a prior scan/PUT)
     doc = existing_doc or _database_service.get_kosync_document(doc_id)
-    if doc and doc.filename:
+    if doc and doc.filename and not _bookorbit_content_evidence(doc_id):
         # Find a sibling document with the same filename that's linked to a book
         sibling = _database_service.get_linked_kosync_sibling_by_filename(doc.filename, doc_id)
         if sibling:
             book = _database_service.get_book(sibling.linked_abs_id)
-            if book:
+            if book and not _bookorbit_mapping_needs_proof(book, user_id):
                 logger.info(f"🔗 KOSync: Resolved {doc_id} to '{book.abs_title}' via filename sibling")
                 return book
 
         # Check if the filename matches a book's ebook_filename directly
         book = _database_service.get_book_by_ebook_filename(doc.filename)
-        if book:
+        if book and not _bookorbit_mapping_needs_proof(book, user_id):
             logger.info(f"🔗 KOSync: Resolved {doc_id} to '{book.abs_title}' via ebook filename match")
             return book
 
     # CWA re-exports with embedded metadata on every download, so a reader's copy
     # rarely matches our hash. CWA records each served copy's hash in metadata.db.
     book = _resolve_book_by_cwa_checksum(doc_id)
-    if book or not filename_variants:
+    if book or not filename_variants or _bookorbit_content_evidence(doc_id):
         return book
 
     # After the exact CWA identity: a reordered library filename is a heuristic.
@@ -5177,7 +5328,7 @@ def _resolve_book_by_filename_variants(doc_id: str, user_id=None):
     name without " - " comes last. More than one book in the deciding tier is
     ambiguous and resolves nothing.
     """
-    if not doc_id or not _is_valid_hex_hash(doc_id):
+    if not doc_id or not _is_valid_hex_hash(doc_id) or _bookorbit_content_evidence(doc_id):
         return None
     target = doc_id.lower()
     conflict_key = f"kosync_filename_variant_conflict:{target}"
@@ -5487,7 +5638,7 @@ def _run_get_auto_discovery(doc_id: str, user_id=None) -> None:
         )
         if book:
             if (identity is not None and identity[0] != "BookOrbit"
-                    and str(book.ebook_source or "").lower() == "bookorbit"):
+                    and _bookorbit_mapping_needs_proof(book, user_id)):
                 logger.info("KOSync: BookOrbit identity not confirmed for hash %s; leaving existing mapping unchanged", doc_id)
                 return
             _database_service.link_kosync_document(doc_id, book.abs_id)
@@ -5533,6 +5684,8 @@ def _run_put_auto_discovery_inner(doc_hash_val: str, user_id=None, *, epub_filen
         return
     hash_selected = ebook_identity and ebook_identity[0] == "BookOrbit" and ebook_identity[2] is not None
     if hash_selected:
+        if _adopt_confirmed_bookorbit_sibling(doc_hash_val, ebook_identity, user_id):
+            return
         if not _bookorbit_new_mapping_allowed(doc_hash_val, ebook_identity[1], user_id):
             return
         existing_book = None
@@ -5544,7 +5697,7 @@ def _run_put_auto_discovery_inner(doc_hash_val: str, user_id=None, *, epub_filen
         )
     if existing_book:
         if (ebook_identity is not None and ebook_identity[0] != "BookOrbit"
-                and str(existing_book.ebook_source or "").lower() == "bookorbit"):
+                and _bookorbit_mapping_needs_proof(existing_book, user_id)):
             logger.info("KOSync: BookOrbit identity not confirmed for hash %s; leaving existing mapping unchanged", doc_hash_val)
             return
         _register_hash_for_book(doc_hash_val, existing_book, user_id=user_id)

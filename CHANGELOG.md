@@ -32,6 +32,15 @@ All notable changes to BookBridge will be documented in this file.
   stay unresolved; new mappings record the verified file ID and are saved only if the hash claim succeeds.
   Existing mappings are not replaced by this discovery path.
 
+- **BookOrbit cold hash discovery uses the reader's read-only KOReader catalog.** Readers who
+  have linked their own BookOrbit KOReader credentials can discover an ebook without title
+  searches or per-book catalog scans. A fresh detail check confirms the exact file before
+  linking; duplicate hashes across books remain unresolved. Existing mappings accept a new
+  content-hash sibling only when the available EPUB copies prove position compatibility.
+  Device Sync can keep serving the verified copy while background reconciliation checks a
+  replacement. Reading stats uploads cannot link an unverified copy through its filename.
+  Restart BookBridge to load this change; no database migration or plugin update is needed.
+
 - **KOReader can auto-match BookOrbit ebooks with a subtitle in the EPUB filename.** BookBridge searches
   the title before the subtitle separator and checks the candidate's file before linking it.
 

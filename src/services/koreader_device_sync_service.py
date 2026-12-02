@@ -4,6 +4,7 @@ import logging
 import mimetypes
 import os
 import re
+import tempfile
 import threading
 import time
 from collections import Counter
@@ -11,6 +12,10 @@ from pathlib import Path
 from typing import Optional, Dict
 from urllib.parse import quote
 
+from src.services.bookorbit_hash_compatibility import (
+    adopt_compatible_bookorbit_sibling,
+    reader_bookorbit_ebook_id,
+)
 from src.utils.cache_paths import safe_cache_path
 from src.utils.logging_utils import sanitize_log_data, get_persistent_condition_logger
 
@@ -248,6 +253,13 @@ class KOReaderDeviceSyncService:
                 self._content_hash_cache[path_str] = (signature[0], signature[1], content_hash)
         return content_hash
 
+    def _requires_bookorbit_sibling_proof(self, book) -> bool:
+        """Never pre-link drifted BookOrbit content hashes without reader proof."""
+        return (getattr(self.ebook_parser, "hash_method", None) == "content"
+                and bool(self._select_content_hash(book))
+                and (str(getattr(book, "ebook_source", "") or "").lower() == "bookorbit"
+                     or self.database_service.has_user_bookorbit_link(book.abs_id)))
+
     def _resolve_download_artifact(self, book, link_hashes: bool = True,
                                    allow_revalidation: bool = False,
                                    device_filename: Optional[str] = None) -> Optional[dict]:
@@ -292,6 +304,29 @@ class KOReaderDeviceSyncService:
 
         kosync_hash = self._kosync_hash_for(book, content_hash, device_filename)
         stored_hash = self._select_content_hash(book)
+
+        if (link_hashes and stored_hash and kosync_hash != stored_hash
+                and self._requires_bookorbit_sibling_proof(book)):
+            existing = self.database_service.get_kosync_document(kosync_hash)
+            if not existing or existing.linked_abs_id != abs_id:
+                logger.debug("BookOrbit device artifact %s awaits compatible sibling discovery", abs_id)
+                from src.services.hash_reconciler import signal_reconcile_soon
+
+                signal_reconcile_soon()
+                primary = self.database_service.get_kosync_document(stored_hash)
+                for filename in dict.fromkeys((book.ebook_filename, getattr(primary, "filename", None))):
+                    if not filename or filename == source_filename:
+                        continue
+                    try:
+                        previous = Path(self.ebook_parser.resolve_book_path(filename))
+                        if self._content_hash_for_path(previous) == stored_hash:
+                            source_path, source_filename = previous, filename
+                            content_hash = kosync_hash = stored_hash
+                            break
+                    except (OSError, TypeError, ValueError):
+                        continue
+                else:
+                    return None
 
         linked = False
         # Verify the atomic adoption before serving a hash another book may have claimed.
@@ -396,12 +431,16 @@ class KOReaderDeviceSyncService:
             summary["checked"] += 1
             label = sanitize_log_data(getattr(book, "abs_title", None) or getattr(book, "abs_id", None))
             try:
+                bookorbit_proof = self._requires_bookorbit_sibling_proof(book)
+                if bookorbit_proof and self.user_id is None:
+                    summary["skipped"] += 1
+                    continue
                 # Resolve without linking so a hash claimed by an earlier book in this
                 # same pass can be detected before it is rebound. This is the only
                 # path allowed to re-download an expired copy: it runs in the
                 # background, never inside a device request.
                 resolved = self._resolve_download_artifact(
-                    book, link_hashes=False, allow_revalidation=True,
+                    book, link_hashes=False, allow_revalidation=not bookorbit_proof,
                     device_filename=filename_map.get(str(getattr(book, "abs_id", ""))),
                 )
             except Exception as e:
@@ -417,6 +456,14 @@ class KOReaderDeviceSyncService:
             abs_id = str(getattr(book, "abs_id", "") or "").strip()
             if not doc_hash or not abs_id:
                 summary["skipped"] += 1
+                continue
+
+            if bookorbit_proof:
+                try:
+                    summary[self._reconcile_bookorbit_artifact(book, resolved)] += 1
+                except Exception:
+                    summary["errors"] += 1
+                    logger.warning("🔗 BookOrbit hash reconcile failed for '%s'", label, exc_info=True)
                 continue
 
             # In filename mode the content hash differs and is bound too, for the
@@ -477,6 +524,52 @@ class KOReaderDeviceSyncService:
             summary["conflicts"], summary["errors"],
         )
         return summary
+
+    def _reconcile_bookorbit_artifact(self, book, resolved: dict) -> str:
+        """Promote a local or staged file only after reader-scoped proof."""
+        if self.user_id is None or self.bookorbit_client is None:
+            return "skipped"
+        ebook_id = reader_bookorbit_ebook_id(self.database_service, book, self.user_id)
+        if not ebook_id:
+            return "skipped"
+        path, filename, doc_hash = resolved["path"], resolved["source_filename"], resolved["kosync_hash"]
+        file_id = str(book.ebook_source_file_id) if book.ebook_source_file_id else None
+        existing = self.database_service.get_kosync_document(doc_hash)
+        if doc_hash != book.kosync_doc_id and (not existing or existing.linked_abs_id != book.abs_id):
+            linked = adopt_compatible_bookorbit_sibling(
+                self.database_service, self.ebook_parser, self.bookorbit_client, book, self.user_id,
+                ebook_id, doc_hash, file_id, filename, artifact=path,
+            )
+            return "linked" if linked else "skipped"
+        if (str(book.ebook_source or "").lower() != "bookorbit"
+                or str(book.ebook_source_id) != ebook_id
+                or not self._is_within_cache_dir(path) or not self._hosted_cache_expired(path)):
+            return "skipped"
+
+        # Keep the readable cached copy in place while downloading and proving
+        # the replacement. Readers can continue downloading it during the pass.
+        with tempfile.TemporaryDirectory(dir=self.epub_cache_dir, prefix=".bookorbit-refresh-") as folder:
+            staged = Path(folder) / path.name
+            linked = False
+            if self._download_from_bookorbit(book, filename, staged):
+                staged_hash = self.ebook_parser.get_kosync_content_id(staged)
+                if staged_hash == doc_hash:
+                    path.touch()
+                    return "skipped"
+                if staged_hash:
+                    linked = adopt_compatible_bookorbit_sibling(
+                        self.database_service, self.ebook_parser, self.bookorbit_client, book,
+                        self.user_id, ebook_id, staged_hash, file_id, filename, artifact=staged,
+                    )
+                    # Already proven during an earlier pass, possibly before a
+                    # cache swap failed. Reuse the guarded binding.
+                    doc = self.database_service.get_kosync_document(staged_hash)
+                    if doc and doc.linked_abs_id == book.abs_id:
+                        os.replace(staged, path)
+                        return "linked" if linked else "skipped"
+            # Keep the old cache for a full TTL before trying again.
+            path.touch()
+        return "skipped"
 
     def _build_preferred_filename(self, book, suffix: str) -> str:
         base = str(getattr(book, "abs_title", "") or "").strip()

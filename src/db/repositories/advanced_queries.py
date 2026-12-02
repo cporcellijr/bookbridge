@@ -8,6 +8,7 @@ from ..models import (
     KosyncDocument,
     KosyncUserProgress,
     UserBook,
+    UserBookOrbitLink,
     CalibreLibraryFile,
 )
 from src.utils.ebook_sources import source_name_variants
@@ -175,6 +176,55 @@ class AdvancedQueriesMixin:
         with self.get_session() as session:
             return self._adopt_kosync_document_in_session(
                 session, document_hash, abs_id, expected_storyteller_uuid, owner_user_id,
+            )
+
+    def adopt_bookorbit_sibling_hash(self, document_hash: str, book: Book, user_id: int,
+                                      ebook_id: str, file_id: str, filename: str,
+                                      expected_hashes: set[str]) -> bool:
+        """Atomically recheck a reader's mapping and all proved hashes before adoption."""
+        from sqlalchemy import text
+
+        if user_id is None or not document_hash or not book.kosync_doc_id:
+            return False
+        with self.get_session() as session:
+            session.execute(text("BEGIN IMMEDIATE"))
+            current = session.get(Book, book.abs_id)
+            if current is None or any(getattr(current, attr) != getattr(book, attr) for attr in (
+                    "kosync_doc_id", "ebook_source", "ebook_source_id", "ebook_source_file_id",
+                    "ebook_filename", "original_ebook_filename")):
+                return False
+            if not session.query(UserBook).filter_by(user_id=user_id, abs_id=book.abs_id).first():
+                return False
+            links = session.query(UserBookOrbitLink).filter_by(abs_id=book.abs_id).all()
+            own = next((link for link in links if link.user_id == user_id), None)
+            if own and own.ebook_id:
+                mapped_id = own.ebook_id
+            elif not links and str(current.ebook_source or "").lower() == "bookorbit":
+                mapped_id = current.ebook_source_id
+            else:
+                return False
+            if str(mapped_id) != ebook_id:
+                return False
+            if any(link.ebook_id and str(link.ebook_id) != ebook_id for link in links):
+                return False
+            if current.ebook_source_file_id:
+                if str(current.ebook_source_file_id) != file_id:
+                    return False
+            elif current.original_ebook_filename != filename:
+                return False
+            actual_hashes = {current.kosync_doc_id}
+            actual_hashes.update(h for h, in session.query(KosyncDocument.document_hash).filter_by(
+                linked_abs_id=book.abs_id,
+            ).all())
+            if actual_hashes != expected_hashes or document_hash in actual_hashes:
+                return False
+            if session.query(KosyncUserProgress).filter(
+                KosyncUserProgress.document_hash == document_hash,
+                KosyncUserProgress.user_id != user_id,
+            ).first():
+                return False
+            return self._adopt_kosync_document_in_session(
+                session, document_hash, book.abs_id, owner_user_id=user_id,
             )
 
     @staticmethod

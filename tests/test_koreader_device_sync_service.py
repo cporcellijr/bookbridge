@@ -411,7 +411,7 @@ class TestKOReaderDeviceSyncService(unittest.TestCase):
                 abs_id="abs-1",
                 abs_title="Jackknife",
                 original_ebook_filename="Jackknife.epub",
-                kosync_doc_id="stale-hash",
+                kosync_doc_id="hash-Jackknife",
                 ebook_source="BookOrbit",
                 ebook_source_id="42",
                 status="active",
@@ -424,6 +424,19 @@ class TestKOReaderDeviceSyncService(unittest.TestCase):
         self.assertEqual(manifest["books"][0]["content_hash"], "hash-Jackknife")
         self.assertEqual((self.cache_dir / "Jackknife.epub").read_bytes(), b"bookorbit-epub")
         self.service.bookorbit_client.download_book.assert_called_once_with("42")
+
+    def test_bookorbit_changed_hash_not_prelinked_by_reconcile_or_manifest(self):
+        self._write_book_file("drifted.epub")
+        self.db.save_book(Book(abs_id="abs-1", abs_title="Book",
+                               original_ebook_filename="drifted.epub",
+                               kosync_doc_id="old-hash", ebook_source="BookOrbit",
+                               ebook_source_id="42", status="active"))
+        self.db.ensure_linked_kosync_document("old-hash", "abs-1")
+        self.assertEqual(self.service.reconcile_hashes()["linked"], 0)
+        self.assertEqual(self.service.build_manifest()["books"], [])
+        self.assertIsNone(self.db.get_kosync_document("hash-drifted"))
+        self.assertEqual(self.db.get_kosync_document("old-hash").linked_abs_id, "abs-1")
+        self.assertEqual(self.db.get_book("abs-1").kosync_doc_id, "old-hash")
 
     def test_manifest_downloads_kavita_source_by_mapped_chapter_id(self):
         """Natural Kavita filenames still resolve through ebook_source_id."""
