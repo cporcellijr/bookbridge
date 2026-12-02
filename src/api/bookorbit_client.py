@@ -1344,6 +1344,7 @@ class BookOrbitClient:
         - the portion before the first " - " (often the title)
         - stem with leading volume/series prefix AND trailing year both stripped
         - the portion before the first " - " of the above
+        - the title before an underscore-space subtitle separator in that stem
         - stem with leading volume/series prefix stripped
         - the portion before the first " - " of the above
         - stem with trailing parenthesised year stripped
@@ -1387,6 +1388,9 @@ class BookOrbitClient:
         _add_query(queries, stem_no_both)
         if " - " in stem_no_both:
             _add_query(queries, stem_no_both.split(" - ", 1)[0].strip())
+
+        if "_ " in stem_no_both:
+            _add_query(queries, stem_no_both.split("_ ", 1)[0])
 
         stem_no_series = _strip_leading_series(stem)
         _add_query(queries, stem_no_series)

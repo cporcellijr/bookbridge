@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 from flask import Flask
 
 from src.api import kosync_server
+from src.api.bookorbit_client import BookOrbitClient
 from src.db.database_service import DatabaseService
 from src.db.models import Book, KosyncDocument, State
 from src.utils.time_utils import utcnow
@@ -87,13 +88,14 @@ class TestUnmatchedDiscovery(unittest.TestCase):
         self.assertEqual(response.status_code, expected_status)
         return response
 
-    def _put(self, percentage, *, device_id="K", doc_hash=None, user_id=None):
+    def _put(self, percentage, *, device_id="K", doc_hash=None, user_id=None,
+             epub_filename="Unmatched Book.epub"):
         uid = self.user.id if user_id is None else user_id
         with (
             patch.object(kosync_server, "authenticate_kosync", return_value=(True, uid)),
             patch.object(kosync_server, "_resolve_book_by_sibling_hash", return_value=None),
             patch.object(kosync_server, "_resolve_book_by_cwa_checksum", return_value=None),
-            patch.object(kosync_server, "_try_find_epub_by_hash", return_value="Unmatched Book.epub"),
+            patch.object(kosync_server, "_try_find_epub_by_hash", return_value=epub_filename),
             patch.object(kosync_server._discovery_executor, "submit", side_effect=_run_on_discovery_thread),
         ):
             response = self.client.put(
@@ -143,6 +145,50 @@ class TestUnmatchedDiscovery(unittest.TestCase):
         self.assertEqual(link["ebook_id"], "42")
         self.assertIsNone(get_current_user_id())
         self.container.bookorbit_client.assert_not_called()
+
+    @patch.dict(os.environ, {"BOOKORBIT_ENABLED": "true"})
+    def test_forward_put_links_bookorbit_ebook_with_subtitle_in_filename(self):
+        title = "How I got Laid and Survived The Alien Apocalypse"
+        filename = (
+            f"{title}_ A Sci-fi, Time Travel, Alien Invasion, Harem Fantasy, "
+            "Sci-Fi Erotica, Alternate History Story. (John Price_ You Must Save The Human Race.) (2022).epub"
+        )
+        self.container.ebook_parser.return_value.get_book_metadata.return_value = {
+            "title": title, "author": "John Price",
+        }
+        bookorbit = BookOrbitClient(credentials={
+            "BOOKORBIT_SERVER": "http://bookorbit.invalid",
+            "BOOKORBIT_API_KEY": "test-key",
+            "__allow_global_fallback__": False,
+        })
+        self.bundle.bookorbit_client = bookorbit
+
+        def search(query, limit=20):
+            return [{"id": 99, "title": title}, {"id": 6532, "title": title}] if query == title else []
+
+        details = {
+            99: {"files": [{"filename": "Different Edition.epub", "format": "epub"}]},
+            6532: {"files": [{"filename": filename, "format": "epub"}]},
+        }
+        with (
+            patch.object(bookorbit, "_search_raw", side_effect=search),
+            patch.object(bookorbit, "get_book_detail", side_effect=details.get),
+            patch.object(bookorbit, "get_book_by_id", return_value={"id": 6532}),
+            patch.object(bookorbit, "_llm_match_from_cache", return_value=None),
+        ):
+            self.assertEqual(self._put(0.20, epub_filename=filename).status_code, 200)
+            with self.assertLogs(kosync_server.logger, level="INFO") as logs:
+                response = self._put(0.25, epub_filename=filename)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(any(
+            f"KOSync: Scheduled auto-discovery for unmapped document {self.hash}" in message
+            for message in logs.output
+        ))
+        book = self.db.get_book_by_kosync_id(self.hash)
+        self.assertEqual(book.sync_mode, "ebook_only")
+        self.assertEqual((book.ebook_source, book.ebook_source_id), ("BookOrbit", "6532"))
+        self.assertEqual(self.db.get_user_bookorbit_link(self.user.id, book.abs_id)["ebook_id"], "6532")
 
     def test_open_known_unlinked_document_does_not_match(self):
         self.db.save_kosync_document(KosyncDocument(

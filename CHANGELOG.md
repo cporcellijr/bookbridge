@@ -24,6 +24,9 @@ All notable changes to BookBridge will be documented in this file.
 
 ### Fixed
 
+- **KOReader can auto-match BookOrbit ebooks with a subtitle in the EPUB filename.** BookBridge searches
+  the title before the subtitle separator and checks the candidate's file before linking it.
+
 - **Book Requests now adds newly paired BookOrbit ebooks to your configured shelf (Kobo by default).**
   The exact ebook is added when its audiobook pairing is saved, including when the audio is in
   Audiobookshelf. Existing pairings are not re-shelved, so books you remove stay removed. A shelf
