@@ -422,6 +422,24 @@ class KavitaClient:
                 return self.get_book_by_id(book_id, allow_refresh=False)
         return None
 
+    def find_book_by_koreader_hash(
+        self, doc_hash: str, allow_refresh: bool = True
+    ) -> Optional[dict]:
+        """Return the one cataloged EPUB whose Kavita-computed KOReader hash matches.
+
+        A hash shared by several chapters is ambiguous and returns None.
+        """
+        target = str(doc_hash or "").strip().lower()
+        if not target:
+            return None
+        if allow_refresh:
+            books = self.get_all_books()
+        else:
+            with self._cache_lock:
+                books = list(self._book_cache.values())
+        matches = [b for b in books if str(b.get("koreader_hash") or "").lower() == target]
+        return matches[0] if len(matches) == 1 else None
+
     def download_book(self, book_id: str | int) -> Optional[bytes]:
         key = str(book_id or "").strip()
         if not key:

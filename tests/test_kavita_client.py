@@ -94,6 +94,30 @@ def test_catalog_expands_epub_chapters_and_preserves_koreader_hash():
     assert client.find_book_by_filename("The Example.epub", allow_refresh=False) == books[0]
 
 
+def test_find_book_by_koreader_hash_ignores_case_and_rejects_duplicates():
+    # Live Kavita returns the hash uppercase; KOReader sends it lowercase.
+    client = KavitaClient(credentials=_credentials())
+    client.get_all_books = MagicMock(return_value=[
+        {"id": "1", "koreader_hash": "568A885D1AFA7A979C55131E67D7C2B0"},
+        {"id": "2", "koreader_hash": "AAAA"},
+        {"id": "3", "koreader_hash": "aaaa"},
+        {"id": "4", "koreader_hash": ""},
+    ])
+
+    assert client.find_book_by_koreader_hash("568a885d1afa7a979c55131e67d7c2b0")["id"] == "1"
+    assert client.find_book_by_koreader_hash("aaaa") is None
+    assert client.find_book_by_koreader_hash("") is None
+    assert client.find_book_by_koreader_hash("f" * 32) is None
+
+
+def test_find_book_by_koreader_hash_without_refresh_reads_only_the_cache():
+    client = KavitaClient(credentials=_credentials())
+    client.get_all_books = MagicMock(side_effect=AssertionError("refreshed"))
+    client._index_books([{"id": "7", "fileName": "a.epub", "koreader_hash": "BEEF"}], replace=True)
+
+    assert client.find_book_by_koreader_hash("beef", allow_refresh=False)["id"] == "7"
+
+
 def test_catalog_filters_to_selected_library_and_epubs():
     client = KavitaClient(credentials=_credentials())
     client._series_for_query = MagicMock(return_value=[

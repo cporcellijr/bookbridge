@@ -1954,7 +1954,8 @@ def _resolve_library_ebook_identity(epub_filename: str, doc_hash: Optional[str] 
     try:
         kavita = _discovery_client("kavita_client")
         if kavita and kavita.is_configured():
-            match = kavita.find_book_by_filename(epub_filename, allow_refresh=False)
+            match = ((doc_hash and kavita.find_book_by_koreader_hash(doc_hash, allow_refresh=False))
+                     or kavita.find_book_by_filename(epub_filename, allow_refresh=False))
             if match and match.get("id") is not None:
                 return "Kavita", str(match["id"]), None, None
     except Exception as e:
@@ -4433,6 +4434,39 @@ def _scan_bookorbit_for_hash(doc_hash: str, *, return_identity: bool = False,
     return None
 
 
+def _find_epub_by_kavita_hash(doc_hash: str) -> Optional[str]:
+    """Fetch the Kavita EPUB whose stored KOReader hash matches, after checking its bytes."""
+    parser = _container.ebook_parser()
+    if parser.hash_method != "content":
+        return None
+    try:
+        kavita = _discovery_client("kavita_client")
+        if not kavita or not kavita.is_configured():
+            return None
+        book = kavita.find_book_by_koreader_hash(doc_hash)
+        if not book:
+            return None
+        filename = book["fileName"]
+        cache_dir = _container.data_dir() / "epub_cache"
+        cache_path = safe_cache_path(cache_dir, filename)
+        if cache_path is None:
+            logger.warning("KOSync: refused unsafe cache filename '%s'", filename)
+            return None
+        content = kavita.download_book(book["id"])
+        if not content or parser.get_kosync_id_from_bytes(filename, content) != doc_hash:
+            logger.info("KOSync: Kavita file for hash %s (chapter %s) did not match its bytes; not linking",
+                        doc_hash, book["id"])
+            return None
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cache_path.write_bytes(content)
+        _cache_kosync_metadata(doc_hash, filename, 'kavita')
+        logger.info(f"📚 Matched EPUB via Kavita hash: {filename}")
+        return filename
+    except Exception as e:
+        logger.debug(f"Kavita hash discovery failed for {doc_hash}: {e}", exc_info=True)
+        return None
+
+
 def _try_find_epub_by_hash(doc_hash: str, *,
                            download_budget: Optional[_BookOrbitDownloadBudget] = None) -> Optional[str | dict]:
     """Try to find matching EPUB file for a KOSync document hash."""
@@ -4472,6 +4506,10 @@ def _try_find_epub_by_hash(doc_hash: str, *,
 
         # Fallback to BookOrbit (API-hosted library with no local files)
         matched = _scan_bookorbit_for_hash(doc_hash, return_identity=True, download_budget=download_budget)
+        if matched:
+            return matched
+
+        matched = _find_epub_by_kavita_hash(doc_hash)
         if matched:
             return matched
 

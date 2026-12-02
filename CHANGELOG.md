@@ -14,6 +14,11 @@ All notable changes to BookBridge will be documented in this file.
   poll timer, which read every book one by one, to get quick hand-offs. With **Wait until you pause** on, the
   sync runs once you have stopped for about 90 seconds, not after every position BookOrbit saves while you listen.
 
+- **KOReader finds Kavita ebooks by their exact file.** Kavita stores the same file hash KOReader uses, so
+  when you open a book BookBridge doesn't know yet, it now asks Kavita for that hash. It downloads the
+  matching EPUB, checks it is the same file and links it, even when the filename on your device is different.
+  Before, a Kavita ebook matched only when the filenames agreed.
+
 ### Changed
 
 - **Story so far works with any AI provider and follows the main AI switch.** It used to talk only to an
