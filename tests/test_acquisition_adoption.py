@@ -802,7 +802,7 @@ class TestSettingAndMigration(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         cfg = Config(str(root / "alembic.ini"))
         cfg.set_main_option("script_location", str(root / "alembic"))
-        self.assertEqual(ScriptDirectory.from_config(cfg).get_heads(), ["d2a6f1c8e3b4"])
+        self.assertEqual(ScriptDirectory.from_config(cfg).get_heads(), ["e5b9c3a7d1f8"])
 
 
 class TestPairAbsCopy(AdoptionBase):

@@ -21,6 +21,11 @@ All notable changes to BookBridge will be documented in this file.
 
 ### Changed
 
+- **The database is much smaller.** Read-along timing maps are now stored compressed, and the
+  backup maps left behind by deleted books are removed. On one library this took the database from
+  1 GB to under 200 MB. The first start after updating converts the existing maps and compacts the
+  file, which can add a few minutes to that one start on a large library.
+
 - **Cached ebooks are no longer downloaded again when nothing changed.** Books BookBridge keeps its own
   copy of (for example, BookOrbit ebooks with no local file) used to be fetched again in full every 6 hours.
   BookBridge then had to re-read the book, which could take over 10 seconds for a large one and made

@@ -946,7 +946,12 @@ class BooksMixin:
             session.query(BookSyncMarker).filter(
                 BookSyncMarker.abs_id == abs_id
             ).delete(synchronize_session=False)
-            
+            # No ORM relationship cascades this one: deleted books left their
+            # backup maps behind (283 MB of orphans on one install).
+            session.query(BookAlignmentBackup).filter(
+                BookAlignmentBackup.abs_id == abs_id
+            ).delete(synchronize_session=False)
+
             book = session.query(Book).filter(Book.abs_id == abs_id).first()
             if book:
                 session.delete(book)  # Cascade handles states and jobs; reading sessions are kept as history
