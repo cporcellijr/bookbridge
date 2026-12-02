@@ -499,8 +499,8 @@ def test_kosync_auto_map_keeps_grimmory_id_for_all_source_spellings(monkeypatch,
     monkeypatch.setattr(kosync_server, "_manager", None)
     monkeypatch.setattr(
         kosync_server,
-        "_resolve_library_ebook_source",
-        lambda _filename, _doc_hash=None: (source, "4"),
+        "_resolve_library_ebook_identity",
+        lambda _filename, _doc_hash=None: (source, "4", None, None),
     )
 
     result = kosync_server._auto_map_ebook_to_audiobook(

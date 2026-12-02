@@ -172,6 +172,16 @@ class AdvancedQueriesMixin:
         With ``owner_user_id``, an existing row is adopted only when it belongs to no
         user or to that user, so another reader's document is never linked.
         """
+        with self.get_session() as session:
+            return self._adopt_kosync_document_in_session(
+                session, document_hash, abs_id, expected_storyteller_uuid, owner_user_id,
+            )
+
+    @staticmethod
+    def _adopt_kosync_document_in_session(session, document_hash: str, abs_id: str,
+                                          expected_storyteller_uuid: Optional[str] = None,
+                                          owner_user_id: object = _ANY_USER) -> bool:
+        """Execute the guarded adoption inside the caller's transaction."""
         if not document_hash or not abs_id:
             return False
         from sqlalchemy import exists, literal, or_, select
@@ -193,13 +203,12 @@ class AdvancedQueriesMixin:
                 target.exists(), ~foreign_primary,
             ),
         )
-        with self.get_session() as session:
-            result = session.execute(stmt.on_conflict_do_update(
-                index_elements=["document_hash"],
-                set_={"linked_abs_id": abs_id, "last_updated": now},
-                where=adoptable,
-            ))
-            return bool(result.rowcount)
+        result = session.execute(stmt.on_conflict_do_update(
+            index_elements=["document_hash"],
+            set_={"linked_abs_id": abs_id, "last_updated": now},
+            where=adoptable,
+        ))
+        return bool(result.rowcount)
 
     def ensure_linked_kosync_document(self, document_hash: str, abs_id: str) -> bool:
         """Ensure a KosyncDocument row exists for ``document_hash`` and is linked to ``abs_id``.

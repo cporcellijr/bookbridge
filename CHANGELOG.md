@@ -24,6 +24,14 @@ All notable changes to BookBridge will be documented in this file.
 
 ### Fixed
 
+- **KOReader discovery uses BookOrbit content hashes to identify the exact ebook file.** BookBridge checks
+  current hashes in the reader’s own BookOrbit details before guessing from a filename. Renamed ebooks
+  can match without downloading them to calculate a hash, same-name files with different known hashes
+  cannot match, and competing candidates are checked before linking. Missing provider hashes require
+  exact-file byte verification within the configured download budget. Ambiguous or inconclusive matches
+  stay unresolved; new mappings record the verified file ID and are saved only if the hash claim succeeds.
+  Existing mappings are not replaced by this discovery path.
+
 - **KOReader can auto-match BookOrbit ebooks with a subtitle in the EPUB filename.** BookBridge searches
   the title before the subtitle separator and checks the candidate's file before linking it.
 

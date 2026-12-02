@@ -26,6 +26,7 @@ from typing import Optional
 from flask import Blueprint, jsonify, request, send_file, g
 from flask.typing import ResponseReturnValue
 
+from src.api.bookorbit_client import BookOrbitHashUnresolved
 from src.api.booklore_client import BookloreClient
 from src.utils.language_key import language_key
 from src.api.hardcover_client import HardcoverClient
@@ -1810,28 +1811,61 @@ def _select_auto_map_candidate(ebook_meta, candidates):
     return best, "agreement"
 
 
-def _resolve_library_ebook_source(epub_filename, doc_hash: Optional[str] = None):
+class _BookOrbitDownloadBudget:
+    """One discovery's remaining byte-verification attempts (never shared across readers)."""
+
+    def __init__(self, remaining: int) -> None:
+        self.remaining = remaining
+        self.unresolved = False
+
+
+def _resolve_library_ebook_identity(epub_filename: str, doc_hash: Optional[str] = None, *,
+                                    download_budget: Optional[_BookOrbitDownloadBudget] = None) -> tuple:
     """Resolve a filesystem EPUB to its library identity.
 
     The mapping must reference the library copy by source id so progress actually
     syncs to BookOrbit/Grimmory/Kavita rather than treating it as a bare local file.
     With ``doc_hash``, CWA's checksum history is the last fallback (a CWA download).
-    Returns (source, source_id) or (None, None).
+    Returns source, book ID, file ID and confirmed provider filename.
     """
     try:
         bookorbit = _discovery_client("bookorbit_client")
         if bookorbit and bookorbit.is_configured():
-            match = bookorbit.find_book_by_filename(epub_filename, allow_refresh=True)
-            if match and match.get("id") is not None:
-                return "BookOrbit", str(match["id"])
+            content_mode = doc_hash and _container.ebook_parser().hash_method == "content"
+            if content_mode:
+                budget = download_budget or _BookOrbitDownloadBudget(_bookorbit_discovery_limit())
+                if budget.unresolved:
+                    raise BookOrbitHashUnresolved("earlier catalog sweep found unresolved evidence")
+                parser = _container.ebook_parser()
+                verify = _bookorbit_missing_hash_verifier(bookorbit, parser, doc_hash, budget)
+                match = bookorbit.find_book_by_filename(
+                    epub_filename, allow_refresh=True, content_hash=doc_hash, verify_missing_hash=verify,
+                )
+                if isinstance(match, dict) and _bookorbit_discovery_limit() > 0:
+                    match = _scan_bookorbit_content_hash(
+                        bookorbit, parser, doc_hash, budget, filename=epub_filename,
+                        known_match=match, verify_missing_hash=verify,
+                    )
+                    if not isinstance(match, dict):
+                        raise BookOrbitHashUnresolved("catalog did not confirm the local file's BookOrbit match")
+                if isinstance(match, dict):
+                    logger.info("KOSync: BookOrbit content hash %s matched book %s file %s",
+                                doc_hash, match["id"], match["fileId"])
+                    return "BookOrbit", str(match["id"]), str(match["fileId"]), match["filename"]
+            else:
+                match = bookorbit.find_book_by_filename(epub_filename, allow_refresh=True)
+                if match and match.get("id") is not None:
+                    return "BookOrbit", str(match["id"]), None, None
+    except BookOrbitHashUnresolved:
+        raise
     except Exception as e:
-        logger.debug(f"Auto-map: BookOrbit filename resolve failed: {e}")
+        logger.debug(f"Auto-map: BookOrbit filename resolve failed: {e}", exc_info=True)
     try:
         booklore = _discovery_client("booklore_client")
         if booklore and booklore.is_configured():
             match = booklore.find_book_by_filename(epub_filename, allow_refresh=False)
             if match and match.get("id") is not None:
-                return "BookLore", str(match["id"])
+                return "BookLore", str(match["id"]), None, None
     except Exception as e:
         logger.debug(f"Auto-map: Grimmory filename resolve failed: {e}")
     try:
@@ -1839,15 +1873,55 @@ def _resolve_library_ebook_source(epub_filename, doc_hash: Optional[str] = None)
         if kavita and kavita.is_configured():
             match = kavita.find_book_by_filename(epub_filename, allow_refresh=False)
             if match and match.get("id") is not None:
-                return "Kavita", str(match["id"])
+                return "Kavita", str(match["id"]), None, None
     except Exception as e:
         logger.debug(f"Auto-map: Kavita filename resolve failed: {e}")
     if doc_hash:
         from src.services.cwa_checksum_resolver import find_calibre_book_id
         calibre_book_id = find_calibre_book_id(doc_hash)
         if calibre_book_id:
-            return "CWA", calibre_book_id
-    return None, None
+            return "CWA", calibre_book_id, None, None
+    return None, None, None, None
+
+def _resolve_library_ebook_source(epub_filename: str, doc_hash: Optional[str] = None) -> tuple:
+    """Return the library source and book ID for an ebook."""
+    try:
+        return _resolve_library_ebook_identity(epub_filename, doc_hash)[:2]
+    except BookOrbitHashUnresolved as exc:
+        logger.info("BookOrbit: content hash %s evidence incomplete; not linking: %s",
+                    doc_hash, exc, exc_info=True)
+        return None, None
+
+
+def _bookorbit_hash_ambiguous(doc_hash: str) -> bool:
+    """Block automatic linking when a reader's detail index proves a collision."""
+    try:
+        if _container.ebook_parser().hash_method != "content":
+            return False
+        client = _discovery_client("bookorbit_client")
+        return bool(client and client.is_configured() and client.is_ebook_hash_ambiguous(doc_hash) is True)
+    except Exception as exc:
+        logger.debug("Auto-map: BookOrbit hash ambiguity check failed: %s", exc, exc_info=True)
+        return False
+
+
+def _bookorbit_new_mapping_allowed(doc_hash: str, source_id: str, user_id: Optional[int]) -> bool:
+    """Phase one creates new mappings only; never replaces a mapped book or document."""
+    doc = _database_service.get_kosync_document(doc_hash)
+    if (doc and (doc.linked_abs_id or (user_id is not None and doc.user_id not in (None, user_id)))) or (
+        user_id is not None and _database_service.kosync_document_has_other_user_progress(doc_hash, user_id)
+    ) or _database_service.get_book_by_kosync_id(doc_hash):
+        logger.info("KOSync: BookOrbit hash %s already has an owner; not creating a mapping", doc_hash)
+        return False
+    for book in _database_service.get_all_books(user_id=user_id):
+        link = _database_service.get_user_bookorbit_link(user_id, book.abs_id) if user_id is not None else None
+        bid = link.get("ebook_id") if link else None
+        if not bid and str(book.ebook_source or "").lower() == "bookorbit":
+            bid = book.ebook_source_id
+        if str(bid) == source_id:
+            logger.info("KOSync: BookOrbit book %s already has a mapping; leaving its hashes unchanged", source_id)
+            return False
+    return True
 
 
 def _resolve_abs_ebook_item(epub_filename) -> Optional[str]:
@@ -1871,7 +1945,7 @@ def _resolve_abs_ebook_item(epub_filename) -> Optional[str]:
     return None
 
 
-def _auto_map_ebook_to_audiobook(doc_hash_val, epub_filename, candidate, reason, user_id=None):
+def _auto_map_ebook_to_audiobook(doc_hash_val, epub_filename, candidate, reason, user_id=None, *, ebook_identity=None):
     """Create a full ebook↔audiobook mapping and link the KOSync document. Returns Book or None."""
     try:
         mapping_service = _container.book_mapping_service()
@@ -1879,29 +1953,43 @@ def _auto_map_ebook_to_audiobook(doc_hash_val, epub_filename, candidate, reason,
         logger.warning(f"Auto-map: book mapping service unavailable: {e}", exc_info=True)
         return None
 
-    ebook_source, ebook_source_id = _resolve_library_ebook_source(epub_filename, doc_hash_val)
+    try:
+        ebook_source, ebook_source_id, ebook_source_file_id, provider_filename = (
+            ebook_identity if ebook_identity is not None
+            else _resolve_library_ebook_identity(epub_filename, doc_hash_val)
+        )
+    except BookOrbitHashUnresolved as exc:
+        logger.info("BookOrbit: content hash %s evidence incomplete; not linking: %s",
+                    doc_hash_val, exc, exc_info=True)
+        return None
     abs_ebook_item_id = _resolve_abs_ebook_item(epub_filename)
+    hash_selected = ebook_source == "BookOrbit" and ebook_source_file_id is not None
+    if hash_selected and not _bookorbit_new_mapping_allowed(doc_hash_val, ebook_source_id, user_id):
+        return None
 
     audio_source = candidate.get("audio_source") or "abs"
     saved = mapping_service.create_audio_mapping_from_match(
         audio_source=audio_source,
         audio_source_id=candidate["abs_id"],
         audio_title=candidate["title"],
-        ebook_filename=epub_filename,
+        ebook_filename=provider_filename or epub_filename,
         audio_duration=candidate.get("duration") or None,
         audio_cover_url=f"/api/cover-proxy/{candidate['abs_id']}" if audio_source == "abs" else None,
         ebook_source=ebook_source,
         ebook_source_id=ebook_source_id,
+        ebook_source_file_id=ebook_source_file_id,
         booklore_ebook_id=ebook_source_id if is_grimmory_source(ebook_source) else None,
         kosync_doc_id=doc_hash_val,
         user_id=user_id,
         abs_ebook_item_id=abs_ebook_item_id,
+        **({"create_only": True} if hash_selected else {}),
     )
     if not saved:
         return None
 
     try:
-        _database_service.link_kosync_document(doc_hash_val, saved.abs_id)
+        if not hash_selected:
+            _database_service.link_kosync_document(doc_hash_val, saved.abs_id)
     except Exception as e:
         logger.debug(f"Auto-map: link_kosync_document failed: {e}")
     try:
@@ -1922,9 +2010,10 @@ def _auto_map_ebook_to_audiobook(doc_hash_val, epub_filename, candidate, reason,
     return saved
 
 
-def _bookorbit_edition_audio_candidate(epub_filename, doc_hash=None):
+def _bookorbit_edition_audio_candidate(epub_filename, doc_hash=None, *, ebook_identity=None):
     """The one unmapped BookOrbit audiobook BookOrbit groups with this EPUB as an edition, else None."""
-    source, source_id = _resolve_library_ebook_source(epub_filename, doc_hash)
+    source, source_id = (ebook_identity[:2] if ebook_identity is not None
+                         else _resolve_library_ebook_source(epub_filename, doc_hash))
     if source != "BookOrbit":
         return None
     try:
@@ -4005,15 +4094,148 @@ def _bookorbit_discovery_limit() -> int:
         return 40
 
 
-def _scan_bookorbit_for_hash(doc_hash: str) -> Optional[str]:
-    """Hash BookOrbit-hosted ebooks looking for doc_hash. Returns filename or None.
+_BOOKORBIT_DETAIL_CHECK_CAP = 200
 
-    BookOrbit has no local files and no bulk-hash endpoint, so a match costs one
-    download per candidate. Tracked books are checked before unmatched catalog
-    entries, already-cached copies are hashed from disk, and downloads are
-    capped — an unbounded sweep of a large library would be far more expensive
-    than the miss it is trying to avoid.
+
+def _bookorbit_missing_hash_verifier(client, parser, doc_hash: str, budget: _BookOrbitDownloadBudget):
+    """Verify exact unhashed files, reusing bytes only for an identified revision."""
+    verified = {}
+
+    def verify(candidate: dict) -> bool:
+        version = candidate.get("contentVersion")
+        key = (str(candidate["id"]), str(candidate["fileId"]), candidate["filename"], version)
+        if version and key in verified:
+            return verified[key]
+        if budget.remaining <= 0:
+            raise RuntimeError("BookOrbit content hash verification download budget exhausted")
+        budget.remaining -= 1
+        content = client.download_book(
+            candidate["id"], ebook_filename=candidate["filename"],
+            ebook_file_id=candidate["fileId"],
+        )
+        if not content:
+            raise RuntimeError("BookOrbit exact ebook could not be downloaded for hash verification")
+        actual = parser.get_kosync_id_from_bytes(candidate["filename"], content)
+        if not actual:
+            raise RuntimeError("BookOrbit exact ebook could not be hashed")
+        matches = actual.lower() == doc_hash.lower()
+        if version:
+            verified[key] = matches
+        return matches
+
+    return verify
+
+
+def _scan_bookorbit_content_hash(client, parser, doc_hash: str, budget: _BookOrbitDownloadBudget, *,
+                                 filename: Optional[str] = None, known_match: Optional[dict] = None,
+                                 verify_missing_hash=None) -> Optional[dict]:
+    """Check a bounded catalog window, then search the matched filename for rivals.
+
+    Phase 1 cannot prove uniqueness across unseen catalog entries; Phase 2b
+    supplies that coverage. Never treat a failed detail as an absent hash.
     """
+    if client.is_ebook_hash_ambiguous(doc_hash) is True:
+        budget.unresolved = True
+        return None
+    cached = client.find_ebook_by_hash(doc_hash)
+
+    def candidate_ids():
+        if known_match:
+            yield known_match["id"]
+        user_id = get_current_user_id()
+        for book in _database_service.get_books_by_status("active", user_id=user_id) or []:
+            if str(getattr(book, "ebook_source", "") or "").lower() != "bookorbit":
+                continue
+            bid = getattr(book, "ebook_source_id", None)
+            if user_id is not None:
+                link = _database_service.get_user_bookorbit_link(user_id, book.abs_id)
+                if link and link.get("ebook_id"):
+                    bid = link["ebook_id"]
+                elif _database_service.has_user_bookorbit_link(book.abs_id):
+                    continue
+            if bid:
+                yield bid
+        if isinstance(cached, dict):
+            yield cached["id"]
+        catalog = client.get_all_books() or []
+        if getattr(client, "_last_refresh_failed", False) is True:
+            raise RuntimeError("BookOrbit catalog listing incomplete")
+        for info in catalog:
+            if info.get("id") and "ebook" in info.get("kinds", [info.get("kind")]):
+                yield info["id"]
+
+    seen = set()
+    candidates = []
+    verify = verify_missing_hash or _bookorbit_missing_hash_verifier(client, parser, doc_hash, budget)
+    try:
+        for bid in candidate_ids():
+            bid = str(bid)
+            if bid in seen:
+                continue
+            if len(seen) >= _BOOKORBIT_DETAIL_CHECK_CAP:
+                logger.info("BookOrbit: content hash %s catalog detail cap reached; unseen books not checked", doc_hash)
+                break
+            seen.add(bid)
+            detail = client.get_book_detail(int(bid) if bid.isdigit() else bid, strict=True)
+            if detail is None:
+                continue
+            if (not isinstance(detail, dict) or not isinstance(detail.get("files"), list)
+                    or (detail.get("id") is not None and str(detail["id"]) != bid)):
+                raise BookOrbitHashUnresolved("catalog candidate detail incomplete")
+            for f in client.ebook_hash_files(detail):
+                if f["fileHash"] == doc_hash.lower() or f["fileHash"] is None:
+                    candidates.append({"id": int(bid) if bid.isdigit() else bid, **f})
+
+        if client.is_ebook_hash_ambiguous(doc_hash) is True:
+            budget.unresolved = True
+            return None
+        matches = []
+        for candidate in candidates:
+            if candidate["fileHash"] is not None:
+                matches.append(candidate)
+            else:
+                confirmed = client.confirm_ebook_hash_match(
+                    candidate, doc_hash, verify_missing_hash=verify,
+                )
+                if confirmed:
+                    matches.append(confirmed)
+        if len({str(f["id"]) for f in matches}) > 1:
+            logger.info("BookOrbit: content hash %s is ambiguous across books; not linking", doc_hash)
+            budget.unresolved = True
+            return None
+        if not matches:
+            return None
+        selected = min(matches, key=lambda f: f["fileId"])
+        match = client.find_book_by_filename(
+            filename or selected["filename"], content_hash=doc_hash,
+            verify_missing_hash=verify, extra_candidates=tuple(matches),
+        )
+        if isinstance(match, dict):
+            logger.info("KOSync: BookOrbit content hash %s matched book %s file %s",
+                        doc_hash, match["id"], match["fileId"])
+            return match
+        # An exact candidate was found but its final search/confirmation failed.
+        budget.unresolved = True
+    except Exception as exc:
+        if candidates or isinstance(cached, dict):
+            budget.unresolved = True
+        logger.info("BookOrbit: content hash %s evidence incomplete; not linking: %s",
+                    doc_hash, exc, exc_info=True)
+    return None
+
+
+def _scan_bookorbit_for_hash(doc_hash: str, *, return_identity: bool = False,
+                             download_budget: Optional[_BookOrbitDownloadBudget] = None) -> Optional[str | dict]:
+    """Discover a BookOrbit ebook by hash.
+
+    Content mode uses current file hashes and verifies exact unhashed files.
+    With return_identity, content-mode hits retain the confirmed book/file IDs;
+    other callers receive a filename. Filename mode retains its prior fallback.
+    """
+    download_budget = download_budget or _BookOrbitDownloadBudget(_bookorbit_discovery_limit())
+    budget = download_budget.remaining
+    if budget <= 0:
+        return None
     try:
         bookorbit_client = _discovery_client("bookorbit_client")
     except Exception:
@@ -4022,11 +4244,11 @@ def _scan_bookorbit_for_hash(doc_hash: str) -> Optional[str]:
         return None
 
     parser = _container.ebook_parser()
-    cache_dir = _container.data_dir() / "epub_cache"
-    budget = _bookorbit_discovery_limit()
-    if budget <= 0:
-        return None
+    if parser.hash_method == "content":
+        match = _scan_bookorbit_content_hash(bookorbit_client, parser, doc_hash, download_budget)
+        return (match if return_identity else match["filename"]) if match else None
 
+    cache_dir = _container.data_dir() / "epub_cache"
     logger.info("🔎 Starting BookOrbit search for hash %s (budget %d)...", doc_hash, budget)
     downloads = 0
     def candidates():
@@ -4106,7 +4328,8 @@ def _scan_bookorbit_for_hash(doc_hash: str) -> Optional[str]:
     return None
 
 
-def _try_find_epub_by_hash(doc_hash: str) -> Optional[str]:
+def _try_find_epub_by_hash(doc_hash: str, *,
+                           download_budget: Optional[_BookOrbitDownloadBudget] = None) -> Optional[str | dict]:
     """Try to find matching EPUB file for a KOSync document hash."""
     try:
         # Check database for linked document first
@@ -4143,7 +4366,7 @@ def _try_find_epub_by_hash(doc_hash: str) -> Optional[str]:
                 return matched
 
         # Fallback to BookOrbit (API-hosted library with no local files)
-        matched = _scan_bookorbit_for_hash(doc_hash)
+        matched = _scan_bookorbit_for_hash(doc_hash, return_identity=True, download_budget=download_budget)
         if matched:
             return matched
 
@@ -5228,11 +5451,26 @@ def _run_get_auto_discovery(doc_id: str, user_id=None) -> None:
     Finds the matching epub and links the hash to an existing book and user."""
     try:
         logger.info(f"🔍 KOSync: Background discovery (GET) for {doc_id}...")
-        epub_filename = _try_find_epub_by_hash(doc_id)
+        download_budget = _BookOrbitDownloadBudget(_bookorbit_discovery_limit())
+        epub_filename = _try_find_epub_by_hash(doc_id, download_budget=download_budget)
 
         if not epub_filename:
             logger.info(f"🔍 KOSync: GET-discovery found no epub for {doc_id}...")
             return
+
+        if isinstance(epub_filename, dict):
+            match = epub_filename
+            identity = ("BookOrbit", str(match["id"]), str(match["fileId"]), match["filename"])
+            _run_put_auto_discovery_inner(doc_id, user_id, epub_filename=match["filename"], ebook_identity=identity)
+            return
+
+        # A verified BookOrbit identity must take precedence over local filename aliases.
+        identity = None
+        if _container.ebook_parser().hash_method == "content":
+            identity = _resolve_library_ebook_identity(epub_filename, doc_id, download_budget=download_budget)
+            if identity[0] == "BookOrbit" or _bookorbit_hash_ambiguous(doc_id):
+                _run_put_auto_discovery_inner(doc_id, user_id, epub_filename=epub_filename, ebook_identity=identity)
+                return
 
         # Update stub with filename
         doc = _database_service.get_kosync_document(doc_id)
@@ -5248,6 +5486,10 @@ def _run_get_auto_discovery(doc_id: str, user_id=None) -> None:
             or _resolve_book_by_epub_identifier(epub_filename, doc_id=doc_id)
         )
         if book:
+            if (identity is not None and identity[0] != "BookOrbit"
+                    and str(book.ebook_source or "").lower() == "bookorbit"):
+                logger.info("KOSync: BookOrbit identity not confirmed for hash %s; leaving existing mapping unchanged", doc_id)
+                return
             _database_service.link_kosync_document(doc_id, book.abs_id)
             if user_id is not None:
                 _database_service.link_user_book(user_id, book.abs_id)
@@ -5255,25 +5497,56 @@ def _run_get_auto_discovery(doc_id: str, user_id=None) -> None:
             return
 
         logger.info(f"🔍 KOSync: GET-discovery found epub '{epub_filename}' but no matching book")
-        _run_put_auto_discovery_inner(doc_id, user_id, epub_filename=epub_filename)
+        _run_put_auto_discovery_inner(doc_id, user_id, epub_filename=epub_filename, ebook_identity=identity)
+    except BookOrbitHashUnresolved as exc:
+        logger.info("BookOrbit: content hash %s evidence incomplete; not linking: %s",
+                    doc_id, exc, exc_info=True)
     except Exception as e:
         logger.error(f"❌ Error in GET auto-discovery: {e}", exc_info=True)
 
 
-def _run_put_auto_discovery_inner(doc_hash_val: str, user_id=None, *, epub_filename: Optional[str] = None) -> None:
+def _run_put_auto_discovery_inner(doc_hash_val: str, user_id=None, *, epub_filename: Optional[str] = None,
+                                  ebook_identity: Optional[tuple] = None) -> None:
     """Discover and map an EPUB submitted by an authenticated KoSync user."""
     from src.db.models import Book, PendingSuggestion
 
     logger.info("KOSync: Scheduled auto-discovery for unmapped document %s", doc_hash_val)
-    epub_filename = epub_filename or _try_find_epub_by_hash(doc_hash_val)
+    download_budget = _BookOrbitDownloadBudget(_bookorbit_discovery_limit())
+    epub_filename = epub_filename or _try_find_epub_by_hash(doc_hash_val, download_budget=download_budget)
     if not epub_filename:
         return
-    existing_book = (
-        _database_service.get_book_by_ebook_filename(epub_filename)
-        or _resolve_book_by_cwa_checksum(doc_hash_val)
-        or _resolve_book_by_epub_identifier(epub_filename, doc_id=doc_hash_val)
-    )
+    if isinstance(epub_filename, dict):
+        match = epub_filename
+        ebook_identity = ("BookOrbit", str(match["id"]), str(match["fileId"]), match["filename"])
+        epub_filename = match["filename"]
+    if ebook_identity is None and _container.ebook_parser().hash_method == "content":
+        try:
+            ebook_identity = _resolve_library_ebook_identity(
+                epub_filename, doc_hash_val, download_budget=download_budget,
+            )
+        except BookOrbitHashUnresolved as exc:
+            logger.info("BookOrbit: content hash %s evidence incomplete; not linking: %s",
+                        doc_hash_val, exc, exc_info=True)
+            return
+    if _bookorbit_hash_ambiguous(doc_hash_val):
+        logger.info("KOSync: BookOrbit content hash %s is ambiguous; not auto-mapping", doc_hash_val)
+        return
+    hash_selected = ebook_identity and ebook_identity[0] == "BookOrbit" and ebook_identity[2] is not None
+    if hash_selected:
+        if not _bookorbit_new_mapping_allowed(doc_hash_val, ebook_identity[1], user_id):
+            return
+        existing_book = None
+    else:
+        existing_book = (
+            _database_service.get_book_by_ebook_filename(epub_filename)
+            or _resolve_book_by_cwa_checksum(doc_hash_val)
+            or _resolve_book_by_epub_identifier(epub_filename, doc_id=doc_hash_val)
+        )
     if existing_book:
+        if (ebook_identity is not None and ebook_identity[0] != "BookOrbit"
+                and str(existing_book.ebook_source or "").lower() == "bookorbit"):
+            logger.info("KOSync: BookOrbit identity not confirmed for hash %s; leaving existing mapping unchanged", doc_hash_val)
+            return
         _register_hash_for_book(doc_hash_val, existing_book, user_id=user_id)
         if user_id is not None:
             _database_service.link_user_book(user_id, existing_book.abs_id)
@@ -5287,15 +5560,17 @@ def _run_put_auto_discovery_inner(doc_hash_val: str, user_id=None, *, epub_filen
         logger.debug("Auto-discovery: EPUB metadata read failed: %s", exc)
         ebook_meta = {}
     ebook_meta.setdefault("title", title)
+    if ebook_identity is None:
+        ebook_identity = _resolve_library_ebook_identity(epub_filename, doc_hash_val)
     if env_truthy('KOSYNC_AUTO_MAP_ON_AGREEMENT', default=True):
-        edition = _bookorbit_edition_audio_candidate(epub_filename, doc_hash_val)
+        edition = _bookorbit_edition_audio_candidate(epub_filename, doc_hash_val, ebook_identity=ebook_identity)
         if edition and _auto_map_ebook_to_audiobook(
-                doc_hash_val, epub_filename, edition, "BookOrbit edition", user_id=user_id):
+                doc_hash_val, epub_filename, edition, "BookOrbit edition", user_id=user_id, ebook_identity=ebook_identity):
             return
     candidates = _autodiscovery_audiobook_candidates(epub_filename, ebook_meta)
     if candidates and env_truthy('KOSYNC_AUTO_MAP_ON_AGREEMENT', default=True):
         chosen, reason = _select_auto_map_candidate(ebook_meta, candidates)
-        if chosen and _auto_map_ebook_to_audiobook(doc_hash_val, epub_filename, chosen, reason, user_id=user_id):
+        if chosen and _auto_map_ebook_to_audiobook(doc_hash_val, epub_filename, chosen, reason, user_id=user_id, ebook_identity=ebook_identity):
             return
     matches = [
         {
@@ -5317,17 +5592,24 @@ def _run_put_auto_discovery_inner(doc_hash_val: str, user_id=None, *, epub_filen
             ), user_id=user_id)
         return
     book_id = f"ebook-{doc_hash_val[:16]}"
-    ebook_source, ebook_source_id = _resolve_library_ebook_source(epub_filename, doc_hash_val)
+    ebook_source, ebook_source_id, ebook_source_file_id, provider_filename = ebook_identity
     abs_ebook_item_id = _resolve_abs_ebook_item(epub_filename)
-    _database_service.save_book(Book(
+    new_book = Book(
         abs_id=book_id, abs_title=ebook_meta.get("title") or title, ebook_filename=epub_filename,
         ebook_source=ebook_source, ebook_source_id=ebook_source_id,
+        ebook_source_file_id=ebook_source_file_id,
+        original_ebook_filename=provider_filename,
         abs_ebook_item_id=abs_ebook_item_id,
         kosync_doc_id=doc_hash_val, status='active', sync_mode='ebook_only',
-    ))
-    _database_service.link_kosync_document(doc_hash_val, book_id)
+    )
+    if hash_selected:
+        if not _database_service.create_book_with_kosync_claim(new_book, user_id):
+            return
+    else:
+        _database_service.save_book(new_book)
+        _database_service.link_kosync_document(doc_hash_val, book_id)
     _database_service.dismiss_suggestion(doc_hash_val, user_id=user_id)
-    if user_id is not None:
+    if not hash_selected and user_id is not None:
         _database_service.link_user_book(user_id, book_id)
         if ebook_source == "BookOrbit":
             _database_service.set_user_bookorbit_link(user_id, book_id, ebook_id=ebook_source_id)

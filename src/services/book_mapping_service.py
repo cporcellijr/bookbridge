@@ -223,12 +223,16 @@ class BookMappingService:
         user_id: Optional[int] = None,
         abs_ebook_item_id: Optional[str] = None,
         ebook_source_file_id: Optional[str] = None,
+        create_only: bool = False,
     ) -> Optional[Book]:
         """Create or update a full sync mapping for a shelf-watch auto-match.
 
         Returns the saved `Book` or None on failure. ABS audio sources are added
         to the configured ABS collection; the Booklore shelf move is left to the
         orchestrator (it knows the source/destination shelf pair).
+
+        create_only is for hash-selected BookOrbit discovery: a new mapping and
+        its KoSync claim must commit together, without replacing another mapping.
         """
         if not audio_source or not audio_source_id or not ebook_filename:
             logger.warning("Shelf-watch: create_audio_mapping_from_match missing required args")
@@ -286,6 +290,10 @@ class BookMappingService:
             target_book.audio_source = "ABS"
             target_book.audio_provider_book_id = str(audio_provider_book_id or audio_source_id)
             target_book.audio_cover_url = audio_cover_url or target_book.audio_cover_url
+
+        if create_only and existing_book is not None:
+            logger.info("Auto-map: refusing to replace existing mapping '%s' from a new hash", bridge_key)
+            return None
 
         if existing_book is not None and not self._user_may_modify(user_id, existing_book.abs_id):
             same_pairing = bool(
@@ -381,6 +389,9 @@ class BookMappingService:
             )
             return None
         duplicate_id = self.database_service.find_duplicate_mapping(target_book)
+        if create_only and (duplicate_id or stale is not None):
+            logger.info("Auto-map: refusing to absorb an existing mapping from a new hash")
+            return None
         if duplicate_id and not self._user_may_modify(user_id, duplicate_id):
             logger.info(
                 "🔒 Refused to absorb mapping '%s': it belongs to another reader",
@@ -393,8 +404,15 @@ class BookMappingService:
                 if not getattr(target_book, field, None):
                     setattr(target_book, field, getattr(stale, field, None))
 
-        saved_book = self.database_service.save_book(target_book)
-        self.database_service.absorb_duplicate_mapping(saved_book)
+        saved_book = (self.database_service.create_book_with_kosync_claim(
+            target_book, user_id, bookorbit_audio_id=(
+                str(audio_provider_book_id or audio_source_id) if audio_source.lower() == 'bookorbit' else None
+            ),
+        ) if create_only else self.database_service.save_book(target_book))
+        if saved_book is None:
+            return None
+        if not create_only:
+            self.database_service.absorb_duplicate_mapping(saved_book)
         self._automatch_progress_trackers(saved_book, user_id=user_id)
 
         # ABS collection only for actual ABS audio sources — not BookOrbit
@@ -412,7 +430,7 @@ class BookMappingService:
                 logger.warning(f"Shelf-watch: failed to add '{saved_book.abs_id}' to ABS collection: {e}", exc_info=True)
 
         # Persist per-user BookOrbit link when an explicit user context exists
-        if user_id is not None and (
+        if not create_only and user_id is not None and (
             audio_source.lower() == 'bookorbit'
             or str(ebook_source or '').lower() == 'bookorbit'
         ):
@@ -431,7 +449,7 @@ class BookMappingService:
                 logger.debug("Shelf-watch: failed to set BookOrbit link for user %s: %s", user_id, e)
 
         # Claim the book for the current user
-        if user_id is not None:
+        if not create_only and user_id is not None:
             try:
                 self.database_service.link_user_book(user_id, saved_book.abs_id)
             except Exception:

@@ -254,6 +254,7 @@ def test_strict_book_detail_raises_on_a_failed_read_and_returns_none_on_404():
     client = BookOrbitClient.__new__(BookOrbitClient)
     client._cache_lock = threading.Lock()
     client._detail_cache, client._filename_index = {}, {}
+    client._hash_files, client._hash_index = {}, {}
     for answer in (MagicMock(status_code=500), MagicMock(status_code=503), None):
         with patch.object(client, "_make_request", return_value=answer), pytest.raises(RuntimeError):
             client.get_book_detail(1, force=True, fresh_only=True, strict=True)

@@ -1134,3 +1134,67 @@ def test_cached_only_read_aloud_sync_never_makes_a_request(client):
     with patch.object(client, "_make_request", side_effect=AssertionError("HTTP on a dashboard poll")):
         assert client.get_read_aloud_sync(12, cached_only=True)["state"] == "enabled"
         assert client.get_read_aloud_sync(99, cached_only=True) is None
+
+
+def _hash_detail(book_id, *files):
+    return {"id": book_id, "files": [
+        {"id": file_id, "filename": filename, "format": "epub", "fileHash": doc_hash}
+        for file_id, filename, doc_hash in files
+    ]}
+
+
+def test_hash_shared_by_two_books_is_ambiguous(client):
+    doc_hash = "8b964999163e50867c18febd9e2499f6"
+    with patch.object(client, "_make_request", side_effect=[
+        _Resp(_hash_detail(6560, (100, "a.epub", doc_hash))),
+        _Resp(_hash_detail(6562, (101, "b.epub", doc_hash))),
+    ]):
+        client.get_book_detail(6560)
+        client.get_book_detail(6562)
+    assert client.is_ebook_hash_ambiguous(doc_hash)
+    assert client.find_ebook_by_hash(doc_hash) is None
+    assert client.find_book_by_filename("a.epub", content_hash=doc_hash) is None
+
+
+def test_same_book_duplicate_files_prefer_named_file(client):
+    doc_hash = "a" * 32
+    with patch.object(client, "_make_request", return_value=_Resp(
+        _hash_detail(6532, (20, "b.epub", doc_hash), (10, "a.epub", doc_hash))
+    )):
+        client.get_book_detail(6532)
+    assert client.find_ebook_by_hash(doc_hash) == {"id": 6532, "fileId": 10, "filename": "a.epub"}
+    assert client.find_ebook_by_hash(doc_hash, filename="b.epub") == {
+        "id": 6532, "fileId": 20, "filename": "b.epub"
+    }
+    with patch.object(client, "_search_raw", return_value=[]), patch.object(
+        client, "_make_request", return_value=_Resp(
+            _hash_detail(6532, (20, "b.epub", doc_hash), (10, "a.epub", doc_hash))
+        ),
+    ):
+        assert client.find_book_by_filename("b.epub", content_hash=doc_hash)["fileId"] == 20
+
+
+@pytest.mark.parametrize("changed", [None, "b" * 32])
+def test_stale_index_rechecked_before_mapping(client, changed):
+    doc_hash = "a" * 32
+    original = _hash_detail(6532, (16874, "a.epub", doc_hash))
+    replacement = _hash_detail(6532, (16874, "a.epub", changed))
+    with patch.object(client, "_make_request", side_effect=[_Resp(original), _Resp(replacement)]) as request:
+        client.get_book_detail("6532")
+        candidate = client.find_ebook_by_hash(doc_hash)
+        assert candidate == {"id": 6532, "fileId": 16874, "filename": "a.epub"}
+        assert client.confirm_ebook_hash_match(candidate, doc_hash) is None
+        assert request.call_count == 2
+    assert client.find_ebook_by_hash(doc_hash) is None
+
+
+def test_hash_index_evicts_inaccessible_book(client):
+    doc_hash = "a" * 32
+    with patch.object(client, "_make_request", side_effect=[
+        _Resp(_hash_detail(6532, (16874, "a.epub", doc_hash))), _Resp(status_code=404)
+    ]):
+        client.get_book_detail(6532)
+        match = client.find_ebook_by_hash(doc_hash)
+        assert match is not None
+        assert client.confirm_ebook_hash_match(match, doc_hash) is None
+    assert client.find_ebook_by_hash(doc_hash) is None

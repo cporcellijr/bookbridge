@@ -506,7 +506,7 @@ def test_koreader_discovery_maps_an_unknown_ebook_to_its_grouped_audiobook():
             patch.object(ks, "_manager", None), \
             patch.object(ks, "_resolve_book_by_cwa_checksum", return_value=None), \
             patch.object(ks, "_resolve_book_by_epub_identifier", return_value=None), \
-            patch.object(ks, "_resolve_library_ebook_source", return_value=("BookOrbit", "2348")), \
+            patch.object(ks, "_resolve_library_ebook_identity", return_value=("BookOrbit", "2348", None, None)), \
             patch.object(ks, "_resolve_abs_ebook_item", return_value=None), \
             patch.object(ks, "_discovery_client", return_value=bookorbit), \
             patch.object(ks, "_autodiscovery_audiobook_candidates", side_effect=AssertionError("fuzzy path")):
