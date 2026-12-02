@@ -102,10 +102,22 @@ class AnnotationsMixin:
             )
             .all()
         )
+        candidates = [r for r in candidates if r.source_device != "bookorbit-audio"]
         fragment = self._doc_fragment_index(fields.get("pos0"))
         if fragment is not None:
             candidates = [r for r in candidates if self._doc_fragment_index(r.pos0) == fragment]
         return candidates[0] if len(candidates) == 1 else None
+
+    @staticmethod
+    def _unique_generated_row_at_datetime(session, user_id, doc_md5: str,
+                                          datetime_str: str) -> Optional[KoreaderAnnotation]:
+        """Match a generated row by timestamp only when it is unambiguous in the document."""
+        rows = session.query(KoreaderAnnotation).filter(
+            KoreaderAnnotation.md5 == doc_md5,
+            KoreaderAnnotation.user_id == user_id,
+            KoreaderAnnotation.datetime == datetime_str,
+        ).all()
+        return rows[0] if len(rows) == 1 and rows[0].source_device == "bookorbit-audio" else None
 
     @staticmethod
     def _annotation_response_entry(row: KoreaderAnnotation) -> dict:
@@ -137,7 +149,8 @@ class AnnotationsMixin:
         )
 
     def _set_device_state(self, session, annotation_id: int, device_key: str,
-                          acked_version: int = None, ack_deleted: bool = None) -> None:
+                          acked_version: int = None, ack_deleted: bool = None,
+                          key_observed: bool = None) -> None:
         state = self._get_device_state(session, annotation_id, device_key)
         if state is None:
             state = KoreaderAnnotationDeviceState(annotation_id=annotation_id, device_key=device_key)
@@ -146,6 +159,8 @@ class AnnotationsMixin:
             state.acked_version = max(int(state.acked_version or 0), int(acked_version))
         if ack_deleted is not None:
             state.ack_deleted = bool(ack_deleted)
+        if key_observed is not None:
+            state.key_observed = bool(key_observed)
         state.updated_at = utcnow()
 
     def exchange_koreader_annotations(self, user_id, device_key: str, books: list[dict]) -> dict:
@@ -190,6 +205,11 @@ class AnnotationsMixin:
                         )
                         .first()
                     )
+                    if row is None and fields.get("text"):
+                        candidate = self._unique_generated_row_at_datetime(
+                            session, user_id, doc_md5, dt)
+                        if candidate is not None and (candidate.text or "").split() == fields["text"].split():
+                            row = candidate
                     if row is None:
                         row = KoreaderAnnotation(
                             md5=doc_md5, user_id=user_id, ann_key=ann_key,
@@ -198,6 +218,11 @@ class AnnotationsMixin:
                         session.add(row)
                         session.flush()
                         self._set_device_state(session, row.id, device_key, acked_version=row.version)
+                        continue
+
+                    # Generated audio highlights are canonical bridge records.
+                    # Reader echoes acknowledge no content edits and cannot revive them.
+                    if row.source_device == "bookorbit-audio":
                         continue
 
                     if row.deleted:
@@ -237,6 +262,10 @@ class AnnotationsMixin:
                         for k in incoming_keys if isinstance(k, dict)
                     }
                     present_keys.discard("")
+                    # A device ACK can mean that an identical position/text already
+                    # existed, without the generated row ever being stored. Require
+                    # a positive key-list observation before treating its omission
+                    # as a reader deletion.
                     candidates = (
                         session.query(KoreaderAnnotation)
                         .filter(
@@ -246,16 +275,48 @@ class AnnotationsMixin:
                         )
                         .all()
                     )
+                    generated = [row for row in candidates if row.source_device == "bookorbit-audio"]
+                    positively_present_generated = set()
+                    timestamps = {str(k.get("dt") or "").strip() for k in incoming_keys
+                                  if isinstance(k, dict) and k.get("dt")}
+                    for row in generated:
+                        if row.ann_key in present_keys:
+                            positively_present_generated.add(row.id)
+                        elif row.datetime in timestamps and self._unique_generated_row_at_datetime(
+                            session, user_id, doc_md5, row.datetime) is not None:
+                            state = self._get_device_state(session, row.id, device_key)
+                            if state is not None and int(state.acked_version or 0) > 0:
+                                positively_present_generated.add(row.id)
+                        if row.id in positively_present_generated:
+                            self._set_device_state(session, row.id, device_key, key_observed=True)
+                    present_anchors = set()
+                    if generated:
+                        present_anchors = {
+                            (self._normalize_xpointer_for_key(row.pos0), " ".join((row.text or "").split()))
+                            for row in candidates
+                            if row.ann_key in present_keys or row.id in positively_present_generated
+                        }
                     for row in candidates:
                         if row.ann_key in present_keys:
+                            continue
+                        if row.id in positively_present_generated:
                             continue
                         state = self._get_device_state(session, row.id, device_key)
                         device_knew_it = (
                             row.source_device == device_key
-                            or (state is not None and int(state.acked_version or 0) > 0)
+                            or (state is not None and (int(state.acked_version or 0) > 0 or state.key_observed))
                         )
                         if not device_knew_it:
                             continue
+                        if row.source_device == "bookorbit-audio":
+                            if state is None or not state.key_observed:
+                                continue
+                            anchor = (self._normalize_xpointer_for_key(row.pos0), " ".join((row.text or "").split()))
+                            if row.text and anchor in present_anchors:
+                                # The sidecar can replace one copy with another at the same anchor.
+                                # This device's later removal of the replacement says nothing about this row.
+                                state.key_observed = False
+                                continue
                         row.deleted = True
                         row.deleted_at = utcnow()
                         row.version = int(row.version or 1) + 1
@@ -392,7 +453,12 @@ class AnnotationsMixin:
                 .all()
             )
             keys, changes, pending_delete_acks, pending_deletes = [], [], [], []
+            audio_bookmark_server_ids = []
+            has_pending_audio_bookmark_deletes = False
             for row in rows:
+                spoke_id = getattr(row, server_id_field, None)
+                if row.source_device == "bookorbit-audio" and spoke_id is not None:
+                    audio_bookmark_server_ids.append(int(spoke_id))
                 state = self._get_device_state(session, row.id, spoke_key)
                 acked = int(state.acked_version or 0) if state is not None else 0
                 if row.deleted:
@@ -400,6 +466,9 @@ class AnnotationsMixin:
                     # rows whose tombstone the spoke hasn't processed yet.
                     if not (state is not None and state.ack_deleted):
                         pending_delete_acks.append(row.id)
+                        if (row.source_device == "bookorbit-audio" and state is not None
+                                and int(state.acked_version or 0) > 0):
+                            has_pending_audio_bookmark_deletes = True
                         spoke_id = getattr(row, server_id_field, None)
                         if spoke_id is not None:
                             pending_deletes.append({"_id": row.id, "serverId": int(spoke_id)})
@@ -413,13 +482,19 @@ class AnnotationsMixin:
                     entry["_id"] = row.id  # internal: for post-upload ack bookkeeping
                     entry["_spoke_server_id"] = getattr(row, server_id_field, None)
                     entry["_spoke_version"] = getattr(row, version_field, None)
+                    if row.source_device == "bookorbit-audio":
+                        entry["_audio_bookmark"] = True
                     changes.append(entry)
-            return {
+            result = {
                 "keys": keys,
                 "changes": changes,
                 "pending_delete_acks": pending_delete_acks,
                 "pending_deletes": pending_deletes,
+                "has_pending_audio_bookmark_deletes": has_pending_audio_bookmark_deletes,
             }
+            if audio_bookmark_server_ids:
+                result["_audio_bookmark_server_ids"] = audio_bookmark_server_ids
+            return result
 
     def apply_spoke_annotations(self, user_id, doc_md5: str, spoke_key: str,
                                 adds: list[dict], edits: list[dict], deletes: list[dict],
@@ -482,6 +557,19 @@ class AnnotationsMixin:
                     # Stale remote echo of a locally tombstoned annotation —
                     # never revive through a lossy spoke; the push loop deletes
                     # the remote copy instead.
+                    continue
+
+                if row is not None and row.source_device == "bookorbit-audio":
+                    # Keep remote identity bookkeeping current while retaining the
+                    # generated anchor and content as the source of truth.
+                    setattr(row, server_id_field, int(spoke_id))
+                    if spoke_version is not None:
+                        setattr(row, version_field, int(spoke_version))
+                    setattr(row, synced_at_field, utcnow())
+                    if (row.datetime == dt and row.pos0 == fields["pos0"]
+                            and not self._annotation_content_differs(row, fields)):
+                        self._set_device_state(session, row.id, spoke_key, acked_version=row.version)
+                    applied_acks.append({"serverId": int(spoke_id), "version": int(spoke_version or 1), "status": "applied"})
                     continue
 
                 if row is None:

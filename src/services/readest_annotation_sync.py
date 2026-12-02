@@ -235,7 +235,7 @@ class ReadestAnnotationSync:
         if row.drawer:
             # Annotation (highlight/underline/strikeout)
             note_type = "annotation"
-            note_id = row.readest_note_id or ReadestClient.derive_note_id(book_hash, note_type, pos0, pos1)
+            note_id = row.readest_note_id or self._derive_note_id(row, book_hash, note_type, pos0, pos1)
             return {
                 "bookHash": book_hash,
                 "metaHash": meta_hash,
@@ -254,7 +254,7 @@ class ReadestAnnotationSync:
         else:
             # Bookmark (no drawer, pos0 is the xpointer)
             note_type = "bookmark"
-            note_id = row.readest_note_id or ReadestClient.derive_note_id(book_hash, note_type, pos0)
+            note_id = row.readest_note_id or self._derive_note_id(row, book_hash, note_type, pos0)
             return {
                 "bookHash": book_hash,
                 "metaHash": meta_hash,
@@ -267,6 +267,14 @@ class ReadestAnnotationSync:
                 "createdAt": self._ko_datetime_to_ms(row.datetime),
                 "updatedAt": int(time.time() * 1000),
             }
+
+    @staticmethod
+    def _derive_note_id(row, book_hash: str, note_type: str, pos0: str,
+                        pos1: Optional[str] = None) -> str:
+        """Give generated audio rows distinct Readest ids at a shared anchor."""
+        if getattr(row, "source_device", None) != "bookorbit-audio":
+            return ReadestClient.derive_note_id(book_hash, note_type, pos0, pos1)
+        return f"ba:{row.ann_key[:29]}"
 
     def _push_for_book(self, user_id, client: ReadestClient, book, book_hash: str) -> int:
         """Push unsynced / changed local annotations to Readest. Returns push count.
@@ -443,6 +451,19 @@ class ReadestAnnotationSync:
                         )
 
                     if row is not None:
+                        # Remote echoes cannot rewrite generated source content or
+                        # resurrect a tombstone. Keep Readest bookkeeping attached.
+                        if row.source_device == "bookorbit-audio":
+                            if row.deleted:
+                                continue
+                            row.readest_note_id = note_id
+                            row.readest_synced_at = now_dt
+                            if (row.datetime == ko_datetime and row.pos0 == pos0 and row.pos1 == pos1
+                                    and row.drawer == drawer and row.color == color
+                                    and row.text == text and row.note == note_text):
+                                acked_versions[row.id] = int(row.version or 1)
+                            applied += 1
+                            continue
                         # Update mutable fields only; never rewrite identity to
                         # avoid cascade. A real content change bumps the row
                         # version so devices receive the Readest edit; an

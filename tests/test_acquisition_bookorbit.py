@@ -653,7 +653,7 @@ class TestAcquisitionMigration(unittest.TestCase):
 
         cfg = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
         cfg.set_main_option("script_location", str(Path(__file__).resolve().parents[1] / "alembic"))
-        self.assertEqual(ScriptDirectory.from_config(cfg).get_heads(), ["e5b9c3a7d1f8"])
+        self.assertEqual(ScriptDirectory.from_config(cfg).get_heads(), ["f7c1a9d3b5e2"])
 
 
 class TestSettingRegistration(unittest.TestCase):

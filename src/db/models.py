@@ -1320,14 +1320,17 @@ class KoreaderAnnotationDeviceState(Base):
     device_key = Column(String(128), nullable=False, index=True)
     acked_version = Column(Integer, nullable=False, default=0)
     ack_deleted = Column(Boolean, nullable=False, default=False)
+    key_observed = Column(Boolean, nullable=False, default=False)
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
 
     def __init__(self, annotation_id: int, device_key: str,
-                 acked_version: int = 0, ack_deleted: bool = False):
+                 acked_version: int = 0, ack_deleted: bool = False,
+                 key_observed: bool = False):
         self.annotation_id = annotation_id
         self.device_key = device_key
         self.acked_version = acked_version
         self.ack_deleted = ack_deleted
+        self.key_observed = key_observed
         self.updated_at = utcnow()
 
 
@@ -1523,6 +1526,36 @@ class UserCompanionAudio(Base):
     primary_provider = Column(String(32), nullable=False)
     primary_item_id = Column(String(255), nullable=False)
     __table_args__ = (Index('ix_user_companion_audio_item', 'user_id', 'provider', 'item_id', unique=True),)
+
+
+class AudioBookmarkLink(Base):
+    """Tracks which hub highlight mirrors one remote audio bookmark.
+
+    One row per (user, provider, direction, remote bookmark). ``state`` is
+    'active', 'retired' (the remote bookmark was deleted) or 'dismissed' (the
+    reader deleted the highlight; never recreated).
+    """
+    __tablename__ = 'audio_bookmark_links'
+    __table_args__ = (
+        UniqueConstraint('user_id', 'provider', 'direction', 'remote_bookmark_id',
+                         name='uq_audio_bookmark_link_identity'),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(Integer, ForeignKey('users.id', ondelete='CASCADE'), nullable=False, index=True)
+    provider = Column(String(32), nullable=False)
+    direction = Column(String(32), nullable=False)
+    remote_book_id = Column(String(255), nullable=False, index=True)
+    remote_bookmark_id = Column(String(255), nullable=False)
+    abs_id = Column(String(255), nullable=True)
+    doc_md5 = Column(String(32), nullable=True)
+    ann_key = Column(String(32), nullable=True)
+    position_ms = Column(Integer, nullable=True)
+    title = Column(String(500), nullable=True)
+    note = Column(Text, nullable=True)
+    state = Column(String(16), nullable=False, default='active')
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
 
 
 class UserBookOrbitLink(Base):

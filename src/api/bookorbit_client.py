@@ -2044,6 +2044,14 @@ class BookOrbitClient:
     _AUDIO_UNSTARTED = {"pct": 0.0, "position_seconds": 0.0, "current_file_id": None,
                         "updated_at": None}
 
+    def get_audiobook_bookmarks(self, book_id: str | int) -> list[dict] | None:
+        """The reader's audiobook bookmarks, or None when the list could not be read."""
+        resp = self._make_request("GET", f"/api/v1/audiobooks/{book_id}/bookmarks")
+        if resp is None or resp.status_code != 200:
+            return None
+        data = self._parse_json(resp)
+        return data if isinstance(data, list) else None
+
     def get_audiobook_progress(self, book_id) -> Optional[dict]:
         """Return normalized audiobook progress across old and current APIs.
 
@@ -2318,7 +2326,8 @@ class BookOrbitClient:
         return hashlib.md5(value.encode("utf-8")).hexdigest()  # nosec B324
 
     def _koreader_plugin_request(self, kosync_user: str, kosync_key: str,
-                                 path: str, payload: dict) -> Optional[dict]:
+                                 path: str, payload: dict,
+                                 fallback_payload: Optional[dict] = None) -> Optional[dict]:
         """POST to a BookOrbit /koreader/plugin endpoint with x-auth headers."""
         if not kosync_user or not kosync_key:
             return None
@@ -2334,9 +2343,24 @@ class BookOrbitClient:
             logger.error("BookOrbit koreader request failed (%s): %s", path, exc, exc_info=True)
             return None
         if resp.status_code not in (200, 201):
+            response_text = (resp.text or "")
+            if (fallback_payload is not None and resp.status_code == 400
+                    and "sidecarstate" in response_text.lower()
+                    and any(word in response_text.lower()
+                            for word in ("unknown", "unrecognized", "not allowed", "extra",
+                                         "should not exist"))):
+                try:
+                    resp = self.session.post(url, headers=headers, json=fallback_payload, timeout=30)
+                except Exception as exc:
+                    logger.error("BookOrbit koreader compatibility retry failed (%s): %s", path, exc,
+                                 exc_info=True)
+                    return None
+                if resp.status_code in (200, 201):
+                    return self._parse_json(resp) or {}
+                response_text = resp.text or ""
             logger.warning(
                 "BookOrbit koreader request %s returned %s: %s",
-                path, resp.status_code, (resp.text or "")[:200],
+                path, resp.status_code, response_text[:200],
             )
             return None
         return self._parse_json(resp) or {}
@@ -2508,8 +2532,16 @@ class BookOrbitClient:
         Returns ``{results: [{hash, toApply: {add, edit, delete}, more, ...}],
         unmatched: [hash...]}`` or None on failure."""
         payload = dict(self._koreader_device_fields(), books=books)
+        fallback = None
+        if any("sidecarState" in book for book in books):
+            fallback = dict(
+                payload,
+                books=[{key: value for key, value in book.items() if key != "sidecarState"}
+                       for book in books],
+            )
         return self._koreader_plugin_request(
-            kosync_user, kosync_key, "/api/v1/koreader/plugin/annotations/exchange", payload
+            kosync_user, kosync_key, "/api/v1/koreader/plugin/annotations/exchange", payload,
+            fallback_payload=fallback,
         )
 
     def koreader_exchange_annotations_ack(self, kosync_user: str, kosync_key: str,

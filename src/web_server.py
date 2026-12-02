@@ -2442,6 +2442,7 @@ if __name__ == '__main__':
             database_service,
             ebook_parser=container.ebook_parser(),
             epub_cache_dir=container.epub_cache_dir(),
+            alignment_service=container.alignment_service(),
         )
         threading.Thread(
             target=run_annotation_sync_daemon,

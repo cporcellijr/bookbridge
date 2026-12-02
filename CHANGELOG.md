@@ -8,6 +8,11 @@ All notable changes to BookBridge will be documented in this file.
 
 ### Added
 
+- **Copy BookOrbit audiobook bookmarks to your ebook.** Turn on **Copy audiobook
+  bookmarks into my ebooks as highlights** in Account Integrations. On recently
+  active mappings with a matching EPUB and timing map, BookBridge highlights the
+  sentence at the bookmark and includes its title, listening time and note.
+
 - **Reading or listening in BookOrbit now reaches your other apps within about 10 seconds.** While
   **Instant Sync** is on, BookBridge checks BookOrbit's list of your recently read books every 10 seconds, with
   one request per reader, and only reads the books on it that changed. You no longer need BookOrbit on its own

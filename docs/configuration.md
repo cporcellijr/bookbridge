@@ -377,6 +377,7 @@ BookOrbit is a supported ebook and audiobook source. You can use it for ebook sy
 | KOReader Sync Password | `BOOKORBIT_KOSYNC_KEY` | empty | BookOrbit KOReader-sync password used for web-reader highlights and KOReader reading statistics. |
 | KOReader Sync Owner | `BOOKORBIT_KOSYNC_OWNER` | empty | Optional owner assertion; it (or the sync username when blank) must match the BookOrbit username, or statistics stay pending. |
 | Highlight Sync Interval | `BOOKORBIT_ANNOTATION_SYNC_MINUTES` | `15` | Minutes between background BookOrbit annotation relay cycles. |
+| Copy audiobook bookmarks into my ebooks as highlights | `BOOKORBIT_AUDIO_BOOKMARK_TO_EBOOK` | `false` | Set per reader in Account Integrations. Copies bookmarks from recently active BookOrbit audiobooks with a matching ebook and alignment map. Uses the highlight sync interval. |
 | Poll Mode | `BOOKORBIT_POLL_MODE` | `global` | `global` uses the main sync cycle. `custom` polls BookOrbit separately. |
 | Poll Interval | `BOOKORBIT_POLL_SECONDS` | `300` | Used when Poll Mode is `custom`. |
 | Wait for Position to Settle | `BOOKORBIT_POLL_WAIT_FOR_SETTLE` | `false` | Holds the sync back while your position is still moving between polls, and runs it once it stops. |
@@ -1000,6 +1001,7 @@ settings read only at startup, which restart the app when saved in Settings.
 | [`BOOKORBIT_SHELF_NAME`](#bookorbit) | `Kobo` | each reader |  |
 | `BOOKORBIT_ADOPT_REQUESTS` | `false` | each reader |  |
 | `BOOKORBIT_PAIR_ABS_COPY` | `false` | each reader |  |
+| [`BOOKORBIT_AUDIO_BOOKMARK_TO_EBOOK`](#bookorbit) | `false` | each reader |  |
 | [`BOOKORBIT_POLL_MODE`](#bookorbit) | `global` | server |  |
 | [`BOOKORBIT_POLL_SECONDS`](#bookorbit) | `300` | server |  |
 | `BOOKORBIT_REQUEST_LIBRARY_EBOOK` | empty | each reader |  |

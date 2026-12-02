@@ -1118,14 +1118,32 @@ class AlignmentService:
 
         return float(estimated_time)
 
-    def get_char_for_time(self, abs_id: str, timestamp: float) -> Optional[int]:
+    def get_char_for_time(self, abs_id: str, timestamp: float, *, strict: bool = False) -> Optional[int]:
         """
-        Reverse lookup: Find character offset for a given timestamp.
+        Reverse lookup a character offset for a timestamp.
+
+        ``strict=True`` rejects fallback linear maps, timestamps outside real
+        map anchors, and gaps between mapped segments. Existing callers retain
+        the historical edge-clamping behavior.
         """
         alignment = self._get_alignment(abs_id)
         if not alignment:
             return None
         segments = self._get_segments(abs_id)
+        if strict:
+            if self.database_service.get_alignment_method(abs_id) in {"linear", "storyteller_linear"}:
+                return None
+            if segments:
+                segment = _segment_for_ts(segments, timestamp)
+                if segment is None:
+                    return None
+                points = [point for point in alignment
+                          if segment['char_start'] <= self._point_char(point) < segment['char_end']]
+                if not points or timestamp < points[0]['ts'] or timestamp > points[-1]['ts']:
+                    return None
+                return self._interpolate_within(points, timestamp)
+            if timestamp < alignment[0]['ts'] or timestamp > alignment[-1]['ts']:
+                return None
         return self._interpolate_char_for_time(alignment, timestamp, segments)
 
     @classmethod

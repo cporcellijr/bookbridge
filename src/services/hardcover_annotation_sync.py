@@ -141,6 +141,7 @@ class HardcoverAnnotationSync:
     # ------------------------------------------------------------------
 
     def _sync_book(self, user_id, client: HardcoverClient, book) -> bool:
+        from sqlalchemy import or_
         from src.db.models import KoreaderAnnotation
 
         details = self._hardcover_details(book)
@@ -174,6 +175,9 @@ class HardcoverAnnotationSync:
                         KoreaderAnnotation.deleted == False,  # noqa: E712
                         KoreaderAnnotation.drawer == "lighten",
                         KoreaderAnnotation.text != None,  # noqa: E711
+                        # A listening bookmark is not a quote the reader chose.
+                        or_(KoreaderAnnotation.source_device.is_(None),
+                            KoreaderAnnotation.source_device != "bookorbit-audio"),
                     )
                     .order_by(KoreaderAnnotation.pageno)
                     .limit(_MAX_ANNOTATIONS)

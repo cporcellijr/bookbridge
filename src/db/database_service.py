@@ -47,6 +47,7 @@ from .repositories.kosync_progress import KoSyncProgressMixin
 from .repositories.koreader_stats import KOReaderStatsMixin
 from .repositories.reading_sessions import ReadingSessionsMixin
 from .repositories.annotations import AnnotationsMixin
+from .repositories.audio_bookmarks import AudioBookmarksMixin
 from .repositories.advanced_queries import AdvancedQueriesMixin
 from .repositories.acquisition import AcquisitionMixin
 from .repositories.state import StateMixin
@@ -73,6 +74,7 @@ class DatabaseService(
     KOReaderStatsMixin,
     ReadingSessionsMixin,
     AnnotationsMixin,
+    AudioBookmarksMixin,
     AdvancedQueriesMixin,
     AcquisitionMixin,
     StateMixin,

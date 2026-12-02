@@ -36,6 +36,7 @@ from src.api.bookorbit_client import BookOrbitClient
 from src.services.readest_annotation_sync import ReadestAnnotationSync
 from src.services.hardcover_annotation_sync import HardcoverAnnotationSync
 from src.services.bookfusion_annotation_sync import BookFusionAnnotationSync
+from src.services.audio_bookmark_sync import AudioBookmarkSync
 from src.utils.cache_paths import safe_cache_path
 from src.utils.provider_ebook_files import mapped_ebook_selection
 from src.utils.config_loader import DEFAULT_CONFIG, MERGED_SETTINGS
@@ -98,7 +99,7 @@ DEFAULT_GRIMMORY_STYLE = KOREADER_TO_GRIMMORY_STYLE[DEFAULT_KOREADER_STYLE]
 
 
 class AnnotationSyncService:
-    def __init__(self, database_service, ebook_parser=None, epub_cache_dir=None):
+    def __init__(self, database_service, ebook_parser=None, epub_cache_dir=None, alignment_service=None):
         self.database_service = database_service
         self.ebook_parser = ebook_parser
         self.epub_cache_dir = Path(epub_cache_dir) if epub_cache_dir is not None else Path(
@@ -110,6 +111,10 @@ class AnnotationSyncService:
         self._readest_sync = ReadestAnnotationSync(database_service, ebook_parser)
         self._hardcover_sync = HardcoverAnnotationSync(database_service)
         self._bookfusion_sync = BookFusionAnnotationSync(database_service, ebook_parser)
+        self._audio_bookmark_sync = (
+            AudioBookmarkSync(database_service, alignment_service, ebook_parser)
+            if alignment_service is not None and ebook_parser is not None else None
+        )
 
     def _is_unmatched(self, user_id, doc_md5: str) -> bool:
         checked_at = self._unmatched.get((user_id, doc_md5))
@@ -230,6 +235,12 @@ class AnnotationSyncService:
             synced_users = 0
             for user_id, creds in users:
                 synced_this_user = False
+                if highlights and self._audio_bookmark_sync is not None:
+                    try:
+                        if self._audio_bookmark_sync.sync_user(user_id, creds):
+                            synced_this_user = True
+                    except Exception as e:
+                        logger.error("🎧 Audio bookmark sync failed for user %s: %s", user_id, e, exc_info=True)
                 kosync_user = str(resolve_setting(creds, "BOOKORBIT_KOSYNC_USER", "") or "").strip()
                 kosync_key = BookOrbitClient.normalize_kosync_key(
                     resolve_setting(creds, "BOOKORBIT_KOSYNC_KEY", "")
@@ -361,6 +372,7 @@ class AnnotationSyncService:
                 tombstone_ids_by_hash[doc_md5] = state["pending_delete_acks"]
                 for change in changes:
                     # BookOrbit's DTO rejects unknown/null-required fields.
+                    change.pop("_audio_bookmark", None)
                     change.pop("_spoke_server_id", None)
                     change.pop("_spoke_version", None)
                     change.pop("serverId", None)
@@ -374,6 +386,10 @@ class AnnotationSyncService:
                     "keysComplete": True,
                     "changes": changes,
                 })
+                if state.get("has_pending_audio_bookmark_deletes"):
+                    # Tell current BookOrbit that this full key list came from
+                    # the known device copy, so removed generated marks retire.
+                    books_payload[-1]["sidecarState"] = "known"
 
             if not books_payload:
                 return
@@ -584,7 +600,6 @@ class AnnotationSyncService:
             for item in remote_annotations
             if item.get("id") is not None
         }
-
         state = self.database_service.get_annotation_spoke_state(
             user_id,
             doc_md5,
@@ -596,6 +611,7 @@ class AnnotationSyncService:
             # duplicate every web note into the annotations store.
             exclude_if_set="booklore_note_id",
         )
+        known_audio_ids = set(state.get("_audio_bookmark_server_ids") or [])
 
         tombstone_acks = []
         for pending in state.get("pending_deletes") or []:
@@ -616,6 +632,7 @@ class AnnotationSyncService:
             annotation_id = change.pop("_id", None)
             remote_id = change.pop("_spoke_server_id", None)
             change.pop("_spoke_version", None)
+            is_audio_bookmark = bool(change.pop("_audio_bookmark", False))
             if not annotation_id:
                 continue
 
@@ -627,8 +644,16 @@ class AnnotationSyncService:
 
             remote_id = int(remote_id) if remote_id is not None else None
             if remote_id is None:
-                remote_id = next((key for key, item in remote_by_id.items()
-                                  if self._same_remote_anchor(payload, item)), None)
+                if is_audio_bookmark:
+                    # An unbound generated bookmark must never claim a reader
+                    # annotation merely because Grimmory reports the same CFI.
+                    if any(str(payload.get("cfi") or "") == str(item.get("cfi") or "")
+                           for item in remote_by_id.values()):
+                        continue
+                else:
+                    remote_id = next((key for key, item in remote_by_id.items()
+                                      if key not in known_audio_ids
+                                      and self._same_remote_anchor(payload, item)), None)
             if remote_id is None:
                 created = client.create_annotation(
                     book_id,
@@ -643,6 +668,12 @@ class AnnotationSyncService:
                     uploaded_ids.append(annotation_id)
                     server_ids_by_annotation_id[str(annotation_id)] = int(created["id"])
                     remote_by_id[int(created["id"])] = {**payload, **created}
+                    if is_audio_bookmark:
+                        known_audio_ids.add(int(created["id"]))
+                    continue
+                if is_audio_bookmark:
+                    # A 409/failed create is not permission to adopt or update
+                    # a reader-owned annotation at the same CFI.
                     continue
                 # Only an exact anchor match permits adoption; a failed POST
                 # alone does not. Refresh at most once per invocation (see
@@ -655,7 +686,8 @@ class AnnotationSyncService:
                         remote_by_id = {int(item["id"]): item for item in refreshed
                                         if item.get("id") is not None}
                 remote_id = next((key for key, item in remote_by_id.items()
-                                  if self._same_remote_anchor(payload, item)), None)
+                                  if key not in known_audio_ids
+                                  and self._same_remote_anchor(payload, item)), None)
                 if remote_id is None:
                     continue
 
