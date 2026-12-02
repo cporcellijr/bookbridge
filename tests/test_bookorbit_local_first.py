@@ -58,6 +58,23 @@ def test_mounted_multiple_tracks_keep_provider_order_and_require_no_cache(tmp_pa
     assert [first.read_bytes(), second.read_bytes()] == originals
 
 
+@pytest.mark.parametrize("wrong_size", [False, True])
+def test_track_mounted_at_a_different_depth_is_used_without_downloading(tmp_path, monkeypatch, wrong_size):
+    # Live layout: BookOrbit reports /books/Booklore Audiobooks/<book>/<file>, the
+    # bridge mounts that folder at /audiobooks, so every book was downloaded (31 GB).
+    root = tmp_path / "audiobooks"
+    (root / "Some Book").mkdir(parents=True)
+    local = root / "Some Book" / "Some Book.m4b"
+    local.write_bytes(b"audio bytes")
+    monkeypatch.setenv("AUDIOBOOKS_DIR", str(root))
+    remote = tmp_path / "books" / "Booklore Audiobooks" / "Some Book" / "Some Book.m4b"
+    metadata = _track(local, 15605, absolute_path=str(remote))
+    if wrong_size:
+        metadata["size_bytes"] += 1
+    assert BookOrbitAudioSourceAdapter._verified_mounted_track(metadata) == (
+        None if wrong_size else local.resolve())
+
+
 @pytest.mark.parametrize("bad", [
     "missing_id", "missing_size", "wrong_size", "renamed", "relative_path",
     "traversal", "outside_mount", "missing_path", "missing_root",

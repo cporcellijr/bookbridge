@@ -891,6 +891,13 @@ class BookOrbitAudioSourceAdapter(AudioSourceAdapter):
             candidate = Path(raw)
             if not root_path.is_absolute() or not candidate.is_absolute() or ".." in candidate.parts:
                 return None
+            if not candidate.is_file():
+                # BookOrbit often mounts the audiobooks folder deeper than we do
+                # (/books/<folder>/<book>/x.m4b here, /audiobooks/<book>/x.m4b): try
+                # the path's trailing parts under our root. Size is still checked below.
+                candidate = next((root_path.joinpath(*candidate.parts[i:])
+                                  for i in range(1, len(candidate.parts))
+                                  if root_path.joinpath(*candidate.parts[i:]).is_file()), candidate)
             root = root_path.resolve(strict=True)
             resolved = candidate.resolve(strict=True)
             resolved.relative_to(root)  # disallow paths outside the approved mount

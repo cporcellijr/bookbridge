@@ -40,6 +40,12 @@ All notable changes to BookBridge will be documented in this file.
 
 ### Fixed
 
+- **BookOrbit audiobooks are read from the shared folder even when BookOrbit mounts it at a different
+  path.** If BookOrbit sees your audiobooks at `/books/Audiobooks/<book>/` while BookBridge has the
+  same folder at `/audiobooks/<book>/`, BookBridge now finds the file under `AUDIOBOOKS_DIR` (same
+  name and size) instead of downloading a full copy for every read-along build. On one library
+  those copies took 27 GB.
+
 - **KOReader discovery uses BookOrbit content hashes to identify the exact ebook file.** BookBridge checks
   current hashes in the reader’s own BookOrbit details before guessing from a filename. Renamed ebooks
   can match without downloading them to calculate a hash, same-name files with different known hashes
