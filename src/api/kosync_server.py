@@ -1954,7 +1954,9 @@ def _resolve_library_ebook_identity(epub_filename: str, doc_hash: Optional[str] 
     try:
         kavita = _discovery_client("kavita_client")
         if kavita and kavita.is_configured():
-            match = ((doc_hash and kavita.find_book_by_koreader_hash(doc_hash, allow_refresh=False))
+            # Kavita stores content-mode hashes only; a filename-mode hash must not match them.
+            match = ((doc_hash and _container.ebook_parser().hash_method == "content"
+                      and kavita.find_book_by_koreader_hash(doc_hash, allow_refresh=False))
                      or kavita.find_book_by_filename(epub_filename, allow_refresh=False))
             if match and match.get("id") is not None:
                 return "Kavita", str(match["id"]), None, None
@@ -4439,6 +4441,7 @@ def _find_epub_by_kavita_hash(doc_hash: str) -> Optional[str]:
     parser = _container.ebook_parser()
     if parser.hash_method != "content":
         return None
+    doc_hash = str(doc_hash or "").lower()
     try:
         kavita = _discovery_client("kavita_client")
         if not kavita or not kavita.is_configured():
@@ -4447,15 +4450,23 @@ def _find_epub_by_kavita_hash(doc_hash: str) -> Optional[str]:
         if not book:
             return None
         filename = book["fileName"]
-        cache_dir = _container.data_dir() / "epub_cache"
-        cache_path = safe_cache_path(cache_dir, filename)
-        if cache_path is None:
-            logger.warning("KOSync: refused unsafe cache filename '%s'", filename)
-            return None
         content = kavita.download_book(book["id"])
         if not content or parser.get_kosync_id_from_bytes(filename, content) != doc_hash:
             logger.info("KOSync: Kavita file for hash %s (chapter %s) did not match its bytes; not linking",
                         doc_hash, book["id"])
+            return None
+        cache_dir = _container.data_dir() / "epub_cache"
+        cache_path = safe_cache_path(cache_dir, filename)
+        owner = _database_service.get_book_by_ebook_filename(filename)
+        if ((owner is not None and not (str(owner.ebook_source or "").lower() == "kavita"
+                                        and str(owner.ebook_source_id) == str(book["id"])))
+                or (cache_path is not None and cache_path.is_file() and cache_path.read_bytes() != content)):
+            # The shared cache name belongs to another book or file: never overwrite it,
+            # and keep filename linking from attaching this hash to that book.
+            filename = f"kavita_{book['id']}.epub"
+            cache_path = safe_cache_path(cache_dir, filename)
+        if cache_path is None:
+            logger.warning("KOSync: refused unsafe cache filename '%s'", filename)
             return None
         cache_dir.mkdir(parents=True, exist_ok=True)
         cache_path.write_bytes(content)

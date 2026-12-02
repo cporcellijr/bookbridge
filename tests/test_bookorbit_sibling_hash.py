@@ -288,6 +288,35 @@ def test_bookorbit_hosted_refresh_skips_the_download_when_bookorbit_reports_the_
     assert not service._hosted_cache_expired(cached)
 
 
+def test_unpinned_book_with_several_files_compares_the_primary_and_skips_the_download(
+        setup, tmp_path, monkeypatch):
+    # Live: books moved from CWA to BookOrbit have no pinned file; with an epub and a
+    # kepub in BookOrbit the check could not pick one and re-downloaded every 6 hours.
+    db, reader, _, book, old, new, orbit, parser = setup
+    db.update_book_fields(book.abs_id, ebook_source_file_id=None)
+    book = db.get_book(book.abs_id)
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir(exist_ok=True)
+    cached = cache_dir / "Current.epub"
+    cached.write_bytes((tmp_path / "Old.epub").read_bytes())
+    (tmp_path / "Current.epub").unlink()
+    os.utime(cached, (time.time() - 7 * 3600,) * 2)
+    orbit.get_book_detail.return_value["files"] = [
+        {"id": 16875, "format": "kepub", "filename": "Current.kepub", "fileHash": "b" * 32},
+        {"id": 16874, "format": "epub", "filename": "Current.epub", "fileHash": old, "role": "primary"},
+    ]
+    monkeypatch.setattr(orbit, "is_configured", lambda: True)
+    monkeypatch.setattr(orbit, "download_book", MagicMock(side_effect=AssertionError("downloaded")))
+    monkeypatch.setattr(orbit, "download_ebook_to_path", MagicMock(side_effect=AssertionError("downloaded")))
+    service = KOReaderDeviceSyncService(db, parser, None, None, None, epub_cache_dir=cache_dir,
+                                       bookorbit_client=orbit, user_id=reader.id)
+
+    assert service.reconcile_hashes()["errors"] == 0
+
+    orbit.download_book.assert_not_called()
+    assert not service._hosted_cache_expired(cached)
+
+
 @pytest.mark.parametrize("changed", [False, True])
 def test_bookorbit_hosted_refresh_checks_staged_bytes_before_swap(setup, tmp_path, monkeypatch, changed):
     db, reader, _, book, old, new, orbit, parser = setup

@@ -427,16 +427,19 @@ class KavitaClient:
     ) -> Optional[dict]:
         """Return the one cataloged EPUB whose Kavita-computed KOReader hash matches.
 
-        A hash shared by several chapters is ambiguous and returns None.
+        A hash shared by several chapters is ambiguous and returns None, and so does
+        a catalog not proven complete: a search-seeded subset can hide a duplicate.
         """
         target = str(doc_hash or "").strip().lower()
         if not target:
             return None
         if allow_refresh:
-            books = self.get_all_books()
+            books = self.get_all_books(require_complete=True)
         else:
             with self._cache_lock:
                 books = list(self._book_cache.values())
+        if not self.catalog_complete:
+            return None
         matches = [b for b in books if str(b.get("koreader_hash") or "").lower() == target]
         return matches[0] if len(matches) == 1 else None
 

@@ -222,12 +222,51 @@ class TestUnmatchedDiscovery(unittest.TestCase):
         self.assertTrue(any("Matched EPUB via Kavita hash: Kavita Book.epub" in m for m in logs.output))
 
     def test_kavita_hash_whose_bytes_differ_is_not_used(self):
-        self._kavita_hash_setup(bytes_hash="e" * 32)
+        kavita = self._kavita_hash_setup(bytes_hash="e" * 32)
         cwa, dirs, uid = self._kavita_discovery_patches()
         with cwa, dirs, uid:
             self.assertIsNone(kosync_server._try_find_epub_by_hash(self.hash))
+        kavita.download_book.assert_called_once_with("73")
         self.assertFalse((Path(self.tmp.name) / "epub_cache" / "Kavita Book.epub").exists())
         self.assertIsNone(self.db.get_kosync_document(self.hash))
+
+    def test_kavita_match_never_takes_another_books_cache_name(self):
+        # Another reader's book already uses the same basename (different bytes): the
+        # verified Kavita file must neither overwrite that cache file nor link to that book.
+        self._kavita_hash_setup()
+        self.db.save_book(Book(abs_id="other-book", abs_title="Other", ebook_filename="Kavita Book.epub",
+                               ebook_source="BookOrbit", ebook_source_id="5", status="active"))
+        other = self.db.create_user("other-reader", "pw", role="user")
+        self.db.unlink_user_book(self.user.id, "other-book")
+        self.db.link_user_book(other.id, "other-book")
+        cache = Path(self.tmp.name) / "epub_cache"
+        cache.mkdir(exist_ok=True)
+        (cache / "Kavita Book.epub").write_bytes(b"other-readers-epub")
+        cwa, dirs, uid = self._kavita_discovery_patches()
+        # The mocked parser gives every EPUB the same identifiers; real files differ.
+        ident = patch.object(kosync_server, "_resolve_book_by_epub_identifier", return_value=None)
+        with cwa, dirs, uid, ident:
+            self.assertEqual(kosync_server._try_find_epub_by_hash(self.hash), "kavita_73.epub")
+            kosync_server._run_get_auto_discovery(self.hash, self.user.id)
+        self.assertEqual((cache / "Kavita Book.epub").read_bytes(), b"other-readers-epub")
+        self.assertEqual((cache / "kavita_73.epub").read_bytes(), b"kavita-epub")
+        self.assertNotEqual(getattr(self.db.get_book_by_kosync_id(self.hash), "abs_id", None), "other-book")
+        self.assertFalse(self.db.is_user_linked(self.user.id, "other-book"))
+
+    def test_kavita_hash_sent_uppercase_still_matches_its_bytes(self):
+        kavita = self._kavita_hash_setup()
+        cwa, dirs, uid = self._kavita_discovery_patches()
+        with cwa, dirs, uid:
+            self.assertEqual(kosync_server._try_find_epub_by_hash(self.hash.upper()), "Kavita Book.epub")
+        kavita.find_book_by_koreader_hash.assert_called_once_with(self.hash)
+
+    def test_kavita_identity_ignores_stored_hashes_in_filename_mode(self):
+        kavita = self._kavita_hash_setup()
+        self.container.ebook_parser.return_value.hash_method = "filename"
+        with patch.object(kosync_server, "get_current_user_id", return_value=self.user.id):
+            identity = kosync_server._resolve_library_ebook_identity("Kavita Book.epub", self.hash)
+        self.assertEqual(identity, ("Kavita", "99", None, None))
+        kavita.find_book_by_koreader_hash.assert_not_called()
 
     def test_kavita_identity_prefers_the_hash_over_a_same_name_file(self):
         self._kavita_hash_setup()

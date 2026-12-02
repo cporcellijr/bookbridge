@@ -353,7 +353,11 @@ class TestDeviceSyncCacheFreshness(unittest.TestCase):
         source_filename = "test-book.epub"
         cache_path = self._write_cache_file(source_filename, content=b"EPUBBYTES")
         self._backdate_mtime(cache_path, 7200)
+        before = cache_path.stat().st_mtime_ns
         self.service._resolve_source_path(self.book, source_filename, allow_revalidation=True)
+        # The marker, not the ebook's own mtime, carries the check across the restart.
+        self.assertEqual(cache_path.stat().st_mtime_ns, before)
+        self.assertTrue(self.service._checked_marker(cache_path).is_file())
 
         restarted = KOReaderDeviceSyncService(
             database_service=self.database_service, ebook_parser=self.ebook_parser,

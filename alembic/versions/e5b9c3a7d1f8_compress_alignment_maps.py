@@ -6,8 +6,10 @@ reads plain rows, so this only converts existing rows. Deleted books also left
 their backup maps behind (no ORM cascade, and SQLite does not enforce the
 foreign key on established installs): one install held 283 MB of them.
 
-VACUUM then returns the freed pages to the filesystem. It runs outside the
-migration transaction and a failure only leaves the file at its old size.
+Compression and VACUUM run outside the migration transaction. Each row
+commits on its own, so the rollback journal never holds more than one map,
+and a failure (a full disk, a lock) only leaves the remaining maps as plain
+text, which still reads. Startup is never blocked by either step.
 
 Revision ID: e5b9c3a7d1f8
 Revises: d2a6f1c8e3b4
@@ -54,13 +56,20 @@ def upgrade() -> None:
     for table in tables:
         removed = bind.execute(sa.text(
             f"DELETE FROM {table} WHERE abs_id NOT IN (SELECT abs_id FROM books)")).rowcount
-        converted = _convert(bind, table, "text", lambda v: zlib.compress(v.encode("utf-8"), 6))
-        logger.info("Alignment maps: %s removed %d without a book, compressed %d", table, removed, converted)
-    try:
-        with op.get_context().autocommit_block():
+        logger.info("Alignment maps: %s removed %d without a book", table, removed)
+    with op.get_context().autocommit_block():
+        try:
+            for table in tables:
+                converted = _convert(bind, table, "text", lambda v: zlib.compress(v.encode("utf-8"), 6))
+                logger.info("Alignment maps: %s compressed %d", table, converted)
+        except Exception:
+            logger.warning("Alignment maps: compression stopped; the remaining maps stay uncompressed "
+                           "and still read", exc_info=True)
+            return
+        try:
             bind.execute(sa.text("VACUUM"))
-    except Exception:
-        logger.warning("Alignment maps: VACUUM failed; the database keeps its old file size", exc_info=True)
+        except Exception:
+            logger.warning("Alignment maps: VACUUM failed; the database keeps its old file size", exc_info=True)
 
 
 def downgrade() -> None:

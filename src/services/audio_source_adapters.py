@@ -891,33 +891,43 @@ class BookOrbitAudioSourceAdapter(AudioSourceAdapter):
             candidate = Path(raw)
             if not root_path.is_absolute() or not candidate.is_absolute() or ".." in candidate.parts:
                 return None
-            if not candidate.is_file():
-                # BookOrbit often mounts the audiobooks folder deeper than we do
-                # (/books/<folder>/<book>/x.m4b here, /audiobooks/<book>/x.m4b): try
-                # the path's trailing parts under our root. Size is still checked below.
-                candidate = next((root_path.joinpath(*candidate.parts[i:])
-                                  for i in range(1, len(candidate.parts))
-                                  if root_path.joinpath(*candidate.parts[i:]).is_file()), candidate)
             root = root_path.resolve(strict=True)
-            resolved = candidate.resolve(strict=True)
-            resolved.relative_to(root)  # disallow paths outside the approved mount
-            if candidate.name != filename or not resolved.is_file():
-                return None
-            # A symlink inside the mount can be retargeted after validation;
-            # fall back to the downloader rather than trusting it.
-            current = candidate
-            while current != root_path and current != current.parent:
-                if _is_link_or_reparse_point(current):
-                    return None
-                current = current.parent
-            if resolved.stat().st_size != expected_size:
-                return None
-            with resolved.open("rb") as handle:
-                if not handle.read(1):
-                    return None
-            return resolved
         except (OSError, ValueError, RuntimeError, TypeError):
             return None
+
+        def verified(path: Path) -> Path | None:
+            try:
+                resolved = path.resolve(strict=True)
+                resolved.relative_to(root)  # disallow paths outside the approved mount
+                if path.name != filename or not resolved.is_file():
+                    return None
+                # A symlink inside the mount can be retargeted after validation;
+                # fall back to the downloader rather than trusting it.
+                current = path
+                while current != root_path and current != current.parent:
+                    if _is_link_or_reparse_point(current):
+                        return None
+                    current = current.parent
+                if resolved.stat().st_size != expected_size:
+                    return None
+                with resolved.open("rb") as handle:
+                    if not handle.read(1):
+                        return None
+                return resolved
+            except (OSError, ValueError, RuntimeError, TypeError):
+                return None
+
+        if candidate.is_file():
+            return verified(candidate)
+        # BookOrbit often mounts the audiobooks folder deeper than we do
+        # (/books/<folder>/<book>/x.m4b here, /audiobooks/<book>/x.m4b): try the
+        # path's trailing parts under our root, longest first, each fully checked.
+        # Keep at least <book folder>/<file>: a bare name could be another book's track.
+        for start in range(1, len(candidate.parts) - 1):
+            found = verified(root_path.joinpath(*candidate.parts[start:]))
+            if found is not None:
+                return found
+        return None
 
     def get_audio_files(self, source_id: str, bridge_key: str | None = None) -> list[dict]:
         info = self.bookorbit_client.get_audiobook_info(source_id) or {}

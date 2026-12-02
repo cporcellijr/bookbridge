@@ -4,21 +4,26 @@ On one install 162 maps took 574 MB and 60 maps of deleted books another 300 MB;
 the copy-of-live rehearsal of this migration took the file from 1013 MB to 197 MB.
 """
 
-import importlib.util
 import json
 import shutil
+import sqlite3
 import tempfile
 import unittest
 import zlib
 from pathlib import Path
+from unittest.mock import patch
 
+import pytest
 import sqlalchemy as sa
-from alembic.migration import MigrationContext
-from alembic.operations import Operations
+from alembic import command
+from alembic.config import Config
 
 from src.db.database_service import DatabaseService
 from src.db.models import Book, BookAlignment, BookAlignmentBackup
 
+ROOT = Path(__file__).resolve().parents[1]
+HEAD = "e5b9c3a7d1f8"
+PREVIOUS = "d2a6f1c8e3b4"
 _MAP = json.dumps([{"char": i * 40, "ts": i * 1.5} for i in range(5000)])
 
 
@@ -66,53 +71,78 @@ class TestCompressedAlignmentStorage(unittest.TestCase):
             self.assertIsNone(session.get(BookAlignmentBackup, "b1"))
 
 
+@pytest.mark.real_database_migrations
 class TestCompressAlignmentMapsMigration(unittest.TestCase):
+    """Real alembic runs: the conversion and VACUUM use the migration-managed transaction."""
+
     def setUp(self):
-        path = Path(__file__).resolve().parents[1] / "alembic/versions/e5b9c3a7d1f8_compress_alignment_maps.py"
-        spec = importlib.util.spec_from_file_location("compress_maps_migration", path)
-        self.mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(self.mod)
         self.temp_dir = tempfile.mkdtemp()
-        self.engine = sa.create_engine(f"sqlite:///{Path(self.temp_dir) / 'm.db'}")
+        self.path = Path(self.temp_dir) / "m.db"
+        self.cfg = Config(str(ROOT / "alembic.ini"))
+        self.cfg.set_main_option("script_location", str(ROOT / "alembic"))
+        self.cfg.set_main_option("sqlalchemy.url", f"sqlite:///{self.path.as_posix()}")
+        self.engine = sa.create_engine(f"sqlite:///{self.path.as_posix()}")
+        command.upgrade(self.cfg, PREVIOUS)
         with self.engine.begin() as conn:
-            conn.execute(sa.text("CREATE TABLE books (abs_id VARCHAR(255) PRIMARY KEY)"))
+            for abs_id in ("kept", "kept2"):
+                conn.execute(sa.text("INSERT INTO books (abs_id, abs_title, status) VALUES (:id, 'Book', 'active')"),
+                             {"id": abs_id})
             for table in ("book_alignments", "book_alignment_backups"):
-                conn.execute(sa.text(f"CREATE TABLE {table} (abs_id VARCHAR(255) PRIMARY KEY, "
-                                     "alignment_map_json TEXT NOT NULL)"))
-                conn.execute(sa.text(f"INSERT INTO {table} VALUES ('kept', :m), ('gone', :m)"), {"m": _MAP})
-            conn.execute(sa.text("INSERT INTO books VALUES ('kept')"))
+                for abs_id in ("kept", "kept2", "gone"):
+                    conn.execute(sa.text(f"INSERT INTO {table} (abs_id, alignment_map_json) VALUES (:id, :m)"),
+                                 {"id": abs_id, "m": _MAP})
 
     def tearDown(self):
         self.engine.dispose()
         shutil.rmtree(self.temp_dir, ignore_errors=True)
 
-    def _run(self, fn):
-        with self.engine.begin() as conn:
-            old_op = self.mod.op
-            try:
-                self.mod.op = Operations(MigrationContext.configure(conn))
-                fn()
-            finally:
-                self.mod.op = old_op
-
     def _rows(self, table):
         with self.engine.connect() as conn:
-            return conn.execute(sa.text(f"SELECT abs_id, alignment_map_json FROM {table}")).all()
+            return conn.execute(sa.text(
+                f"SELECT abs_id, typeof(alignment_map_json), alignment_map_json FROM {table} ORDER BY abs_id")).all()
 
-    def test_upgrade_drops_maps_of_deleted_books_and_compresses_the_rest(self):
-        self._run(self.mod.upgrade)
+    def test_upgrade_drops_orphans_compresses_and_compacts(self):
+        command.upgrade(self.cfg, "head")
         for table in ("book_alignments", "book_alignment_backups"):
             rows = self._rows(table)
-            self.assertEqual([r[0] for r in rows], ["kept"])
-            self.assertIsInstance(rows[0][1], bytes)
-            self.assertEqual(zlib.decompress(rows[0][1]).decode(), _MAP)
+            self.assertEqual([(r[0], r[1]) for r in rows], [("kept", "blob"), ("kept2", "blob")])
+            self.assertEqual(zlib.decompress(rows[0][2]).decode(), _MAP)
+        with self.engine.connect() as conn:
+            self.assertEqual(conn.execute(sa.text("PRAGMA freelist_count")).scalar(), 0)  # VACUUM ran
 
-    def test_upgrade_twice_and_downgrade_restore_plain_text(self):
-        self._run(self.mod.upgrade)
-        self._run(self.mod.upgrade)
-        self._run(self.mod.downgrade)
+    def test_a_failure_while_compressing_keeps_startup_and_readable_maps(self):
+        real = zlib.compress
+        calls = []
+
+        def compress(data, level=-1):
+            calls.append(1)
+            if len(calls) > 1:
+                raise sqlite3.OperationalError("database or disk is full")
+            return real(data, level)
+
+        with patch("zlib.compress", side_effect=compress):
+            command.upgrade(self.cfg, "head")
+        with self.engine.connect() as conn:
+            self.assertEqual(conn.execute(sa.text("SELECT version_num FROM alembic_version")).scalar(), HEAD)
+        rows = self._rows("book_alignments")
+        self.assertEqual([r[1] for r in rows], ["blob", "text"])
+        self.assertEqual([r[0] for r in rows], ["kept", "kept2"])
+        db = DatabaseService(str(self.path))
+        try:
+            with db.get_session() as session:
+                for abs_id in ("kept", "kept2"):
+                    self.assertEqual(session.get(BookAlignment, abs_id).alignment_map_json, _MAP)
+        finally:
+            db.db_manager.close()
+
+    def test_downgrade_restores_plain_text_and_upgrade_again_is_clean(self):
+        command.upgrade(self.cfg, "head")
+        command.downgrade(self.cfg, PREVIOUS)
         for table in ("book_alignments", "book_alignment_backups"):
-            self.assertEqual(self._rows(table), [("kept", _MAP)])
+            self.assertEqual([(r[0], r[1], r[2]) for r in self._rows(table)],
+                             [("kept", "text", _MAP), ("kept2", "text", _MAP)])
+        command.upgrade(self.cfg, "head")
+        self.assertEqual([r[1] for r in self._rows("book_alignments")], ["blob", "blob"])
 
 
 if __name__ == "__main__":

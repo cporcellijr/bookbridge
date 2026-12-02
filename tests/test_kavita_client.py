@@ -103,8 +103,10 @@ def test_find_book_by_koreader_hash_ignores_case_and_rejects_duplicates():
         {"id": "3", "koreader_hash": "aaaa"},
         {"id": "4", "koreader_hash": ""},
     ])
+    client._catalog_complete = True
 
     assert client.find_book_by_koreader_hash("568a885d1afa7a979c55131e67d7c2b0")["id"] == "1"
+    client.get_all_books.assert_called_with(require_complete=True)
     assert client.find_book_by_koreader_hash("aaaa") is None
     assert client.find_book_by_koreader_hash("") is None
     assert client.find_book_by_koreader_hash("f" * 32) is None
@@ -113,9 +115,20 @@ def test_find_book_by_koreader_hash_ignores_case_and_rejects_duplicates():
 def test_find_book_by_koreader_hash_without_refresh_reads_only_the_cache():
     client = KavitaClient(credentials=_credentials())
     client.get_all_books = MagicMock(side_effect=AssertionError("refreshed"))
-    client._index_books([{"id": "7", "fileName": "a.epub", "koreader_hash": "BEEF"}], replace=True)
+    client._index_books([{"id": "7", "fileName": "a.epub", "koreader_hash": "BEEF"}], replace=True, complete=True)
 
     assert client.find_book_by_koreader_hash("beef", allow_refresh=False)["id"] == "7"
+
+
+def test_find_book_by_koreader_hash_refuses_a_catalog_not_proven_complete():
+    # A title search seeds the cache with one of two chapters that share a hash;
+    # that subset must not produce a unique match.
+    client = KavitaClient(credentials=_credentials())
+    client.get_all_books = MagicMock(return_value=[{"id": "7", "koreader_hash": "BEEF"}])
+    client._index_books([{"id": "7", "fileName": "a.epub", "koreader_hash": "BEEF"}], replace=False)
+
+    assert client.find_book_by_koreader_hash("beef") is None
+    assert client.find_book_by_koreader_hash("beef", allow_refresh=False) is None
 
 
 def test_catalog_filters_to_selected_library_and_epubs():

@@ -551,8 +551,13 @@ class KOReaderDeviceSyncService:
         # current, so skip downloading it again (a 193 MB book every 6 hours, live).
         detail = self.bookorbit_client.get_book_detail(ebook_id, force=True, fresh_only=True)
         files = self.bookorbit_client.ebook_hash_files(detail) if detail else []
-        if file_id:
-            files = [f for f in files if str(f["fileId"]) == file_id]
+        compare_id = file_id
+        if not compare_id and detail:
+            # Unpinned mappings follow BookOrbit's primary ebook, the file the download below fetches.
+            primary = self.bookorbit_client._primary_file(detail, kind="ebook") or {}
+            compare_id = str(primary["id"]) if primary.get("id") is not None else None
+        if compare_id:
+            files = [f for f in files if str(f["fileId"]) == compare_id]
         if len(files) == 1 and files[0]["fileHash"] == doc_hash:
             self._mark_cache_checked(path)
             return "skipped"
@@ -656,7 +661,7 @@ class KOReaderDeviceSyncService:
             marker.parent.mkdir(exist_ok=True)
             marker.touch()
         except OSError as e:
-            logger.debug("KOReader device-sync could not record the cache check: %s", e)
+            logger.debug("KOReader device-sync could not defer the next refresh: %s", e)
 
     def _hosted_cache_expired(self, cache_path: Path) -> bool:
         """Return True if the cached copy is expired based on TTL setting."""
