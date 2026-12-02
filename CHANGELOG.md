@@ -40,6 +40,10 @@ All notable changes to BookBridge will be documented in this file.
 
 ### Fixed
 
+- **Discover Search finds Audiobookshelf audiobooks by author and by series.** Searching for an
+  author's name or a series name used to show no Audiobookshelf audiobooks, because only title matches were
+  read. Those books now show up alongside the title matches. Reported in #638.
+
 - **BookOrbit audiobooks are read from the shared folder even when BookOrbit mounts it at a different
   path.** If BookOrbit sees your audiobooks at `/books/Audiobooks/<book>/` while BookBridge has the
   same folder at `/audiobooks/<book>/`, BookBridge now finds the file under `AUDIOBOOKS_DIR` (same

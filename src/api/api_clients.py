@@ -297,9 +297,15 @@ class ABSClient:
                 data = r.json() or {}
                 if strict and not isinstance(data, dict):
                     raise RuntimeError("ABS audio search returned an invalid response")
-                items = data.get('book', []) or data.get('libraryItem', []) or data.get('results', []) or []
+                items = list(data.get('book', []) or data.get('libraryItem', []) or data.get('results', []) or [])
                 if strict and len(items) >= 20:
                     raise RuntimeError("ABS audio search may have reached its result limit")
+                if not strict:
+                    # ABS matches books on title/subtitle/ASIN/ISBN only; author and series hits come back separately.
+                    for series_hit in data.get('series') or []:
+                        items.extend((series_hit or {}).get('books') or [])
+                    for author in data.get('authors') or []:
+                        items.extend(self._get_author_items((author or {}).get('id'), lib['id']))
                 hit_count = 0
                 for item in items:
                     lib_item = item.get('libraryItem', item) if isinstance(item, dict) else {}
@@ -327,6 +333,24 @@ class ABSClient:
             if strict:
                 raise
             logger.error(f"ABS: Error searching audiobooks: {e}", exc_info=True)
+            return []
+
+    def _get_author_items(self, author_id: str | None, library_id: str) -> list[dict]:
+        """Library items by one ABS author within one library, or [] when unavailable."""
+        if not author_id:
+            return []
+        try:
+            r = self.session.get(
+                f"{self.base_url}/api/authors/{author_id}",
+                params={'include': 'items', 'library': library_id},
+                timeout=self.timeout,
+            )
+            if r.status_code != 200:
+                logger.warning(f"ABS Audio Search: Failed to get author items (status {r.status_code})")
+                return []
+            return (r.json() or {}).get('libraryItems') or []
+        except Exception as e:
+            logger.warning(f"ABS Audio Search: Error getting author items: {e}", exc_info=True)
             return []
 
     def get_audio_files(self, item_id):
