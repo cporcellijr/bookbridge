@@ -14,6 +14,11 @@ All notable changes to BookBridge will be documented in this file.
   updated devices, and with **Turn my ebook highlights into audiobook bookmarks** on it also becomes an
   audiobook bookmark at the top of that page. Older Bridge Sync versions keep syncing highlights as before.
 
+- **Kavita highlights sync both ways.** Turn on **Highlight sync** under Kavita in Account Integrations.
+  Highlights and notes you make in Kavita's reader reach KOReader and your other highlight apps, and theirs
+  show up in Kavita on the same text. Deleting one on either side deletes the other. This works for books
+  whose Kavita file is the same EPUB file as your linked ebook (matched by its KOReader document hash).
+
 - **Copy BookOrbit audiobook bookmarks to your ebook.** Turn on **Copy audiobook
   bookmarks into my ebooks as highlights** in Account Integrations. On recently
   active mappings with a matching EPUB and timing map, BookBridge highlights the

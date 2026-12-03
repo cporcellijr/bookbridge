@@ -24,6 +24,11 @@ _CACHE_TTL_SECONDS = 3600
 _EPUB_FORMAT = 3
 
 
+def _whole(value) -> bool:
+    """True for a whole number Kavita sent as a number or digit string (not a bool or blank)."""
+    return not isinstance(value, bool) and str(value).strip().lstrip("-").isdigit()
+
+
 class KavitaClient:
     """Small REST client for Kavita's ebook catalog and collections."""
 
@@ -482,6 +487,58 @@ class KavitaClient:
         if response is None or response.status_code != 200 or not response.content:
             return None, None
         return response.content, response.headers.get("Content-Type", "image/jpeg")
+
+    def get_own_user_id(self) -> Optional[int]:
+        """The Kavita user this authentication key belongs to."""
+        data = self._json(self._request("GET", "/api/Account"), None)
+        try:
+            return int(data["id"]) if isinstance(data, dict) else None
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    def get_chapter(self, chapter_id: str | int) -> Optional[dict]:
+        """One Kavita chapter (one book file), with its ``volumeId`` and ``createdUtc``."""
+        data = self._json(self._request("GET", "/api/Series/chapter", params={"chapterId": chapter_id}), None)
+        return data if isinstance(data, dict) and data.get("volumeId") is not None else None
+
+    def list_annotations(self, chapter_id: str | int) -> Optional[list[dict]]:
+        """Every annotation this reader can see on one book (shared ones included).
+
+        None when the list could not be read whole, so absence never reads as a deletion.
+        """
+        data = self._json(self._request("GET", "/api/Annotation/all", params={"chapterId": chapter_id}), None)
+        # An item without a usable id, owner or revision would be dropped downstream and look deleted.
+        if not isinstance(data, list) or not all(
+                isinstance(a, dict) and _whole(a.get("id")) and _whole(a.get("ownerUserId"))
+                and a.get("lastModifiedUtc") for a in data):
+            return None
+        return data
+
+    def create_annotation(self, dto: dict) -> Optional[dict]:
+        """Create one annotation; returns Kavita's stored copy."""
+        response = self._request("POST", "/api/Annotation/create", json=dto)
+        data = self._json(response, None)
+        if isinstance(data, dict) and data.get("id") is not None:
+            return data
+        logger.warning("⚠️ Kavita annotation create failed: status=%s",
+                       response.status_code if response is not None else "unreachable")
+        return None
+
+    def update_annotation(self, dto: dict) -> Optional[dict]:
+        """Save a stored annotation's note (Kavita keeps its anchor fixed); returns the stored copy."""
+        response = self._request("POST", "/api/Annotation/update", json=dto)
+        data = self._json(response, None)
+        if isinstance(data, dict) and data.get("id") is not None:
+            return data
+        logger.warning("⚠️ Kavita annotation update failed: status=%s",
+                       response.status_code if response is not None else "unreachable")
+        return None
+
+    def delete_annotation(self, annotation_id: str | int) -> bool:
+        """Delete one of this reader's annotations; an id Kavita no longer has counts as deleted."""
+        response = self._request("DELETE", "/api/Annotation", params={"annotationId": annotation_id})
+        # Kavita answers 400 for an id that is gone (or not this reader's, which ours never are).
+        return response is not None and response.status_code in (200, 400)
 
     def get_all_shelves(self) -> list[dict]:
         data = self._json(self._request("GET", "/api/Collection"), [])

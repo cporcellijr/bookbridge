@@ -36,6 +36,7 @@ from src.api.bookorbit_client import BookOrbitClient
 from src.services.readest_annotation_sync import ReadestAnnotationSync
 from src.services.hardcover_annotation_sync import HardcoverAnnotationSync
 from src.services.bookfusion_annotation_sync import BookFusionAnnotationSync
+from src.services.kavita_annotation_sync import KavitaAnnotationSync
 from src.services.audio_bookmark_sync import AudioBookmarkSync
 from src.services.highlight_audio_bookmark_sync import HighlightAudioBookmarkSync
 from src.utils.cache_paths import safe_cache_path
@@ -112,6 +113,7 @@ class AnnotationSyncService:
         self._readest_sync = ReadestAnnotationSync(database_service, ebook_parser)
         self._hardcover_sync = HardcoverAnnotationSync(database_service)
         self._bookfusion_sync = BookFusionAnnotationSync(database_service, ebook_parser)
+        self._kavita_sync = KavitaAnnotationSync(database_service, ebook_parser)
         self._audio_bookmark_sync = (
             AudioBookmarkSync(database_service, alignment_service, ebook_parser)
             if alignment_service is not None and ebook_parser is not None else None
@@ -311,6 +313,13 @@ class AnnotationSyncService:
                             synced_this_user = True
                     except Exception as e:
                         logger.error("BookFusion annotation sync failed for user %s: %s", user_id, e, exc_info=True)
+
+                if highlights:
+                    try:
+                        if self._kavita_sync.sync_user(user_id, creds):
+                            synced_this_user = True
+                    except Exception as e:
+                        logger.error("Kavita annotation sync failed for user %s: %s", user_id, e, exc_info=True)
 
                 if highlights and self._truthy(resolve_setting(creds, "HARDCOVER_ANNOTATION_SYNC", "false")):
                     try:

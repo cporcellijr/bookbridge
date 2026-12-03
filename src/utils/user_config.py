@@ -47,6 +47,7 @@ PER_USER_CREDENTIAL_KEYS = frozenset({
     "BOOKORBIT_KOSYNC_USER", "BOOKORBIT_KOSYNC_KEY", "BOOKORBIT_KOSYNC_OWNER",
     # Kavita (auth key identifies the Kavita user; collection/library are user choices)
     "KAVITA_ENABLED", "KAVITA_API_KEY", "KAVITA_LIBRARY_ID", "KAVITA_COLLECTION_NAME",
+    "KAVITA_ANNOTATION_SYNC",
     # Grimmory / BookLore (account + the user's own shelf/library)
     "BOOKLORE_USER", "BOOKLORE_PASSWORD", "BOOKLORE_ENABLED",
     "BOOKLORE_SHELF_NAME", "BOOKLORE_LIBRARY_ID", "BOOKLORE_ANNOTATION_SYNC", "BOOKLORE_AUDIO_BOOKMARK_TO_EBOOK",
@@ -236,6 +237,7 @@ PER_USER_FIELD_GROUPS = [
         ("KAVITA_API_KEY", N_("Authentication key"), "secret"),
         ("KAVITA_LIBRARY_ID", N_("Library ID (optional; blank uses all libraries)"), "text"),
         ("KAVITA_COLLECTION_NAME", N_("Collection name (synced books moved here)"), "text"),
+        ("KAVITA_ANNOTATION_SYNC", N_("Highlight sync"), "bool"),
     ]),
     (N_("Readest"), [
         ("READEST_ENABLED", N_("Enabled"), "bool"),

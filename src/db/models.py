@@ -6,7 +6,7 @@ import logging
 import os
 import zlib
 
-from sqlalchemy import create_engine, event, Column, Integer, String, Float, Text, DateTime, ForeignKey, Numeric, Index, Boolean, UniqueConstraint, JSON
+from sqlalchemy import create_engine, event, Column, Integer, BigInteger, String, Float, Text, DateTime, ForeignKey, Numeric, Index, Boolean, UniqueConstraint, JSON
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker, relationship
 from sqlalchemy.types import TypeDecorator
@@ -1268,6 +1268,12 @@ class KoreaderAnnotation(Base):
     bookfusion_version = Column(Integer, nullable=True)
     bookfusion_synced_at = Column(DateTime, nullable=True)
     bookfusion_deleted_at = Column(DateTime, nullable=True)
+    # Kavita spoke bookkeeping (annotation id in Kavita's own store)
+    kavita_annotation_id = Column(Integer, nullable=True, index=True)
+    kavita_version = Column(BigInteger, nullable=True)
+    kavita_synced_at = Column(DateTime, nullable=True)
+    kavita_binding = Column(String, nullable=True)
+    kavita_pending = Column(String, nullable=True)  # 'create'/'update' sent, reply not yet recorded
     created_at = Column(DateTime, default=utcnow)
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow, index=True)
 

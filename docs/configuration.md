@@ -439,6 +439,7 @@ clients.
 | Auth Key | `KAVITA_API_KEY` | empty | Per-reader Kavita auth key from **User Settings → 3rd Party Clients**. Treat it like a password. |
 | Library ID | `KAVITA_LIBRARY_ID` | empty | Per-reader optional numeric library ID; blank searches all EPUB libraries visible to that key. |
 | Collection Name | `KAVITA_COLLECTION_NAME` | `BookBridge` | Per-reader collection that successfully matched books are moved to. |
+| Highlight sync | `KAVITA_ANNOTATION_SYNC` | `false` | Per-reader. Two-way highlight and note sync between your Kavita account and your other readers, for books whose Kavita file has the same KOReader document hash as the linked ebook (in practice, the same EPUB file). Highlights you make in Kavita's reader reach KOReader and the other highlight apps; theirs appear in Kavita. Notes edit both ways; deleting a highlight on either side deletes it on the other. A highlight is sent to Kavita only when Kavita would show it on exactly the same text, so a few short highlights on repeated words may stay out. Kavita itself doesn't draw highlights over text the EPUB stores as character codes (such as `&amp;`), its own highlights included. If a highlight changes in Kavita and somewhere else between syncs, Kavita's version is kept, and a highlight edited in Kavita after you deleted it elsewhere comes back. A note saved in Kavita at the very moment BookBridge writes that same highlight can still be overwritten, because Kavita can't refuse an out-of-date write. Connecting a different Kavita account, or a reinstalled Kavita, copies your highlights there; nothing is deleted. Other readers' shared Kavita highlights are never copied. |
 | Poll Mode | `KAVITA_POLL_MODE` | `global` | `global` uses the main sync cycle. `custom` polls Kavita separately. |
 | Poll Interval | `KAVITA_POLL_SECONDS` | `300` | Used when Poll Mode is `custom`. |
 | Wait for Position to Settle | `KAVITA_POLL_WAIT_FOR_SETTLE` | `false` | Holds the sync back while your position is still moving between polls, and runs it once it stops. |
@@ -1040,6 +1041,7 @@ settings read only at startup, which restart the app when saved in Settings.
 | [`KAVITA_API_KEY`](#kavita) | empty | each reader |  |
 | [`KAVITA_LIBRARY_ID`](#kavita) | empty | each reader |  |
 | [`KAVITA_COLLECTION_NAME`](#kavita) | `BookBridge` | each reader |  |
+| [`KAVITA_ANNOTATION_SYNC`](#kavita) | `false` | each reader |  |
 | [`KAVITA_POLL_MODE`](#kavita) | `global` | server |  |
 | [`KAVITA_POLL_SECONDS`](#kavita) | `300` | server |  |
 | [`KAVITA_POLL_WAIT_FOR_SETTLE`](#kavita) | `false` | server |  |

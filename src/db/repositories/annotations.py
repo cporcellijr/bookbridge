@@ -541,7 +541,9 @@ class AnnotationsMixin:
                                 server_id_field: str = "bookorbit_server_id",
                                 version_field: str = "bookorbit_version",
                                 synced_at_field: str = "bookorbit_synced_at",
-                                trust_positions: bool = True) -> dict:
+                                trust_positions: bool = True,
+                                content_fallback: bool = True,
+                                scope_to_book: bool = False) -> dict:
         """Apply a spoke's (e.g. BookOrbit's) toApply delta into the canonical store.
 
         ``trust_positions=False`` is for spokes whose positions are lossy
@@ -553,6 +555,10 @@ class AnnotationsMixin:
         spoke-editable content (note/color/drawer) is merged, unmatched rows
         fall back to a text-within-fragment match before creating anything,
         and tombstoned rows are never revived by a stale remote echo.
+
+        ``content_fallback=False`` skips that text match for a spoke that links
+        rows itself; ``scope_to_book`` limits server-id lookups to this book
+        (for a spoke whose ids are only unique per remote copy).
 
         Returns the ack payload data: applied [{serverId, version}] and deleted
         [{serverId}] to report back to the spoke."""
@@ -571,14 +577,13 @@ class AnnotationsMixin:
 
                 row = None
                 if spoke_id is not None:
-                    row = (
-                        session.query(KoreaderAnnotation)
-                        .filter(
-                            KoreaderAnnotation.user_id == user_id,
-                            getattr(KoreaderAnnotation, server_id_field) == int(spoke_id),
-                        )
-                        .first()
+                    query = session.query(KoreaderAnnotation).filter(
+                        KoreaderAnnotation.user_id == user_id,
+                        getattr(KoreaderAnnotation, server_id_field) == int(spoke_id),
                     )
+                    if scope_to_book:
+                        query = query.filter(KoreaderAnnotation.md5 == doc_md5)
+                    row = query.first()
                 ann_key = self._annotation_key(dt, fields)
                 if row is None:
                     row = (
@@ -590,7 +595,7 @@ class AnnotationsMixin:
                         )
                         .first()
                     )
-                if row is None and not trust_positions:
+                if row is None and not trust_positions and content_fallback:
                     row = self._match_spoke_row_by_content(session, user_id, doc_md5, fields)
 
                 if row is not None and row.deleted and not trust_positions:
@@ -670,14 +675,13 @@ class AnnotationsMixin:
                 spoke_id = entry.get("serverId") if isinstance(entry, dict) else None
                 if spoke_id is None:
                     continue
-                row = (
-                    session.query(KoreaderAnnotation)
-                    .filter(
-                        KoreaderAnnotation.user_id == user_id,
-                        getattr(KoreaderAnnotation, server_id_field) == int(spoke_id),
-                    )
-                    .first()
+                query = session.query(KoreaderAnnotation).filter(
+                    KoreaderAnnotation.user_id == user_id,
+                    getattr(KoreaderAnnotation, server_id_field) == int(spoke_id),
                 )
+                if scope_to_book:
+                    query = query.filter(KoreaderAnnotation.md5 == doc_md5)
+                row = query.first()
                 if row is not None and not row.deleted:
                     row.deleted = True
                     row.deleted_at = utcnow()
@@ -697,9 +701,13 @@ class AnnotationsMixin:
                                         version_field: str = "bookorbit_version",
                                         synced_at_field: str = "bookorbit_synced_at",
                                         server_ids_by_annotation_id: dict = None,
-                                        versions_by_annotation_id: dict = None) -> None:
+                                        versions_by_annotation_id: dict = None,
+                                        acked_versions_by_annotation_id: dict = None) -> None:
         """Record that the spoke accepted our uploaded changes / processed our
-        key-omission deletions, so they are not re-sent every cycle."""
+        key-omission deletions, so they are not re-sent every cycle.
+
+        ``acked_versions_by_annotation_id`` acks the row version that was sent
+        instead of the current one, so an edit landing mid-upload is sent next."""
         with self.get_session() as session:
             for ann_id in annotation_ids or []:
                 row = session.query(KoreaderAnnotation).filter(
@@ -718,7 +726,9 @@ class AnnotationsMixin:
                         setattr(row, version_field, int(versions[ann_key]))
                     elif ann_id in versions and versions[ann_id] is not None:
                         setattr(row, version_field, int(versions[ann_id]))
-                    self._set_device_state(session, row.id, spoke_key, acked_version=row.version)
+                    sent_version = (acked_versions_by_annotation_id or {}).get(ann_id)
+                    self._set_device_state(session, row.id, spoke_key,
+                                           acked_version=row.version if sent_version is None else sent_version)
                     setattr(row, synced_at_field, utcnow())
             for ann_id in tombstone_ids or []:
                 row = session.query(KoreaderAnnotation).filter(
@@ -727,6 +737,41 @@ class AnnotationsMixin:
                 ).first()
                 if row is not None:
                     self._set_device_state(session, row.id, spoke_key, ack_deleted=True)
+            session.commit()
+
+    def set_annotation_spoke_fields(self, user_id, updates: dict) -> None:
+        """Write spoke bookkeeping columns: ``{annotation_id: {column: value}}``. No ack change."""
+        with self.get_session() as session:
+            for ann_id, values in (updates or {}).items():
+                row = session.query(KoreaderAnnotation).filter(
+                    KoreaderAnnotation.id == int(ann_id),
+                    KoreaderAnnotation.user_id == user_id,
+                ).first()
+                if row is None:
+                    continue
+                for column, value in values.items():
+                    if not hasattr(KoreaderAnnotation, column):
+                        raise AttributeError(f"KoreaderAnnotation has no column {column}")
+                    setattr(row, column, value)
+            session.commit()
+
+    def reset_annotation_spoke_rows(self, user_id, annotation_ids: list[int], spoke_key: str,
+                                    columns: tuple) -> None:
+        """Forget a spoke's link for these rows: clear its columns and its ack state,
+        so live rows are offered to the spoke again and tombstones are not sent there."""
+        ids = [int(i) for i in annotation_ids or []]
+        if not ids:
+            return
+        with self.get_session() as session:
+            rows = session.query(KoreaderAnnotation).filter(
+                KoreaderAnnotation.user_id == user_id, KoreaderAnnotation.id.in_(ids)).all()
+            for row in rows:
+                for column in columns:
+                    setattr(row, column, None)
+            session.query(KoreaderAnnotationDeviceState).filter(
+                KoreaderAnnotationDeviceState.annotation_id.in_([row.id for row in rows]),
+                KoreaderAnnotationDeviceState.device_key == spoke_key,
+            ).delete(synchronize_session=False)
             session.commit()
 
     def get_spoke_server_ids_for_book(self, user_id, doc_md5: str,
