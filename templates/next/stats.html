@@ -177,13 +177,15 @@
 
     /* Time-of-day histogram + yearly recap bars */
     .bar-row { display: flex; align-items: flex-end; gap: 4px; height: 160px; padding-top: 8px; }
-    .bar-col { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 6px; min-width: 0; }
+    .bar-col { flex: 1; align-self: stretch; display: flex; flex-direction: column; align-items: center; gap: 6px; min-width: 0; }
+    /* The bar's percentage height needs a parent of known height: the track fills the column above the label. */
+    .bar-track { flex: 1; min-height: 0; width: 100%; display: flex; align-items: flex-end; justify-content: center; }
     .bar-fill { width: 100%; max-width: 26px; border-radius: 6px 6px 2px 2px;
         background: linear-gradient(180deg, var(--reading) 0%, rgba(79,195,247,.35) 100%); min-height: 2px; transition: opacity .2s; }
     .bar-fill.listening { background: linear-gradient(180deg, var(--listening) 0%, rgba(155,124,255,.35) 100%); }
-    .bar-fill.muted { background: rgba(255,255,255,.08); }
+    .bar-fill.muted { background: var(--border); }
     .bar-col:hover .bar-fill { opacity: .82; }
-    .bar-label { font-size: 10px; color: var(--muted-soft); white-space: nowrap; }
+    .bar-label { flex-shrink: 0; font-size: 10px; color: var(--muted-soft); white-space: nowrap; }
     .recap-toolbar { display: flex; align-items: center; gap: 10px; }
     .recap-year-btn { background: rgba(255,255,255,.06); border: 1px solid var(--border); color: var(--text);
         border-radius: 8px; width: 30px; height: 30px; cursor: pointer; font-size: 16px; line-height: 1; }
