@@ -117,6 +117,7 @@ class BookFusionAnnotationSync:
         tombstone_ids: list[int] = []
         server_ids: dict[int, int] = {}
         versions: dict[int, int] = {}
+        sent_versions: dict[int, int] = {}
 
         for tombstone in state.get("pending_deletes") or []:
             remote_id = tombstone.get("serverId")
@@ -128,6 +129,7 @@ class BookFusionAnnotationSync:
             if not payload:
                 continue
             local_id = int(entry["_id"])
+            sent_versions[local_id] = entry.get("version")
             remote_id = entry.get("_spoke_server_id")
             if remote_id:
                 patch = {
@@ -157,6 +159,7 @@ class BookFusionAnnotationSync:
                 synced_at_field=_SYNCED_AT_FIELD,
                 server_ids_by_annotation_id=server_ids,
                 versions_by_annotation_id=versions,
+                acked_versions_by_annotation_id=sent_versions,
             )
         return len(pushed_ids) + len(tombstone_ids)
 
@@ -208,6 +211,7 @@ class BookFusionAnnotationSync:
             version_field=_VERSION_FIELD,
             synced_at_field=_SYNCED_AT_FIELD,
             trust_positions=False,
+            keep_unsent_edits=True,
         )
         return len(result.get("applied") or []) + len(result.get("deleted") or [])
 

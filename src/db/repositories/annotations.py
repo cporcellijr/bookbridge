@@ -167,6 +167,11 @@ class AnnotationsMixin:
             .first()
         )
 
+    def _unsent_to_spoke(self, session, row, spoke_key: str) -> bool:
+        """True when the spoke has acked an older version of this row than the hub holds."""
+        state = self._get_device_state(session, row.id, spoke_key)
+        return state is not None and int(state.acked_version or 0) < int(row.version or 1)
+
     def _set_device_state(self, session, annotation_id: int, device_key: str,
                           acked_version: int = None, ack_deleted: bool = None,
                           key_observed: bool = None) -> None:
@@ -543,7 +548,8 @@ class AnnotationsMixin:
                                 synced_at_field: str = "bookorbit_synced_at",
                                 trust_positions: bool = True,
                                 content_fallback: bool = True,
-                                scope_to_book: bool = False) -> dict:
+                                scope_to_book: bool = False,
+                                keep_unsent_edits: bool = False) -> dict:
         """Apply a spoke's (e.g. BookOrbit's) toApply delta into the canonical store.
 
         ``trust_positions=False`` is for spokes whose positions are lossy
@@ -559,6 +565,10 @@ class AnnotationsMixin:
         ``content_fallback=False`` skips that text match for a spoke that links
         rows itself; ``scope_to_book`` limits server-id lookups to this book
         (for a spoke whose ids are only unique per remote copy).
+        ``keep_unsent_edits`` is for a spoke that pulls its whole list after
+        pushing: a row changed here that the spoke hasn't acked keeps its
+        content and stays unacked, so the next push sends it instead of the
+        spoke's older copy undoing it.
 
         Returns the ack payload data: applied [{serverId, version}] and deleted
         [{serverId}] to report back to the spoke."""
@@ -637,6 +647,7 @@ class AnnotationsMixin:
                     if row.deleted:
                         row.deleted = False
                         row.deleted_at = None
+                    unsent = keep_unsent_edits and self._unsent_to_spoke(session, row, spoke_key)
                     if trust_positions:
                         if self._annotation_content_differs(row, fields):
                             for key, value in fields.items():
@@ -657,14 +668,15 @@ class AnnotationsMixin:
                         # projection, not an edit. Merge only what the spoke
                         # can legitimately change.
                         content_keys = ("drawer", "color", "note")
-                        if any(getattr(row, key) != fields.get(key) for key in content_keys):
+                        if not unsent and any(getattr(row, key) != fields.get(key) for key in content_keys):
                             for key in content_keys:
                                 setattr(row, key, fields.get(key))
                             row.datetime_updated = fields.get("datetime_updated") or row.datetime_updated
                             row.source_device = spoke_key
                             row.version = int(row.version or 1) + 1
                             row.updated_at = utcnow()
-                    self._set_device_state(session, row.id, spoke_key, acked_version=row.version)
+                    if not unsent:
+                        self._set_device_state(session, row.id, spoke_key, acked_version=row.version)
                 applied_acks.append({
                     "serverId": int(spoke_id),
                     "version": int(spoke_version or 1),

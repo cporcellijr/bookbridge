@@ -396,10 +396,12 @@ class AnnotationSyncService:
         for _round in range(_MAX_PULL_ROUNDS):
             books_payload = []
             uploaded_ids_by_hash = {}
+            sent_versions_by_hash = {}
             tombstone_ids_by_hash = {}
             for doc_md5 in md5s:
                 state = self.database_service.get_annotation_spoke_state(user_id, doc_md5, SPOKE_KEY)
                 changes = state["changes"][:_MAX_CHANGES_PER_BOOK]
+                sent_versions_by_hash[doc_md5] = {c["_id"]: c.get("version") for c in changes}
                 uploaded_ids_by_hash[doc_md5] = [c.pop("_id") for c in changes]
                 tombstone_ids_by_hash[doc_md5] = state["pending_delete_acks"]
                 for change in changes:
@@ -453,6 +455,7 @@ class AnnotationSyncService:
                     user_id, SPOKE_KEY,
                     annotation_ids=uploaded_ids_by_hash.get(doc_md5) or [],
                     tombstone_ids=tombstone_ids_by_hash.get(doc_md5) or [],
+                    acked_versions_by_annotation_id=sent_versions_by_hash.get(doc_md5),
                 )
                 if acks["applied"] or acks["deleted"]:
                     ack_books.append({
@@ -652,6 +655,7 @@ class AnnotationSyncService:
                 tombstone_acks.append(pending["_id"])
 
         uploaded_ids = []
+        sent_versions = {}
         server_ids_by_annotation_id = {}
         # A competing create can win after our first GET (Grimmory answers 409).
         # Refresh the remote map at most once per invocation — if Grimmory is
@@ -667,6 +671,7 @@ class AnnotationSyncService:
             is_audio_bookmark = bool(change.pop("_audio_bookmark", False))
             if not annotation_id:
                 continue
+            sent_versions[annotation_id] = change.get("version")
 
             try:
                 payload = self._booklore_payload_from_change(resolver, book_id, change)
@@ -753,6 +758,7 @@ class AnnotationSyncService:
                 version_field="booklore_version",
                 synced_at_field="booklore_synced_at",
                 server_ids_by_annotation_id=server_ids_by_annotation_id,
+                acked_versions_by_annotation_id=sent_versions,
             )
 
         # Pull after push so Grimmory reflects local changes before merging.
@@ -791,6 +797,7 @@ class AnnotationSyncService:
                 # Grimmory positions are CFI round-trips — never let a pull
                 # rewrite canonical identity (the ann_key cascade bug).
                 trust_positions=False,
+                keep_unsent_edits=True,
             )
 
         notes_did_work = self.sync_booklore_notes(user_id, client, doc_md5, book_id, resolver)
@@ -834,6 +841,7 @@ class AnnotationSyncService:
         # Device edits of web-authored notes -> write back. Rows without a
         # note id belong to devices/the annotations store — never pushed here.
         uploaded_ids = []
+        sent_versions = {}
         for raw_change in (state.get("changes") or [])[:_MAX_CHANGES_PER_BOOK]:
             change = dict(raw_change)
             annotation_id = change.pop("_id", None)
@@ -849,6 +857,7 @@ class AnnotationSyncService:
                 color=self._booklore_color_from_koreader(change.get("color")),
             ):
                 uploaded_ids.append(annotation_id)
+                sent_versions[annotation_id] = change.get("version")
 
         if uploaded_ids or tombstone_acks:
             self.database_service.mark_spoke_annotations_uploaded(
@@ -859,6 +868,7 @@ class AnnotationSyncService:
                 server_id_field="booklore_note_id",
                 version_field="booklore_version",
                 synced_at_field="booklore_synced_at",
+                acked_versions_by_annotation_id=sent_versions,
             )
             # Re-fetch so the merge below sees our just-written content.
             remote_notes = client.get_book_notes(book_id)
@@ -894,6 +904,7 @@ class AnnotationSyncService:
                 version_field="booklore_version",
                 synced_at_field="booklore_synced_at",
                 trust_positions=False,
+                keep_unsent_edits=True,
             )
         return bool(uploaded_ids or tombstone_acks or adds or deletes)
 

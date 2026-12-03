@@ -69,6 +69,11 @@ All notable changes to BookBridge will be documented in this file.
 
 ### Fixed
 
+- **A highlight note edited on your e-reader is no longer undone by BookFusion or Grimmory.** If the
+  edit couldn't be sent right away, or landed while BookBridge was already sending, the next pull put
+  the older note from BookFusion or Grimmory back on every device. The edit now waits and is sent on
+  the next sync. BookOrbit also no longer skips an edit made during a sync.
+
 - **Discover Search finds Audiobookshelf audiobooks by author and by series.** Searching for an
   author's name or a series name used to show no Audiobookshelf audiobooks, because only title matches were
   read. Those books now show up alongside the title matches. Reported in #638.
