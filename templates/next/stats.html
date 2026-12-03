@@ -185,7 +185,8 @@
     .bar-fill.listening { background: linear-gradient(180deg, var(--listening) 0%, rgba(155,124,255,.35) 100%); }
     .bar-fill.muted { background: var(--border); }
     .bar-col:hover .bar-fill { opacity: .82; }
-    .bar-label { flex-shrink: 0; font-size: 10px; color: var(--muted-soft); white-space: nowrap; }
+    /* Fixed height: an empty label (Time of day labels every third hour) must not lower the bar's base. */
+    .bar-label { flex-shrink: 0; height: 14px; line-height: 14px; font-size: 10px; color: var(--muted-soft); white-space: nowrap; }
     .recap-toolbar { display: flex; align-items: center; gap: 10px; }
     .recap-year-btn { background: rgba(255,255,255,.06); border: 1px solid var(--border); color: var(--text);
         border-radius: 8px; width: 30px; height: 30px; cursor: pointer; font-size: 16px; line-height: 1; }
