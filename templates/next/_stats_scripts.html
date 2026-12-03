@@ -292,7 +292,7 @@
 
     function calendarPanelSkeleton() {
         return `
-            <section class="panel">
+            <section class="panel" data-calendar-panel>
                 <div class="panel-head"><h3>${escapeHtml({{ _('Reading calendar')|tojson }})}</h3><span>${escapeHtml({{ _('KOReader books by day')|tojson }})}</span></div>
                 <div class="loading"><span class="spinner" aria-hidden="true"></span><span>${escapeHtml({{ _('Loading monthly reading calendar…')|tojson }})}</span></div>
             </section>
@@ -825,6 +825,7 @@
         const booksPanel = booksListPanel(dataset);
         const recapPanel = yearlyRecapPanel(dataset);
         const hourPanel = hourHistogramPanel(dataset);
+        // Every tab ends with the year heatmap in a row of its own, so its 53 weeks fit without scrolling.
 
         dashboardRoot.innerHTML = `
             <section class="dashboard-shell">
@@ -838,15 +839,14 @@
                 ${state.activeTab === "reading"
                     ? `${hourPanel ? `<div class="insights-grid">${hourPanel}</div>` : ""}
                        <div class="insights-grid">${recentSessions(dataset)}${calendarPanelSkeleton()}</div>`
-                    // The year heatmap gets the whole row so its 53 weeks fit without scrolling.
-                    : `<div class="insights-grid">${hourPanel}${recentSessions(dataset)}</div>
-                       <div class="insights-grid">${heatmap(dataset)}</div>`}
+                    : `<div class="insights-grid">${hourPanel}${recentSessions(dataset)}</div>`}
+                <div class="insights-grid">${heatmap(dataset)}</div>
             </section>
         `;
         renderChart(dataset);
         scrollHeatmapToCurrentWeek();
         if (state.activeTab === "reading") {
-            const container = dashboardRoot.querySelector(".insights-grid:last-child .panel:last-child");
+            const container = dashboardRoot.querySelector("[data-calendar-panel]");
             loadReadingCalendarMonth(state.readingCalendarMonth)
                 .then(payload => {
                     if (!container || state.activeTab !== "reading") return;

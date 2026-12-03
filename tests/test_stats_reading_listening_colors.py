@@ -99,6 +99,15 @@ class TestChartColours(unittest.TestCase):
     def test_time_of_day_shows_on_every_tab(self):
         self.assertIn("const hourPanel = hourHistogramPanel(dataset);", SCRIPT)
 
+    def test_heatmap_shows_on_every_tab(self):
+        # Outside the per-tab branch, so Reading gets it too (beneath its calendar).
+        self.assertIn(': `<div class="insights-grid">${hourPanel}${recentSessions(dataset)}</div>`}\n'
+                      '                <div class="insights-grid">${heatmap(dataset)}</div>', SCRIPT)
+        # The calendar fills its placeholder by marker, not by being the last panel on the page.
+        self.assertIn('<section class="panel" data-calendar-panel>', SCRIPT)
+        self.assertIn('querySelector("[data-calendar-panel]")', SCRIPT)
+        self.assertNotIn(".insights-grid:last-child", SCRIPT)
+
     def test_both_bar_charts_and_the_heatmap_use_the_split(self):
         self.assertEqual(SCRIPT.count("${activityBar(h, max)}"), 1)
         self.assertEqual(SCRIPT.count("${activityBar(mo, max)}"), 1)

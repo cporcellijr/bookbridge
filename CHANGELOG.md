@@ -12,7 +12,8 @@ All notable changes to BookBridge will be documented in this file.
   stack reading (blue) and listening (purple) like Weekly activity, and each Last 12 months day runs from blue
   to purple by how much of it was listening, its strength still showing how long. Time of day now counts
   audiobook listening too, from Audiobookshelf's listening sessions (the newest 1,000) or BookBridge's own,
-  and appears on the Listening tab as well.
+  and appears on the Listening tab as well. The Reading tab now has the Last 12 months heatmap too, under its
+  calendar; click a day to see what you read.
 
 - **KOReader dog-ears sync between devices and become audiobook bookmarks.** Turn on **Sync my
   KOReader page bookmarks (dog-ears) between my devices** under Audiobook bookmarks in Account
