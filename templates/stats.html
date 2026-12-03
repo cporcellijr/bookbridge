@@ -34,6 +34,7 @@
     .status-pill.available .status-dot { background: var(--success); box-shadow: 0 0 16px rgba(54,211,153,.4); }
     .status-pill.unavailable .status-dot { background: var(--warning); box-shadow: 0 0 16px rgba(255,209,102,.32); }
     .dashboard-shell, .recent-list, .heatmap-shell { display: grid; gap: 18px; }
+    .dashboard-shell { grid-template-columns: minmax(0, 1fr); }
     .recent-list { grid-template-columns: minmax(0, 1fr); } /* a long title must not widen the cards past the panel */
     .dashboard-header, .panel { padding: 22px 24px; }
     .dashboard-header h2 { font-size: 30px; margin-bottom: 8px; }
@@ -170,7 +171,7 @@
     .calendar-span-text { overflow: hidden; text-overflow: ellipsis; }
     .calendar-lane-spacer { visibility: hidden; min-height: 24px; }
     @keyframes spin { to { transform: rotate(360deg); } }
-    @media (max-width: 1100px) { .insights-grid { grid-template-columns: 1fr; } }
+    @media (max-width: 1100px) { .insights-grid { grid-template-columns: minmax(0, 1fr); } }
     @media (max-width: 768px) {
         .stats-wrap { padding: 20px 12px 40px; }
         .hero, .dashboard-header, .panel, .stat-card, .summary-card, .recent-item, .empty-state { border-radius: 18px; }

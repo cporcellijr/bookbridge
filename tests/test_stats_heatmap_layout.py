@@ -20,6 +20,12 @@ def _rule(css: str, selector: str) -> str:
 
 
 class TestStatsHeatmapLayout(unittest.TestCase):
+    def test_classic_stats_tracks_shrink_to_the_viewport(self):
+        css = (ROOT / "templates" / "stats.html").read_text(encoding="utf-8")
+        self.assertIn("grid-template-columns: minmax(0, 1fr)", _rule(css, ".dashboard-shell"))
+        narrow_css = css.split("@media (max-width: 1100px)", 1)[1]
+        self.assertIn("grid-template-columns: minmax(0, 1fr)", _rule(narrow_css, ".insights-grid"))
+
     def test_heatmap_has_its_own_row(self):
         self.assertIn('<div class="insights-grid">${heatmap(dataset)}</div>', SCRIPT)
         self.assertIn('<div class="insights-grid">${hourPanel}${recentSessions(dataset)}</div>', SCRIPT)
