@@ -34,6 +34,7 @@
     .status-pill.available .status-dot { background: var(--success); box-shadow: 0 0 16px rgba(54,211,153,.4); }
     .status-pill.unavailable .status-dot { background: var(--warning); box-shadow: 0 0 16px rgba(255,209,102,.32); }
     .dashboard-shell, .recent-list, .heatmap-shell { display: grid; gap: 18px; }
+    .recent-list { grid-template-columns: minmax(0, 1fr); } /* a long title must not widen the cards past the panel */
     .dashboard-header, .panel { padding: 22px 24px; }
     .dashboard-header h2 { font-size: 30px; margin-bottom: 8px; }
     .dashboard-note, .panel-head span, .summary-card-sub, .recent-time, .heatmap-days, .heatmap-legend, .heatmap-month-track { color: var(--muted-soft); font-size: 12px; }
@@ -51,7 +52,7 @@
     .summary-card, .recent-item { padding: 18px 20px; background: var(--panel-soft); }
     .summary-card-label { color: var(--muted); font-size: 13px; margin-bottom: 8px; font-weight: 600; }
     .summary-card-value { font-size: 22px; font-weight: 800; }
-    .recent-main { display: flex; gap: 14px; align-items: center; min-width: 0; }
+    .recent-main { display: flex; gap: 14px; align-items: center; min-width: 0; flex: 1 1 0; } /* title truncates; time stays right */
     .recent-badge {
         width: 44px; height: 44px; border-radius: 14px; display: flex; align-items: center; justify-content: center;
         font-size: 20px; font-weight: 700; flex-shrink: 0; background: rgba(255,255,255,.08); border: 1px solid rgba(255,255,255,.08);
@@ -165,7 +166,7 @@
         .stats-wrap { padding: 20px 12px 40px; }
         .hero, .dashboard-header, .panel, .stat-card, .summary-card, .recent-item, .empty-state { border-radius: 18px; }
         .hero { padding: 24px 20px; } .dashboard-header, .panel { padding: 20px 18px; }
-        .recent-item { flex-direction: column; align-items: flex-start; } .recent-side { text-align: left; } .chart-wrap { min-height: 280px; }
+        .recent-item { flex-direction: column; align-items: stretch; } .recent-main { flex: none; } .recent-side { text-align: left; } .chart-wrap { min-height: 280px; }
         .day-detail-modal { border-radius: 18px; }
         .day-book-item { flex-direction: column; align-items: flex-start; }
         .day-book-stats { text-align: left; }
