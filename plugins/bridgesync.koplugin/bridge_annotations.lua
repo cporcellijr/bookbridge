@@ -8,7 +8,9 @@ bridge's pending changes from other devices / BookOrbit's web reader into the
 book's sidecar, and acknowledge what landed.
 
 Positions are KOReader xpointers; only string positions sync (EPUB/rolling
-documents — PDF position tables are skipped). Books currently open in the
+documents — PDF position tables are skipped). Page bookmarks (dog-ears) sync
+too once the bridge says the reader turned them on ("points"); older bridges
+and readers who left it off only ever see highlights. Books currently open in the
 reader are upload-only: server-side changes for them are deferred to the next
 sync after the book is closed, where the sidecar merge path (annotations +
 annotations_externally_modified, the same contract KOHighlights uses) lets
@@ -51,8 +53,12 @@ function BridgeAnnotations.normalizeXPointer(pos0)
     return pos0
 end
 
-function BridgeAnnotations.buildKey(datetime, pos0)
-    return md5(tostring(datetime) .. "|" .. BridgeAnnotations.normalizeXPointer(pos0))
+-- A page bookmark (dog-ear) appends "|dogear" so it never shares a key with a highlight
+-- at the same spot. MUST match the bridge's compute_annotation_key.
+function BridgeAnnotations.buildKey(datetime, pos0, point)
+    local key = tostring(datetime) .. "|" .. BridgeAnnotations.normalizeXPointer(pos0)
+    if point then key = key .. "|dogear" end
+    return md5(key)
 end
 
 local function truncatedString(value, max_length)
@@ -61,21 +67,35 @@ local function truncatedString(value, max_length)
     return value
 end
 
+-- A rolling document's page xpointer (PDF bookmarks carry a page number instead).
+local function pageXPointer(value)
+    if type(value) ~= "string" or value:sub(1, 1) ~= "/" or #value > MAX_FIELD_LENGTH.pos then return nil end
+    return value
+end
+
 -- Normalize a sidecar annotation entry into the wire format. Returns nil for
--- entries that can't sync (bookmarks without a range, PDF table positions).
-function BridgeAnnotations.normalizeEntry(a)
+-- entries that can't sync (PDF table positions; page bookmarks unless `points`).
+-- A page bookmark (dog-ear) travels as kind = "point", pos0 = its page xpointer, with no
+-- pos1 or drawer.
+function BridgeAnnotations.normalizeEntry(a, points)
     if type(a) ~= "table" then return nil end
     if type(a.datetime) ~= "string" or a.datetime == "" then return nil end
     local pos0 = truncatedString(a.pos0, MAX_FIELD_LENGTH.pos)
     local pos1 = truncatedString(a.pos1, MAX_FIELD_LENGTH.pos)
-    if not pos0 or not pos1 then return nil end
-    local entry = {
-        datetime = a.datetime,
-        drawer = type(a.drawer) == "string" and a.drawer or "lighten",
-        posFormat = "xpointer",
-        pos0 = pos0,
-        pos1 = pos1,
-    }
+    local entry
+    if pos0 and pos1 then
+        entry = {
+            datetime = a.datetime,
+            drawer = type(a.drawer) == "string" and a.drawer or "lighten",
+            posFormat = "xpointer",
+            pos0 = pos0,
+            pos1 = pos1,
+        }
+    elseif points and not pos0 and not pos1 and a.drawer == nil and pageXPointer(a.page) then
+        entry = { kind = "point", datetime = a.datetime, posFormat = "xpointer", pos0 = a.page }
+    else
+        return nil
+    end
     if type(a.datetime_updated) == "string" and a.datetime_updated ~= "" then
         entry.datetimeUpdated = a.datetime_updated
     end
@@ -95,8 +115,26 @@ end
 local function _s(v) return type(v) == "string" and v or nil end
 local function _n(v) return type(v) == "number" and v or nil end
 
+-- A local (sidecar or live) page bookmark: no highlight style and no range. Server
+-- entries say kind = "point" instead: a highlight tombstone carries no fields at all.
+local function isPoint(a)
+    return _s(a.drawer) == nil and _s(a.pos1) == nil
+end
+
 -- A server entry mapped back into KOReader's sidecar annotation shape.
 local function toSidecarEntry(entry)
+    if entry.kind == "point" then
+        -- KOReader's own dog-ear shape: only the page xpointer locates it.
+        return {
+            datetime = _s(entry.datetime),
+            datetime_updated = _s(entry.datetimeUpdated),
+            text = _s(entry.text),
+            note = _s(entry.note),
+            chapter = _s(entry.chapter),
+            pageno = _n(entry.pageno),
+            page = _s(entry.pos0),
+        }
+    end
     return {
         datetime = _s(entry.datetime),
         datetime_updated = _s(entry.datetimeUpdated),
@@ -194,13 +232,14 @@ function BridgeAnnotations.captureLiveBook(ui)
                 pageno = a.pageno,
                 pos0 = a.pos0,
                 pos1 = a.pos1,
+                page = a.page,
             })
         end
     end
 
     -- live=false: by the time the deferred upload runs the book is closed, so
     -- server-side changes may be merged straight into the sidecar.
-    return { file = ui.document.file, hash = hash, annotations = copies, live = false }
+    return { file = ui.document.file, hash = hash, annotations = copies, annotations_known = true, live = false }
 end
 
 -- Read one closed book's sidecar after KOReader has had a chance to flush it.
@@ -221,10 +260,13 @@ function BridgeAnnotations.collectBookByFile(file, known_hash)
     if type(hash) ~= "string" or #hash ~= 32 then
         return nil
     end
+    local annotations = doc_settings:readSetting("annotations")
     return {
         file = file,
         hash = hash:lower(),
-        annotations = doc_settings:readSetting("annotations") or {},
+        annotations = annotations or {},
+        -- false when the sidecar has no annotation list: an empty stand-in must not delete dog-ears
+        annotations_known = type(annotations) == "table",
         live = false,
     }
 end
@@ -264,8 +306,10 @@ function BridgeAnnotations.collectBooks(watermarks)
                     if is_live and live_annotations then
                         annotations = live_annotations
                     else
-                        annotations = doc_settings:readSetting("annotations") or {}
+                        annotations = doc_settings:readSetting("annotations")
                     end
+                    local annotations_known = type(annotations) == "table"
+                    annotations = annotations or {}
                     local has_any = type(annotations) == "table" and #annotations > 0
                     local tracked = watermarks[hash] ~= nil
                     if has_any or tracked then
@@ -273,6 +317,7 @@ function BridgeAnnotations.collectBooks(watermarks)
                             file = file,
                             hash = hash,
                             annotations = annotations,
+                            annotations_known = annotations_known,
                             live = is_live,
                         })
                     end
@@ -306,19 +351,28 @@ local function annotationSignature(entries)
     return md5(table.concat(fingerprints))
 end
 
-function BridgeAnnotations.prepareBook(book, watermark, keys_complete, ignore_watermark, stored_signature)
+-- Dog-ears keep their own watermark (point_watermark): it only advances once the bridge
+-- accepted them, so turning dog-ear sync on (or back on) uploads the ones already there.
+function BridgeAnnotations.prepareBook(book, watermark, keys_complete, ignore_watermark, stored_signature, points,
+                                       point_watermark)
     local keys, candidates = {}, {}
     local normalized = {}
-    local max_candidate_stamp = ""
+    local max_candidate_stamp, max_point_stamp = "", ""
     for _, raw in ipairs(book.annotations or {}) do
-        local entry = BridgeAnnotations.normalizeEntry(raw)
+        local entry = BridgeAnnotations.normalizeEntry(raw, points)
         if entry then
+            local point = entry.kind == "point"
             normalized[#normalized + 1] = entry
-            table.insert(keys, { k = BridgeAnnotations.buildKey(entry.datetime, entry.pos0), dt = entry.datetime })
+            table.insert(keys, { k = BridgeAnnotations.buildKey(entry.datetime, entry.pos0, point), dt = entry.datetime })
             local stamp = entryTimestamp(entry)
-            if ignore_watermark or stamp > (watermark or "") then
+            local mark = point and (point_watermark or "") or (watermark or "")
+            if ignore_watermark or stamp > mark then
                 table.insert(candidates, entry)
-                if stamp > max_candidate_stamp then max_candidate_stamp = stamp end
+                if point then
+                    if stamp > max_point_stamp then max_point_stamp = stamp end
+                elseif stamp > max_candidate_stamp then
+                    max_candidate_stamp = stamp
+                end
             end
         end
     end
@@ -342,7 +396,10 @@ function BridgeAnnotations.prepareBook(book, watermark, keys_complete, ignore_wa
         keys = keys,
         keys_complete = send_keys,
         complete_signature = keys_are_complete and signature or nil,
+        points_complete = points and book.annotations_known == true,
         max_candidate_stamp = max_candidate_stamp,
+        point_watermark = point_watermark or "",
+        max_point_stamp = max_point_stamp,
         offset = 1,
         first_request = true,
     }
@@ -363,6 +420,7 @@ local function payloadSlice(state, count)
         hash = state.book.hash,
         keys = state.first_request and state.keys or {},
         keysComplete = state.first_request and state.keys_complete or false,
+        pointsComplete = (state.first_request and state.keys_complete and state.points_complete) or nil,
         changes = changes,
     }, max_sent, stop_index < #state.candidates, stop_index + 1
 end
@@ -404,10 +462,23 @@ function IdentityIndex:rebuild(annotations)
 end
 
 function IdentityIndex:find(entry)
+    if entry.kind == "point" then
+        -- A dog-ear is only ever itself: same timestamp and page. Two readers' dog-ears on one
+        -- page are two bookmarks, each with its own note.
+        local page = BridgeAnnotations.normalizeXPointer(entry.pos0)
+        for index, annotation in ipairs(self.annotations) do
+            if isPoint(annotation) and annotation.datetime == entry.datetime
+                    and BridgeAnnotations.normalizeXPointer(annotation.page) == page then
+                return index
+            end
+        end
+        return nil
+    end
     local datetime = entry.datetime
     if type(datetime) == "string" and datetime ~= "" then
         local index = self.by_datetime[datetime]
-        if type(index) == "number" then return index end
+        -- a dog-ear never stands in for a highlight
+        if type(index) == "number" and not isPoint(self.annotations[index]) then return index end
     end
     local pos0 = BridgeAnnotations.normalizeXPointer(entry.pos0)
     local wanted_text = normalizedText(entry.text)
@@ -563,9 +634,31 @@ function BridgeAnnotations.applyLive(to_apply)
         return false
     end
 
+    local dogears_changed = false
+    -- A dog-ear: its page xpointer must exist in this copy; there is no text to repair from.
+    local function addPoint(entry)
+        local ok_in, inside = pcall(ui.document.isXPointerInDocument, ui.document, _s(entry.pos0))
+        if not (ok_in and inside) then return false end
+        local item = toSidecarEntry(entry)
+        local ok_add, index = pcall(function() return ui.annotation:addItem(item) end)
+        if not ok_add then return false end
+        identity:rebuild(annotations)
+        pcall(function()
+            ui:handleEvent(Event:new("AnnotationsModified", { item, index_modified = index }))
+        end)
+        touched = touched + 1
+        dogears_changed = true
+        return true
+    end
+
     for _, entry in ipairs(to_apply.add or {}) do
         if identity:find(entry) then
             table.insert(applied, { serverId = entry.serverId, version = entry.version, status = "applied" })
+        elseif entry.kind == "point" then
+            if addPoint(entry) then
+                table.insert(applied, { serverId = entry.serverId, version = entry.version, status = "applied" })
+            end
+            -- not in this copy: no ack, so it retries later
         elseif entry.posFormat == "xpointer" and (rangeMatches(entry) or repairRange(entry)) then
             local item = toSidecarEntry(entry)  -- type-guarded (no JSON-null sentinels)
             local ok_add = pcall(function() ui.annotation:addItem(item) end)
@@ -583,6 +676,8 @@ function BridgeAnnotations.applyLive(to_apply)
 
     for _, entry in ipairs(to_apply.edit or {}) do
         local idx = identity:find(entry)
+        -- Ack highlight edits either way so a missing target doesn't loop forever.
+        local ack = true
         if idx then
             local a = annotations[idx]
             a.drawer = _s(entry.drawer) or a.drawer
@@ -595,9 +690,13 @@ function BridgeAnnotations.applyLive(to_apply)
                 ui:handleEvent(Event:new("AnnotationsModified", { a, index_modified = idx }))
             end)
             touched = touched + 1
+        elseif entry.kind == "point" then
+            -- A dog-ear this copy lost is put back, and acked only once it lands.
+            ack = addPoint(entry)
         end
-        -- Ack edits either way so a missing target doesn't loop forever.
-        table.insert(applied, { serverId = entry.serverId, version = entry.version, status = "applied" })
+        if ack then
+            table.insert(applied, { serverId = entry.serverId, version = entry.version, status = "applied" })
+        end
     end
 
     local delete_indices = {}
@@ -611,9 +710,13 @@ function BridgeAnnotations.applyLive(to_apply)
     table.sort(ordered_deletes, function(a, b) return a > b end)
     if ui.bookmark and type(ui.bookmark.removeItemByIndex) == "function" then
         for _, idx in ipairs(ordered_deletes) do
+            if annotations[idx] and isPoint(annotations[idx]) then dogears_changed = true end
             pcall(function() ui.bookmark:removeItemByIndex(idx) end)
             touched = touched + 1
         end
+    end
+    if dogears_changed and ui.bookmark then
+        pcall(function() ui.bookmark:setDogearVisibility(ui.bookmark:getCurrentPageNumber()) end)
     end
 
     if touched > 0 then
@@ -641,6 +744,13 @@ function BridgeAnnotations.exchangeBooks(bridge, books, opts)
     local device, device_id = bridge:_currentDeviceIdentity()
     local watermarks = bridge.state:readSetting("annotation_watermarks") or {}
     local signatures = bridge.state:readSetting("annotation_signatures") or {}
+    local point_watermarks = bridge.state:readSetting("annotation_point_watermarks") or {}
+    -- The bridge said (in an earlier response) that this reader syncs dog-ears. Declared per
+    -- request: only then does it trust this request's key list for dog-ears too.
+    local points = bridge.state:readSetting("annotation_points") == true
+    local capabilities = points and { "points" } or nil
+    -- Dog-ears count as delivered only if every response in this run still accepted them.
+    local points_accepted = points
 
     if #books == 0 then
         return { books = 0, uploaded = 0, applied = 0, deleted = 0 }
@@ -653,12 +763,16 @@ function BridgeAnnotations.exchangeBooks(bridge, books, opts)
             watermark = ""
             watermarks[book.hash] = ""
         end
+        local point_watermark = point_watermarks[book.hash] or ""
+        if point_watermark > deviceNow() then point_watermark = "" end
         table.insert(states, BridgeAnnotations.prepareBook(
             book,
             watermark,
             keys_complete,
             ignore_watermark,
-            signatures[book.hash]
+            signatures[book.hash],
+            points,
+            point_watermark
         ))
     end
     local all_states = states
@@ -726,6 +840,7 @@ function BridgeAnnotations.exchangeBooks(bridge, books, opts)
         return bridge.api:jsonBodySize({
             device = device,
             device_id = device_id,
+            capabilities = capabilities,
             books = payload_books,
         })
     end
@@ -789,6 +904,7 @@ function BridgeAnnotations.exchangeBooks(bridge, books, opts)
         local ok, response = bridge.api:exchangeAnnotations({
             device = device,
             device_id = device_id,
+            capabilities = capabilities,
             books = payload_books,
         })
         if not ok then
@@ -797,6 +913,11 @@ function BridgeAnnotations.exchangeBooks(bridge, books, opts)
         if response.enabled == false then
             return { books = 0, uploaded = 0, applied = 0, deleted = 0, disabled = true }
         end
+        if type(response.points) == "boolean" then
+            -- Takes effect from the next exchange; an older bridge never sends it.
+            bridge.state:saveSetting("annotation_points", response.points)
+        end
+        if response.points ~= true then points_accepted = false end
         local applied_ok, apply_err = applyResponse(response)
         if not applied_ok then return nil, apply_err end
 
@@ -824,6 +945,7 @@ function BridgeAnnotations.exchangeBooks(bridge, books, opts)
         local ok, response = bridge.api:exchangeAnnotations({
             device = device,
             device_id = device_id,
+            capabilities = capabilities,
             books = payload_books,
         })
         if not ok then return nil, tostring(response or "Annotation follow-up failed") end
@@ -848,7 +970,13 @@ function BridgeAnnotations.exchangeBooks(bridge, books, opts)
         if state.signature_sent and state.complete_signature then
             signatures[book.hash] = state.complete_signature
         end
+        if points_accepted then
+            local max_point = state.max_point_stamp
+            if max_point > now then max_point = now end
+            if max_point > state.point_watermark then point_watermarks[book.hash] = max_point end
+        end
     end
+    if points_accepted then bridge.state:saveSetting("annotation_point_watermarks", point_watermarks) end
     bridge.state:saveSetting("annotation_watermarks", watermarks)
     bridge.state:saveSetting("annotation_signatures", signatures)
     bridge.state:flush()

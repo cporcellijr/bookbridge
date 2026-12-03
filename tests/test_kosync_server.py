@@ -4222,6 +4222,31 @@ class TestAnnotationExchangeEndpoints(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 401)
 
+    def test_exchange_negotiates_page_bookmarks(self):
+        from src import web_server
+        from src.api import kosync_server
+        from src.db.models import KoreaderAnnotation
+        url = '/koreader/device-sync/annotations/exchange'
+        dogear = {"datetime": "2026-07-01 11:00:00", "posFormat": "xpointer",
+                  "pos0": "/body/DocFragment[7]/p[4]/text().0", "text": "in Chapter 7"}
+        body = {"device": "KoboA", "device_id": "kobo-a",
+                "books": [{"hash": "f" * 32, "keys": [], "keysComplete": False, "changes": [dogear]}]}
+
+        def stored():
+            with web_server.database_service.get_session() as session:
+                return session.query(KoreaderAnnotation).count()
+
+        with patch.object(kosync_server, "_native_bookmark_sync_enabled", return_value=False):
+            off = self.client.post(url, headers=self.auth_headers, json={**body, "capabilities": ["points"]})
+        self.assertFalse(off.get_json()["points"])
+        self.assertEqual(stored(), 0)
+        with patch.object(kosync_server, "_native_bookmark_sync_enabled", return_value=True):
+            undeclared = self.client.post(url, headers=self.auth_headers, json=body)
+            self.assertTrue(undeclared.get_json()["points"])
+            self.assertEqual(stored(), 0)
+            self.client.post(url, headers=self.auth_headers, json={**body, "capabilities": ["points"]})
+        self.assertEqual(stored(), 1)
+
     def test_exchange_roundtrip_between_two_devices(self):
         doc = "e" * 32
         entry = self._entry()

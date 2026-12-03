@@ -601,12 +601,15 @@ class DatabaseService(
 
 
     @staticmethod
-    def compute_annotation_key(datetime_str: str, pos0: str) -> str:
+    def compute_annotation_key(datetime_str: str, pos0: str, point: bool = False) -> str:
         """Stable identity key: md5('<datetime>|<normalized-pos0>'). Both the
         device and the bridge normalize identically so the key survives
-        crengine's xpointer re-serialization."""
+        crengine's xpointer re-serialization. A page bookmark (dog-ear) adds
+        '|dogear', so it never shares an identity with a highlight at the same spot."""
         import hashlib
         raw = f"{datetime_str or ''}|{DatabaseService._normalize_xpointer_for_key(pos0)}"
+        if point:
+            raw += "|dogear"
         return hashlib.md5(raw.encode("utf-8"), usedforsecurity=False).hexdigest()
 
     def migrate_book_data(self, old_abs_id: str, new_abs_id: str):

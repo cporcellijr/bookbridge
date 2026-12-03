@@ -3578,18 +3578,37 @@ def koreader_exchange_annotations():
     if not _database_service:
         return jsonify({"error": "Database service unavailable"}), 503
 
+    points_enabled = _native_bookmark_sync_enabled(g.kosync_user_id)
+    capabilities = data.get("capabilities")
+    points = points_enabled and isinstance(capabilities, list) and "points" in capabilities
     try:
         result = _database_service.exchange_koreader_annotations(
             user_id=g.kosync_user_id,
             device_key=device_key,
             books=books,
+            points=points,
         )
     except Exception as e:
         logger.error("KOReader annotation exchange failed for device '%s': %s", device_key, e, exc_info=True)
         return jsonify({"error": "Annotation exchange failed"}), 500
 
     result["enabled"] = True
+    # Tells an updated plugin whether to include page bookmarks (dog-ears) from its next exchange on.
+    result["points"] = points_enabled
     return jsonify(result), 200
+
+
+def _native_bookmark_sync_enabled(user_id) -> bool:
+    """Whether this reader syncs KOReader page bookmarks (dog-ears) through the bridge."""
+    try:
+        credentials = _database_service.get_user_credentials(user_id)
+    except Exception as e:
+        logger.warning("KOReader bookmark sync setting lookup failed (user_id=%s): %s", user_id, e, exc_info=True)
+        return False
+    credentials = dict(credentials or {})
+    credentials[_ALLOW_GLOBAL_FALLBACK_KEY] = _manifest_fallback_allowed(user_id)
+    value = resolve_setting(credentials, "KOREADER_NATIVE_BOOKMARK_SYNC", "false")
+    return str(value or "").strip().lower() in {"true", "1", "yes", "on"}
 
 
 @kosync_sync_bp.route('/device-sync/annotations/exchange-ack', methods=['POST'])

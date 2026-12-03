@@ -8,6 +8,12 @@ All notable changes to BookBridge will be documented in this file.
 
 ### Added
 
+- **KOReader dog-ears sync between devices and become audiobook bookmarks.** Turn on **Sync my
+  KOReader page bookmarks (dog-ears) between my devices** under Audiobook bookmarks in Account
+  Integrations and update Bridge Sync to 0.9.27. A dog-ear you add or remove shows up on your other
+  updated devices, and with **Turn my ebook highlights into audiobook bookmarks** on it also becomes an
+  audiobook bookmark at the top of that page. Older Bridge Sync versions keep syncing highlights as before.
+
 - **Copy BookOrbit audiobook bookmarks to your ebook.** Turn on **Copy audiobook
   bookmarks into my ebooks as highlights** in Account Integrations. On recently
   active mappings with a matching EPUB and timing map, BookBridge highlights the

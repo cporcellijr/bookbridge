@@ -41,7 +41,7 @@ PER_USER_CREDENTIAL_KEYS = frozenset({
     # BookOrbit (account + the user's own destination collection)
     "BOOKORBIT_USER", "BOOKORBIT_PASSWORD", "BOOKORBIT_API_KEY", "BOOKORBIT_ENABLED",
     "BOOKORBIT_SHELF_NAME", "BOOKORBIT_ADOPT_REQUESTS", "BOOKORBIT_PAIR_ABS_COPY", "BOOKORBIT_AUDIO_BOOKMARK_TO_EBOOK",
-    "EBOOK_HIGHLIGHT_TO_AUDIO_BOOKMARK",
+    "EBOOK_HIGHLIGHT_TO_AUDIO_BOOKMARK", "KOREADER_NATIVE_BOOKMARK_SYNC",
     "BOOKORBIT_REQUEST_LIBRARY_EBOOK", "BOOKORBIT_REQUEST_LIBRARY_AUDIOBOOK",
     # BookOrbit KOReader-sync account (annotation hub spoke; kosync-style creds)
     "BOOKORBIT_KOSYNC_USER", "BOOKORBIT_KOSYNC_KEY", "BOOKORBIT_KOSYNC_OWNER",
@@ -137,6 +137,7 @@ PER_USER_FIELD_GROUPS = [
     # Not under one service: it writes to whichever audiobook service (BookOrbit or Audiobookshelf) the book uses.
     (N_("Audiobook bookmarks"), [
         ("EBOOK_HIGHLIGHT_TO_AUDIO_BOOKMARK", N_("Turn my ebook highlights into audiobook bookmarks"), "bool"),
+        ("KOREADER_NATIVE_BOOKMARK_SYNC", N_("Sync my KOReader page bookmarks (dog-ears) between my devices"), "bool"),
     ]),
     (N_("Audiobookshelf"), [
         ("ABS_ENABLED", N_("Enabled"), "bool"),

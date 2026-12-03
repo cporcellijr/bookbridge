@@ -206,11 +206,15 @@ class AudioBookmarksMixin:
                 entry = _link_dict(link, hub_deleted=row is None or bool(row.deleted))
                 entry["hub_text"] = row.text if row is not None else None
                 entry["hub_note"] = row.note if row is not None else None
+                entry["hub_point"] = row is not None and row.pos1 is None
                 out.append(entry)
             return out
 
     def list_exportable_highlights(self, user_id: int, doc_md5: str, since: datetime) -> list[dict]:
-        """Live reader highlights created since ``since`` (generated audio copies excluded)."""
+        """Live reader highlights and page bookmarks created since ``since`` (generated audio copies excluded).
+
+        ``point`` is True for a page bookmark (dog-ear): it has a position but no range or quote.
+        """
         with self.get_session() as session:
             rows = (
                 session.query(KoreaderAnnotation)
@@ -218,8 +222,8 @@ class AudioBookmarksMixin:
                     KoreaderAnnotation.md5 == doc_md5, KoreaderAnnotation.user_id == user_id,
                     KoreaderAnnotation.deleted == False,  # noqa: E712
                     KoreaderAnnotation.pos0 != None,  # noqa: E711
-                    KoreaderAnnotation.pos1 != None,  # noqa: E711
-                    KoreaderAnnotation.text != None,  # noqa: E711
+                    ((KoreaderAnnotation.pos1 != None) & (KoreaderAnnotation.text != None))  # noqa: E711
+                    | ((KoreaderAnnotation.pos1 == None) & (KoreaderAnnotation.drawer == None)),  # noqa: E711
                     KoreaderAnnotation.created_at >= since,
                     (KoreaderAnnotation.source_device.is_(None))
                     | (KoreaderAnnotation.source_device.notin_(AUDIO_BOOKMARK_SOURCES)),
@@ -227,7 +231,8 @@ class AudioBookmarksMixin:
                 .order_by(KoreaderAnnotation.created_at)
                 .all()
             )
-            return [{"ann_key": r.ann_key, "pos0": r.pos0, "text": r.text, "note": r.note} for r in rows]
+            return [{"ann_key": r.ann_key, "pos0": r.pos0, "text": r.text, "note": r.note,
+                     "point": r.pos1 is None} for r in rows]
 
     def create_reverse_audio_link(self, user_id: int, fields: dict) -> Optional[dict]:
         """Record a highlight -> bookmark link, reusing an inactive link that held the same remote id.

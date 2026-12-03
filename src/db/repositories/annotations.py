@@ -74,6 +74,20 @@ class AnnotationsMixin:
         }
 
     @staticmethod
+    def _is_point(row) -> bool:
+        """A KOReader page bookmark (dog-ear): a position without a range or a highlight style.
+
+        Accepts a row or an entry-fields dict. Points only travel to devices that negotiated them.
+        """
+        field = row.get if isinstance(row, dict) else (lambda key: getattr(row, key, None))
+        return not field("pos1") and not field("drawer")
+
+    def _annotation_key(self, datetime_str: str, row) -> str:
+        """The identity key for a row or entry-fields dict, kind-tagged for page bookmarks."""
+        pos0 = row.get("pos0") if isinstance(row, dict) else row.pos0
+        return self.compute_annotation_key(datetime_str, pos0, point=self._is_point(row))
+
+    @staticmethod
     def _annotation_content_differs(row: KoreaderAnnotation, fields: dict) -> bool:
         for key in ("pos0", "pos1", "drawer", "color", "text", "note", "chapter", "pageno", "datetime_updated"):
             if getattr(row, key) != fields.get(key):
@@ -103,7 +117,8 @@ class AnnotationsMixin:
             )
             .all()
         )
-        candidates = [r for r in candidates if r.source_device not in AUDIO_BOOKMARK_SOURCES]
+        candidates = [r for r in candidates
+                      if r.source_device not in AUDIO_BOOKMARK_SOURCES and not self._is_point(r)]
         fragment = self._doc_fragment_index(fields.get("pos0"))
         if fragment is not None:
             candidates = [r for r in candidates if self._doc_fragment_index(r.pos0) == fragment]
@@ -120,9 +135,8 @@ class AnnotationsMixin:
         ).all()
         return rows[0] if len(rows) == 1 and rows[0].source_device in AUDIO_BOOKMARK_SOURCES else None
 
-    @staticmethod
-    def _annotation_response_entry(row: KoreaderAnnotation) -> dict:
-        return {
+    def _annotation_response_entry(self, row: KoreaderAnnotation) -> dict:
+        entry = {
             "serverId": row.id,
             "version": row.version,
             "datetime": row.datetime,
@@ -137,6 +151,10 @@ class AnnotationsMixin:
             "pos0": row.pos0,
             "pos1": row.pos1,
         }
+        if self._is_point(row):
+            # Devices tell a dog-ear from a highlight by this marker, never by missing fields.
+            entry["kind"] = "point"
+        return entry
 
     @staticmethod
     def _get_device_state(session, annotation_id: int, device_key: str) -> Optional[KoreaderAnnotationDeviceState]:
@@ -164,7 +182,8 @@ class AnnotationsMixin:
             state.key_observed = bool(key_observed)
         state.updated_at = utcnow()
 
-    def exchange_koreader_annotations(self, user_id, device_key: str, books: list[dict]) -> dict:
+    def exchange_koreader_annotations(self, user_id: int, device_key: str, books: list[dict],
+                                      points: bool = False) -> dict:
         """Two-way annotation exchange for one device (mirrors the BookOrbit protocol).
 
         Per book ``{hash, keys: [{k, dt}], keysComplete, changes: [entry...]}``:
@@ -172,6 +191,12 @@ class AnnotationsMixin:
         deleted (key missing from a complete key list for an annotation this
         device previously had), then returns the per-device delta
         ``{hash, toApply: {add, edit, delete}}`` computed from ack state.
+
+        ``points``: the device negotiated page bookmarks (dog-ears) for this request, so its
+        point entries are stored, its key list covers points and points are sent to it.
+        Otherwise points are ignored both ways: a legacy key list attests to highlights only.
+        A complete key list deletes points only when the book also says ``pointsComplete``
+        (the device actually read its annotation list rather than defaulting to empty).
         """
         device_key = str(device_key or "").strip()
         if not device_key:
@@ -187,6 +212,7 @@ class AnnotationsMixin:
                 incoming_changes = book.get("changes") or []
                 incoming_keys = book.get("keys") or []
                 keys_complete = bool(book.get("keysComplete"))
+                points_complete = points and bool(book.get("pointsComplete"))
 
                 # 1. Upsert this device's changed entries.
                 for entry in incoming_changes:
@@ -196,7 +222,10 @@ class AnnotationsMixin:
                     fields = self._annotation_entry_fields(entry)
                     if not dt or not fields["pos0"]:
                         continue
-                    ann_key = self.compute_annotation_key(dt, fields["pos0"])
+                    point = self._is_point(fields)
+                    if point and not points:
+                        continue
+                    ann_key = self._annotation_key(dt, fields)
                     row = (
                         session.query(KoreaderAnnotation)
                         .filter(
@@ -276,6 +305,8 @@ class AnnotationsMixin:
                         )
                         .all()
                     )
+                    if not points_complete:
+                        candidates = [row for row in candidates if not self._is_point(row)]
                     generated = [row for row in candidates if row.source_device in AUDIO_BOOKMARK_SOURCES]
                     positively_present_generated = set()
                     timestamps = {str(k.get("dt") or "").strip() for k in incoming_keys
@@ -326,7 +357,7 @@ class AnnotationsMixin:
                                                acked_version=row.version, ack_deleted=True)
 
                 # 3. Per-device delta.
-                delta = self._compute_annotation_delta(session, user_id, doc_md5, device_key)
+                delta = self._compute_annotation_delta(session, user_id, doc_md5, device_key, points)
                 response_books.append({
                     "hash": doc_md5,
                     "toApply": {
@@ -340,7 +371,8 @@ class AnnotationsMixin:
             session.commit()
         return {"books": response_books}
 
-    def _compute_annotation_delta(self, session, user_id, doc_md5: str, device_key: str) -> dict:
+    def _compute_annotation_delta(self, session, user_id, doc_md5: str, device_key: str,
+                                  points: bool = False) -> dict:
         adds, edits, deletes = [], [], []
         pending_count = 0
         rows = (
@@ -353,12 +385,17 @@ class AnnotationsMixin:
             .all()
         )
         for row in rows:
+            if not points and self._is_point(row):
+                continue
             state = self._get_device_state(session, row.id, device_key)
             if row.deleted:
                 if state is not None and int(state.acked_version or 0) > 0 and not state.ack_deleted:
                     pending_count += 1
                     if pending_count <= self._ANNOTATION_APPLY_CAP:
-                        deletes.append({"serverId": row.id, "datetime": row.datetime})
+                        delete = {"serverId": row.id, "datetime": row.datetime}
+                        if self._is_point(row):
+                            delete.update(kind="point", pos0=row.pos0)
+                        deletes.append(delete)
                 continue
             acked = int(state.acked_version or 0) if state is not None else 0
             if acked >= int(row.version or 1):
@@ -457,6 +494,8 @@ class AnnotationsMixin:
             audio_bookmark_server_ids = []
             has_pending_audio_bookmark_deletes = False
             for row in rows:
+                if self._is_point(row):
+                    continue  # page bookmarks only travel between KOReader devices
                 spoke_id = getattr(row, server_id_field, None)
                 if row.source_device in AUDIO_BOOKMARK_SOURCES and spoke_id is not None:
                     audio_bookmark_server_ids.append(int(spoke_id))
@@ -540,7 +579,7 @@ class AnnotationsMixin:
                         )
                         .first()
                     )
-                ann_key = self.compute_annotation_key(dt, fields["pos0"])
+                ann_key = self._annotation_key(dt, fields)
                 if row is None:
                     row = (
                         session.query(KoreaderAnnotation)
@@ -606,7 +645,7 @@ class AnnotationsMixin:
                         # spoke timestamp (e.g. BookFusion's added_at, which
                         # moves on our own create/PATCH) in the key desyncs it
                         # from every device's key list.
-                        row.ann_key = self.compute_annotation_key(row.datetime, row.pos0)
+                        row.ann_key = self._annotation_key(row.datetime, row)
                     else:
                         # Identity (datetime/pos0/pos1/ann_key) stays canonical:
                         # the spoke's round-tripped position is a lossy
@@ -729,6 +768,8 @@ class AnnotationsMixin:
             )
             unacked = {}
             for row in rows:
+                if self._is_point(row):
+                    continue
                 state = self._get_device_state(session, row.id, spoke_key)
                 acked = int(state.acked_version or 0) if state is not None else 0
                 version = int(row.version or 1)
@@ -751,6 +792,8 @@ class AnnotationsMixin:
             )
             pending = []
             for row in rows:
+                if self._is_point(row):
+                    continue
                 state = self._get_device_state(session, row.id, spoke_key)
                 if state is not None and int(state.acked_version or 0) > 0 and not state.ack_deleted:
                     pending.append(row.id)

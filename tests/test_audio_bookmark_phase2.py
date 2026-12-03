@@ -480,7 +480,8 @@ class TestReviewFixes(Phase2Case):
             "hash": DOC, "keys": [], "keysComplete": False, "changes": [{
                 "datetime": "2026-12-01 09:00:00", "posFormat": "xpointer",
                 "pos0": rng["pos0"], "text": rng["text"]}]}])
-        self.assertEqual(len(self.reader_rows(DOC)), 1)
+        # A rangeless entry is a page bookmark, kept out of the hub unless the device negotiated them.
+        self.assertEqual(self.reader_rows(DOC), [])
         self.run_rev()
         self.assertEqual(FakeBO.created, [])
 

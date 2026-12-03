@@ -1,7 +1,7 @@
 """
 Ebook highlight -> audiobook bookmark, the reverse of ``audio_bookmark_sync``.
 
-A reader's recent hub highlight becomes a bookmark at the matching moment of
+A reader's recent hub highlight (or KOReader page bookmark) becomes a bookmark at the matching moment of
 the book's audio (BookOrbit, Audiobookshelf or Grimmory). Each bookmark is tracked in
 ``audio_bookmark_links`` (direction ``ebook_to_audio``) so note edits update it,
 a deleted highlight deletes it, and a bookmark the reader removed in the player
@@ -30,6 +30,7 @@ from src.utils.user_config import resolve_setting
 logger = logging.getLogger(__name__)
 
 SETTING_KEY = "EBOOK_HIGHLIGHT_TO_AUDIO_BOOKMARK"
+POINTS_SETTING_KEY = "KOREADER_NATIVE_BOOKMARK_SYNC"
 DIRECTION = "ebook_to_audio"
 # shortcut: older highlights are not back-filled, only the last 14 days are exported; links are only
 # reconciled while their book is a candidate (recent, mapped), so a deletion made after the book goes
@@ -95,6 +96,7 @@ class HighlightAudioBookmarkSync:
         self._alignment = alignment_service
         self._parser = ebook_parser
         self._gr_info: dict = {}
+        self._points = False
 
     @staticmethod
     def _truthy(value) -> bool:
@@ -116,6 +118,9 @@ class HighlightAudioBookmarkSync:
         abs_list: Optional[list] = None
         abs_list_read = False
         self._gr_info = {}
+        # Page bookmarks only reach the hub when the reader turned dog-ear sync on; a stored one
+        # from a reader who has it off stays out of their audiobooks too.
+        self._points = self._truthy(resolve_setting(creds, POINTS_SETTING_KEY, "false"))
         changed = False
         for book, provider, remote_id in books:
             try:
@@ -183,7 +188,8 @@ class HighlightAudioBookmarkSync:
             elif remote is None:
                 self._db.update_audio_bookmark_link(link["id"], state="dismissed")
             else:
-                title = bookmark_title(link["hub_text"])
+                # A page bookmark's title came from the book text at export; only its note can change.
+                title = link["title"] if link["hub_point"] else bookmark_title(link["hub_text"])
                 note = remote_note(provider, link["hub_note"])
                 if (title, note) != (link["title"], link["note"]) and self._update_remote(
                         client, provider, remote_id, link, title, note):
@@ -193,7 +199,8 @@ class HighlightAudioBookmarkSync:
         since = datetime.now(timezone.utc).replace(tzinfo=None) - _EXPORT_WINDOW
         # A spoke can re-create a generated copy under its own source; its note still says so.
         rows = [r for r in self._db.list_exportable_highlights(user_id, doc_md5, since)
-                if r["ann_key"] not in known and not (r["note"] or "").startswith(AUDIO_NOTE_MARKER)]
+                if r["ann_key"] not in known and not (r["note"] or "").startswith(AUDIO_NOTE_MARKER)
+                and (self._points or not r["point"])]
         if not rows:
             return changed
         filename = book.original_ebook_filename or book.ebook_filename
@@ -216,7 +223,17 @@ class HighlightAudioBookmarkSync:
                 filename, full_text, row) -> bool:
         ann_key = row["ann_key"]
         char = self._parser.resolve_xpath_to_index(filename, row["pos0"])
-        char = None if char is None else locate_quote(full_text, char, row["text"])
+        if row["point"]:
+            # A page bookmark has no quote to check; it marks the top of a page, so the
+            # paragraph its xpointer resolves to is close enough.
+            # shortcut: an out-of-node offset (e.g. ".99999") is clamped to its node's end, so the
+            # error stays within one paragraph; validate offsets if devices ever send such pointers.
+            if char is not None and not 0 <= char < len(full_text):
+                char = None
+            text = full_text[char:char + _TITLE_CHARS * 2] if char is not None else ""
+        else:
+            char = None if char is None else locate_quote(full_text, char, row["text"])
+            text = row["text"]
         if char is None:
             self._skip(user_id, book, ann_key, "highlight position not verified")
             return False
@@ -224,7 +241,7 @@ class HighlightAudioBookmarkSync:
         if seconds is None:
             self._skip(user_id, book, ann_key, "no alignment map")
             return False
-        title = bookmark_title(row["text"])
+        title = bookmark_title(text)
         if provider == PROVIDER:
             position_ms = int(round(seconds * 1000))
             bm_id = bookmark_client_id(user_id, doc_md5, ann_key)
