@@ -84,6 +84,11 @@
 <section class="book-section"><h2>{{ _('Recent syncs') }}</h2><p>{{ _('Synced %(when)s', when=mapping.last_sync) }}</p>
 <ul>{% for state in recent_syncs %}<li>{{ app_labels.get(state.client_name,state.client_name) }} · {{ '%.1f'|format((state.percentage or 0)*100) }}% · {{ state.last_updated|format_time_ago if state.last_updated else _('Unknown') }}</li>{% else %}<li>{{ _('No saved sync positions yet.') }}</li>{% endfor %}</ul>
 {% if mapping.reading_stats %}<p>{{ _('Listening') }}: {{ mapping.reading_stats.listen_seconds|format_duration }} · {{ _('Reading') }}: {{ mapping.reading_stats.read_seconds|format_duration }} · {{ ngettext('%(num)s session', '%(num)s sessions', mapping.reading_stats.session_count, num=mapping.reading_stats.session_count) }} · {{ _('Average session') }}: {{ mapping.reading_stats.avg_session_seconds|format_duration }}</p>{% endif %}</section>
+{% if highlights %}<section class="book-section book-highlights" id="highlights"><h2>{{ _('Highlights') }}</h2>
+<p class="book-highlights-meta">{{ ngettext('%(num)s highlight', '%(num)s highlights', highlight_count, num=highlight_count) }} · <a href="/api/book/{{ mapping.abs_id|urlencode }}/highlights.md" download>{{ _('Download as Markdown') }}</a></p>
+<details{% if highlight_count <= 8 %} open{% endif %}><summary>{{ _('Show highlights') }}</summary>
+{% for group in highlights %}{% if group.chapter %}<h3>{{ group.chapter }}</h3>{% endif %}{% for entry in group.entries %}<figure class="book-highlight">{% if entry.text %}<blockquote>{{ entry.text }}</blockquote>{% endif %}{% if entry.note %}<p class="book-highlight-note">{{ entry.note }}</p>{% endif %}{% if entry.meta %}<figcaption>{{ entry.meta }}</figcaption>{% endif %}</figure>{% endfor %}{% endfor %}
+</details></section>{% endif %}
 <section class="book-section"><h2>{{ _('Formats and files') }}</h2>{% if mapping.audio_url %}<a href="{{ mapping.audio_url }}" target="_blank" rel="noopener noreferrer">{{ _('Open Audio') }}</a>{% endif %}<p>{{ mapping.display_filename or _('No ebook file') }}</p>{% if mapping.original_ebook_filename %}<p>{{ mapping.original_ebook_filename }}</p>{% endif %}</section>
 <section class="book-section"><h2>{{ _('Tools') }}</h2>
 <div class="book-tools">

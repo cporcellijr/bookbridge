@@ -39,6 +39,7 @@ from src.services.bookfusion_annotation_sync import BookFusionAnnotationSync
 from src.services.kavita_annotation_sync import KavitaAnnotationSync
 from src.services.audio_bookmark_sync import AudioBookmarkSync
 from src.services.highlight_audio_bookmark_sync import HighlightAudioBookmarkSync
+from src.services.highlights_export_sync import HighlightsExportSync
 from src.utils.cache_paths import safe_cache_path
 from src.utils.provider_ebook_files import mapped_ebook_selection
 from src.utils.config_loader import DEFAULT_CONFIG, MERGED_SETTINGS
@@ -101,7 +102,7 @@ DEFAULT_GRIMMORY_STYLE = KOREADER_TO_GRIMMORY_STYLE[DEFAULT_KOREADER_STYLE]
 
 
 class AnnotationSyncService:
-    def __init__(self, database_service, ebook_parser=None, epub_cache_dir=None, alignment_service=None):
+    def __init__(self, database_service, ebook_parser=None, epub_cache_dir=None, alignment_service=None, display_metadata=None):
         self.database_service = database_service
         self.ebook_parser = ebook_parser
         self.epub_cache_dir = Path(epub_cache_dir) if epub_cache_dir is not None else Path(
@@ -122,6 +123,7 @@ class AnnotationSyncService:
             HighlightAudioBookmarkSync(database_service, alignment_service, ebook_parser)
             if alignment_service is not None and ebook_parser is not None else None
         )
+        self._export_sync = HighlightsExportSync(database_service, display_metadata=display_metadata)
 
     def _is_unmatched(self, user_id, doc_md5: str) -> bool:
         checked_at = self._unmatched.get((user_id, doc_md5))
@@ -335,6 +337,13 @@ class AnnotationSyncService:
                     except Exception as e:
                         logger.error("📖 Ebook highlight to audio bookmark sync failed for user %s: %s",
                                      user_id, e, exc_info=True)
+
+                if highlights and self._truthy(resolve_setting(creds, "HIGHLIGHTS_EXPORT_ENABLED", "false")):
+                    try:
+                        if self._export_sync.sync_user(user_id, creds):
+                            synced_this_user = True
+                    except Exception as e:
+                        logger.error("Highlights export failed for user %s: %s", user_id, e, exc_info=True)
 
                 if synced_this_user:
                     synced_users += 1

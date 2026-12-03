@@ -172,6 +172,7 @@ New progress posts after the usual cooldown once the book is matched.
 - For BookFusion, enable **BookFusion → Highlight Sync** in that reader's Integrations and confirm the book is linked to BookFusion.
 - For Readest, enable **Readest → Highlight Sync** and enter that reader's Readest email/password.
 - For Hardcover, enable **Hardcover → Highlight Sync** and enter that reader's Hardcover API token.
+- For Markdown files, turn on **Highlights export** in that reader's Integrations and check that **Sync highlights every** is not 0. If the reader's folder points outside the export folder, the log says so and nothing is written.
 
 ### Sync stats now fails with "no such table: book"
 
