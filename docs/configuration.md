@@ -193,6 +193,9 @@ The bridge **is** a KoSync server — KOReader devices sync directly with it. De
 | KOReader: wait after the last page turn | `KOSYNC_PUT_DEBOUNCE_SECONDS` | `300` | Under **Reading & Sync → When BookBridge syncs**. Wait this long after KOReader stops pushing before running the sync cycle. |
 | Use Percentage from Server | `KOSYNC_USE_PERCENTAGE_FROM_SERVER` | `false` | Uses raw percentage instead of text matching. |
 | Highlight Sync | `KOREADER_ANNOTATION_SYNC` | `true` | Enables bridge-side annotation exchange for the Bridge Sync KOReader plugin. Requires the current Bridge Sync plugin on each device. |
+| Highlights export | `HIGHLIGHTS_EXPORT_ENABLED` | `false` | Per-reader, under **My Integrations → Highlights export**. Writes the reader's highlights and notes to one Markdown file per book, on the **Sync highlights every** schedule. BookBridge only rewrites the part of each file between its `BookBridge highlights: start` and `end` markers, so text you add above or below is kept. |
+| Highlights export: my folder | `HIGHLIGHTS_EXPORT_FOLDER` | empty | Per-reader. A folder inside the export folder below; blank uses the reader's username. A folder outside the export folder is refused. |
+| Highlights export folder | `HIGHLIGHTS_EXPORT_DIR` | empty | Global, under **Reading & Sync → Highlights & notes**. Where readers' export folders live; blank uses `highlights` in the data folder. To export into an Obsidian vault, mount the vault (or a folder in it) into the container and enter that path. |
 | Sync Reading Status Between Devices | `KOREADER_STATUS_SYNC_ENABLED` | `true` | Shares each book's KOReader status (reading / finished / abandoned) across your devices — including filling it in from your reading position, marking a book finished when the bridge decides it is complete, and clearing it when you clear progress. Requires the **BridgeSync 0.9.6** plugin (or newer) on each device. With **BridgeSync 0.9.16** or newer, the star rating you give a book on KOReader's end-of-book page also goes to the BookOrbit entry the book is linked to (one way: a rating changed in BookOrbit is not sent back to the device). |
 | KOReader: share recently-read books between devices | `KOREADER_SYNC_READ_HISTORY` | `false` | Under **Reading & Sync → Reading history & stats**. Adds a book you read on one device into KOReader's History on your others, so views built from History (like a "Recent" shelf) look the same everywhere. Bounded per sync: only books whose file is already on the device, nothing read more than 30 days ago, and at most 25 books. Requires the **BridgeSync 0.9.6** plugin (or newer) on each device. |
 | Target KOSync URL | `KOSYNC_SERVER` | empty | Under **Advanced** on the card. An empty value uses the built-in server at `http://127.0.0.1:<KOSYNC_PORT or 5757>`, including installs configured only through environment variables. Set another URL only to relay through a separate external KoSync instance. |
@@ -953,6 +956,9 @@ settings read only at startup, which restart the app when saved in Settings.
 | [`KOREADER_ANNOTATION_SYNC`](#koreader-kosync) | `true` | server default; each reader can override |  |
 | [`KOREADER_STATUS_SYNC_ENABLED`](#koreader-kosync) | `true` | server default; each reader can override |  |
 | [`KOREADER_SYNC_READ_HISTORY`](#koreader-kosync) | `false` | server default; each reader can override |  |
+| [`HIGHLIGHTS_EXPORT_ENABLED`](#koreader-kosync) | `false` | each reader |  |
+| [`HIGHLIGHTS_EXPORT_FOLDER`](#koreader-kosync) | empty | each reader |  |
+| [`HIGHLIGHTS_EXPORT_DIR`](#koreader-kosync) | empty | server |  |
 
 ### Storyteller { #every-setting-storyteller }
 

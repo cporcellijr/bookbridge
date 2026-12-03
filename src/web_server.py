@@ -2438,11 +2438,22 @@ if __name__ == '__main__':
                 pass
             return min(intervals) if intervals else 0
 
+        def _highlight_export_display_metadata(book):
+            # Name exported highlight files the way the Library names the book.
+            return _resolve_dashboard_display_metadata(
+                book,
+                getattr(book, "audio_title", None) or book.abs_title,
+                "",
+                "",
+                storyteller_meta=_get_cached_storyteller_display_metadata(book),
+            )
+
         annotation_sync_service = AnnotationSyncService(
             database_service,
             ebook_parser=container.ebook_parser(),
             epub_cache_dir=container.epub_cache_dir(),
             alignment_service=container.alignment_service(),
+            display_metadata=_highlight_export_display_metadata,
         )
         threading.Thread(
             target=run_annotation_sync_daemon,

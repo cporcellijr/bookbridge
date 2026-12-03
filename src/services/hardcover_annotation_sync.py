@@ -29,6 +29,7 @@ from typing import Optional
 
 from src.api.hardcover_client import HardcoverClient
 from src.utils.audio_bookmark_sources import AUDIO_BOOKMARK_SOURCES
+from src.services.highlights_markdown import splice_managed_block
 from src.utils.user_config import resolve_setting
 
 logger = logging.getLogger(__name__)
@@ -122,20 +123,7 @@ class HardcoverAnnotationSync:
         wrote above or below is kept verbatim. An empty block removes the managed
         region entirely (e.g. after the last highlight is deleted).
         """
-        existing = existing or ""
-        managed = f"{_MANAGED_START}\n{block}\n{_MANAGED_END}" if block.strip() else ""
-        start = existing.find(_MANAGED_START)
-        end = existing.find(_MANAGED_END)
-        if start != -1 and end != -1 and end > start:
-            pre = existing[:start].rstrip()
-            post = existing[end + len(_MANAGED_END):].lstrip()
-            parts = [p for p in (pre, managed, post) if p]
-            return "\n\n".join(parts)
-        if not managed:
-            return existing
-        if existing.strip():
-            return existing.rstrip() + "\n\n" + managed
-        return managed
+        return splice_managed_block(existing, block, _MANAGED_START, _MANAGED_END)
 
     # ------------------------------------------------------------------
     # Sync

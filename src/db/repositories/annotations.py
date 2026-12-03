@@ -903,3 +903,23 @@ class AnnotationsMixin:
             rows = query.order_by(KoreaderAnnotation.datetime).all()
             session.expunge_all()
             return rows
+
+    def get_user_annotations_for_md5s(self, user_id, doc_md5s, include_deleted: bool = False) -> list:
+        """All annotation rows for a user across several document hashes.
+
+        One book can be read from more than one file (each KOSync document linked
+        to it has its own hash), so book-level views and exports gather every hash.
+        """
+        md5s = sorted({str(m or "").strip().lower() for m in (doc_md5s or []) if m})
+        if not md5s:
+            return []
+        with self.get_session() as session:
+            query = session.query(KoreaderAnnotation).filter(
+                KoreaderAnnotation.md5.in_(md5s),
+                KoreaderAnnotation.user_id == user_id,
+            )
+            if not include_deleted:
+                query = query.filter(KoreaderAnnotation.deleted == False)  # noqa: E712
+            rows = query.order_by(KoreaderAnnotation.datetime).all()
+            session.expunge_all()
+            return rows

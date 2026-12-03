@@ -70,6 +70,8 @@ PER_USER_CREDENTIAL_KEYS = frozenset({
     "FABLE_ENABLED", "FABLE_EMAIL", "FABLE_PASSWORD",
     # Shelfmark (the server URL stays global; each reader signs in as themselves)
     "SHELFMARK_USER", "SHELFMARK_PASSWORD", "SHELFMARK_AUDIOBOOK_LIBRARY_ID",
+    # Highlights export (the export root, HIGHLIGHTS_EXPORT_DIR, stays global)
+    "HIGHLIGHTS_EXPORT_ENABLED", "HIGHLIGHTS_EXPORT_FOLDER",
 })
 
 
@@ -195,6 +197,10 @@ PER_USER_FIELD_GROUPS = [
             ),
         ),
         ("DEVICE_SYNC_HARDCOVER_LIST_NAMES", N_("Hardcover list names"), "text"),
+    ]),
+    (N_("Highlights export"), [
+        ("HIGHLIGHTS_EXPORT_ENABLED", N_("Write my highlights and notes to a Markdown file for each book"), "bool"),
+        ("HIGHLIGHTS_EXPORT_FOLDER", N_("Folder inside the server's highlights folder (blank uses your username)"), "text"),
     ]),
     (N_("Storyteller"), [
         ("STORYTELLER_ENABLED", N_("Enabled"), "bool"),

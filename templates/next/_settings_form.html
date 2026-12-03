@@ -1116,6 +1116,11 @@
                         <label for="hardcover_ann_sync">{{ _('Also post my highlights to Hardcover') }}</label>
                         <div class="help-text">{{ _('Posts KOReader highlights made in the yellow style to your Hardcover highlights.') }}</div>
                     </div>
+                    <div class="form-group full-width">
+                        <label>{{ _('Highlights export folder') }}</label>
+                        <input type="text" name="HIGHLIGHTS_EXPORT_DIR" value="{{ merged_values.HIGHLIGHTS_EXPORT_DIR }}" placeholder="/data/highlights">
+                        <div class="help-text">{{ _('Readers who turn on Highlights export in My Integrations get a Markdown file per book in their own folder inside this one. Blank uses the highlights folder in your data folder. To export into an Obsidian vault, mount the vault into the container and enter its path here. Files are updated on the Sync highlights every schedule above.') }}</div>
+                    </div>
                 </div>
             </div>
 
