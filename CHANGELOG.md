@@ -8,6 +8,12 @@ All notable changes to BookBridge will be documented in this file.
 
 ### Added
 
+- **Stats tells reading from listening.** On the Combined tab, the Year in review and Time of day bars
+  stack reading (blue) and listening (purple) like Weekly activity, and each Last 12 months day runs from blue
+  to purple by how much of it was listening, its strength still showing how long. Time of day now counts
+  audiobook listening too, from Audiobookshelf's listening sessions (the newest 1,000) or BookBridge's own,
+  and appears on the Listening tab as well.
+
 - **KOReader dog-ears sync between devices and become audiobook bookmarks.** Turn on **Sync my
   KOReader page bookmarks (dog-ears) between my devices** under Audiobook bookmarks in Account
   Integrations and update Bridge Sync to 0.9.27. A dog-ear you add or remove shows up on your other
