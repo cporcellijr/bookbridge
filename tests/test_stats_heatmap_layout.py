@@ -38,6 +38,10 @@ class TestStatsHeatmapLayout(unittest.TestCase):
                 # Recent sessions now sits in the narrower column: long titles truncate inside the panel.
                 self.assertIn("minmax(0, 1fr)", _rule(css, ".recent-list"))
                 self.assertIn("flex: 1 1 0", _rule(css, ".recent-main"))
+                # The list scrolls inside a panel as tall as its neighbour.
+                self.assertIn("overflow-y: auto", _rule(css, ".recent-panel .recent-list"))
+                # Phones stack the card; wrapping there let a long title set the card's width.
+                self.assertIn("flex-wrap: nowrap", css)
 
 
 if __name__ == "__main__":
