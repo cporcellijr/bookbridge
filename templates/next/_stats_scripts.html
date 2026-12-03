@@ -85,6 +85,14 @@
         }
     };
 
+    // Redraw the chart in the new colours when the theme changes (the toggle, or "auto" following the system).
+    new MutationObserver(() => {
+        if (!state.chart || !state.chartDataset) return;
+        const dataset = state.chartDataset;
+        destroyChart();
+        renderChart(dataset);
+    }).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+
     function destroyChart() {
         if (state.chart) {
             state.chart.destroy();
@@ -598,9 +606,18 @@
         scroller.scrollLeft = weekRight - scroller.clientWidth;
     }
 
+    // Axis and legend colours come from the theme, so they show on the day theme as well as the night one.
+    function chartColors() {
+        const css = getComputedStyle(document.documentElement);
+        const read = (name, fallback) => css.getPropertyValue(name).trim() || fallback;
+        return { text: read("--text-2", "#A9AEBA"), grid: read("--line", "#232936") };
+    }
+
     function renderChart(dataset) {
         const canvas = document.getElementById("activity-chart");
         if (!canvas) return;
+        state.chartDataset = dataset;
+        const colors = chartColors();
 
         const rows = Array.isArray(dataset.daily) ? dataset.daily : [];
         const labels = rows.map(row => formatDateLabel(row.date));
@@ -632,15 +649,15 @@
                 maintainAspectRatio: false,
                 interaction: { mode: "index", intersect: false },
                 plugins: {
-                    legend: { labels: { color: "rgba(255,255,255,.78)" } },
+                    legend: { labels: { color: colors.text } },
                     tooltip: { callbacks: { label(context) { return `${context.dataset.label}: ${formatDurationLong(context.parsed.y || 0)}`; } } }
                 },
                 scales: {
-                    x: { ticks: { color: "rgba(255,255,255,.62)" }, grid: { display: false } },
+                    x: { ticks: { color: colors.text }, grid: { display: false } },
                     y: {
                         beginAtZero: true,
-                        ticks: { color: "rgba(255,255,255,.62)", callback(value) { return formatDurationLong(value); } },
-                        grid: { color: "rgba(255,255,255,.08)" }
+                        ticks: { color: colors.text, callback(value) { return formatDurationLong(value); } },
+                        grid: { color: colors.grid }
                     }
                 }
             }
