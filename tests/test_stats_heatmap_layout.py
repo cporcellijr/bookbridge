@@ -35,6 +35,9 @@ class TestStatsHeatmapLayout(unittest.TestCase):
                 self.assertIn("background: var(--border)", cell)
                 self.assertNotIn("255,255,255", cell)
                 self.assertNotIn("255,255,255", _rule(css, ".heatmap-cell.is-clickable:focus-visible"))
+                # Recent sessions now sits in the narrower column: long titles truncate inside the panel.
+                self.assertIn("minmax(0, 1fr)", _rule(css, ".recent-list"))
+                self.assertIn("flex: 1 1 0", _rule(css, ".recent-main"))
 
 
 if __name__ == "__main__":
