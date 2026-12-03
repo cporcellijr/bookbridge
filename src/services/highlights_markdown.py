@@ -31,15 +31,21 @@ DRAWER_LABELS = {
 }
 
 _XPOINTER_SEGMENT = re.compile(r"/[^/\[]+(?:\[(\d+)\])?")
-_BLOCK_START = re.compile(r"^(\s*)([#>*+=|-]|\d+[.)]|```|~~~)")
 _UNSAFE_FILENAME = re.compile(r'[\\/:*?"<>|\x00-\x1f\x7f]+')
+_MARKDOWN_SPECIAL = re.compile(r"([\\`*_{}\[\]()#+=.!|>~-])")
+
+
+def _escape_inline(text: str) -> str:
+    """Keep reader-supplied labels and metadata as literal Markdown text."""
+    text = " ".join(text.split()).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    return _MARKDOWN_SPECIAL.sub(r"\\\1", text)
 
 
 def splice_managed_block(existing: Optional[str], block: str, start: str, end: str) -> str:
     """Insert or replace the region between ``start`` and ``end`` in ``existing``.
 
-    Anything outside the markers is kept verbatim. An empty ``block`` removes the
-    managed region entirely; with no markers yet, the block is appended.
+    An empty ``block`` removes the managed region. With no markers yet, the
+    block is appended.
     """
     existing = existing or ""
     managed = f"{start}\n{block}\n{end}" if block.strip() else ""
@@ -48,8 +54,7 @@ def splice_managed_block(existing: Optional[str], block: str, start: str, end: s
     if start_at != -1 and end_at != -1 and end_at > start_at:
         pre = existing[:start_at].rstrip()
         post = existing[end_at + len(end):].lstrip()
-        parts = [p for p in (pre, managed, post) if p]
-        return "\n\n".join(parts)
+        return "\n\n".join(p for p in (pre, managed, post) if p)
     if not managed:
         return existing
     if existing.strip():
@@ -135,18 +140,13 @@ def highlight_groups(rows: Iterable) -> list[dict]:
     return groups
 
 
-def _escape_block_start(line: str) -> str:
-    """Keep a line of the reader's own text from turning into Markdown structure."""
-    return _BLOCK_START.sub(lambda m: f"{m.group(1)}\\{m.group(2)}", line, count=1)
-
-
 def _quote(text: str) -> str:
     lines = [line.rstrip() for line in text.splitlines()]
-    return "\n".join(f"> {_escape_block_start(line)}" if line else ">" for line in lines)
+    return "\n".join(f"> {_escape_inline(line)}" if line else ">" for line in lines)
 
 
 def _note(text: str) -> str:
-    lines = [_escape_block_start(line.rstrip()) for line in text.splitlines() if line.strip()]
+    lines = [_escape_inline(line.rstrip()) for line in text.splitlines() if line.strip()]
     return "**Note:** " + "  \n".join(lines)
 
 
@@ -156,7 +156,7 @@ def render_highlights(rows: Iterable) -> str:
     for group in highlight_groups(rows):
         parts = []
         if group["chapter"]:
-            parts.append(f"## {group['chapter']}")
+            parts.append(f"## {_escape_inline(group['chapter'])}")
         for item in group["entries"]:
             entry = []
             if item["text"]:
@@ -164,16 +164,16 @@ def render_highlights(rows: Iterable) -> str:
             if item["note"]:
                 entry.append(_note(item["note"]))
             if item["meta"]:
-                entry.append(f"*{item['meta']}*")
+                entry.append(f"*{_escape_inline(item['meta'])}*")
             parts.append("\n\n".join(entry))
         sections.append("\n\n".join(parts))
     return "\n\n".join(sections)
 
 
 def document_header(title: str, author: str = "") -> str:
-    header = f"# {title or 'Untitled'}"
+    header = f"# {_escape_inline(title or 'Untitled')}"
     if author:
-        header += f"\n\n*{author}*"
+        header += f"\n\n*{_escape_inline(author)}*"
     return header
 
 
@@ -188,15 +188,30 @@ def render_managed_file(existing: Optional[str], title: str, author: str, rows: 
     """The export file: a new file gets a header, an existing one keeps everything
     outside BookBridge's markers."""
     block = render_highlights(rows)
+    managed = f"{MANAGED_START}\n{block}\n{MANAGED_END}" if block else ""
     if existing is None:
-        existing = document_header(title, author)
-    return splice_managed_block(existing, block, MANAGED_START, MANAGED_END).rstrip() + "\n"
+        header = document_header(title, author)
+        return f"{header}\n\n{managed}\n" if managed else f"{header}\n"
+
+    starts = list(re.finditer(rf"^{re.escape(MANAGED_START)}(?=\r?$)", existing, re.MULTILINE))
+    ends = list(re.finditer(rf"^{re.escape(MANAGED_END)}(?=\r?$)", existing, re.MULTILINE))
+    if starts or ends:
+        if len(starts) != 1 or len(ends) != 1 or starts[0].end() >= ends[0].start():
+            raise ValueError("Highlights export markers are incomplete or ambiguous")
+        newline = "\r\n" if existing.startswith("\r\n", starts[0].end()) else "\n"
+        return existing[:starts[0].start()] + managed.replace("\n", newline) + existing[ends[0].end():]
+    if not managed:
+        return existing
+    newline = "\r\n" if "\r\n" in existing else "\n"
+    separator = newline if existing.endswith("\n") else newline * 2
+    return existing + separator + managed.replace("\n", newline) + newline
 
 
-def safe_filename(name: str, fallback: str = "Untitled", max_length: int = 150) -> str:
+def safe_filename(name: str, fallback: str = "Untitled", max_length: int = 180) -> str:
     """A file name safe on Linux, macOS and Windows shares (no extension)."""
     cleaned = _UNSAFE_FILENAME.sub(" ", str(name or ""))
     cleaned = re.sub(r"\s+", " ", cleaned).strip().strip(".").strip()
-    if len(cleaned) > max_length:
-        cleaned = cleaned[:max_length].rstrip().rstrip(".")
+    cleaned = cleaned.encode("utf-8", errors="ignore")[:max_length].decode("utf-8", errors="ignore").rstrip(" .")
+    if re.match(r"^(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)", cleaned, re.IGNORECASE):
+        cleaned = f"_{cleaned}"
     return cleaned or fallback

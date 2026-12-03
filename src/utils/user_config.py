@@ -200,7 +200,7 @@ PER_USER_FIELD_GROUPS = [
     ]),
     (N_("Highlights export"), [
         ("HIGHLIGHTS_EXPORT_ENABLED", N_("Write my highlights and notes to a Markdown file for each book"), "bool"),
-        ("HIGHLIGHTS_EXPORT_FOLDER", N_("Folder inside the server's highlights folder (blank uses your username)"), "text"),
+        ("HIGHLIGHTS_EXPORT_FOLDER", N_("Subfolder inside your private highlights export folder (optional)"), "text"),
     ]),
     (N_("Storyteller"), [
         ("STORYTELLER_ENABLED", N_("Enabled"), "bool"),

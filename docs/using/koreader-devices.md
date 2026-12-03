@@ -63,13 +63,13 @@ Web readers join in when the reader has them set up in **My Integrations**: Grim
 ### Reading and keeping your highlights
 
 - **On the book page.** In the New interface, open a book from the Library: its **Highlights** section lists your highlights and notes in reading order, grouped by chapter, with **Download as Markdown** for a copy of them. Highlights from every copy of the book's file are included.
-- **As Markdown files.** Turn on **Highlights export** in **My Integrations** and BookBridge keeps one Markdown file per book in your own folder, updated on the highlight sync schedule. Your folder is inside the server's highlights export folder (an admin sets it under **Settings → Reading & Sync → Highlights & notes**); name it under **Highlights export**, or leave it blank to use your username. BookBridge only rewrites the part of each file between its markers, so notes you add above or below them stay. Books read on KOReader but not in your BookBridge library are exported too, named after their file.
+- **As Markdown files.** Turn on **Highlights export** in **My Integrations** and BookBridge keeps one Markdown file per book in your private `user-<id>` folder, updated on the highlight sync schedule. The server's highlights export folder (an admin sets it under **Settings → Reading & Sync → Highlights & notes**) contains a separate folder for each reader. You can add an optional subfolder inside your own folder under **Highlights export**. BookBridge only rewrites the part of each file between its markers, preserving text outside them exactly. Books read on KOReader but not in your BookBridge library are exported too, named after their file.
 
 ??? info "Exporting into Obsidian"
     Mount your vault, or a folder in it, into the BookBridge container, for example
     `- /path/to/vault/Highlights:/highlights`, and set the highlights export folder to `/highlights`. Each
-    reader's files then appear in a subfolder of it. A book renamed in BookBridge gets a new file; the old
-    one is left for you to delete.
+    reader's files then appear in a subfolder of it. Each filename includes a stable book suffix, so
+    renaming a book in BookBridge keeps its existing Markdown file and any notes you added to it.
 
 ## Collections and delivery
 

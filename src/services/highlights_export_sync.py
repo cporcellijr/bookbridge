@@ -2,27 +2,22 @@
 Highlights export: each reader's highlights written as one Markdown file per book.
 
 A reader turns it on in My Integrations (``HIGHLIGHTS_EXPORT_ENABLED``) and may
-name a folder (``HIGHLIGHTS_EXPORT_FOLDER``, blank = their username). Folders are
-always inside the server's export root (``HIGHLIGHTS_EXPORT_DIR``, blank =
-``$DATA_DIR/highlights``): a reader cannot point BookBridge at any other path on
-the server. To export into an Obsidian vault, mount the vault (or a folder in
-it) as the export root.
+name a subfolder (``HIGHLIGHTS_EXPORT_FOLDER``) within their own folder. The
+server's export root is ``HIGHLIGHTS_EXPORT_DIR`` or ``$DATA_DIR/highlights``.
 
-BookBridge only rewrites the region between its markers in each file, so
-anything the reader adds above or below survives. Change detection is the same
-per-row version ack the other one-way spokes use (``@markdown``): a book's file
-is rewritten when one of its highlights changed or was deleted since the last
-export, or when the file is missing. A book renamed in BookBridge gets a new file;
-the old one is left alone.
+BookBridge only rewrites the region between its markers in each file, preserving
+all text outside it. Files are checked against the current rendered highlights.
 
 Every highlight the reader has is exported, including books not in the
 BookBridge library (named from their KOReader file name).
 """
 
+import hashlib
 import logging
 import os
+import stat
 import tempfile
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Callable, Optional
 
 from src.services.highlights_markdown import (
@@ -35,38 +30,34 @@ from src.utils.user_config import resolve_setting
 
 logger = logging.getLogger(__name__)
 
-SPOKE_DEVICE_KEY = "@markdown"
-
 
 def export_root() -> Path:
+    """Return the server's configured export root or the data-directory default."""
     configured = str(os.environ.get("HIGHLIGHTS_EXPORT_DIR", "") or "").strip()
     if configured:
         return Path(configured)
     return Path(os.environ.get("DATA_DIR", "/data")) / "highlights"
 
 
-def reader_export_dir(creds: dict, username: str, user_id) -> Optional[Path]:
-    """The reader's export folder, or None when the configured folder would
-    leave the export root."""
+def reader_export_dir(creds: dict, user_id: int) -> Optional[Path]:
+    """Resolve an optional subfolder within the reader's export directory."""
     root = export_root().resolve()
+    reader = root / f"user-{user_id}"
     folder = str(resolve_setting(creds, "HIGHLIGHTS_EXPORT_FOLDER", "") or "").strip()
-    if not folder:
-        folder = safe_filename(username or "", fallback=f"user-{user_id}")
-    target = (root / folder).resolve()
-    if target != root and root not in target.parents:
+    relative = Path(folder.replace("\\", "/"))
+    if relative.anchor or PureWindowsPath(folder).anchor or ".." in relative.parts:
         return None
-    return target
+    target = reader / relative
+    return target if target.resolve() == target else None
 
 
-def _write_atomic(path: Path, content: str) -> None:
+def _write_atomic(path: Path, content: str, mode: int) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".bookbridge-", suffix=".md.tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
             handle.write(content)
-        # mkstemp creates 0600; exported notes are meant to be read by other tools.
-        # (Reading the umask means setting it, which is unsafe with other threads.)
-        os.chmod(tmp, 0o644)
+        os.chmod(tmp, mode)
         os.replace(tmp, path)
     except Exception:
         try:
@@ -81,8 +72,7 @@ class HighlightsExportSync:
 
     def __init__(self, database_service, display_metadata: Optional[Callable] = None):
         self._db = database_service
-        # (book) -> {"display_title", "display_author"}; the web layer passes its
-        # dashboard resolver so files are named as the Library names the book.
+        # (book) -> {"display_title", "display_author"}.
         self._display_metadata = display_metadata
 
     # ------------------------------------------------------------------
@@ -148,17 +138,13 @@ class HighlightsExportSync:
         return [groups[k] for k in sorted(groups)]
 
     @staticmethod
-    def _assign_filenames(groups: list[dict]) -> None:
-        """One file per book; two books with the same title get a short id suffix."""
-        seen: dict[str, int] = {}
+    def _assign_filenames(groups: list[dict], folder: Path) -> None:
+        """Use a stable identity suffix and retain an existing name after a rename."""
         for group in groups:
-            base = safe_filename(group["title"])
-            seen[base.lower()] = seen.get(base.lower(), 0) + 1
-        for group in groups:
-            base = safe_filename(group["title"])
-            if seen[base.lower()] > 1:
-                suffix = group["key"].split(":", 1)[1][:8]
-                base = f"{base} ({suffix})"
+            identity = group["key"]
+            suffix = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
+            existing = next((p for p in folder.glob(f"* ({suffix}).md") if p.is_file() and not p.is_symlink()), None)
+            base = existing.stem if existing else f"{safe_filename(group['title'], max_length=160)} ({suffix})"
             group["filename"] = f"{base}.md"
 
     # ------------------------------------------------------------------
@@ -167,52 +153,38 @@ class HighlightsExportSync:
 
     def _export_book(self, user_id, folder: Path, group: dict) -> bool:
         path = folder / group["filename"]
-        unacked: dict = {}
-        tombstones: list = []
-        for md5 in sorted(group["md5s"]):
-            unacked.update(self._db.get_unacked_annotation_versions(user_id, md5, SPOKE_DEVICE_KEY) or {})
-            tombstones.extend(self._db.get_unacked_annotation_tombstones(user_id, md5, SPOKE_DEVICE_KEY) or [])
-
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise OSError(f"refusing non-regular export destination: {path}")
         exists = path.exists()
-        if exists and not unacked and not tombstones:
-            return False
 
         rows = ordered_highlights(self._db.get_user_annotations_for_md5s(user_id, group["md5s"]))
         if not rows and not exists:
-            # Nothing to show and nothing to clean up; remember the deletions.
-            if tombstones:
-                self._db.ack_annotation_versions(user_id, SPOKE_DEVICE_KEY, deleted_ids=tombstones)
             return False
 
-        existing = path.read_text(encoding="utf-8") if exists else None
+        mode = 0o644
+        if exists:
+            with path.open("r", encoding="utf-8", newline="") as handle:
+                existing = handle.read()
+                mode = stat.S_IMODE(os.fstat(handle.fileno()).st_mode)
+        else:
+            existing = None
         content = render_managed_file(existing, group["title"], group["author"], rows)
-        if content != existing:
-            _write_atomic(path, content)
-
-        self._db.ack_annotation_versions(
-            user_id,
-            SPOKE_DEVICE_KEY,
-            versions_by_id={row.id: int(row.version or 1) for row in rows},
-            deleted_ids=tombstones,
-        )
+        if content == existing:
+            return False
+        _write_atomic(path, content, mode)
         return True
 
     def sync_user(self, user_id, creds: dict) -> bool:
-        user = None
-        try:
-            user = self._db.get_user(user_id)
-        except Exception:
-            pass
-        folder = reader_export_dir(creds, getattr(user, "username", "") or "", user_id)
+        folder = reader_export_dir(creds, user_id)
         if folder is None:
             logger.warning(
-                "Highlights export skipped for user %s: the folder %r is outside the export folder %s",
+                "Highlights export skipped for user %s: invalid subfolder %r under %s",
                 user_id, resolve_setting(creds, "HIGHLIGHTS_EXPORT_FOLDER", ""), export_root(),
             )
             return False
 
         groups = self._book_groups(user_id)
-        self._assign_filenames(groups)
+        self._assign_filenames(groups, folder)
         written = 0
         for group in groups:
             try:

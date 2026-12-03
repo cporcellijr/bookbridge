@@ -203,10 +203,12 @@ def api_book_highlights_markdown(abs_id: str):
         web.logger.debug("Highlight download metadata unavailable for %s: %s", abs_id, exc)
     content = render_document(title, author, _book_highlight_rows(web, user_id, book))
     from flask import send_file
-    return send_file(
+    response = send_file(
         BytesIO(content.encode("utf-8")),
-        mimetype="text/markdown; charset=utf-8",
+        mimetype="text/markdown",
         as_attachment=True,
         download_name=f"{safe_filename(title)}.md",
-        max_age=0,
     )
+    response.cache_control.private = True
+    response.cache_control.no_store = True
+    return response
