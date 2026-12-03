@@ -37,6 +37,7 @@ from src.services.readest_annotation_sync import ReadestAnnotationSync
 from src.services.hardcover_annotation_sync import HardcoverAnnotationSync
 from src.services.bookfusion_annotation_sync import BookFusionAnnotationSync
 from src.services.audio_bookmark_sync import AudioBookmarkSync
+from src.services.highlight_audio_bookmark_sync import HighlightAudioBookmarkSync
 from src.utils.cache_paths import safe_cache_path
 from src.utils.provider_ebook_files import mapped_ebook_selection
 from src.utils.config_loader import DEFAULT_CONFIG, MERGED_SETTINGS
@@ -113,6 +114,10 @@ class AnnotationSyncService:
         self._bookfusion_sync = BookFusionAnnotationSync(database_service, ebook_parser)
         self._audio_bookmark_sync = (
             AudioBookmarkSync(database_service, alignment_service, ebook_parser)
+            if alignment_service is not None and ebook_parser is not None else None
+        )
+        self._highlight_audio_sync = (
+            HighlightAudioBookmarkSync(database_service, alignment_service, ebook_parser)
             if alignment_service is not None and ebook_parser is not None else None
         )
 
@@ -241,6 +246,11 @@ class AnnotationSyncService:
                             synced_this_user = True
                     except Exception as e:
                         logger.error("🎧 Audio bookmark sync failed for user %s: %s", user_id, e, exc_info=True)
+                    try:
+                        if self._audio_bookmark_sync.sync_abs_user(user_id, creds):
+                            synced_this_user = True
+                    except Exception as e:
+                        logger.error("🎧 ABS audio bookmark sync failed for user %s: %s", user_id, e, exc_info=True)
                 kosync_user = str(resolve_setting(creds, "BOOKORBIT_KOSYNC_USER", "") or "").strip()
                 kosync_key = BookOrbitClient.normalize_kosync_key(
                     resolve_setting(creds, "BOOKORBIT_KOSYNC_KEY", "")
@@ -303,6 +313,14 @@ class AnnotationSyncService:
                             synced_this_user = True
                     except Exception as e:
                         logger.error("Hardcover annotation sync failed for user %s: %s", user_id, e, exc_info=True)
+
+                if highlights and self._highlight_audio_sync is not None:
+                    try:
+                        if self._highlight_audio_sync.sync_user(user_id, creds):
+                            synced_this_user = True
+                    except Exception as e:
+                        logger.error("📖 Ebook highlight to audio bookmark sync failed for user %s: %s",
+                                     user_id, e, exc_info=True)
 
                 if synced_this_user:
                     synced_users += 1

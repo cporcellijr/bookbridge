@@ -28,6 +28,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from src.api.hardcover_client import HardcoverClient
+from src.utils.audio_bookmark_sources import AUDIO_BOOKMARK_SOURCES
 from src.utils.user_config import resolve_setting
 
 logger = logging.getLogger(__name__)
@@ -177,7 +178,7 @@ class HardcoverAnnotationSync:
                         KoreaderAnnotation.text != None,  # noqa: E711
                         # A listening bookmark is not a quote the reader chose.
                         or_(KoreaderAnnotation.source_device.is_(None),
-                            KoreaderAnnotation.source_device != "bookorbit-audio"),
+                            KoreaderAnnotation.source_device.notin_(AUDIO_BOOKMARK_SOURCES)),
                     )
                     .order_by(KoreaderAnnotation.pageno)
                     .limit(_MAX_ANNOTATIONS)

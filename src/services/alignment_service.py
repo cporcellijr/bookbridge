@@ -1042,9 +1042,13 @@ class AlignmentService:
             return None
         return self.get_time_for_char(abs_id, char_offset_hint)
 
-    def get_time_for_char(self, abs_id: str, char_offset: int) -> Optional[float]:
+    def get_time_for_char(self, abs_id: str, char_offset: int, *, strict: bool = False) -> Optional[float]:
         """Interpolate the audio timestamp for a character offset in `abs_id`'s
         stored alignment map.
+
+        ``strict=True`` rejects fallback linear maps, offsets outside the map's
+        anchored range and offsets in a gap between segments (None instead of
+        edge-clamping). Existing callers keep the clamping behavior.
 
         Segment-aware (issue #426): the underlying map may be a segmented map
         (out-of-order narration), so this never interpolates across a segment
@@ -1071,6 +1075,14 @@ class AlignmentService:
         first_char = self._point_char(map_points[0])
         last_char = self._point_char(map_points[-1])
 
+        if strict:
+            if self.database_service.get_alignment_method(abs_id) in {"linear", "storyteller_linear"}:
+                return None
+            if target_offset < first_char or target_offset > last_char:
+                return None
+            if segments and _segment_for_char(segments, target_offset) is None:
+                return None
+
         if target_offset < first_char:
             return map_points[0]['ts']
         if target_offset > last_char:
@@ -1087,6 +1099,8 @@ class AlignmentService:
                 right = mid - 1
 
         p1 = map_points[floor_idx]
+        if strict and self._point_char(p1) == target_offset:
+            return p1['ts']
 
         # Ceiling is next point
         if floor_idx + 1 < len(map_points):
@@ -1103,6 +1117,8 @@ class AlignmentService:
             p1_segment = _segment_for_char(segments, self._point_char(p1))
             p2_segment = _segment_for_char(segments, self._point_char(p2))
             if p1_segment is None or p1_segment is not p2_segment:
+                if strict:
+                    return None
                 return _nearest_segment_edge_ts(target_offset, segments)
 
         # Linear Interpolation

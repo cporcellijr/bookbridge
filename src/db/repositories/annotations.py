@@ -2,6 +2,7 @@ import re
 from datetime import datetime
 from typing import Optional
 from ..models import KoreaderAnnotation, KoreaderAnnotationDeviceState
+from src.utils.audio_bookmark_sources import AUDIO_BOOKMARK_SOURCES
 from src.utils.time_utils import utcnow
 import logging
 
@@ -102,7 +103,7 @@ class AnnotationsMixin:
             )
             .all()
         )
-        candidates = [r for r in candidates if r.source_device != "bookorbit-audio"]
+        candidates = [r for r in candidates if r.source_device not in AUDIO_BOOKMARK_SOURCES]
         fragment = self._doc_fragment_index(fields.get("pos0"))
         if fragment is not None:
             candidates = [r for r in candidates if self._doc_fragment_index(r.pos0) == fragment]
@@ -117,7 +118,7 @@ class AnnotationsMixin:
             KoreaderAnnotation.user_id == user_id,
             KoreaderAnnotation.datetime == datetime_str,
         ).all()
-        return rows[0] if len(rows) == 1 and rows[0].source_device == "bookorbit-audio" else None
+        return rows[0] if len(rows) == 1 and rows[0].source_device in AUDIO_BOOKMARK_SOURCES else None
 
     @staticmethod
     def _annotation_response_entry(row: KoreaderAnnotation) -> dict:
@@ -222,7 +223,7 @@ class AnnotationsMixin:
 
                     # Generated audio highlights are canonical bridge records.
                     # Reader echoes acknowledge no content edits and cannot revive them.
-                    if row.source_device == "bookorbit-audio":
+                    if row.source_device in AUDIO_BOOKMARK_SOURCES:
                         continue
 
                     if row.deleted:
@@ -275,7 +276,7 @@ class AnnotationsMixin:
                         )
                         .all()
                     )
-                    generated = [row for row in candidates if row.source_device == "bookorbit-audio"]
+                    generated = [row for row in candidates if row.source_device in AUDIO_BOOKMARK_SOURCES]
                     positively_present_generated = set()
                     timestamps = {str(k.get("dt") or "").strip() for k in incoming_keys
                                   if isinstance(k, dict) and k.get("dt")}
@@ -308,7 +309,7 @@ class AnnotationsMixin:
                         )
                         if not device_knew_it:
                             continue
-                        if row.source_device == "bookorbit-audio":
+                        if row.source_device in AUDIO_BOOKMARK_SOURCES:
                             if state is None or not state.key_observed:
                                 continue
                             anchor = (self._normalize_xpointer_for_key(row.pos0), " ".join((row.text or "").split()))
@@ -457,7 +458,7 @@ class AnnotationsMixin:
             has_pending_audio_bookmark_deletes = False
             for row in rows:
                 spoke_id = getattr(row, server_id_field, None)
-                if row.source_device == "bookorbit-audio" and spoke_id is not None:
+                if row.source_device in AUDIO_BOOKMARK_SOURCES and spoke_id is not None:
                     audio_bookmark_server_ids.append(int(spoke_id))
                 state = self._get_device_state(session, row.id, spoke_key)
                 acked = int(state.acked_version or 0) if state is not None else 0
@@ -466,7 +467,7 @@ class AnnotationsMixin:
                     # rows whose tombstone the spoke hasn't processed yet.
                     if not (state is not None and state.ack_deleted):
                         pending_delete_acks.append(row.id)
-                        if (row.source_device == "bookorbit-audio" and state is not None
+                        if (row.source_device in AUDIO_BOOKMARK_SOURCES and state is not None
                                 and int(state.acked_version or 0) > 0):
                             has_pending_audio_bookmark_deletes = True
                         spoke_id = getattr(row, server_id_field, None)
@@ -482,7 +483,7 @@ class AnnotationsMixin:
                     entry["_id"] = row.id  # internal: for post-upload ack bookkeeping
                     entry["_spoke_server_id"] = getattr(row, server_id_field, None)
                     entry["_spoke_version"] = getattr(row, version_field, None)
-                    if row.source_device == "bookorbit-audio":
+                    if row.source_device in AUDIO_BOOKMARK_SOURCES:
                         entry["_audio_bookmark"] = True
                     changes.append(entry)
             result = {
@@ -559,7 +560,7 @@ class AnnotationsMixin:
                     # the remote copy instead.
                     continue
 
-                if row is not None and row.source_device == "bookorbit-audio":
+                if row is not None and row.source_device in AUDIO_BOOKMARK_SOURCES:
                     # Keep remote identity bookkeeping current while retaining the
                     # generated anchor and content as the source of truth.
                     setattr(row, server_id_field, int(spoke_id))

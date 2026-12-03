@@ -1028,6 +1028,55 @@ class ABSClient:
             logger.error(f"❌ Failed to sync ABS session progress: {e}", exc_info=True)
             return {"success": False, "code": None, "reason": str(e)}
 
+    def get_bookmarks(self) -> Optional[list[dict]]:
+        """Every bookmark of this user (``[{libraryItemId, title, time, createdAt}]``), None when unreadable.
+
+        Older servers lack ``GET /api/me/bookmarks``; their ``GET /api/me`` carries the same list.
+        """
+        self._update_session_headers()
+        for path, key in (("/api/me/bookmarks", "bookmarks"), ("/api/me", "bookmarks")):
+            try:
+                r = self.session.get(f"{self.base_url}{path}", timeout=self.timeout)
+                if r.status_code != 200:
+                    continue
+                data = r.json()
+                data = data.get(key) if isinstance(data, dict) else data
+                if isinstance(data, list):
+                    # Callers read a missing bookmark as a deletion, so a partly unreadable list is no list.
+                    if all(isinstance(bm, dict) and bm.get("libraryItemId")
+                           and isinstance(bm.get("time"), (int, float)) and not isinstance(bm.get("time"), bool)
+                           for bm in data):
+                        return data
+                    logger.warning("⚠️ ABS bookmark list has unreadable entries; skipping this read")
+                    return None
+            except Exception as e:
+                logger.error(f"❌ Error fetching ABS bookmarks: {e}", exc_info=True)
+        return None
+
+    def _bookmark_request(self, method: str, item_id: str, body: Optional[dict] = None,
+                          time_s: Optional[float] = None) -> bool:
+        self._update_session_headers()
+        suffix = "" if time_s is None else f"/{time_s}"
+        try:
+            r = self.session.request(method, f"{self.base_url}/api/me/item/{item_id}/bookmark{suffix}",
+                                     json=body, timeout=self.timeout)
+            return r.status_code == 200
+        except Exception as e:
+            logger.error(f"❌ ABS bookmark {method} failed: {e}", exc_info=True)
+            return False
+
+    def create_bookmark(self, item_id: str, time_s: int, title: str) -> bool:
+        """Create a bookmark. ABS overwrites the title of one already at that time, so check first."""
+        return self._bookmark_request("POST", item_id, {"time": time_s, "title": title})
+
+    def update_bookmark(self, item_id: str, time_s: float, title: str) -> bool:
+        """Change the title of the bookmark at ``time_s``."""
+        return self._bookmark_request("PATCH", item_id, {"time": time_s, "title": title})
+
+    def delete_bookmark(self, item_id: str, time_s: float) -> bool:
+        """Delete the bookmark at ``time_s``."""
+        return self._bookmark_request("DELETE", item_id, time_s=time_s)
+
     def get_all_progress_raw(self) -> Optional[ABSBulkProgress]:
         """Fetch all user progress in one API call (`mediaProgress` from GET /api/me).
 

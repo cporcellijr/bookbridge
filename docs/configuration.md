@@ -157,6 +157,7 @@ Audiobookshelf remains the default audiobook source when a mapping is not explic
 | Server URL | `ABS_SERVER` | empty | Required unless Audiobookshelf is switched off. Server-wide. |
 | API Token | `ABS_KEY` | empty | Per-user (set in **Account → My Integrations**). The admin's token also powers global library scans. |
 | Library ID | `ABS_LIBRARY_ID` | empty | Per-user (set in user Integrations). Used by the matcher and search scoping. |
+| Copy audiobook bookmarks into my ebooks as highlights | `ABS_AUDIO_BOOKMARK_TO_EBOOK` | `false` | Set per reader in Account Integrations. Copies your Audiobookshelf bookmarks on recently active audiobooks with a matching ebook and alignment map as sentence highlights (the bookmark title and time become the note). Uses the highlight sync interval. |
 | Auto-add Collection | `ABS_COLLECTION_NAME` | `Synced with KOReader` | Per-user (set in user Integrations). Collection matched audiobooks are added to. The value here is the global default; the admin's value seeds from it on first startup. |
 | Keep every match in its auto-add collection | `ABS_COLLECTION_RECONCILE` | `false` | Global. Every sync cycle, each matched Audiobookshelf audiobook missing from its owner's auto-add collection is added again, so an add that failed at match time is not permanent. An Audiobookshelf collection only holds books from one library, so with several audiobook libraries a collection of that name is kept in each. Add-only: while on, a book removed from the collection by hand is added back. |
 | Progress Offset | `ABS_PROGRESS_OFFSET_SECONDS` | `0` | Rewinds progress written back to ABS by this many seconds. |
@@ -378,6 +379,7 @@ BookOrbit is a supported ebook and audiobook source. You can use it for ebook sy
 | KOReader Sync Owner | `BOOKORBIT_KOSYNC_OWNER` | empty | Optional owner assertion; it (or the sync username when blank) must match the BookOrbit username, or statistics stay pending. |
 | Highlight Sync Interval | `BOOKORBIT_ANNOTATION_SYNC_MINUTES` | `15` | Minutes between background BookOrbit annotation relay cycles. |
 | Copy audiobook bookmarks into my ebooks as highlights | `BOOKORBIT_AUDIO_BOOKMARK_TO_EBOOK` | `false` | Set per reader in Account Integrations. Copies bookmarks from recently active BookOrbit audiobooks with a matching ebook and alignment map. Uses the highlight sync interval. |
+| Turn my ebook highlights into audiobook bookmarks | `EBOOK_HIGHLIGHT_TO_AUDIO_BOOKMARK` | `false` | Set per reader in Account Integrations, under Audiobook bookmarks. Exports highlights made in the last 14 days on recently active books with a matching alignment map as bookmarks in the book's audiobook service (BookOrbit or Audiobookshelf; Audiobookshelf bookmarks carry the highlight's start as the title, no note). Editing the note updates the bookmark, deleting the highlight deletes it (once the book is active again), and a bookmark you delete, rename or replace in the player is left to you and not recreated. An existing bookmark at the same moment is never overwritten. Bookmarks copied from audio bookmarks are never sent back. Uses the highlight sync interval. |
 | Poll Mode | `BOOKORBIT_POLL_MODE` | `global` | `global` uses the main sync cycle. `custom` polls BookOrbit separately. |
 | Poll Interval | `BOOKORBIT_POLL_SECONDS` | `300` | Used when Poll Mode is `custom`. |
 | Wait for Position to Settle | `BOOKORBIT_POLL_WAIT_FOR_SETTLE` | `false` | Holds the sync back while your position is still moving between polls, and runs it once it stops. |
@@ -1002,6 +1004,8 @@ settings read only at startup, which restart the app when saved in Settings.
 | `BOOKORBIT_ADOPT_REQUESTS` | `false` | each reader |  |
 | `BOOKORBIT_PAIR_ABS_COPY` | `false` | each reader |  |
 | [`BOOKORBIT_AUDIO_BOOKMARK_TO_EBOOK`](#bookorbit) | `false` | each reader |  |
+| [`ABS_AUDIO_BOOKMARK_TO_EBOOK`](#audiobookshelf) | `false` | each reader |  |
+| [`EBOOK_HIGHLIGHT_TO_AUDIO_BOOKMARK`](#bookorbit) | `false` | each reader |  |
 | [`BOOKORBIT_POLL_MODE`](#bookorbit) | `global` | server |  |
 | [`BOOKORBIT_POLL_SECONDS`](#bookorbit) | `300` | server |  |
 | `BOOKORBIT_REQUEST_LIBRARY_EBOOK` | empty | each reader |  |

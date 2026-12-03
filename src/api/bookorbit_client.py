@@ -2052,6 +2052,31 @@ class BookOrbitClient:
         data = self._parse_json(resp)
         return data if isinstance(data, list) else None
 
+    def create_audiobook_bookmark(self, book_id: str | int, client_id: str, position_ms: int,
+                                  title: str, note: Optional[str] = None) -> str:
+        """Create a bookmark. Returns "created", "conflict" (position/id already taken or rejected) or "failed"."""
+        body = {"clientId": client_id, "positionMs": int(position_ms), "title": title}
+        if note:
+            body["note"] = note
+        resp = self._make_request("POST", f"/api/v1/audiobooks/{book_id}/bookmarks", json_data=body)
+        if resp is None:
+            return "failed"
+        if resp.status_code in (200, 201):
+            return "created"
+        return "conflict" if resp.status_code in (400, 409) else "failed"
+
+    def update_audiobook_bookmark(self, book_id: str | int, client_id: str, title: str,
+                                  note: Optional[str]) -> bool:
+        """Rewrite a bookmark's title and note (a cleared note is sent as null)."""
+        resp = self._make_request("PATCH", f"/api/v1/audiobooks/{book_id}/bookmarks/{client_id}",
+                                  json_data={"title": title, "note": note})
+        return resp is not None and resp.status_code in (200, 204)
+
+    def delete_audiobook_bookmark(self, book_id: str | int, client_id: str) -> bool:
+        """Delete a bookmark; an already-missing one counts as deleted."""
+        resp = self._make_request("DELETE", f"/api/v1/audiobooks/{book_id}/bookmarks/{client_id}")
+        return resp is not None and resp.status_code in (200, 204, 404)
+
     def get_audiobook_progress(self, book_id) -> Optional[dict]:
         """Return normalized audiobook progress across old and current APIs.
 

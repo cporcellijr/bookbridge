@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 from sqlalchemy import func
 
+from src.utils.audio_bookmark_sources import AUDIO_BOOKMARK_SOURCES
 from ..models import AudioBookmarkLink, KoreaderAnnotation, State
 from src.utils.time_utils import utcnow
 
@@ -19,6 +20,7 @@ def _link_dict(link: AudioBookmarkLink, hub_deleted: bool) -> dict:
         "id": link.id, "remote_bookmark_id": link.remote_bookmark_id, "state": link.state,
         "title": link.title, "note": link.note, "position_ms": link.position_ms,
         "doc_md5": link.doc_md5, "ann_key": link.ann_key, "hub_deleted": hub_deleted,
+        "provider": link.provider, "remote_book_id": link.remote_book_id,
     }
 
 
@@ -176,3 +178,91 @@ class AudioBookmarksMixin:
             if link is not None:
                 link.state = "dismissed"
                 session.commit()
+
+    def list_reverse_link_ids(self, user_id: int, provider: str) -> set[str]:
+        """Remote bookmark ids this reader's highlights created at ``provider`` (any state)."""
+        with self.get_session() as session:
+            rows = (
+                session.query(AudioBookmarkLink.remote_bookmark_id)
+                .filter(AudioBookmarkLink.user_id == user_id, AudioBookmarkLink.provider == provider,
+                        AudioBookmarkLink.direction == "ebook_to_audio")
+                .all()
+            )
+            return {remote_id for (remote_id,) in rows}
+
+    def list_reverse_links(self, user_id: int, doc_md5: str, provider: str) -> list[dict]:
+        """Highlight -> bookmark links of one document (any state) with the hub row's current text and note."""
+        with self.get_session() as session:
+            links = (
+                session.query(AudioBookmarkLink)
+                .filter(AudioBookmarkLink.user_id == user_id, AudioBookmarkLink.provider == provider,
+                        AudioBookmarkLink.direction == "ebook_to_audio",
+                        AudioBookmarkLink.doc_md5 == doc_md5)
+                .all()
+            )
+            out = []
+            for link in links:
+                row = self._link_hub_row(session, link)
+                entry = _link_dict(link, hub_deleted=row is None or bool(row.deleted))
+                entry["hub_text"] = row.text if row is not None else None
+                entry["hub_note"] = row.note if row is not None else None
+                out.append(entry)
+            return out
+
+    def list_exportable_highlights(self, user_id: int, doc_md5: str, since: datetime) -> list[dict]:
+        """Live reader highlights created since ``since`` (generated audio copies excluded)."""
+        with self.get_session() as session:
+            rows = (
+                session.query(KoreaderAnnotation)
+                .filter(
+                    KoreaderAnnotation.md5 == doc_md5, KoreaderAnnotation.user_id == user_id,
+                    KoreaderAnnotation.deleted == False,  # noqa: E712
+                    KoreaderAnnotation.pos0 != None,  # noqa: E711
+                    KoreaderAnnotation.pos1 != None,  # noqa: E711
+                    KoreaderAnnotation.text != None,  # noqa: E711
+                    KoreaderAnnotation.created_at >= since,
+                    (KoreaderAnnotation.source_device.is_(None))
+                    | (KoreaderAnnotation.source_device.notin_(AUDIO_BOOKMARK_SOURCES)),
+                )
+                .order_by(KoreaderAnnotation.created_at)
+                .all()
+            )
+            return [{"ann_key": r.ann_key, "pos0": r.pos0, "text": r.text, "note": r.note} for r in rows]
+
+    def create_reverse_audio_link(self, user_id: int, fields: dict) -> Optional[dict]:
+        """Record a highlight -> bookmark link, reusing an inactive link that held the same remote id.
+
+        None when another highlight's active link already owns that remote bookmark.
+        """
+        with self.get_session() as session:
+            link = (
+                session.query(AudioBookmarkLink)
+                .filter_by(user_id=user_id, provider=fields["provider"], direction="ebook_to_audio",
+                           remote_bookmark_id=fields["remote_bookmark_id"])
+                .first()
+            )
+            if link is None:
+                link = AudioBookmarkLink(user_id=user_id, state="active", **fields)
+                session.add(link)
+            elif link.state == "active" and link.ann_key != fields["ann_key"]:
+                return None
+            else:
+                for key, value in fields.items():
+                    setattr(link, key, value)
+                link.state = "active"
+            session.commit()
+            return _link_dict(link, hub_deleted=False)
+
+    def update_audio_bookmark_link(self, link_id: int, title: Optional[str] = None,
+                                   note: Optional[str] = None, state: Optional[str] = None) -> None:
+        """Change a link's remembered title/note or state (active|retired|dismissed)."""
+        with self.get_session() as session:
+            link = session.get(AudioBookmarkLink, link_id)
+            if link is None:
+                return
+            if title is not None:
+                link.title = title
+                link.note = note
+            if state is not None:
+                link.state = state
+            session.commit()

@@ -157,6 +157,9 @@ class SyncCase(EpubCase):
         self.db.set_user_bookorbit_link(self.user.id, "b1", audio_id="77")
         self.db.save_state(State(abs_id="b1", client_name="abs", user_id=self.user.id,
                                  last_updated=time.time(), percentage=0.5))
+        # Every fixture book has a real map unless a test says otherwise.
+        self.map_methods = {}
+        self.db.get_alignment_method = lambda abs_id: self.map_methods.get(abs_id, "ctc")
         self.total = len(self.full_text)
         self.align = SimpleNamespace(
             database_service=SimpleNamespace(get_alignment_total_chars=lambda _id: self.total),

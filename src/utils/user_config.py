@@ -27,7 +27,7 @@ PER_USER_CREDENTIAL_KEYS = frozenset({
     # + collection are per-user). ABS_ENABLED is deliberately NOT in
     # ENGINE_MIRROR_KEYS: the primary admin switching their own ABS off must not
     # take the global singletons down for everyone else.
-    "ABS_ENABLED", "ABS_KEY", "ABS_LIBRARY_ID", "ABS_COLLECTION_NAME",
+    "ABS_ENABLED", "ABS_KEY", "ABS_LIBRARY_ID", "ABS_COLLECTION_NAME", "ABS_AUDIO_BOOKMARK_TO_EBOOK",
     # KOReader / KoSync (server URL global; account is per-user)
     "KOSYNC_USER", "KOSYNC_KEY", "KOSYNC_ENABLED", "KOSYNC_AUTH_METHOD",
     "DEVICE_SYNC_COLLECTION_SOURCE", "DEVICE_SYNC_COLLECTIONS",
@@ -41,6 +41,7 @@ PER_USER_CREDENTIAL_KEYS = frozenset({
     # BookOrbit (account + the user's own destination collection)
     "BOOKORBIT_USER", "BOOKORBIT_PASSWORD", "BOOKORBIT_API_KEY", "BOOKORBIT_ENABLED",
     "BOOKORBIT_SHELF_NAME", "BOOKORBIT_ADOPT_REQUESTS", "BOOKORBIT_PAIR_ABS_COPY", "BOOKORBIT_AUDIO_BOOKMARK_TO_EBOOK",
+    "EBOOK_HIGHLIGHT_TO_AUDIO_BOOKMARK",
     "BOOKORBIT_REQUEST_LIBRARY_EBOOK", "BOOKORBIT_REQUEST_LIBRARY_AUDIOBOOK",
     # BookOrbit KOReader-sync account (annotation hub spoke; kosync-style creds)
     "BOOKORBIT_KOSYNC_USER", "BOOKORBIT_KOSYNC_KEY", "BOOKORBIT_KOSYNC_OWNER",
@@ -133,11 +134,16 @@ PER_USER_FIELD_GROUPS = [
         ("ABS_READING_CHECKPOINTS", N_("Save my ebook reading as entries in my Audiobookshelf listening history"), "pref"),
         ("STORYTELLER_LISTENING_SESSIONS", N_("Count reading along in Storyteller as Audiobookshelf listening time"), "pref"),
     ]),
+    # Not under one service: it writes to whichever audiobook service (BookOrbit or Audiobookshelf) the book uses.
+    (N_("Audiobook bookmarks"), [
+        ("EBOOK_HIGHLIGHT_TO_AUDIO_BOOKMARK", N_("Turn my ebook highlights into audiobook bookmarks"), "bool"),
+    ]),
     (N_("Audiobookshelf"), [
         ("ABS_ENABLED", N_("Enabled"), "bool"),
         ("ABS_KEY", N_("API token"), "secret"),
         ("ABS_LIBRARY_ID", N_("Library ID (optional, for a separate library)"), "text"),
         ("ABS_COLLECTION_NAME", N_("Collection name (synced books moved here)"), "text"),
+        ("ABS_AUDIO_BOOKMARK_TO_EBOOK", N_("Copy audiobook bookmarks into my ebooks as highlights"), "bool"),
     ]),
     (N_("KOReader / KoSync"), [
         ("KOSYNC_ENABLED", N_("Enabled"), "bool"),

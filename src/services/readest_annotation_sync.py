@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import Optional
 
 from src.api.readest_client import ReadestClient
+from src.utils.audio_bookmark_sources import AUDIO_BOOKMARK_SOURCES
 from src.utils.user_config import resolve_setting
 
 logger = logging.getLogger(__name__)
@@ -272,7 +273,7 @@ class ReadestAnnotationSync:
     def _derive_note_id(row, book_hash: str, note_type: str, pos0: str,
                         pos1: Optional[str] = None) -> str:
         """Give generated audio rows distinct Readest ids at a shared anchor."""
-        if getattr(row, "source_device", None) != "bookorbit-audio":
+        if getattr(row, "source_device", None) not in AUDIO_BOOKMARK_SOURCES:
             return ReadestClient.derive_note_id(book_hash, note_type, pos0, pos1)
         return f"ba:{row.ann_key[:29]}"
 
@@ -453,7 +454,7 @@ class ReadestAnnotationSync:
                     if row is not None:
                         # Remote echoes cannot rewrite generated source content or
                         # resurrect a tombstone. Keep Readest bookkeeping attached.
-                        if row.source_device == "bookorbit-audio":
+                        if row.source_device in AUDIO_BOOKMARK_SOURCES:
                             if row.deleted:
                                 continue
                             row.readest_note_id = note_id

@@ -1,0 +1,262 @@
+"""
+Ebook highlight -> audiobook bookmark, the reverse of ``audio_bookmark_sync``.
+
+A reader's recent hub highlight becomes a bookmark at the matching moment of
+the book's audio (BookOrbit or Audiobookshelf). Each bookmark is tracked in
+``audio_bookmark_links`` (direction ``ebook_to_audio``) so note edits update it,
+a deleted highlight deletes it, and a bookmark the reader removed in the player
+is never recreated. Generated hub rows (copies of audio bookmarks) are never
+exported, and the forward scans ignore the bookmarks created here.
+"""
+
+import logging
+import re
+import uuid
+from datetime import datetime, timedelta, timezone
+from typing import Any, Optional
+
+from src.api.api_clients import ABSClient
+from src.api.bookorbit_client import BookOrbitClient
+from src.services.audio_bookmark_sync import (
+    ABS_PROVIDER, PROVIDER, abs_bookmark_id, candidate_audio_books, format_hms,
+)
+from src.services.readalong_segments import _map_fits_epub
+from src.utils.audio_bookmark_sources import AUDIO_NOTE_MARKER, HIGHLIGHT_BOOKMARK_MARKER
+from src.utils.logging_utils import get_persistent_condition_logger
+from src.utils.user_config import resolve_setting
+
+logger = logging.getLogger(__name__)
+
+SETTING_KEY = "EBOOK_HIGHLIGHT_TO_AUDIO_BOOKMARK"
+DIRECTION = "ebook_to_audio"
+# shortcut: older highlights are not back-filled, only the last 14 days are exported; links are only
+# reconciled while their book is a candidate (recent, mapped), so a deletion made after the book goes
+# quiet reaches the audio bookmark the next time the book is active.
+_EXPORT_WINDOW = timedelta(days=14)
+_TITLE_CHARS = 60
+_NOTE_CHARS = 4000
+_VERIFY_CHARS = 40
+# KOReader text-node ordinals can resolve to the start of the element, so look ahead for the quote.
+_SEARCH_CHARS = 2000
+
+
+def bookmark_title(text: str) -> str:
+    """``📖`` plus the start of the highlight, cut at a word boundary."""
+    flat = " ".join((text or "").split())
+    if len(flat) <= _TITLE_CHARS:
+        return f"{HIGHLIGHT_BOOKMARK_MARKER}{flat}"
+    cut = flat[:_TITLE_CHARS]
+    if flat[_TITLE_CHARS] != " " and " " in cut:
+        cut = cut[:cut.rindex(" ")]
+    return f"{HIGHLIGHT_BOOKMARK_MARKER}{cut.rstrip()}…"
+
+
+def bookmark_client_id(user_id: int, doc_md5: str, ann_key: str) -> str:
+    """Deterministic BookOrbit bookmark id for one highlight."""
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"bookbridge:audio-bookmark:{user_id}:{doc_md5}:{ann_key}"))
+
+
+def _squash(value: str) -> str:
+    return re.sub(r"\s+", "", value or "")
+
+
+def locate_quote(full_text: str, char: int, text: str) -> Optional[int]:
+    """Offset where the highlight's quote starts at or just after ``char``, whitespace-insensitive."""
+    head = _squash(text)[:_VERIFY_CHARS]
+    if not head:
+        return None
+    pattern = re.compile(r"\s*".join(re.escape(c) for c in head))
+    match = pattern.search(full_text, max(0, char - 5), char + _SEARCH_CHARS)
+    return match.start() if match else None
+
+
+class HighlightAudioBookmarkSync:
+    """Export recent ebook highlights as audiobook bookmarks."""
+
+    def __init__(self, database_service: Any, alignment_service: Any, ebook_parser: Any) -> None:
+        self._db = database_service
+        self._alignment = alignment_service
+        self._parser = ebook_parser
+
+    @staticmethod
+    def _truthy(value) -> bool:
+        return str(value or "").strip().lower() in {"true", "1", "yes", "on"}
+
+    def sync_user(self, user_id: int, creds: dict) -> bool:
+        """Export one user's recent highlights; True when any bookmark changed."""
+        if not self._truthy(resolve_setting(creds, SETTING_KEY, "false")):
+            return False
+        books = candidate_audio_books(self._db, user_id, (PROVIDER, ABS_PROVIDER))
+        if not books:
+            return False
+        bo_client = BookOrbitClient(credentials=creds)
+        abs_client = ABSClient(credentials=creds)
+        abs_list: Optional[list] = None
+        abs_list_read = False
+        changed = False
+        for book, provider, remote_id in books:
+            try:
+                if provider == PROVIDER:
+                    if not bo_client.is_configured():
+                        continue
+                    remote = bo_client.get_audiobook_bookmarks(remote_id)
+                    if not isinstance(remote, list) or any(
+                            not isinstance(bm, dict) or not bm.get("id") for bm in remote):
+                        continue
+                    remote_by_id = {str(bm["id"]): bm for bm in remote}
+                    client = bo_client
+                else:
+                    if not abs_client.is_configured():
+                        continue
+                    if not abs_list_read:
+                        abs_list, abs_list_read = abs_client.get_bookmarks(), True
+                    if abs_list is None:
+                        continue
+                    remote_by_id = {abs_bookmark_id(bm["libraryItemId"], bm["time"]): bm for bm in abs_list
+                                    if bm.get("libraryItemId") == remote_id
+                                    and isinstance(bm.get("time"), (int, float))}
+                    client = abs_client
+                if self._sync_book(user_id, client, book, provider, remote_id, remote_by_id):
+                    changed = True
+            except Exception as e:
+                logger.error("📖 Ebook highlight export failed for user %s book %s: %s",
+                             user_id, book.abs_id, e, exc_info=True)
+        return changed
+
+    def _skip(self, user_id: int, book, ann_key: str, reason: str) -> None:
+        get_persistent_condition_logger().warn(
+            logger, f"highlight-audio-skip:{user_id}:{book.abs_id}:{ann_key}",
+            "🧭 Ebook highlight skipped: user=%s book=%s reason=%s", user_id, book.abs_id, reason,
+            level=logging.INFO,
+        )
+
+    def _sync_book(self, user_id: int, client, book, provider: str, remote_id: str,
+                   remote_by_id: dict) -> bool:
+        doc_md5 = str(book.kosync_doc_id).strip().lower()
+        changed = False
+        # Two audiobooks can share one EPUB; each keeps its own links.
+        links = [lk for lk in self._db.list_reverse_links(user_id, doc_md5, provider)
+                 if lk["remote_book_id"] == remote_id]
+        known = {lk["ann_key"] for lk in links}
+        for link in links:
+            if link["state"] != "active":
+                continue
+            remote = remote_by_id.get(link["remote_bookmark_id"])
+            if provider == ABS_PROVIDER and remote is not None and remote.get("title") != link["title"]:
+                # An ABS id is only a position: a different title means the reader replaced or
+                # renamed our bookmark, so it is theirs now.
+                remote = None
+            if link["hub_deleted"]:
+                # ABS has no stable id, so only delete a bookmark that still carries our title.
+                if remote is not None and (provider == PROVIDER or remote.get("title") == link["title"]):
+                    if not self._delete_remote(client, provider, remote_id, link):
+                        continue
+                self._db.update_audio_bookmark_link(link["id"], state="retired")
+                changed = True
+                logger.info("🗑️ Audio bookmark copy retired: user=%s book=%s provider=%s",
+                            user_id, book.abs_id, provider)
+            elif remote is None:
+                self._db.update_audio_bookmark_link(link["id"], state="dismissed")
+            else:
+                title = bookmark_title(link["hub_text"])
+                note = (link["hub_note"] or None) if provider == PROVIDER else None
+                note = note[:_NOTE_CHARS] if note else None
+                if (title, note) != (link["title"], link["note"]) and self._update_remote(
+                        client, provider, remote_id, link, title, note):
+                    self._db.update_audio_bookmark_link(link["id"], title=title, note=note)
+                    changed = True
+
+        since = datetime.now(timezone.utc).replace(tzinfo=None) - _EXPORT_WINDOW
+        # A spoke can re-create a generated copy under its own source; its note still says so.
+        rows = [r for r in self._db.list_exportable_highlights(user_id, doc_md5, since)
+                if r["ann_key"] not in known and not (r["note"] or "").startswith(AUDIO_NOTE_MARKER)]
+        if not rows:
+            return changed
+        filename = book.original_ebook_filename or book.ebook_filename
+        try:
+            full_text, _ = self._parser.extract_text_and_map(self._parser.resolve_book_path(filename))
+        except Exception as e:
+            logger.debug("Highlight export: could not parse %s: %s", filename, e, exc_info=True)
+            full_text = ""
+        if not full_text or not _map_fits_epub(self._alignment, book.abs_id, len(full_text)):
+            for row in rows:
+                self._skip(user_id, book, row["ann_key"], "alignment map does not fit this ebook")
+            return changed
+        for row in rows:
+            if self._export(user_id, client, book, provider, remote_id, remote_by_id, doc_md5,
+                            filename, full_text, row):
+                changed = True
+        return changed
+
+    def _export(self, user_id, client, book, provider, remote_id, remote_by_id, doc_md5,
+                filename, full_text, row) -> bool:
+        ann_key = row["ann_key"]
+        char = self._parser.resolve_xpath_to_index(filename, row["pos0"])
+        char = None if char is None else locate_quote(full_text, char, row["text"])
+
+        if char is None:
+            self._skip(user_id, book, ann_key, "highlight position not verified")
+            return False
+        seconds = self._alignment.get_time_for_char(book.abs_id, char, strict=True)
+        if seconds is None:
+            self._skip(user_id, book, ann_key, "no alignment map")
+            return False
+        title = bookmark_title(row["text"])
+        if provider == PROVIDER:
+            position_ms = int(round(seconds * 1000))
+            bm_id = bookmark_client_id(user_id, doc_md5, ann_key)
+            note = (row["note"] or "")[:_NOTE_CHARS] or None
+        else:
+            position_ms = int(round(seconds)) * 1000
+            bm_id = abs_bookmark_id(remote_id, int(round(seconds)))
+            note = None
+        existing = remote_by_id.get(bm_id)
+        if existing is not None:
+            # Ours from a create whose reply was lost (BookOrbit ids are ours alone); otherwise
+            # the spot is taken, and ABS would overwrite its title.
+            ours = provider == PROVIDER or existing.get("title") == title
+            result = "created" if ours else "conflict"
+        elif provider == PROVIDER:
+            result = client.create_audiobook_bookmark(remote_id, bm_id, position_ms, title, note)
+        else:
+            # shortcut: ABS has no create-if-absent, so a reader bookmark made at this second between
+            # our list and this POST gets our title; upgrade if ABS adds a conditional create.
+            result = "created" if client.create_bookmark(remote_id, int(round(seconds)), title) else "failed"
+        at = format_hms(position_ms)
+        link = None
+        if result == "created":
+            remote_by_id[bm_id] = {"title": title}
+            link = self._db.create_reverse_audio_link(user_id, {
+                "provider": provider, "direction": DIRECTION, "remote_book_id": remote_id,
+                "remote_bookmark_id": bm_id, "abs_id": book.abs_id, "doc_md5": doc_md5,
+                "ann_key": ann_key, "position_ms": position_ms, "title": title, "note": note,
+            })
+            if link is None:
+                result = "conflict"
+        if result == "conflict":
+            get_persistent_condition_logger().warn(
+                logger, f"highlight-audio-occupied:{user_id}:{book.abs_id}:{ann_key}",
+                "⚠️ Audio bookmark location already occupied: user=%s book=%s provider=%s at=%s",
+                user_id, book.abs_id, provider, at, level=logging.WARNING,
+            )
+            return False
+        if link is None:
+            return False
+        logger.info("📖 Ebook highlight linked to audio bookmark: user=%s book=%s provider=%s at=%s",
+                    user_id, book.abs_id, provider, at)
+        return True
+
+    @staticmethod
+    def _abs_time(link: dict) -> int:
+        return int(link["position_ms"]) // 1000
+
+    def _delete_remote(self, client, provider: str, remote_id: str, link: dict) -> bool:
+        if provider == PROVIDER:
+            return client.delete_audiobook_bookmark(remote_id, link["remote_bookmark_id"])
+        return client.delete_bookmark(remote_id, self._abs_time(link))
+
+    def _update_remote(self, client, provider: str, remote_id: str, link: dict, title: str,
+                       note: Optional[str]) -> bool:
+        if provider == PROVIDER:
+            return client.update_audiobook_bookmark(remote_id, link["remote_bookmark_id"], title, note)
+        return client.update_bookmark(remote_id, self._abs_time(link), title)

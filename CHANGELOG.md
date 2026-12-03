@@ -13,6 +13,14 @@ All notable changes to BookBridge will be documented in this file.
   active mappings with a matching EPUB and timing map, BookBridge highlights the
   sentence at the bookmark and includes its title, listening time and note.
 
+- **Audiobookshelf bookmarks become ebook highlights, and ebook highlights become audiobook
+  bookmarks.** Turn on **Copy audiobook bookmarks into my ebooks as highlights** under
+  Audiobookshelf, and **Turn my ebook highlights into audiobook bookmarks** under Audiobook
+  bookmarks, in Account Integrations. Bookmarks you add while listening show up as highlights on
+  the matching sentence; new highlights show up as bookmarks in BookOrbit or Audiobookshelf at the
+  matching moment. Edits and deletions follow while you're reading or listening to the book, and a
+  copy is never copied back. An audiobook bookmark you already have at that moment is left alone.
+
 - **Reading or listening in BookOrbit now reaches your other apps within about 10 seconds.** While
   **Instant Sync** is on, BookBridge checks BookOrbit's list of your recently read books every 10 seconds, with
   one request per reader, and only reads the books on it that changed. You no longer need BookOrbit on its own
