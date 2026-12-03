@@ -13,6 +13,11 @@ All notable changes to BookBridge will be documented in this file.
   active mappings with a matching EPUB and timing map, BookBridge highlights the
   sentence at the bookmark and includes its title, listening time and note.
 
+- **Grimmory audiobook bookmarks work both ways too.** Turn on **Copy audiobook bookmarks into my
+  ebooks as highlights** under Grimmory in Account Integrations, and **Turn my ebook highlights
+  into audiobook bookmarks** also sends new highlights to the Grimmory audiobook, on the right
+  track for folder audiobooks.
+
 - **Audiobookshelf bookmarks become ebook highlights, and ebook highlights become audiobook
   bookmarks.** Turn on **Copy audiobook bookmarks into my ebooks as highlights** under
   Audiobookshelf, and **Turn my ebook highlights into audiobook bookmarks** under Audiobook

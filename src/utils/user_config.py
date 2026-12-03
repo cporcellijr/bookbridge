@@ -49,7 +49,7 @@ PER_USER_CREDENTIAL_KEYS = frozenset({
     "KAVITA_ENABLED", "KAVITA_API_KEY", "KAVITA_LIBRARY_ID", "KAVITA_COLLECTION_NAME",
     # Grimmory / BookLore (account + the user's own shelf/library)
     "BOOKLORE_USER", "BOOKLORE_PASSWORD", "BOOKLORE_ENABLED",
-    "BOOKLORE_SHELF_NAME", "BOOKLORE_LIBRARY_ID", "BOOKLORE_ANNOTATION_SYNC",
+    "BOOKLORE_SHELF_NAME", "BOOKLORE_LIBRARY_ID", "BOOKLORE_ANNOTATION_SYNC", "BOOKLORE_AUDIO_BOOKMARK_TO_EBOOK",
     # Readest (Supabase cloud sync; the account is per-user and the rotating
     # access/refresh tokens are cached per-user — the user never pastes a JWT)
     "READEST_ENABLED", "READEST_ANNOTATION_SYNC", "READEST_EMAIL", "READEST_PASSWORD",
@@ -207,6 +207,7 @@ PER_USER_FIELD_GROUPS = [
         ("BOOKLORE_SHELF_NAME", N_("Shelf name (synced books moved here)"), "text"),
         ("BOOKLORE_LIBRARY_ID", N_("Library ID (optional; blank uses all libraries)"), "text"),
         ("BOOKLORE_ANNOTATION_SYNC", N_("Highlight sync"), "bool"),
+        ("BOOKLORE_AUDIO_BOOKMARK_TO_EBOOK", N_("Copy audiobook bookmarks into my ebooks as highlights"), "bool"),
     ]),
     (N_("BookFusion"), [
         ("BOOKFUSION_ENABLED", N_("Enabled"), "bool"),

@@ -2,7 +2,7 @@
 Ebook highlight -> audiobook bookmark, the reverse of ``audio_bookmark_sync``.
 
 A reader's recent hub highlight becomes a bookmark at the matching moment of
-the book's audio (BookOrbit or Audiobookshelf). Each bookmark is tracked in
+the book's audio (BookOrbit, Audiobookshelf or Grimmory). Each bookmark is tracked in
 ``audio_bookmark_links`` (direction ``ebook_to_audio``) so note edits update it,
 a deleted highlight deletes it, and a bookmark the reader removed in the player
 is never recreated. Generated hub rows (copies of audio bookmarks) are never
@@ -16,9 +16,11 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from src.api.api_clients import ABSClient
+from src.api.booklore_client import BookloreClient
 from src.api.bookorbit_client import BookOrbitClient
 from src.services.audio_bookmark_sync import (
-    ABS_PROVIDER, PROVIDER, abs_bookmark_id, candidate_audio_books, format_hms,
+    ABS_PROVIDER, GRIMMORY_PROVIDER, PROVIDER, abs_bookmark_id, candidate_audio_books, format_hms,
+    grimmory_track_position,
 )
 from src.services.readalong_segments import _map_fits_epub
 from src.utils.audio_bookmark_sources import AUDIO_NOTE_MARKER, HIGHLIGHT_BOOKMARK_MARKER
@@ -34,7 +36,9 @@ DIRECTION = "ebook_to_audio"
 # quiet reaches the audio bookmark the next time the book is active.
 _EXPORT_WINDOW = timedelta(days=14)
 _TITLE_CHARS = 60
-_NOTE_CHARS = 4000
+_BOOKORBIT_NOTE_CHARS = 4000
+# Grimmory validates notes as Java strings: 2000 UTF-16 code units.
+_GRIMMORY_NOTE_UTF16_BYTES = 4000
 _VERIFY_CHARS = 40
 # KOReader text-node ordinals can resolve to the start of the element, so look ahead for the quote.
 _SEARCH_CHARS = 2000
@@ -49,6 +53,19 @@ def bookmark_title(text: str) -> str:
     if flat[_TITLE_CHARS] != " " and " " in cut:
         cut = cut[:cut.rindex(" ")]
     return f"{HIGHLIGHT_BOOKMARK_MARKER}{cut.rstrip()}…"
+
+
+def remote_note(provider: str, note: Optional[str]) -> Optional[str]:
+    """The highlight note cut to what ``provider`` stores; None when empty or unsupported (ABS)."""
+    note = note or ""
+    if provider == PROVIDER:
+        note = note[:_BOOKORBIT_NOTE_CHARS]
+    elif provider == GRIMMORY_PROVIDER:
+        # A cut through a surrogate pair leaves half a pair, which "ignore" drops.
+        note = note.encode("utf-16-le")[:_GRIMMORY_NOTE_UTF16_BYTES].decode("utf-16-le", "ignore")
+    else:
+        note = ""
+    return note or None
 
 
 def bookmark_client_id(user_id: int, doc_md5: str, ann_key: str) -> str:
@@ -77,6 +94,7 @@ class HighlightAudioBookmarkSync:
         self._db = database_service
         self._alignment = alignment_service
         self._parser = ebook_parser
+        self._gr_info: dict = {}
 
     @staticmethod
     def _truthy(value) -> bool:
@@ -86,28 +104,35 @@ class HighlightAudioBookmarkSync:
         """Export one user's recent highlights; True when any bookmark changed."""
         if not self._truthy(resolve_setting(creds, SETTING_KEY, "false")):
             return False
-        books = candidate_audio_books(self._db, user_id, (PROVIDER, ABS_PROVIDER))
-        if not books:
-            return False
         bo_client = BookOrbitClient(credentials=creds)
         abs_client = ABSClient(credentials=creds)
+        gr_client = BookloreClient(credentials=creds)
+        # Pick providers before the per-cycle cap so a service this reader has off takes no slots.
+        providers = tuple(p for p, c in ((PROVIDER, bo_client), (ABS_PROVIDER, abs_client),
+                                         (GRIMMORY_PROVIDER, gr_client)) if c.is_configured())
+        books = candidate_audio_books(self._db, user_id, providers) if providers else []
+        if not books:
+            return False
         abs_list: Optional[list] = None
         abs_list_read = False
+        self._gr_info = {}
         changed = False
         for book, provider, remote_id in books:
             try:
                 if provider == PROVIDER:
-                    if not bo_client.is_configured():
-                        continue
                     remote = bo_client.get_audiobook_bookmarks(remote_id)
                     if not isinstance(remote, list) or any(
                             not isinstance(bm, dict) or not bm.get("id") for bm in remote):
                         continue
                     remote_by_id = {str(bm["id"]): bm for bm in remote}
                     client = bo_client
-                else:
-                    if not abs_client.is_configured():
+                elif provider == GRIMMORY_PROVIDER:
+                    remote = gr_client.get_audiobook_bookmarks(remote_id)
+                    if remote is None:
                         continue
+                    remote_by_id = {str(bm["id"]): bm for bm in remote}
+                    client = gr_client
+                else:
                     if not abs_list_read:
                         abs_list, abs_list_read = abs_client.get_bookmarks(), True
                     if abs_list is None:
@@ -148,7 +173,7 @@ class HighlightAudioBookmarkSync:
                 remote = None
             if link["hub_deleted"]:
                 # ABS has no stable id, so only delete a bookmark that still carries our title.
-                if remote is not None and (provider == PROVIDER or remote.get("title") == link["title"]):
+                if remote is not None and (provider != ABS_PROVIDER or remote.get("title") == link["title"]):
                     if not self._delete_remote(client, provider, remote_id, link):
                         continue
                 self._db.update_audio_bookmark_link(link["id"], state="retired")
@@ -159,8 +184,7 @@ class HighlightAudioBookmarkSync:
                 self._db.update_audio_bookmark_link(link["id"], state="dismissed")
             else:
                 title = bookmark_title(link["hub_text"])
-                note = (link["hub_note"] or None) if provider == PROVIDER else None
-                note = note[:_NOTE_CHARS] if note else None
+                note = remote_note(provider, link["hub_note"])
                 if (title, note) != (link["title"], link["note"]) and self._update_remote(
                         client, provider, remote_id, link, title, note):
                     self._db.update_audio_bookmark_link(link["id"], title=title, note=note)
@@ -193,7 +217,6 @@ class HighlightAudioBookmarkSync:
         ann_key = row["ann_key"]
         char = self._parser.resolve_xpath_to_index(filename, row["pos0"])
         char = None if char is None else locate_quote(full_text, char, row["text"])
-
         if char is None:
             self._skip(user_id, book, ann_key, "highlight position not verified")
             return False
@@ -205,7 +228,10 @@ class HighlightAudioBookmarkSync:
         if provider == PROVIDER:
             position_ms = int(round(seconds * 1000))
             bm_id = bookmark_client_id(user_id, doc_md5, ann_key)
-            note = (row["note"] or "")[:_NOTE_CHARS] or None
+            note = remote_note(PROVIDER, row["note"])
+        elif provider == GRIMMORY_PROVIDER:
+            return self._export_grimmory(user_id, client, book, remote_id, remote_by_id, doc_md5, row,
+                                         int(round(seconds * 1000)), title)
         else:
             position_ms = int(round(seconds)) * 1000
             bm_id = abs_bookmark_id(remote_id, int(round(seconds)))
@@ -222,7 +248,6 @@ class HighlightAudioBookmarkSync:
             # shortcut: ABS has no create-if-absent, so a reader bookmark made at this second between
             # our list and this POST gets our title; upgrade if ABS adds a conditional create.
             result = "created" if client.create_bookmark(remote_id, int(round(seconds)), title) else "failed"
-        at = format_hms(position_ms)
         link = None
         if result == "created":
             remote_by_id[bm_id] = {"title": title}
@@ -233,6 +258,39 @@ class HighlightAudioBookmarkSync:
             })
             if link is None:
                 result = "conflict"
+        return self._finish_export(user_id, book, provider, ann_key, result, link, format_hms(position_ms))
+
+    def _export_grimmory(self, user_id, client, book, remote_id, remote_by_id, doc_md5, row,
+                         position_ms: int, title: str) -> bool:
+        ann_key = row["ann_key"]
+        if remote_id not in self._gr_info:
+            self._gr_info[remote_id] = client.get_audiobook_info(remote_id)
+        placed = grimmory_track_position(position_ms, self._gr_info[remote_id])
+        if placed is None:
+            self._skip(user_id, book, ann_key, "unverified track layout")
+            return False
+        local_ms, track = placed
+        note = remote_note(GRIMMORY_PROVIDER, row["note"])
+        # shortcut: Grimmory ids are server-assigned and a title is not proof of ownership, so a
+        # create whose reply was lost is never adopted: the retry hits the 5 s rule and is logged as
+        # occupied, leaving an unlinked copy for the reader to delete; upgrade if Grimmory takes a client id.
+        result, bm_id = client.create_audiobook_bookmark(remote_id, local_ms, track, title)
+        if result == "created" and note and not client.update_bookmark(bm_id, title, note):
+            note = None  # the next cycle sees the note differ and sets it
+        link = None
+        if result == "created":
+            remote_by_id[bm_id] = {"id": bm_id, "title": title, "positionMs": local_ms, "trackIndex": track}
+            link = self._db.create_reverse_audio_link(user_id, {
+                "provider": GRIMMORY_PROVIDER, "direction": DIRECTION, "remote_book_id": remote_id,
+                "remote_bookmark_id": bm_id, "abs_id": book.abs_id, "doc_md5": doc_md5,
+                "ann_key": ann_key, "position_ms": position_ms, "title": title, "note": note,
+            })
+            if link is None:
+                result = "conflict"
+        return self._finish_export(user_id, book, GRIMMORY_PROVIDER, ann_key, result, link,
+                                   format_hms(position_ms))
+
+    def _finish_export(self, user_id, book, provider, ann_key, result, link, at) -> bool:
         if result == "conflict":
             get_persistent_condition_logger().warn(
                 logger, f"highlight-audio-occupied:{user_id}:{book.abs_id}:{ann_key}",
@@ -253,10 +311,14 @@ class HighlightAudioBookmarkSync:
     def _delete_remote(self, client, provider: str, remote_id: str, link: dict) -> bool:
         if provider == PROVIDER:
             return client.delete_audiobook_bookmark(remote_id, link["remote_bookmark_id"])
+        if provider == GRIMMORY_PROVIDER:
+            return client.delete_bookmark(link["remote_bookmark_id"])
         return client.delete_bookmark(remote_id, self._abs_time(link))
 
     def _update_remote(self, client, provider: str, remote_id: str, link: dict, title: str,
                        note: Optional[str]) -> bool:
         if provider == PROVIDER:
             return client.update_audiobook_bookmark(remote_id, link["remote_bookmark_id"], title, note)
+        if provider == GRIMMORY_PROVIDER:
+            return client.update_bookmark(link["remote_bookmark_id"], title, note)
         return client.update_bookmark(remote_id, self._abs_time(link), title)

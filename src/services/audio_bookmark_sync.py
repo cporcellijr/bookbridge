@@ -1,7 +1,7 @@
 """
-Audio bookmark -> ebook highlight (annotation hub), BookOrbit audio, one way.
+Audio bookmark -> ebook highlight (annotation hub), BookOrbit, Audiobookshelf and Grimmory audio.
 
-A BookOrbit audiobook bookmark becomes one highlight of the sentence being
+An audiobook bookmark becomes one highlight of the sentence being
 spoken at that moment, stored in the annotation hub so devices and the other
 annotation spokes deliver it with no further work. Each copy is tracked in
 ``audio_bookmark_links`` so edits update it, a deleted bookmark retires it, and
@@ -15,10 +15,12 @@ from datetime import datetime, timezone
 from typing import Any, Optional
 
 from src.api.api_clients import ABSClient, is_synthetic_book_key
+from src.api.booklore_client import BookloreClient
 from src.api.bookorbit_client import BookOrbitClient
 from src.services.readalong_segments import _map_fits_epub
 from src.utils.audio_bookmark_sources import (
-    ABS_AUDIO_SOURCE, AUDIO_NOTE_MARKER, BOOKORBIT_AUDIO_SOURCE, HIGHLIGHT_BOOKMARK_MARKER,
+    ABS_AUDIO_SOURCE, AUDIO_NOTE_MARKER, BOOKORBIT_AUDIO_SOURCE, GRIMMORY_AUDIO_SOURCE,
+    HIGHLIGHT_BOOKMARK_MARKER,
 )
 from src.utils.logging_utils import get_persistent_condition_logger
 from src.utils.sentence_range import sentence_range
@@ -28,11 +30,14 @@ logger = logging.getLogger(__name__)
 
 SETTING_KEY = "BOOKORBIT_AUDIO_BOOKMARK_TO_EBOOK"
 ABS_SETTING_KEY = "ABS_AUDIO_BOOKMARK_TO_EBOOK"
+GRIMMORY_SETTING_KEY = "BOOKLORE_AUDIO_BOOKMARK_TO_EBOOK"
 PROVIDER = "bookorbit"
 ABS_PROVIDER = "abs"
+GRIMMORY_PROVIDER = "booklore"
 DIRECTION = "audio_to_ebook"
 SOURCE_DEVICE = BOOKORBIT_AUDIO_SOURCE
-_SOURCE_BY_PROVIDER = {PROVIDER: BOOKORBIT_AUDIO_SOURCE, ABS_PROVIDER: ABS_AUDIO_SOURCE}
+_SOURCE_BY_PROVIDER = {PROVIDER: BOOKORBIT_AUDIO_SOURCE, ABS_PROVIDER: ABS_AUDIO_SOURCE,
+                       GRIMMORY_PROVIDER: GRIMMORY_AUDIO_SOURCE}
 _RECENT_SECONDS = 14 * 24 * 3600
 _MAX_BOOKS_PER_CYCLE = 30
 _DT_FORMAT = "%Y-%m-%d %H:%M:%S"
@@ -66,6 +71,56 @@ def abs_bookmark_id(item_id: str, time_s) -> str:
     return f"{item_id}@{int(time_s) if float(time_s).is_integer() else time_s}"
 
 
+def _is_int(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def grimmory_tracks(info: Optional[dict]) -> Optional[list]:
+    """``[(start_ms, duration_ms)]`` per track for a folder book, ``[]`` for one file, None when unverified."""
+    if not isinstance(info, dict):
+        return None
+    if info.get("folderBased") is False:
+        return []
+    tracks = info.get("tracks")
+    if info.get("folderBased") is not True or not isinstance(tracks, list) or not tracks:
+        return None
+    layout, start = [], 0
+    for track in tracks:
+        duration = track.get("durationMs") if isinstance(track, dict) else None
+        # Grimmory leaves an unreadable track out of every later start, so one gap voids the layout.
+        if not _is_int(duration) or duration <= 0:
+            return None
+        layout.append((start, duration))
+        start += duration
+    return layout
+
+
+def grimmory_absolute_ms(bookmark: dict, tracks: Optional[list]) -> Optional[int]:
+    """Whole-book ms of a Grimmory audio bookmark (track-local ``positionMs`` on folder books); None when unknown."""
+    position, track = bookmark.get("positionMs"), bookmark.get("trackIndex")
+    if not _is_int(position) or position < 0:
+        return None
+    if track is None:
+        return position
+    if not tracks or not _is_int(track) or not 0 <= track < len(tracks):
+        return None
+    start, duration = tracks[track]
+    return start + position if position < duration else None
+
+
+def grimmory_track_position(absolute_ms: int, info: Optional[dict]) -> Optional[tuple]:
+    """``(positionMs, trackIndex)`` Grimmory stores for a whole-book position; None when the layout is unknown."""
+    tracks = grimmory_tracks(info)
+    if tracks is None:
+        return None
+    if not tracks:
+        return absolute_ms, None
+    for index, (start, duration) in enumerate(tracks):
+        if start <= absolute_ms < start + duration:
+            return absolute_ms - start, index
+    return None
+
+
 def candidate_audio_books(db: Any, user_id: int, providers: tuple) -> list:
     """Recently active, claimed books whose audio source is one of ``providers``.
 
@@ -92,6 +147,11 @@ def candidate_audio_books(db: Any, user_id: int, providers: tuple) -> list:
                 candidates.append((book, PROVIDER, str(remote_id)))
         elif source == "ABS" and ABS_PROVIDER in providers and not is_synthetic_book_key(book.abs_id):
             candidates.append((book, ABS_PROVIDER, str(book.abs_id)))
+        elif source == "BookLore" and GRIMMORY_PROVIDER in providers:
+            remote_id = (getattr(book, "audio_provider_book_id", None)
+                         or getattr(book, "audio_source_id", None))
+            if remote_id:
+                candidates.append((book, GRIMMORY_PROVIDER, str(remote_id)))
     # The cap is over the most recently active claimed books, independent
     # of database iteration order.
     activity = db.get_latest_state_activity_epochs(
@@ -156,7 +216,7 @@ class AudioBookmarkSync:
         echoes = self._db.list_reverse_link_ids(user_id, PROVIDER)
         items = []
         for bm in bookmarks:
-            if str(bm["id"]) in echoes or str(bm.get("title") or "").startswith(HIGHLIGHT_BOOKMARK_MARKER):
+            if str(bm["id"]) in echoes:
                 continue
             raw_position = bm.get("positionMs")
             try:
@@ -191,9 +251,6 @@ class AudioBookmarkSync:
             if (not item_id or isinstance(raw_time, bool) or not isinstance(raw_time, (int, float))
                     or not math.isfinite(raw_time) or raw_time < 0):
                 continue
-            # ABS ids are positions a reader can reuse, so only our title marker identifies our copies.
-            if str(bm.get("title") or "").startswith(HIGHLIGHT_BOOKMARK_MARKER):
-                continue
             bm_id = abs_bookmark_id(item_id, raw_time)
             created = bm.get("createdAt")
             if isinstance(created, (int, float)) and not isinstance(created, bool):
@@ -216,6 +273,46 @@ class AudioBookmarkSync:
         )
         return changed
 
+    def sync_grimmory_user(self, user_id: int, creds: dict) -> bool:
+        """Copy this user's Grimmory audiobook bookmarks on recent books; True when any highlight changed."""
+        if not self._truthy(resolve_setting(creds, GRIMMORY_SETTING_KEY, "false")):
+            return False
+        client = BookloreClient(credentials=creds)
+        if not client.is_configured():
+            return False
+        books = candidate_audio_books(self._db, user_id, (GRIMMORY_PROVIDER,))
+        if not books:
+            return False
+        echoes = self._db.list_reverse_link_ids(user_id, GRIMMORY_PROVIDER)
+        counts = {"new": 0, "updated": 0, "retired": 0, "skipped": 0}
+        for book, _, remote_id in books:
+            try:
+                bookmarks = client.get_audiobook_bookmarks(remote_id)
+                if bookmarks is None:
+                    continue
+                tracks, tracks_read = None, False
+                items = []
+                for bm in bookmarks:
+                    if str(bm["id"]) in echoes:
+                        continue
+                    if bm.get("trackIndex") is not None and not tracks_read:
+                        tracks, tracks_read = grimmory_tracks(client.get_audiobook_info(remote_id)), True
+                    items.append({"id": str(bm["id"]), "title": str(bm.get("title") or "Bookmark"),
+                                  "note": bm.get("notes") or None,
+                                  "position_ms": grimmory_absolute_ms(bm, tracks),
+                                  "created_at": bm.get("createdAt")})
+                self._reconcile(user_id, GRIMMORY_PROVIDER, book, remote_id, items, counts)
+            except Exception as e:
+                logger.error("🎧 Audio bookmark sync failed for user %s book %s: %s",
+                             user_id, book.abs_id, e, exc_info=True)
+        changed = counts["new"] + counts["updated"] + counts["retired"] > 0
+        logger.log(
+            logging.INFO if changed else logging.DEBUG,
+            "🎧 Grimmory audio bookmarks scanned: user=%s books=%d new=%d updated=%d retired=%d skipped=%d",
+            user_id, len(books), counts["new"], counts["updated"], counts["retired"], counts["skipped"],
+        )
+        return changed
+
     def _reconcile(self, user_id: int, provider: str, book, remote_book_id: str, items: list,
                    counts: dict) -> None:
         """Bring one book's hub copies in line with a successfully read bookmark list.
@@ -229,10 +326,15 @@ class AudioBookmarkSync:
             bm_id, title, note, position_ms = item["id"], item["title"], item["note"], item["position_ms"]
             seen.add(bm_id)
             link = links.get(bm_id)
+            fresh = link is None or link["state"] == "retired"
+            # Our ebook-highlight copies carry the marker (and ABS ids are reusable positions), so an
+            # unlinked marked bookmark is ours; one already copied keeps syncing if the reader renames it so.
+            if fresh and title.startswith(HIGHLIGHT_BOOKMARK_MARKER):
+                continue
             if position_ms is None:
                 self._skip(user_id, book, bm_id, "invalid audio position", counts)
                 continue
-            if link is None or link["state"] == "retired":
+            if fresh:
                 # A retired remote id can reappear after deletion. Recreate a
                 # fresh canonical hub row while leaving its old tombstone intact.
                 if self._create(user_id, provider, book, remote_book_id, item, counts):

@@ -317,6 +317,7 @@ Grimmory is a supported ebook and audiobook source. You can use it for ebook syn
 | Record Reading Sessions | `GRIMMORY_READING_SESSIONS` | `true` | Sends reading or listening session updates back to Grimmory. |
 | Highlight Sync | `BOOKLORE_ANNOTATION_SYNC` | `false` | Enables Grimmory web-reader highlight/note relay for this reader. Requires the current Bridge Sync plugin for KOReader device annotations. |
 | Highlight Sync Interval | `BOOKLORE_ANNOTATION_SYNC_MINUTES` | `15` | Minutes between background Grimmory annotation relay cycles. |
+| Copy audiobook bookmarks into my ebooks as highlights | `BOOKLORE_AUDIO_BOOKMARK_TO_EBOOK` | `false` | Set per reader in Account Integrations. Copies bookmarks from recently active Grimmory audiobooks with a matching ebook and alignment map as sentence highlights (title, notes and time become the note). Works for single-file and folder audiobooks. Uses the highlight sync interval. |
 | Poll Mode | `BOOKLORE_POLL_MODE` | `global` | `global` uses the main sync cycle. `custom` polls Grimmory separately. |
 | Poll Interval | `BOOKLORE_POLL_SECONDS` | `300` | Used when Poll Mode is `custom`. |
 | Wait for Position to Settle | `BOOKLORE_POLL_WAIT_FOR_SETTLE` | `false` | Holds the sync back while your position is still moving between polls, and runs it once it stops. |
@@ -379,7 +380,7 @@ BookOrbit is a supported ebook and audiobook source. You can use it for ebook sy
 | KOReader Sync Owner | `BOOKORBIT_KOSYNC_OWNER` | empty | Optional owner assertion; it (or the sync username when blank) must match the BookOrbit username, or statistics stay pending. |
 | Highlight Sync Interval | `BOOKORBIT_ANNOTATION_SYNC_MINUTES` | `15` | Minutes between background BookOrbit annotation relay cycles. |
 | Copy audiobook bookmarks into my ebooks as highlights | `BOOKORBIT_AUDIO_BOOKMARK_TO_EBOOK` | `false` | Set per reader in Account Integrations. Copies bookmarks from recently active BookOrbit audiobooks with a matching ebook and alignment map. Uses the highlight sync interval. |
-| Turn my ebook highlights into audiobook bookmarks | `EBOOK_HIGHLIGHT_TO_AUDIO_BOOKMARK` | `false` | Set per reader in Account Integrations, under Audiobook bookmarks. Exports highlights made in the last 14 days on recently active books with a matching alignment map as bookmarks in the book's audiobook service (BookOrbit or Audiobookshelf; Audiobookshelf bookmarks carry the highlight's start as the title, no note). Editing the note updates the bookmark, deleting the highlight deletes it (once the book is active again), and a bookmark you delete, rename or replace in the player is left to you and not recreated. An existing bookmark at the same moment is never overwritten. Bookmarks copied from audio bookmarks are never sent back. Uses the highlight sync interval. |
+| Turn my ebook highlights into audiobook bookmarks | `EBOOK_HIGHLIGHT_TO_AUDIO_BOOKMARK` | `false` | Set per reader in Account Integrations, under Audiobook bookmarks. Exports highlights made in the last 14 days on recently active books with a matching alignment map as bookmarks in the book's audiobook service (BookOrbit, Audiobookshelf or Grimmory; Audiobookshelf bookmarks carry the highlight's start as the title, no note). Editing the note updates the bookmark, deleting the highlight deletes it (once the book is active again), a bookmark you delete in the player is not recreated, and on Audiobookshelf one you rename or replace is left to you (in BookOrbit and Grimmory a renamed copy still follows the highlight). An existing bookmark at the same moment is never overwritten. Bookmarks copied from audio bookmarks are never sent back. Uses the highlight sync interval. |
 | Poll Mode | `BOOKORBIT_POLL_MODE` | `global` | `global` uses the main sync cycle. `custom` polls BookOrbit separately. |
 | Poll Interval | `BOOKORBIT_POLL_SECONDS` | `300` | Used when Poll Mode is `custom`. |
 | Wait for Position to Settle | `BOOKORBIT_POLL_WAIT_FOR_SETTLE` | `false` | Holds the sync back while your position is still moving between polls, and runs it once it stops. |
@@ -976,6 +977,7 @@ settings read only at startup, which restart the app when saved in Settings.
 | [`GRIMMORY_READING_SESSIONS`](#grimmory) | `true` | server |  |
 | [`BOOKLORE_ANNOTATION_SYNC`](#grimmory) | `false` | each reader |  |
 | [`BOOKLORE_ANNOTATION_SYNC_MINUTES`](#grimmory) | `15` | server |  |
+| [`BOOKLORE_AUDIO_BOOKMARK_TO_EBOOK`](#grimmory) | `false` | each reader |  |
 | [`DEVICE_SYNC_COLLECTION_SOURCE`](#grimmory) | `grimmory` | each reader |  |
 | [`DEVICE_SYNC_COLLECTIONS`](#grimmory) | `off` | each reader |  |
 | [`DEVICE_SYNC_EXCLUDED_SHELVES`](#grimmory) | empty | each reader |  |

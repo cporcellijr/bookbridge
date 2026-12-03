@@ -2326,6 +2326,59 @@ class BookloreClient:
             'track_position_ms': self._to_optional_int(progress.get('trackPositionMs')),
         }
 
+    def get_audiobook_bookmarks(self, book_id: int | str) -> Optional[list[dict]]:
+        """This user's audio bookmarks on ``book_id`` (``positionMs`` or ``trackIndex`` set), None when unreadable.
+
+        A list with any malformed audio entry is unreadable: callers treat a missing bookmark as deleted.
+        """
+        response = self._make_request("GET", f"/api/v1/bookmarks/book/{book_id}")
+        if not response or response.status_code != 200:
+            return None
+        data = self._parse_json_response(response, f"Grimmory bookmarks for book {book_id}")
+        if not isinstance(data, list) or not all(isinstance(bm, dict) for bm in data):
+            return None
+
+        def whole(value) -> bool:
+            return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+        audio = [bm for bm in data if bm.get("positionMs") is not None or bm.get("trackIndex") is not None]
+        if not all(bm.get("id") is not None and whole(bm.get("positionMs"))
+                   and (bm.get("trackIndex") is None or whole(bm.get("trackIndex"))) for bm in audio):
+            return None
+        return audio
+
+    def create_audiobook_bookmark(self, book_id: int | str, position_ms: int, track_index: Optional[int],
+                                  title: str) -> tuple[str, Optional[str]]:
+        """Create an audio bookmark: ``("created", id)``, ``("conflict", None)`` (one within 5 s) or ``("failed", None)``."""
+        response = self._make_request("POST", "/api/v1/bookmarks", {
+            "bookId": int(book_id), "positionMs": int(position_ms), "trackIndex": track_index, "title": title,
+        })
+        if response is None:
+            return "failed", None
+        if response.status_code == 409:
+            return "conflict", None
+        if response.status_code not in (200, 201):
+            return "failed", None
+        data = self._parse_json_response(response, f"Grimmory bookmark create for book {book_id}")
+        if not isinstance(data, dict) or data.get("id") is None:
+            return "failed", None
+        return "created", str(data["id"])
+
+    def update_bookmark(self, bookmark_id: int | str, title: str, notes: Optional[str]) -> bool:
+        """Set a bookmark's title and notes (an empty string clears the notes)."""
+        response = self._make_request("PUT", f"/api/v1/bookmarks/{bookmark_id}",
+                                      {"title": title, "notes": notes or ""})
+        if response is not None and response.status_code == 200:
+            return True
+        logger.warning("⚠️ Grimmory bookmark update failed: status=%s",
+                       getattr(response, "status_code", "no response"))
+        return False
+
+    def delete_bookmark(self, bookmark_id: int | str) -> bool:
+        """Delete a bookmark; an already missing one counts as deleted."""
+        response = self._make_request("DELETE", f"/api/v1/bookmarks/{bookmark_id}")
+        return bool(response is not None and response.status_code in (200, 204, 404))
+
     def get_progress_by_book_id(self, book_id):
         """Get progress directly from Grimmory's stable book identity."""
         return self._get_progress_by_book_id(book_id)

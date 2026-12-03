@@ -251,6 +251,11 @@ class AnnotationSyncService:
                             synced_this_user = True
                     except Exception as e:
                         logger.error("🎧 ABS audio bookmark sync failed for user %s: %s", user_id, e, exc_info=True)
+                    try:
+                        if self._audio_bookmark_sync.sync_grimmory_user(user_id, creds):
+                            synced_this_user = True
+                    except Exception as e:
+                        logger.error("🎧 Grimmory audio bookmark sync failed for user %s: %s", user_id, e, exc_info=True)
                 kosync_user = str(resolve_setting(creds, "BOOKORBIT_KOSYNC_USER", "") or "").strip()
                 kosync_key = BookOrbitClient.normalize_kosync_key(
                     resolve_setting(creds, "BOOKORBIT_KOSYNC_KEY", "")
