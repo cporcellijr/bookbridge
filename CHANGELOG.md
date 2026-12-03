@@ -71,6 +71,10 @@ All notable changes to BookBridge will be documented in this file.
 
 ### Fixed
 
+- **Stats shows the whole year in Last 12 months.** The heatmap shared a row with Recent sessions, so only
+  about five months fitted and the rest was hidden off to the side. It now has a row of its own, and days with
+  no activity show as empty squares on the day theme too.
+
 - **A highlight note edited on your e-reader is no longer undone by BookFusion or Grimmory.** If the
   edit couldn't be sent right away, or landed while BookBridge was already sending, the next pull put
   the older note from BookFusion or Grimmory back on every device. The edit now waits and is sent on

@@ -792,11 +792,12 @@
                     ${summaryCards(dataset)}
                 </div>
                 ${(booksPanel || recapPanel) ? `<div class="insights-grid">${booksPanel}${recapPanel}</div>` : ""}
-                ${hourPanel ? `<div class="insights-grid">${hourPanel}</div>` : ""}
-                <div class="insights-grid">
-                    ${recentSessions(dataset)}
-                    ${state.activeTab === "reading" ? calendarPanelSkeleton() : heatmap(dataset)}
-                </div>
+                ${state.activeTab === "reading"
+                    ? `${hourPanel ? `<div class="insights-grid">${hourPanel}</div>` : ""}
+                       <div class="insights-grid">${recentSessions(dataset)}${calendarPanelSkeleton()}</div>`
+                    // The year heatmap gets the whole row so its 53 weeks fit without scrolling.
+                    : `<div class="insights-grid">${hourPanel}${recentSessions(dataset)}</div>
+                       <div class="insights-grid">${heatmap(dataset)}</div>`}
             </section>
         `;
         renderChart(dataset);

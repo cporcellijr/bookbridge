@@ -1,0 +1,41 @@
+"""The Last 12 months heatmap gets a full-width row and theme-coloured empty days.
+
+Sharing a row with Recent sessions left it about 22 of its 53 weeks wide, scrolled
+to the current week with no visible hint, and its empty days were near-transparent
+white, invisible on the day theme.
+"""
+
+import re
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = (ROOT / "templates" / "next" / "_stats_scripts.html").read_text(encoding="utf-8")
+PAGES = [ROOT / "templates" / "next" / "stats.html", ROOT / "templates" / "stats.html"]
+
+
+def _rule(css: str, selector: str) -> str:
+    match = re.search(re.escape(selector) + r"\s*\{([^}]*)\}", css)
+    return match.group(1) if match else ""
+
+
+class TestStatsHeatmapLayout(unittest.TestCase):
+    def test_heatmap_has_its_own_row(self):
+        self.assertIn('<div class="insights-grid">${heatmap(dataset)}</div>', SCRIPT)
+        self.assertIn('<div class="insights-grid">${hourPanel}${recentSessions(dataset)}</div>', SCRIPT)
+        # The reading tab keeps Recent sessions beside its calendar.
+        self.assertIn('${recentSessions(dataset)}${calendarPanelSkeleton()}', SCRIPT)
+
+    def test_lone_panel_spans_the_row_and_cells_follow_the_theme(self):
+        for page in PAGES:
+            with self.subTest(page=page.name):
+                css = page.read_text(encoding="utf-8")
+                self.assertIn("grid-column: 1 / -1", _rule(css, ".insights-grid > :only-child"))
+                cell = _rule(css, ".heatmap-cell")
+                self.assertIn("background: var(--border)", cell)
+                self.assertNotIn("255,255,255", cell)
+                self.assertNotIn("255,255,255", _rule(css, ".heatmap-cell.is-clickable:focus-visible"))
+
+
+if __name__ == "__main__":
+    unittest.main()
