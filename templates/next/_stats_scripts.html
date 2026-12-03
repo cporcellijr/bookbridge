@@ -479,7 +479,7 @@
             return `<section class="panel"><div class="panel-head"><h3>${escapeHtml({{ _('Recent sessions')|tojson }})}</h3><span>${escapeHtml({{ _('No recent activity')|tojson }})}</span></div><div class="empty-state"><h3>${escapeHtml({{ _('Nothing recent yet')|tojson }})}</h3><p>${escapeHtml({{ _('Recent reading or listening sessions will show up here as the bridge receives activity.')|tojson }})}</p></div></section>`;
         }
         return `
-            <section class="panel">
+            <section class="panel recent-panel">
                 <div class="panel-head"><h3>${escapeHtml({{ _('Recent sessions')|tojson }})}</h3><span>${escapeHtml({{ _('Newest activity first')|tojson }})}</span></div>
                 <div class="recent-list">
                     ${sessions.map(session => {
@@ -809,11 +809,12 @@
                     ${summaryCards(dataset)}
                 </div>
                 ${(booksPanel || recapPanel) ? `<div class="insights-grid">${booksPanel}${recapPanel}</div>` : ""}
-                ${hourPanel ? `<div class="insights-grid">${hourPanel}</div>` : ""}
-                <div class="insights-grid">
-                    ${recentSessions(dataset)}
-                    ${state.activeTab === "reading" ? calendarPanelSkeleton() : heatmap(dataset)}
-                </div>
+                ${state.activeTab === "reading"
+                    ? `${hourPanel ? `<div class="insights-grid">${hourPanel}</div>` : ""}
+                       <div class="insights-grid">${recentSessions(dataset)}${calendarPanelSkeleton()}</div>`
+                    // The year heatmap gets the whole row so its 53 weeks fit without scrolling.
+                    : `<div class="insights-grid">${hourPanel}${recentSessions(dataset)}</div>
+                       <div class="insights-grid">${heatmap(dataset)}</div>`}
             </section>
         `;
         renderChart(dataset);
