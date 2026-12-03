@@ -12,6 +12,7 @@ chapter's creation time). A row linked to another copy (a different account, ser
 a reinstalled Kavita) is relinked instead of being read as deleted there.
 """
 
+import hashlib
 import html
 import json
 import logging
@@ -203,6 +204,11 @@ def quill_note(note: str) -> tuple[str, str]:
     return delta, paragraphs
 
 
+def _pending_update(note: Optional[str]) -> str:
+    """The pending marker for an update that sends ``note``: recovery checks Kavita holds exactly it."""
+    return "update:" + hashlib.sha1((note or "").encode("utf-8")).hexdigest()
+
+
 def plain_note(item: dict) -> Optional[str]:
     """A Kavita annotation's note as plain text (from the Quill delta, else Kavita's own strip)."""
     try:
@@ -341,10 +347,13 @@ class KavitaAnnotationSync:
                 continue
             row = bound.get(remote_id)
             if row is not None:
-                if row.kavita_pending == "update":
-                    # Our update reached Kavita even if its reply did not: take the revision, keep the hub's content.
-                    links[row.id] = {_VERSION_FIELD: version, _PENDING_FIELD: None}
-                    continue
+                if str(row.kavita_pending or "").startswith("update:"):
+                    if row.kavita_pending == _pending_update(plain_note(item)):
+                        # Kavita holds the note we sent: our update landed though its reply did not.
+                        links[row.id] = {_VERSION_FIELD: version, _PENDING_FIELD: None}
+                        continue
+                    # Our update did not land; any newer Kavita revision is a reader edit.
+                    links[row.id] = {_PENDING_FIELD: None}
                 if row.kavita_version == version or (row.deleted and row.source_device in AUDIO_BOOKMARK_SOURCES):
                     continue  # unchanged, or a dismissed audiobook-bookmark copy the push removes
                 entry = self._remote_entry(item, mapper_for, None if row.deleted else row)
@@ -378,7 +387,8 @@ class KavitaAnnotationSync:
             self._db.reset_annotation_spoke_rows(user_id, unlinked, SPOKE_KEY, _LINK_COLUMNS)
         if links:
             self._db.set_annotation_spoke_fields(user_id, links)
-        taken = {r.ann_key for r in self._db.get_user_annotations_for_book(user_id, doc_md5, include_deleted=True)}
+        existing = self._db.get_user_annotations_for_book(user_id, doc_md5, include_deleted=True)
+        taken = {r.ann_key for r in existing} | {r.datetime for r in existing}
         for entry in adds:
             entry["datetime"] = self._free_datetime(entry["datetime"], entry["pos0"], taken)
         # Kavita's anchor is element + text, so a pulled xpointer is a projection: never let it
@@ -390,16 +400,17 @@ class KavitaAnnotationSync:
         return len(adds) + len(edits) + len(gone)
 
     def _free_datetime(self, datetime_str: str, pos0: str, taken: set) -> str:
-        """``datetime_str``, moved on a second at a time until its identity key is unused.
+        """``datetime_str``, moved on a second at a time until neither it nor its identity key is in ``taken``.
 
-        Two Kavita highlights starting at one place within one second would otherwise share a key.
+        Devices match an incoming highlight by a timestamp unique in the book, so a shared second
+        could replace another highlight there; two at one place would also share a key.
         """
         moment = datetime.strptime(datetime_str, "%Y-%m-%d %H:%M:%S")
         while True:
             text = moment.strftime("%Y-%m-%d %H:%M:%S")
             key = self._db.compute_annotation_key(text, pos0)
-            if key not in taken:
-                taken.add(key)
+            if key not in taken and text not in taken:
+                taken.update((key, text))
                 return text
             moment += timedelta(seconds=1)
 
@@ -486,7 +497,7 @@ class KavitaAnnotationSync:
                 if stored is None or entry.get("_spoke_version") is None or _version(stored) != entry["_spoke_version"]:
                     continue
                 if plain_note(stored) != (note or None):
-                    self._db.set_annotation_spoke_fields(user_id, {local_id: {_PENDING_FIELD: "update"}})
+                    self._db.set_annotation_spoke_fields(user_id, {local_id: {_PENDING_FIELD: _pending_update(note or None)}})
                     updated = client.update_annotation({**stored, "comment": comment, "commentHtml": comment_html})
                     if updated is None or _version(updated) is None:
                         continue

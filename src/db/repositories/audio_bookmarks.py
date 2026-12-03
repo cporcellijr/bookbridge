@@ -129,6 +129,22 @@ class AudioBookmarksMixin:
             session.commit()
             return _link_dict(link, hub_deleted=False)
 
+    def has_reader_highlight_at(self, user_id: int, doc_md5: str, pos0: str, text: str) -> bool:
+        """Whether a live highlight of the reader's own covers this anchor and text.
+
+        KOReader stores one highlight per anchor and text, so a generated copy there would replace it.
+        """
+        anchor = self._normalize_xpointer_for_key(pos0)
+        wanted = " ".join(str(text or "").split())
+        with self.get_session() as session:
+            rows = session.query(KoreaderAnnotation).filter(
+                KoreaderAnnotation.md5 == doc_md5, KoreaderAnnotation.user_id == user_id,
+                KoreaderAnnotation.deleted == False,  # noqa: E712
+                KoreaderAnnotation.pos1.isnot(None)).all()
+            return any(r.source_device not in AUDIO_BOOKMARK_SOURCES
+                       and self._normalize_xpointer_for_key(r.pos0) == anchor
+                       and " ".join(str(r.text or "").split()) == wanted for r in rows)
+
     def update_audio_bookmark_highlight(self, link_id: int, title: Optional[str], note: Optional[str],
                                         hub_note: str) -> None:
         """Rewrite the hub row's note (version bump) and the link's remembered title/note."""

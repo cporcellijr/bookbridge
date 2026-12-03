@@ -31,6 +31,7 @@ class FakeKavita:
     list_ok = True
     lose_reply = False
     lose_update_reply = False
+    fail_update = False
     during_update = None
     owner = OWNER
     chapter_created = "2026-01-01T00:00:00"
@@ -70,6 +71,8 @@ class FakeKavita:
 
     def update_annotation(self, dto):
         FakeKavita.updated.append(dto)
+        if FakeKavita.fail_update:
+            return None
         if FakeKavita.during_update:
             FakeKavita.during_update()
         stored = next(a for a in FakeKavita.annotations if a["id"] == dto["id"])
@@ -104,6 +107,7 @@ class KavitaCase(SyncCase):
         FakeKavita.annotations, FakeKavita.created, FakeKavita.updated, FakeKavita.deleted = [], [], [], []
         FakeKavita.list_ok, FakeKavita.lose_reply, FakeKavita.owner = True, False, OWNER
         FakeKavita.lose_update_reply, FakeKavita.during_update = False, None
+        FakeKavita.fail_update = False
         FakeKavita.chapter_created, FakeKavita.clock = "2026-01-01T00:00:00", 0
         patcher = patch("src.services.kavita_annotation_sync.KavitaClient", FakeKavita)
         patcher.start()
@@ -155,7 +159,7 @@ class TestPaths(unittest.TestCase):
 
     def test_comment_text_is_not_part_of_kavitas_text(self):
         mapper = BookFusionOffsetMapper(0, "<html><body><p>al<!--marker-->pha</p></body></html>")
-        self.assertEqual(kavita_span(mapper, "//body/p[1]", "//body/p[1]", "alpha"), (0, 11))
+        self.assertEqual(kavita_span(mapper, "//body/p[1]", "//body/p[1]", "alpha"), (0, 5))
 
     def test_multi_element_text_is_found_across_the_blocks_kavita_joins(self):
         mapper = BookFusionOffsetMapper(0, "<html><body><p>alpha</p><p>beta <em>x</em></p></body></html>")
@@ -321,6 +325,17 @@ class TestKavitaConflicts(KavitaCase):
         self.run_kavita()
         self.assertEqual((self.rows()[0].note, self.kavita_notes()), ("third", {900: "third"}))
 
+    def test_failed_update_never_hides_a_later_kavita_edit(self):
+        self.hub_highlight(note="first")
+        self.run_kavita()
+        FakeKavita.fail_update = True
+        self.hub_highlight(note="second", updated="2026-12-01 08:30:00")
+        self.run_kavita()
+        FakeKavita.fail_update = False
+        kavita_edit(900, "kavita's")
+        self.run_kavita()
+        self.assertEqual((self.rows()[0].note, self.kavita_notes()), ("kavita's", {900: "kavita's"}))
+
     def test_hub_edit_during_an_update_is_sent_next(self):
         self.hub_highlight(note="first")
         self.run_kavita()
@@ -427,6 +442,16 @@ class TestKavitaPull(KavitaCase):
         self.assertEqual(sorted(rows), [7, 8])
         self.assertNotEqual(rows[7].pos1, rows[8].pos1)
         self.assertEqual(rows[8].note, "short")
+
+    def test_pulled_highlight_never_shares_a_second_with_another_highlight(self):
+        start = self.chapter.index("Afterwards")
+        pos0, pos1 = self.pointers(start, start + len("Afterwards"))
+        self.hub_highlight(pos0=pos0, pos1=pos1, text="Afterwards", when="2026-12-01 09:00:00")
+        FakeKavita.annotations = [remote(createdUtc="2026-12-01T09:00:00")]
+        self.run_kavita()
+        pulled = next(r for r in self.rows() if r.kavita_annotation_id == 7)
+        self.assertNotEqual(pulled.datetime, "2026-12-01 09:00:00",
+                            "devices match a highlight by a timestamp unique in the book")
 
     def test_highlight_across_paragraphs_is_pulled_whole(self):
         start, end = self.chapter.index("Afterwards"), self.chapter.index("A second") + len("A second")

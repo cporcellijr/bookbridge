@@ -434,6 +434,24 @@ local function normalizedText(value)
     return value:gsub("%s+", " "):match("^%s*(.-)%s*$")
 end
 
+-- The bridge starts every audiobook-bookmark highlight's note with this marker (AUDIO_NOTE_MARKER, U+1F3A7).
+local AUDIO_NOTE_MARKER = "\240\159\142\167 "
+
+local function isGenerated(annotation)
+    local note = annotation and annotation.note
+    return type(note) == "string" and note:sub(1, #AUDIO_NOTE_MARKER) == AUDIO_NOTE_MARKER
+end
+
+-- An incoming highlight that names its anchor and text, both unlike this annotation's, is a
+-- different highlight even when the two share a timestamp.
+local function clearlyElsewhere(entry, annotation)
+    local pos0 = BridgeAnnotations.normalizeXPointer(entry.pos0)
+    local text = normalizedText(entry.text)
+    if pos0 == "" or text == "" then return false end
+    return BridgeAnnotations.normalizeXPointer(annotation.pos0) ~= pos0
+        and normalizedText(annotation.text) ~= text
+end
+
 local IdentityIndex = {}
 IdentityIndex.__index = IdentityIndex
 
@@ -478,13 +496,19 @@ function IdentityIndex:find(entry)
     if type(datetime) == "string" and datetime ~= "" then
         local index = self.by_datetime[datetime]
         -- a dog-ear never stands in for a highlight
-        if type(index) == "number" and not isPoint(self.annotations[index]) then return index end
+        if type(index) == "number" and not isPoint(self.annotations[index])
+                and not clearlyElsewhere(entry, self.annotations[index]) then
+            return index
+        end
     end
     local pos0 = BridgeAnnotations.normalizeXPointer(entry.pos0)
     local wanted_text = normalizedText(entry.text)
+    local wanted_generated = isGenerated(entry)
     for _, index in ipairs(self.by_pos0[pos0] or {}) do
         local annotation = self.annotations[index]
-        if annotation and (wanted_text == "" or normalizedText(annotation.text) == wanted_text) then
+        -- an audiobook-bookmark copy and the reader's own highlight on one sentence are two highlights
+        if annotation and isGenerated(annotation) == wanted_generated
+                and (wanted_text == "" or normalizedText(annotation.text) == wanted_text) then
             return index
         end
     end

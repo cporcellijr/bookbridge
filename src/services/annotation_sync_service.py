@@ -747,6 +747,10 @@ class AnnotationSyncService:
                 if created and created.get("id") is not None:
                     uploaded_ids.append(annotation_id)
                     server_ids_by_annotation_id[str(annotation_id)] = int(created["id"])
+                else:
+                    # The old copy is gone: unbind it so the pull doesn't read its absence as a deletion.
+                    self.database_service.set_annotation_spoke_fields(
+                        user_id, {annotation_id: {"booklore_server_id": None}})
 
         if uploaded_ids or tombstone_acks:
             self.database_service.mark_spoke_annotations_uploaded(
@@ -842,7 +846,8 @@ class AnnotationSyncService:
         # note id belong to devices/the annotations store — never pushed here.
         uploaded_ids = []
         sent_versions = {}
-        for raw_change in (state.get("changes") or [])[:_MAX_CHANGES_PER_BOOK]:
+        note_changes = [c for c in state.get("changes") or [] if c.get("_spoke_server_id") is not None]
+        for raw_change in note_changes[:_MAX_CHANGES_PER_BOOK]:
             change = dict(raw_change)
             annotation_id = change.pop("_id", None)
             remote_id = change.pop("_spoke_server_id", None)
@@ -905,6 +910,7 @@ class AnnotationSyncService:
                 synced_at_field="booklore_synced_at",
                 trust_positions=False,
                 keep_unsent_edits=True,
+                merge_keys=("color", "note"),  # web notes carry no style
             )
         return bool(uploaded_ids or tombstone_acks or adds or deletes)
 

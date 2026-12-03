@@ -315,6 +315,32 @@ local identity = annotations.newIdentityIndex(identity_entries)
 assert(identity:find({ datetime = "same", pos0 = "/body/p[2]", text = "two" }) == 2,
     "ambiguous datetimes must fall back to indexed position and text")
 
+local GEN = "\240\159\142\167 "
+local reader_and_copy = annotations.newIdentityIndex({
+    { datetime = "2026-12-01 10:00:00", pos0 = "/body/p[3]/text().0", text = "Same words.", note = "mine", drawer = "lighten" },
+})
+assert(reader_and_copy:find({ datetime = "2026-12-02 09:00:00", pos0 = "/body/p[3]/text().0",
+        text = "Same words.", note = GEN .. "Bookmark @ 1:00:00" }) == nil,
+    "an audiobook-bookmark copy never replaces the reader's own highlight on the same sentence")
+local copy_then_reader = annotations.newIdentityIndex({
+    { datetime = "2026-12-02 09:00:00", pos0 = "/body/p[3]/text().0", text = "Same words.", note = GEN .. "Bookmark", drawer = "lighten" },
+})
+assert(copy_then_reader:find({ datetime = "2026-12-03 08:00:00", pos0 = "/body/p[3]/text().0",
+        text = "Same words.", note = "later" }) == nil,
+    "the reader's own highlight never replaces an audiobook-bookmark copy on the same sentence")
+assert(copy_then_reader:find({ datetime = "2026-12-04 08:00:00", pos0 = "/body/p[3]/text()",
+        text = "Same words.", note = GEN .. "Bookmark" }) == 1,
+    "a copy still finds its own earlier copy by position and text")
+local same_second = annotations.newIdentityIndex({
+    { datetime = "2026-12-01 10:00:00", pos0 = "/body/p[1]/text().0", text = "First place.", drawer = "lighten" },
+})
+assert(same_second:find({ datetime = "2026-12-01 10:00:00", pos0 = "/body/p[9]/text().4", text = "Elsewhere." }) == nil,
+    "a timestamp shared with a highlight at another place and text is not the same highlight")
+assert(same_second:find({ datetime = "2026-12-01 10:00:00", pos0 = "/body/div/p[1]/text().0", text = "First place." }) == 1,
+    "a re-serialized anchor with the same timestamp and text is still the same highlight")
+assert(same_second:find({ datetime = "2026-12-01 10:00:00" }) == 1,
+    "a tombstone carries only its timestamp and still finds its highlight")
+
 local bounded_calls = 0
 local bounded_sizes = {}
 bridge.api.max_json_body_bytes = 1500

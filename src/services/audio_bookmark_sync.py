@@ -376,6 +376,10 @@ class AudioBookmarkSync:
         if rng is None:
             self._skip(user_id, book, bm_id, "no sentence range", counts)
             return False
+        doc_md5 = str(book.kosync_doc_id).strip().lower()
+        if self._db.has_reader_highlight_at(user_id, doc_md5, rng["pos0"], rng["text"]):
+            self._skip(user_id, book, bm_id, "reader already highlighted this sentence", counts)
+            return False
         link = self._db.create_audio_bookmark_highlight(
             user_id,
             {

@@ -212,6 +212,7 @@ class BookFusionAnnotationSync:
             synced_at_field=_SYNCED_AT_FIELD,
             trust_positions=False,
             keep_unsent_edits=True,
+            merge_keys=("color", "note"),  # BookFusion has no style; its pull's default is not an edit
         )
         return len(result.get("applied") or []) + len(result.get("deleted") or [])
 

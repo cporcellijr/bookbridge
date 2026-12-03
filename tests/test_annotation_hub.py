@@ -857,6 +857,18 @@ class TestGrimmoryNotesSubSpoke(unittest.TestCase):
         self.assertEqual(marked["server_id_field"], "booklore_note_id")
         self.assertEqual(client.get_book_notes.call_count, 2)
 
+    def test_note_behind_fifty_plain_highlights_is_still_written_back(self):
+        db = MagicMock()
+        plain = [dict(_entry(), _id=100 + i, _spoke_server_id=None, _spoke_version=None) for i in range(60)]
+        linked = dict(_entry(note="edited on device", color="yellow"), _id=9, _spoke_server_id=7, _spoke_version=None)
+        db.get_annotation_spoke_state.return_value = self._state(changes=plain + [linked])
+        db.get_spoke_server_ids_for_book.return_value = [7]
+        client = MagicMock()
+        client.get_book_notes.side_effect = [[self._note()], [self._note(noteContent="edited on device")]]
+        client.update_book_note.return_value = True
+        self._run(db, client)
+        client.update_book_note.assert_called_once_with(7, note_content="edited on device", color="#FFC107")
+
     def test_rows_not_owned_by_notes_are_never_pushed(self):
         # A device-authored change without a note id belongs to the
         # annotations store — the notes spoke must not touch it.

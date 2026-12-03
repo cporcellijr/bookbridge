@@ -445,7 +445,7 @@ class TestReviewFixes(Phase2Case):
         links = self.links("abs", "item-1", "ebook_to_audio")
         self.assertEqual([(lk["ann_key"], lk["state"]) for lk in links], [(first, "active")])
 
-    def test_reader_bookmark_replacing_ours_on_abs_is_released_and_imported(self):
+    def test_reader_bookmark_replacing_ours_on_abs_is_released_not_copied_over_the_highlight(self):
         self.align.get_char_for_time = lambda *_a, **_k: self.offset
         self.add_highlight(ABS_DOC)
         self.run_rev()
@@ -454,7 +454,8 @@ class TestReviewFixes(Phase2Case):
         self.assertEqual((FakeABS.updated, FakeABS.deleted), ([], []))
         self.assertEqual(self.links("abs", "item-1", "ebook_to_audio")[0]["state"], "dismissed")
         self.run_abs()
-        self.assertEqual(len(self.links("abs", "item-1", "audio_to_ebook")), 1)
+        self.assertEqual(self.links("abs", "item-1", "audio_to_ebook"), [],
+                         "a copy on the sentence the reader highlighted would replace it on KOReader")
 
     def test_lost_create_reply_is_adopted_not_imported(self):
         self.align.get_char_for_time = lambda *_a, **_k: self.offset

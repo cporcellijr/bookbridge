@@ -22,7 +22,9 @@ All notable changes to BookBridge will be documented in this file.
 - **Copy BookOrbit audiobook bookmarks to your ebook.** Turn on **Copy audiobook
   bookmarks into my ebooks as highlights** in Account Integrations. On recently
   active mappings with a matching EPUB and timing map, BookBridge highlights the
-  sentence at the bookmark and includes its title, listening time and note.
+  sentence at the bookmark and includes its title, listening time and note. A sentence you already
+  highlighted keeps your own highlight; with Bridge Sync 0.9.28 a copy and your own highlight on the
+  same sentence also stay two separate highlights on KOReader.
 
 - **Grimmory audiobook bookmarks work both ways too.** Turn on **Copy audiobook bookmarks into my
   ebooks as highlights** under Grimmory in Account Integrations, and **Turn my ebook highlights
@@ -73,6 +75,13 @@ All notable changes to BookBridge will be documented in this file.
   edit couldn't be sent right away, or landed while BookBridge was already sending, the next pull put
   the older note from BookFusion or Grimmory back on every device. The edit now waits and is sent on
   the next sync. BookOrbit also no longer skips an edit made during a sync.
+
+- **BookFusion and Grimmory keep your highlights' style and stay apart.** A BookFusion or Grimmory web
+  note no longer turns a KOReader underline or strikeout back into a plain highlight, two BookFusion
+  highlights on the same words no longer take turns overwriting one highlight's note, and a Grimmory
+  highlight that had to be recreated after you moved it is no longer deleted everywhere when the
+  recreate fails. A Grimmory web note edited on your e-reader is also no longer held back behind
+  other highlights waiting to sync.
 
 - **Discover Search finds Audiobookshelf audiobooks by author and by series.** Searching for an
   author's name or a series name used to show no Audiobookshelf audiobooks, because only title matches were

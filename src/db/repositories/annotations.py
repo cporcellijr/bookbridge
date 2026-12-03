@@ -2,7 +2,7 @@ import re
 from datetime import datetime
 from typing import Optional
 from ..models import KoreaderAnnotation, KoreaderAnnotationDeviceState
-from src.utils.audio_bookmark_sources import AUDIO_BOOKMARK_SOURCES
+from src.utils.audio_bookmark_sources import AUDIO_BOOKMARK_SOURCES, AUDIO_NOTE_MARKER
 from src.utils.time_utils import utcnow
 import logging
 
@@ -99,11 +99,16 @@ class AnnotationsMixin:
         match = re.search(r"/DocFragment\[(\d+)\]", str(pos0 or ""))
         return int(match.group(1)) if match else None
 
-    def _match_spoke_row_by_content(self, session, user_id, doc_md5: str, fields: dict) -> Optional[KoreaderAnnotation]:
+    def _match_spoke_row_by_content(self, session, user_id, doc_md5: str, fields: dict,
+                                    server_id_field: Optional[str] = None,
+                                    spoke_id=None) -> Optional[KoreaderAnnotation]:
         """Fallback identity match for lossy-position spokes: a CFI round-trip
         never reproduces the device's xpointer serialization, so ann_key
         lookups miss. Match by the highlighted text within the same
-        DocFragment instead — only when the match is unambiguous."""
+        DocFragment instead — only when the match is unambiguous. A row this
+        spoke already binds to another id is never a candidate, and a copy of
+        an audiobook bookmark (its note carries the marker) only finds the
+        generated row it came from."""
         text = fields.get("text")
         if not text:
             return None
@@ -117,8 +122,12 @@ class AnnotationsMixin:
             )
             .all()
         )
+        generated_copy = str(fields.get("note") or "").startswith(AUDIO_NOTE_MARKER)
         candidates = [r for r in candidates
-                      if r.source_device not in AUDIO_BOOKMARK_SOURCES and not self._is_point(r)]
+                      if (r.source_device in AUDIO_BOOKMARK_SOURCES) == generated_copy and not self._is_point(r)]
+        if server_id_field:
+            bound_to = {None} if spoke_id is None else {None, int(spoke_id)}
+            candidates = [r for r in candidates if getattr(r, server_id_field, None) in bound_to]
         fragment = self._doc_fragment_index(fields.get("pos0"))
         if fragment is not None:
             candidates = [r for r in candidates if self._doc_fragment_index(r.pos0) == fragment]
@@ -549,7 +558,8 @@ class AnnotationsMixin:
                                 trust_positions: bool = True,
                                 content_fallback: bool = True,
                                 scope_to_book: bool = False,
-                                keep_unsent_edits: bool = False) -> dict:
+                                keep_unsent_edits: bool = False,
+                                merge_keys: tuple = ("drawer", "color", "note")) -> dict:
         """Apply a spoke's (e.g. BookOrbit's) toApply delta into the canonical store.
 
         ``trust_positions=False`` is for spokes whose positions are lossy
@@ -568,7 +578,8 @@ class AnnotationsMixin:
         ``keep_unsent_edits`` is for a spoke that pulls its whole list after
         pushing: a row changed here that the spoke hasn't acked keeps its
         content and stays unacked, so the next push sends it instead of the
-        spoke's older copy undoing it.
+        spoke's older copy undoing it. ``merge_keys`` names the content a lossy
+        spoke may change on an existing row (one that sends no style omits drawer).
 
         Returns the ack payload data: applied [{serverId, version}] and deleted
         [{serverId}] to report back to the spoke."""
@@ -606,7 +617,8 @@ class AnnotationsMixin:
                         .first()
                     )
                 if row is None and not trust_positions and content_fallback:
-                    row = self._match_spoke_row_by_content(session, user_id, doc_md5, fields)
+                    row = self._match_spoke_row_by_content(session, user_id, doc_md5, fields,
+                                                           server_id_field, spoke_id)
 
                 if row is not None and row.deleted and not trust_positions:
                     # Stale remote echo of a locally tombstoned annotation —
@@ -667,7 +679,7 @@ class AnnotationsMixin:
                         # the spoke's round-tripped position is a lossy
                         # projection, not an edit. Merge only what the spoke
                         # can legitimately change.
-                        content_keys = ("drawer", "color", "note")
+                        content_keys = merge_keys
                         if not unsent and any(getattr(row, key) != fields.get(key) for key in content_keys):
                             for key in content_keys:
                                 setattr(row, key, fields.get(key))
