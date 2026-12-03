@@ -28,7 +28,10 @@ class TestStatsBarHeights(unittest.TestCase):
                 track = _rule(css, ".bar-track")
                 self.assertIn("flex: 1", track)
                 self.assertIn("min-height: 0", track)
-                self.assertIn("flex-shrink: 0", _rule(css, ".bar-label"))
+                label = _rule(css, ".bar-label")
+                self.assertIn("flex-shrink: 0", label)
+                # Every label takes the same height, empty or not, so all bars share a baseline.
+                self.assertIn("height: 14px", label)
                 # Empty months/hours use the theme's line colour, not white.
                 self.assertNotIn("255,255,255", _rule(css, ".bar-fill.muted"))
 
