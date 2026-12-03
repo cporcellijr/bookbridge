@@ -56,18 +56,19 @@ class TestListeningHours(unittest.TestCase):
             [{"startedAt": 2_000_000, "timeListening": 30.5}, {"startedAt": 3_000_000}],
             [{"startedAt": 0, "timeListening": 99}],  # short page: undated, so skipped
         ]
-        intervals = reading_stats._abs_listening_intervals(client, per_page=2, max_pages=5)
+        sessions = reading_stats._fetch_abs_stats_sessions(client, per_page=2, max_pages=5)
+        intervals = reading_stats._abs_listening_intervals(sessions)
         self.assertEqual(intervals, [(1000, 60.0), (2000, 30.5), (3000, 0.0)])
         self.assertEqual(client.get_listening_sessions.call_count, 3)
 
     def test_abs_sessions_stop_at_the_page_cap_and_on_errors(self):
         capped = MagicMock()
         capped.get_listening_sessions.return_value = [{"startedAt": 1_000_000, "timeListening": 1}]
-        reading_stats._abs_listening_intervals(capped, per_page=1, max_pages=3)
+        reading_stats._fetch_abs_stats_sessions(capped, per_page=1, max_pages=3)
         self.assertEqual(capped.get_listening_sessions.call_count, 3)
         broken = MagicMock()
         broken.get_listening_sessions.return_value = None
-        self.assertEqual(reading_stats._abs_listening_intervals(broken), [])
+        self.assertEqual(reading_stats._fetch_abs_stats_sessions(broken), [])
 
     def test_a_failure_leaves_an_empty_chart(self):
         web = MagicMock()
@@ -124,6 +125,8 @@ class TestChartColours(unittest.TestCase):
                 self.assertIn("var(--listening)", _rule(css, ".bar-seg.listening"))
                 cell = _rule(css, '.heatmap-cell[class*="level-"]')
                 self.assertIn("var(--listening) var(--mix, 0%), var(--reading)", cell)
+                self.assertIn("@supports not (color: color-mix(", css)
+                self.assertIn("opacity: var(--strength)", css)
                 for level in range(1, 5):
                     rule = _rule(css, f".heatmap-cell.level-{level}")
                     self.assertIn("--strength", rule)

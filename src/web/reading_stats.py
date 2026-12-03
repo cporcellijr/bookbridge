@@ -1,5 +1,6 @@
 """C35 helpers extracted from web_server with no behavior change."""
 
+import math
 from importlib import import_module
 
 _WEB_MODULE = None
@@ -152,6 +153,8 @@ def _summarize_activity(daily, total_seconds, total_days, reference_date):
 
 def _normalize_listening_session(session_data):
     metadata = session_data.get("mediaMetadata") or {}
+    if not isinstance(metadata, dict):
+        metadata = {}
     started_at = int((session_data.get("startedAt") or 0) / 1000)
     ended_at = int((session_data.get("updatedAt") or 0) / 1000) or started_at
     return {
@@ -292,7 +295,21 @@ def _build_listening_book_list():
     return result
 
 
-def _abs_last_listened(abs_client, item_ids, per_page=100, max_pages=10):
+def _abs_session_pages(abs_client, per_page=100, max_pages=10):
+    for page in range(max_pages):
+        try:
+            batch = abs_client.get_listening_sessions(limit=per_page, page=page)
+        except Exception:
+            _web_server().logger.warning("Stats: listening sessions page %s unavailable", page, exc_info=True)
+            break
+        if not isinstance(batch, list):
+            break
+        yield batch
+        if len(batch) < per_page:
+            break
+
+
+def _abs_last_listened(abs_client, item_ids, per_page=100, max_pages=10, *, sessions=None):
     """Epoch seconds of each item's newest ABS listening session.
 
     ABS returns sessions newest first, so paging stops once every item has a date.
@@ -300,17 +317,18 @@ def _abs_last_listened(abs_client, item_ids, per_page=100, max_pages=10):
     """
     wanted = set(item_ids or ())
     found = {}
-    for page in range(max_pages):
-        if not wanted - found.keys():
-            break
-        sessions = abs_client.get_listening_sessions(limit=per_page, page=page)
-        if not isinstance(sessions, list):
-            break
-        for session in sessions:
+    if not wanted:
+        return found
+    pages = (sessions,) if sessions is not None else _abs_session_pages(abs_client, per_page, max_pages)
+    for batch in pages:
+        for session in batch:
             item_id = session.get("libraryItemId") if isinstance(session, dict) else None
-            if item_id in wanted and item_id not in found and session.get("updatedAt"):
-                found[item_id] = int(session["updatedAt"]) // 1000
-        if len(sessions) < per_page:
+            if isinstance(item_id, str) and item_id in wanted and item_id not in found and session.get("updatedAt"):
+                try:
+                    found[item_id] = int(session["updatedAt"]) // 1000
+                except (TypeError, ValueError, OverflowError):
+                    continue
+        if wanted.issubset(found):
             break
     return found
 
@@ -415,31 +433,41 @@ def _listening_hours(intervals, tz):
     """Listening time by local hour of day from (start epoch, seconds) pairs."""
     buckets = _hour_buckets()
     for start_epoch, seconds in intervals:
-        _spread_over_hours(buckets, start_epoch, seconds, tz)
+        try:
+            _spread_over_hours(buckets, start_epoch, seconds, tz)
+        except (OSError, OverflowError, ValueError):
+            continue
     return buckets
 
 
-def _abs_listening_intervals(abs_client, per_page=100, max_pages=10):
-    """(start epoch, seconds) of the user's newest ABS listening sessions, up to the page cap."""
+def _abs_listening_intervals(sessions):
+    """Convert the reader's ABS sessions to (start epoch, seconds) pairs."""
     intervals = []
-    for page in range(max_pages):
-        sessions = abs_client.get_listening_sessions(limit=per_page, page=page)
-        if not isinstance(sessions, list):
-            break
-        for session in sessions:
-            if isinstance(session, dict) and session.get("startedAt"):
-                intervals.append((int(session["startedAt"]) // 1000, float(session.get("timeListening") or 0)))
-        if len(sessions) < per_page:
-            break
+    for session in sessions:
+        if not isinstance(session, dict):
+            continue
+        try:
+            if session.get("startedAt"):
+                start = int(session["startedAt"]) // 1000
+                seconds = float(session.get("timeListening") or 0)
+                if math.isfinite(seconds):
+                    intervals.append((start, seconds))
+        except (TypeError, ValueError, OverflowError):
+            continue
     return intervals
 
 
-def _build_listening_hour_histogram(abs_client, tz):
+def _fetch_abs_stats_sessions(abs_client, per_page=100, max_pages=10):
+    """Fetch one bounded, newest-first session set for all listening stats views."""
+    return [session for batch in _abs_session_pages(abs_client, per_page, max_pages) for session in batch]
+
+
+def _build_listening_hour_histogram(sessions, tz):
     """Time of day for listening; an empty chart rather than no listening stats if it fails."""
     web = _web_server()
     try:
         intervals = (
-            _abs_listening_intervals(abs_client) if abs_client is not None
+            _abs_listening_intervals(sessions) if sessions is not None
             else web.database_service.get_listening_intervals()
         )
         return _listening_hours(intervals, tz)
@@ -513,15 +541,24 @@ def _build_listening_stats_payload(tz):
         for key, value in all_days.items()
     ])
 
+    abs_sessions = None
     if use_abs:
-        recent_sessions = raw_stats.get("recentSessions")
-        if not isinstance(recent_sessions, list) or not recent_sessions:
-            recent_sessions = abs_client.get_listening_sessions(limit=10)
-        normalized_sessions = [
-            _normalize_listening_session(session_data)
-            for session_data in (recent_sessions or [])[:10]
-            if isinstance(session_data, dict)
-        ]
+        abs_sessions = _fetch_abs_stats_sessions(abs_client)
+        normalized_sessions = []
+        for recent_sessions in (raw_stats.get("recentSessions"), abs_sessions):
+            if not isinstance(recent_sessions, list):
+                continue
+            for session_data in recent_sessions:
+                if not isinstance(session_data, dict):
+                    continue
+                try:
+                    normalized_sessions.append(_normalize_listening_session(session_data))
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                if len(normalized_sessions) == 10:
+                    break
+            if normalized_sessions:
+                break
     else:
         normalized_sessions = web.database_service.get_recent_listening_sessions(10)
 
@@ -536,7 +573,7 @@ def _build_listening_stats_payload(tz):
         finished_books = _abs_finished_books(progress, raw_stats.get("items"), tz, abs_client)
         items = raw_stats.get("items") or {}
         books = _abs_listening_book_list(
-            items, _abs_last_listened(abs_client, set(items)),
+            items, _abs_last_listened(abs_client, set(items), sessions=abs_sessions),
             {book.abs_id: book.abs_title for book in web.database_service.get_all_books()},
         )
     else:
@@ -560,7 +597,7 @@ def _build_listening_stats_payload(tz):
             session.get("absId") for session in normalized_sessions if session.get("absId")
         }),
         "books": books,
-        "hourHistogram": _build_listening_hour_histogram(abs_client if use_abs else None, tz),
+        "hourHistogram": _build_listening_hour_histogram(abs_sessions, tz),
         "yearlyRecap": _build_listening_yearly_recap(all_days, web.datetime.now(tz).year, finished_books, tz),
     }
 

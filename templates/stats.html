@@ -84,6 +84,10 @@
     .heatmap-cell.level-2 { --strength: 55%; }
     .heatmap-cell.level-3 { --strength: 78%; }
     .heatmap-cell.level-4 { --strength: 100%; box-shadow: 0 0 12px color-mix(in srgb, var(--cell) 30%, transparent); }
+    @supports not (color: color-mix(in srgb, red, blue)) {
+        .heatmap-cell[class*="level-"] { background: var(--reading); opacity: var(--strength); }
+        [data-activity="listening"] .heatmap-cell[class*="level-"] { background: var(--listening); }
+    }
     .heatmap-cell.is-clickable { cursor: pointer; transition: transform .15s ease, border-color .15s ease, box-shadow .15s ease; }
     .heatmap-cell.is-clickable:hover,
     .heatmap-cell.is-clickable:focus-visible { transform: translateY(-1px) scale(1.08); border-color: var(--muted-soft); outline: none; }
@@ -201,7 +205,7 @@
     .key-swatch { display: inline-block; width: 10px; height: 10px; border-radius: 3px; }
     .key-swatch.reading { background: var(--reading); }
     .key-swatch.listening { background: var(--listening); }
-    .key-swatch.both { background: color-mix(in srgb, var(--listening) 50%, var(--reading)); }
+    .key-swatch.both { background: var(--reading); background: color-mix(in srgb, var(--listening) 50%, var(--reading)); }
     .recap-toolbar { display: flex; align-items: center; gap: 10px; }
     .recap-year-btn { background: rgba(255,255,255,.06); border: 1px solid var(--border); color: var(--text);
         border-radius: 8px; width: 30px; height: 30px; cursor: pointer; font-size: 16px; line-height: 1; }

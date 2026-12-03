@@ -33,6 +33,7 @@ class TestStatsChartTheme(unittest.TestCase):
             r'observe\(document\.documentElement, \{ attributes: true, attributeFilter: \["data-theme"\] \}\)',
             self.source,
         ))
+        self.assertIn('state.chart.update("none")', self.source)
 
 
 if __name__ == "__main__":

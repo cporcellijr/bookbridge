@@ -15,17 +15,20 @@ All notable changes to BookBridge will be documented in this file.
 
 - **See your highlights on the book page, and keep them as Markdown.** In the New interface, a book's page
   now has a **Highlights** section: your highlights and notes from KOReader and the other apps BookBridge
-  syncs with, in reading order and grouped by chapter, with **Download as Markdown**. Turn on **Highlights export** in My Integrations and BookBridge also keeps a
-  Markdown file per book in your own folder, updated on the highlight sync schedule. It only rewrites its own
-  part of each file, so notes you add around it stay; point the export folder at an Obsidian vault to read
-  them there. Off by default.
+  syncs with, in reading order and grouped by chapter, with **Download as Markdown**. Turn on **Highlights
+  export** in My Integrations and BookBridge also keeps a Markdown file per book in a private `user-<id>`
+  folder, updated on the highlight sync schedule. An optional subfolder stays inside that private folder.
+  BookBridge preserves all text outside its managed markers, uses stable identity-based filenames, and
+  treats reader text as literal Markdown. The export is off by default. Contributed by
+  [@jeffhammett](https://github.com/jeffhammett) in #640.
 
 - **Stats tells reading from listening.** On the Combined tab, the Year in review and Time of day bars
   stack reading (blue) and listening (purple) like Weekly activity, and each Last 12 months day runs from blue
   to purple by how much of it was listening, its strength still showing how long. Time of day now counts
   audiobook listening too, from Audiobookshelf's listening sessions (the newest 1,000) or BookBridge's own,
   and appears on the Listening tab as well. The Reading tab now has the Last 12 months heatmap too, under its
-  calendar; click a day to see what you read.
+  calendar, where you can click a day to see what you read.
+  Contributed by [@jeffhammett](https://github.com/jeffhammett) in #644.
 
 - **KOReader dog-ears sync between devices and become audiobook bookmarks.** Turn on **Sync my
   KOReader page bookmarks (dog-ears) between my devices** under Audiobook bookmarks in Account
@@ -92,21 +95,18 @@ All notable changes to BookBridge will be documented in this file.
 
 - **The Stats chart is readable on the day theme.** Its dates, durations, legend and gridlines were drawn
   in white, so on the day theme only the legend's colour boxes showed, floating above the bars. They now
-  take the theme's colours, and the chart redraws when you switch themes.
+  take the theme's colours when you switch themes and keep your legend selection.
+  Contributed by [@jeffhammett](https://github.com/jeffhammett) in #641.
 
 - **Stats shows the whole year in Last 12 months.** The heatmap shared a row with Recent sessions, so only
   about five months fitted and the rest was hidden off to the side. It now has a row of its own, and days with
-  no activity show as empty squares on the day theme too.
+  no activity show as empty squares on the day theme too. Recent sessions scrolls within its panel and
+  long titles fit on phones. Contributed by [@jeffhammett](https://github.com/jeffhammett) in #643.
 
 - **Stats bar charts show their bars again.** The Year in review months and the Time of day hours were
   drawn as thin lines at the bottom of the chart, whatever the time, because each bar's height had nothing
   to be measured against. They now rise to their share of the busiest month or hour, and empty ones show
-  faintly on the day theme too.
-
-- **Stats shows the whole year in Last 12 months.** The heatmap shared a row with Recent sessions, so only
-  about five months fitted and the rest was hidden off to the side. It now has a row of its own, and days with
-  no activity show as empty squares on the day theme too.
-
+  faintly on the day theme too. Contributed by [@jeffhammett](https://github.com/jeffhammett) in #642.
 
 - **A highlight note edited on your e-reader is no longer undone by BookFusion or Grimmory.** If the
   edit couldn't be sent right away, or landed while BookBridge was already sending, the next pull put

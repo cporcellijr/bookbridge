@@ -87,12 +87,16 @@
         }
     };
 
-    // Redraw the chart in the new colours when the theme changes (the toggle, or "auto" following the system).
+    // Update the colours while keeping the reader's selection in the legend.
     new MutationObserver(() => {
-        if (!state.chart || !state.chartDataset) return;
-        const dataset = state.chartDataset;
-        destroyChart();
-        renderChart(dataset);
+        if (!state.chart) return;
+        const colors = chartColors();
+        const { plugins, scales } = state.chart.options;
+        plugins.legend.labels.color = colors.text;
+        scales.x.ticks.color = colors.text;
+        scales.y.ticks.color = colors.text;
+        scales.y.grid.color = colors.grid;
+        state.chart.update("none");
     }).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
 
     function destroyChart() {
@@ -621,7 +625,7 @@
         }
 
         return `
-            <section class="panel" id="heatmap-panel" style="--mix:${state.activeTab === "listening" ? 100 : state.activeTab === "combined" ? 50 : 0}%">
+            <section class="panel" id="heatmap-panel" data-activity="${state.activeTab}" style="--mix:${state.activeTab === "listening" ? 100 : state.activeTab === "combined" ? 50 : 0}%">
                 <div class="panel-head"><h3>${escapeHtml(title)}</h3><span>${escapeHtml(readingInteractive ? bbFormat({{ _('{range} · Click a day to see books')|tojson }}, { range }) : range)}</span></div>
                 <div class="heatmap-shell">
                     <div class="heatmap-main">
@@ -660,7 +664,6 @@
     function renderChart(dataset) {
         const canvas = document.getElementById("activity-chart");
         if (!canvas) return;
-        state.chartDataset = dataset;
         const colors = chartColors();
 
         const rows = Array.isArray(dataset.daily) ? dataset.daily : [];
