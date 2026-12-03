@@ -2037,10 +2037,10 @@ class CleanFlaskIntegrationTest(unittest.TestCase):
                            source="BookOrbit", source_id="6139"),
         ]
 
-        def audio_search(query):
+        def audio_search(query, fuzzy=False):
             return [audio] if query.lower() in plain.lower() else []
 
-        def ebook_search(query):
+        def ebook_search(query, fuzzy=False):
             return [book for book in ebooks if query.lower() in book.title.lower()]
 
         with patch("src.web.suggestions_audio_catalog.get_searchable_audiobooks", side_effect=audio_search), \
@@ -3383,7 +3383,7 @@ class TestEbookSearchProviderPreference(unittest.TestCase):
         from types import SimpleNamespace
         fname = "Transmutation - Robin T. Hale (2026).epub"
 
-        def fake_search(term):
+        def fake_search(term, fuzzy=False):
             # Only the bare title matches BookOrbit; the filename-stem term hits only the local file.
             if term == "sublimation":
                 return [SimpleNamespace(name=fname, source="BookOrbit", source_id="42")]
@@ -3399,7 +3399,7 @@ class TestEbookSearchProviderPreference(unittest.TestCase):
         import src.web_server as ws
         from types import SimpleNamespace
 
-        def fake_search(term):
+        def fake_search(term, fuzzy=False):
             return [SimpleNamespace(name="OnlyLocal.epub", source="Local File", source_id=None)]
 
         with patch("src.web.suggestions_ebook_catalog.get_searchable_ebooks", side_effect=fake_search):
@@ -3412,7 +3412,7 @@ class TestEbookSearchProviderPreference(unittest.TestCase):
         import src.web_server as ws
         from types import SimpleNamespace
 
-        def fake_search(term):
+        def fake_search(term, fuzzy=False):
             if term == "first time caller":
                 return [SimpleNamespace(name="First Time Caller.epub", source="BookOrbit", source_id="42")]
             return []
@@ -3427,7 +3427,7 @@ class TestEbookSearchProviderPreference(unittest.TestCase):
         import src.web_server as ws
         from types import SimpleNamespace
 
-        def fake_search(term):
+        def fake_search(term, fuzzy=False):
             if term == "First Time Caller":
                 return [SimpleNamespace(name="First Time Caller.epub", source="BookOrbit", source_id="42")]
             return []

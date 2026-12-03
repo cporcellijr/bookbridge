@@ -80,7 +80,7 @@ def _series_label(series_name: str | None, series_index: str | int | float | Non
 class AudioSourceAdapter:
     source_name = ""
 
-    def search(self, query: str, *, strict: bool = False) -> list[AudioResult]:
+    def search(self, query: str, *, strict: bool = False, fuzzy: bool = False) -> list[AudioResult]:
         raise NotImplementedError
 
     def get_metadata(self, source_id: str) -> Optional[dict]:
@@ -207,7 +207,7 @@ class ABSAudioSourceAdapter(AudioSourceAdapter):
                 return text
         return ""
 
-    def search(self, query: str, *, strict: bool = False) -> list[AudioResult]:
+    def search(self, query: str, *, strict: bool = False, fuzzy: bool = False) -> list[AudioResult]:
         library_scope = self._parse_library_scope()
         query_mode = bool(query)
         if self.catalog_items is not None or not query_mode:
@@ -424,7 +424,7 @@ class BookLoreAudioSourceAdapter(AudioSourceAdapter):
                 return text
         return ""
 
-    def search(self, query: str, *, strict: bool = False) -> list[AudioResult]:
+    def search(self, query: str, *, strict: bool = False, fuzzy: bool = False) -> list[AudioResult]:
         results: list[AudioResult] = []
         include_info = bool(query and query.strip())
         if self.catalog_items is not None:
@@ -822,10 +822,10 @@ class BookOrbitAudioSourceAdapter(AudioSourceAdapter):
         self.bookorbit_client = bookorbit_client
         self.data_dir = Path(data_dir)
 
-    def search(self, query: str, *, strict: bool = False) -> list[AudioResult]:
+    def search(self, query: str, *, strict: bool = False, fuzzy: bool = False) -> list[AudioResult]:
         results: list[AudioResult] = []
         books = (self.bookorbit_client.search_audiobooks(query, strict=True) if strict
-                 else self.bookorbit_client.search_audiobooks(query))
+                 else self.bookorbit_client.search_audiobooks(query, fuzzy=fuzzy))
         for book in books:
             book_id = book.get("id")
             if book_id is None:

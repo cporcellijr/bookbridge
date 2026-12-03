@@ -56,8 +56,8 @@ def _suggestions_search_results(
         audiobooks, ebooks, search = review_pair
         mode = "review"
     elif search:
-        audiobooks = web._search_audiobooks_with_fallback(search)
-        ebooks = web._search_ebooks_with_fallback(search)
+        audiobooks = web._search_audiobooks_with_fallback(search, fuzzy=True)
+        ebooks = web._search_ebooks_with_fallback(search, fuzzy=True)
         ebooks.sort(key=lambda x: x.name.lower())
         ebooks = web._promote_authoritative_ebook_matches(audiobooks, ebooks)
 

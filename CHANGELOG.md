@@ -8,6 +8,11 @@ All notable changes to BookBridge will be documented in this file.
 
 ### Added
 
+- **Smarter BookOrbit search in Discover Search and Forge.** Type the author, title and book number in any
+  order ("bruce sentar dungeon 302"), part of a word, a word with a small typo, or an ISBN, and the BookOrbit
+  book now turns up. Before, BookOrbit only found books whose title or author contained your exact words in
+  that order. Automatic pairing still uses the strict matching it always has.
+
 - **KOReader dog-ears sync between devices and become audiobook bookmarks.** Turn on **Sync my
   KOReader page bookmarks (dog-ears) between my devices** under Audiobook bookmarks in Account
   Integrations and update Bridge Sync to 0.9.27. A dog-ear you add or remove shows up on your other

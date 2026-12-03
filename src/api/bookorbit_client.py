@@ -444,8 +444,10 @@ class BookOrbitClient:
         return {
             "id": book_id,
             "title": (book.get("title") or "").strip(),
+            "subtitle": (book.get("subtitle") or "").strip(),
             "authors": self._format_authors(book.get("authors")),
             "language": str(book.get("language") or "").strip(),
+            "isbn13": book.get("isbn13"),
             "seriesName": book.get("seriesName"),
             "seriesIndex": book.get("seriesIndex"),
             "seriesId": book.get("seriesId"),
@@ -657,6 +659,29 @@ class BookOrbitClient:
             raise BookOrbitHashUnresolved("BookOrbit catalog search may have reached its result limit")
         return data if isinstance(data, list) else []
 
+    def _with_catalog_hits(self, hits: list, query: str, kind: str, limit: int) -> list:
+        """``hits`` plus cached-listing books of ``kind`` a typed search matches, best first.
+
+        BookOrbit's own search wants the words as one phrase from one field, so
+        "author title number" finds nothing; the cached listing fills that gap.
+        """
+        from src.utils.string_utils import catalog_search_score
+
+        seen = {str(hit.get("id")) for hit in hits if isinstance(hit, dict)}
+        scored = []
+        for info in self.get_all_books():
+            if str(info.get("id")) in seen or not self._info_offers_kind(info, kind):
+                continue
+            score = catalog_search_score(
+                query, info.get("title"), info.get("subtitle"), info.get("authors"),
+                info.get("seriesName"), info.get("seriesIndex"), isbn=info.get("isbn13"),
+            )
+            if score:
+                scored.append((score, info))
+        scored.sort(key=lambda pair: (-pair[0], pair[1].get("title") or ""))
+        fmt_key = "ebookFormat" if kind == "ebook" else "audioFormat"
+        return hits + [dict(info, formats=[info.get(fmt_key)]) for _score, info in scored[:limit]]
+
     @staticmethod
     def _hit_is_ebook(hit: dict) -> bool:
         return any(str(f).lower() in _EBOOK_FORMATS for f in (hit.get("formats") or []))
@@ -671,15 +696,20 @@ class BookOrbitClient:
         Returns raw hit dicts ``{id, title, authors, formats:[...]}``."""
         return self._search_raw(search_term, limit)
 
-    def search_ebooks(self, search_term: str, limit: int = 20, *, strict: bool = False, include_files: bool = False) -> list:
+    def search_ebooks(self, search_term: str, limit: int = 20, *, strict: bool = False,
+                      include_files: bool = False, fuzzy: bool = False) -> list:
         """Targeted server-side ebook search for the manual-match picker.
 
         Mirrors BookloreClient.search_books: query BookOrbit's metadata search,
         keep ebook-format hits, and enrich just those few with their filename.
         Returns normalized metadata including language when BookOrbit supplies it.
+        ``fuzzy`` (searches a person types only) adds word, typo and ISBN matches
+        from the cached listing; it is ignored with ``strict``.
         """
         out = []
         hits = self._search_raw(search_term, limit, strict=True) if strict else self._search_raw(search_term, limit)
+        if fuzzy and not strict:
+            hits = self._with_catalog_hits(hits, search_term, "ebook", limit)
         for hit in hits:
             if not isinstance(hit, dict) or not self._hit_is_ebook(hit):
                 continue
@@ -704,14 +734,16 @@ class BookOrbitClient:
                 raise RuntimeError("BookOrbit ebook search result could not be verified")
         return out
 
-    def search_audiobooks(self, search_term: str, limit: int = 20, *, strict: bool = False) -> list:
+    def search_audiobooks(self, search_term: str, limit: int = 20, *, strict: bool = False,
+                          fuzzy: bool = False) -> list:
         """Audiobook picker search: ``{id, title, authors, duration_seconds, num_files}``.
 
         With a query, runs the server-side metadata search, keeps audio-format
         hits, and enriches just those few with duration/track-count from the
         per-book detail. An empty query lists every cached audiobook WITHOUT
         detail enrichment (a detail call per book would hit the request
-        throttle on a large library — mirrors get_all_ebooks).
+        throttle on a large library — mirrors get_all_ebooks). ``fuzzy`` works
+        as in ``search_ebooks``.
         Returns dicts with keys: id, title, authors, duration_seconds, num_files,
         total_size_bytes, subtitle, language, seriesName, seriesIndex.
         """
@@ -734,6 +766,8 @@ class BookOrbitClient:
 
         out = []
         hits = self._search_raw(safe_term, limit, strict=True) if strict else self._search_raw(safe_term, limit)
+        if fuzzy and not strict:
+            hits = self._with_catalog_hits(hits, safe_term, "audiobook", limit)
         for hit in hits:
             if not isinstance(hit, dict) or not self._hit_is_audiobook(hit):
                 continue

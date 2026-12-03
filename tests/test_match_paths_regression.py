@@ -3086,7 +3086,7 @@ class TestMatchPathsRegression(unittest.TestCase):
         ebooks = self._little_eyes_watch_suggestion(origin=None)
         with patch("src.web_server._search_ebooks_with_fallback", return_value=ebooks) as search,                 patch("src.web_server._search_audiobooks_with_fallback", return_value=[]):
             self.client.get("/api/suggestions/search?q=Little+Eve&review=bookorbit:5512")
-        search.assert_called_once_with("little eve")
+        search.assert_called_once_with("little eve", fuzzy=True)
 
     def test_approving_another_book_from_the_watched_library_leaves_the_shelf_alone(self):
         self._little_eyes_watch_suggestion()
