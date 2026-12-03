@@ -20,6 +20,13 @@ All notable changes to BookBridge will be documented in this file.
   part of each file, so notes you add around it stay; point the export folder at an Obsidian vault to read
   them there. Off by default.
 
+- **Stats tells reading from listening.** On the Combined tab, the Year in review and Time of day bars
+  stack reading (blue) and listening (purple) like Weekly activity, and each Last 12 months day runs from blue
+  to purple by how much of it was listening, its strength still showing how long. Time of day now counts
+  audiobook listening too, from Audiobookshelf's listening sessions (the newest 1,000) or BookBridge's own,
+  and appears on the Listening tab as well. The Reading tab now has the Last 12 months heatmap too, under its
+  calendar; click a day to see what you read.
+
 - **KOReader dog-ears sync between devices and become audiobook bookmarks.** Turn on **Sync my
   KOReader page bookmarks (dog-ears) between my devices** under Audiobook bookmarks in Account
   Integrations and update Bridge Sync to 0.9.27. A dog-ear you add or remove shows up on your other
@@ -87,6 +94,10 @@ All notable changes to BookBridge will be documented in this file.
   in white, so on the day theme only the legend's colour boxes showed, floating above the bars. They now
   take the theme's colours, and the chart redraws when you switch themes.
 
+- **Stats shows the whole year in Last 12 months.** The heatmap shared a row with Recent sessions, so only
+  about five months fitted and the rest was hidden off to the side. It now has a row of its own, and days with
+  no activity show as empty squares on the day theme too.
+
 - **Stats bar charts show their bars again.** The Year in review months and the Time of day hours were
   drawn as thin lines at the bottom of the chart, whatever the time, because each bar's height had nothing
   to be measured against. They now rise to their share of the busiest month or hour, and empty ones show
@@ -95,6 +106,7 @@ All notable changes to BookBridge will be documented in this file.
 - **Stats shows the whole year in Last 12 months.** The heatmap shared a row with Recent sessions, so only
   about five months fitted and the rest was hidden off to the side. It now has a row of its own, and days with
   no activity show as empty squares on the day theme too.
+
 
 - **A highlight note edited on your e-reader is no longer undone by BookFusion or Grimmory.** If the
   edit couldn't be sent right away, or landed while BookBridge was already sending, the next pull put

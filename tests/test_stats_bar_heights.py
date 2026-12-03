@@ -37,9 +37,9 @@ class TestStatsBarHeights(unittest.TestCase):
 
     def test_every_bar_is_wrapped_in_a_track(self):
         source = SCRIPT.read_text(encoding="utf-8")
-        fills = re.findall(r'<div class="bar-fill ', source)
-        wrapped = re.findall(r'<div class="bar-track"><div class="bar-fill ', source)
-        self.assertEqual(len(fills), 2)
+        fills = re.findall(r'<div class="bar-fill\b', source)
+        wrapped = re.findall(r'<div class="bar-track"><div class="bar-fill\b', source)
+        self.assertGreaterEqual(len(fills), 1)
         self.assertEqual(len(wrapped), len(fills))
 
 

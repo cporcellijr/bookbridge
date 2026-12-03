@@ -388,6 +388,84 @@ def _abs_book_listening_detail(abs_client, abs_id, session_limit=40, max_pages=2
     }
 
 
+# A session longer than a day is bad data; spreading it further would only skew the chart.
+_MAX_SESSION_SECONDS_FOR_HOURS = 24 * 3600
+
+
+def _hour_buckets():
+    return [{"hour": hour, "seconds": 0} for hour in range(24)]
+
+
+def _spread_over_hours(buckets, start_epoch, seconds, tz):
+    """Add a session to the local hour-of-day buckets, split at each hour it runs past."""
+    web = _web_server()
+    remaining = min(int(max(seconds or 0, 0)), _MAX_SESSION_SECONDS_FOR_HOURS)
+    moment = float(start_epoch or 0)
+    if moment <= 0:
+        return
+    while remaining > 0:
+        local = web.datetime.fromtimestamp(moment, tz)
+        chunk = min(remaining, 3600 - (local.minute * 60 + local.second))
+        buckets[local.hour]["seconds"] += chunk
+        remaining -= chunk
+        moment += chunk
+
+
+def _listening_hours(intervals, tz):
+    """Listening time by local hour of day from (start epoch, seconds) pairs."""
+    buckets = _hour_buckets()
+    for start_epoch, seconds in intervals:
+        _spread_over_hours(buckets, start_epoch, seconds, tz)
+    return buckets
+
+
+def _abs_listening_intervals(abs_client, per_page=100, max_pages=10):
+    """(start epoch, seconds) of the user's newest ABS listening sessions, up to the page cap."""
+    intervals = []
+    for page in range(max_pages):
+        sessions = abs_client.get_listening_sessions(limit=per_page, page=page)
+        if not isinstance(sessions, list):
+            break
+        for session in sessions:
+            if isinstance(session, dict) and session.get("startedAt"):
+                intervals.append((int(session["startedAt"]) // 1000, float(session.get("timeListening") or 0)))
+        if len(sessions) < per_page:
+            break
+    return intervals
+
+
+def _build_listening_hour_histogram(abs_client, tz):
+    """Time of day for listening; an empty chart rather than no listening stats if it fails."""
+    web = _web_server()
+    try:
+        intervals = (
+            _abs_listening_intervals(abs_client) if abs_client is not None
+            else web.database_service.get_listening_intervals()
+        )
+        return _listening_hours(intervals, tz)
+    except Exception as e:
+        web.logger.warning("Stats: listening time of day unavailable: %s", e, exc_info=True)
+        return _hour_buckets()
+
+
+def _merge_hour_histograms(listening_hours, reading_hours):
+    """Combined time of day, keeping each hour's reading and listening seconds apart."""
+    merged = [
+        {"hour": hour, "seconds": 0, "pages": 0, "readingSeconds": 0, "listeningSeconds": 0}
+        for hour in range(24)
+    ]
+    for rows, field in ((reading_hours, "readingSeconds"), (listening_hours, "listeningSeconds")):
+        for row in rows or []:
+            hour = int(row.get("hour", -1))
+            if hour not in range(24):
+                continue
+            merged[hour][field] += int(row.get("seconds") or 0)
+            merged[hour]["pages"] += int(row.get("pages") or 0)
+    for row in merged:
+        row["seconds"] = row["readingSeconds"] + row["listeningSeconds"]
+    return merged
+
+
 def _local_listening_stats(tz):
     """ABS-shaped listening stats from the bridge's own AUDIOBOOK sessions, or None if empty."""
     web = _web_server()
@@ -482,6 +560,7 @@ def _build_listening_stats_payload(tz):
             session.get("absId") for session in normalized_sessions if session.get("absId")
         }),
         "books": books,
+        "hourHistogram": _build_listening_hour_histogram(abs_client if use_abs else None, tz),
         "yearlyRecap": _build_listening_yearly_recap(all_days, web.datetime.now(tz).year, finished_books, tz),
     }
 
@@ -721,7 +800,10 @@ def _build_combined_stats_payload(listening, reading, tz):
         "daily": combined_daily,
         "heatmap": combined_heatmap,
         "recentSessions": combined_sessions,
-        "hourHistogram": (reading or {}).get("hourHistogram") or [],
+        "hourHistogram": _merge_hour_histograms(
+            (listening or {}).get("hourHistogram"),
+            (reading or {}).get("hourHistogram"),
+        ),
         "books": _merge_book_lists((reading or {}).get("books"), (listening or {}).get("books")),
         "yearlyRecap": _build_combined_yearly_recap(
             (reading or {}).get("yearlyRecap"),

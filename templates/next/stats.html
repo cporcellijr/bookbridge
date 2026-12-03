@@ -77,14 +77,19 @@
     .heatmap-grid { display: flex; gap: 4px; }
     .heatmap-cell { width: 12px; height: 12px; border-radius: 4px; background: var(--border); border: 1px solid transparent; }
     button.heatmap-cell { padding: 0; appearance: none; cursor: default; }
-    .heatmap-cell.level-1 { background: rgba(102,126,234,.28); }
-    .heatmap-cell.level-2 { background: rgba(102,126,234,.5); }
-    .heatmap-cell.level-3 { background: rgba(118,75,162,.68); }
-    .heatmap-cell.level-4 { background: rgba(155,124,255,.88); box-shadow: 0 0 12px rgba(155,124,255,.28); }
+    /* A day's colour runs from reading blue to listening purple by its listening share (--mix);
+       its level sets how strong. The panel's --mix colours the Less/More legend. */
+    .heatmap-cell[class*="level-"] { --cell: color-mix(in srgb, var(--listening) var(--mix, 0%), var(--reading));
+        background: color-mix(in srgb, var(--cell) var(--strength), transparent); }
+    .heatmap-cell.level-1 { --strength: 35%; }
+    .heatmap-cell.level-2 { --strength: 55%; }
+    .heatmap-cell.level-3 { --strength: 78%; }
+    .heatmap-cell.level-4 { --strength: 100%; box-shadow: 0 0 12px color-mix(in srgb, var(--cell) 30%, transparent); }
     .heatmap-cell.is-clickable { cursor: pointer; transition: transform .15s ease, border-color .15s ease, box-shadow .15s ease; }
     .heatmap-cell.is-clickable:hover,
     .heatmap-cell.is-clickable:focus-visible { transform: translateY(-1px) scale(1.08); border-color: var(--muted-soft); outline: none; }
-    .heatmap-legend { display: flex; justify-content: flex-end; align-items: center; gap: 8px; }
+    .heatmap-legend { display: flex; justify-content: flex-end; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .heatmap-legend .activity-key { margin: 0 auto 0 0; }
     .legend-swatches { display: inline-flex; gap: 4px; }
     .empty-state { padding: 38px 28px; text-align: center; }
     .empty-state h3 { font-size: 24px; margin-bottom: 10px; }
@@ -182,13 +187,22 @@
     .bar-col { flex: 1; align-self: stretch; display: flex; flex-direction: column; align-items: center; gap: 6px; min-width: 0; }
     /* The bar's percentage height needs a parent of known height: the track fills the column above the label. */
     .bar-track { flex: 1; min-height: 0; width: 100%; display: flex; align-items: flex-end; justify-content: center; }
-    .bar-fill { width: 100%; max-width: 26px; border-radius: 6px 6px 2px 2px;
-        background: linear-gradient(180deg, var(--reading) 0%, rgba(79,195,247,.35) 100%); min-height: 2px; transition: opacity .2s; }
-    .bar-fill.listening { background: linear-gradient(180deg, var(--listening) 0%, rgba(155,124,255,.35) 100%); }
+    .bar-fill { width: 100%; max-width: 26px; border-radius: 6px 6px 2px 2px; min-height: 2px; transition: opacity .2s;
+        display: flex; flex-direction: column; overflow: hidden; }
+    /* Stacked like Weekly activity: reading on top, listening below, each its share of the bar. */
+    .bar-seg { flex-basis: 0; min-height: 0; }
+    .bar-seg.reading { background: var(--reading); }
+    .bar-seg.listening { background: var(--listening); }
     .bar-fill.muted { background: var(--border); }
     .bar-col:hover .bar-fill { opacity: .82; }
     /* Fixed height: an empty label (Time of day labels every third hour) must not lower the bar's base. */
     .bar-label { flex-shrink: 0; height: 14px; line-height: 14px; font-size: 10px; color: var(--muted-soft); white-space: nowrap; }
+    .activity-key { display: flex; justify-content: flex-end; gap: 14px; margin-top: 10px; font-size: 12px; color: var(--muted-soft); }
+    .activity-key span { display: inline-flex; align-items: center; gap: 6px; }
+    .key-swatch { display: inline-block; width: 10px; height: 10px; border-radius: 3px; }
+    .key-swatch.reading { background: var(--reading); }
+    .key-swatch.listening { background: var(--listening); }
+    .key-swatch.both { background: color-mix(in srgb, var(--listening) 50%, var(--reading)); }
     .recap-toolbar { display: flex; align-items: center; gap: 10px; }
     .recap-year-btn { background: rgba(255,255,255,.06); border: 1px solid var(--border); color: var(--text);
         border-radius: 8px; width: 30px; height: 30px; cursor: pointer; font-size: 16px; line-height: 1; }
