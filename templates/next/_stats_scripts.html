@@ -471,7 +471,7 @@
             return `<section class="panel"><div class="panel-head"><h3>${escapeHtml({{ _('Recent sessions')|tojson }})}</h3><span>${escapeHtml({{ _('No recent activity')|tojson }})}</span></div><div class="empty-state"><h3>${escapeHtml({{ _('Nothing recent yet')|tojson }})}</h3><p>${escapeHtml({{ _('Recent reading or listening sessions will show up here as the bridge receives activity.')|tojson }})}</p></div></section>`;
         }
         return `
-            <section class="panel">
+            <section class="panel recent-panel">
                 <div class="panel-head"><h3>${escapeHtml({{ _('Recent sessions')|tojson }})}</h3><span>${escapeHtml({{ _('Newest activity first')|tojson }})}</span></div>
                 <div class="recent-list">
                     ${sessions.map(session => {
