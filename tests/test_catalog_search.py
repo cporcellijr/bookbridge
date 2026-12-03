@@ -105,6 +105,28 @@ def test_server_hits_stay_first_and_are_not_repeated():
     assert [b["id"] for b in client.search_ebooks("dungeon diving", fuzzy=True)] == [77]
 
 
+def _client_with_trailer_and_thriller():
+    client = _client_with_cached_book()
+    for book_id, title, subtitle in ((80, "Trailer Park Elves", ""), (81, "Black Swan", "A Thriller")):
+        client._book_cache[book_id] = client._build_light_info({
+            "id": book_id, "title": title, "subtitle": subtitle, "authors": [{"name": "Someone"}],
+            "files": [{"id": book_id * 10, "format": "epub", "filename": f"{title}.epub"}],
+        })
+    return client
+
+
+def test_word_search_does_not_add_typo_lookalikes():
+    """Searching "trailer" listed every "A Thriller" next to the Trailer Park books."""
+    client = _client_with_trailer_and_thriller()
+    assert [b["id"] for b in client.search_ebooks("trailer", fuzzy=True)] == [80]
+
+
+def test_typos_still_match_when_nothing_matches_as_typed():
+    client = _client_with_trailer_and_thriller()
+    assert [b["id"] for b in client.search_ebooks("sentr dungen 302", fuzzy=True)] == [77]
+    assert [b["id"] for b in client.search_ebooks("thrillr", fuzzy=True)] == [81]
+
+
 def _unconfigured():
     return MagicMock(is_configured=MagicMock(return_value=False))
 

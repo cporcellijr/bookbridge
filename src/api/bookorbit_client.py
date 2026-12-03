@@ -664,20 +664,24 @@ class BookOrbitClient:
 
         BookOrbit's own search wants the words as one phrase from one field, so
         "author title number" finds nothing; the cached listing fills that gap.
+        Typo matches count only when no book has every word as typed, so
+        "trailer" does not also list every "A Thriller".
         """
         from src.utils.string_utils import catalog_search_score
 
         seen = {str(hit.get("id")) for hit in hits if isinstance(hit, dict)}
-        scored = []
-        for info in self.get_all_books():
-            if str(info.get("id")) in seen or not self._info_offers_kind(info, kind):
-                continue
-            score = catalog_search_score(
+        books = [info for info in self.get_all_books() if self._info_offers_kind(info, kind)]
+
+        def score(info: dict, typos: bool) -> float:
+            return catalog_search_score(
                 query, info.get("title"), info.get("subtitle"), info.get("authors"),
-                info.get("seriesName"), info.get("seriesIndex"), isbn=info.get("isbn13"),
+                info.get("seriesName"), info.get("seriesIndex"), isbn=info.get("isbn13"), typos=typos,
             )
-            if score:
-                scored.append((score, info))
+
+        scored = [(s, info) for info in books if (s := score(info, False))]
+        if not hits and not scored:
+            scored = [(s, info) for info in books if (s := score(info, True))]
+        scored = [(s, info) for s, info in scored if str(info.get("id")) not in seen]
         scored.sort(key=lambda pair: (-pair[0], pair[1].get("title") or ""))
         fmt_key = "ebookFormat" if kind == "ebook" else "audioFormat"
         return hits + [dict(info, formats=[info.get(fmt_key)]) for _score, info in scored[:limit]]

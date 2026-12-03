@@ -82,13 +82,13 @@ def isbn13(value: object) -> str:
     return ""
 
 
-def catalog_search_score(query: str, *fields: object, isbn: object = "") -> float:
+def catalog_search_score(query: str, *fields: object, isbn: object = "", typos: bool = True) -> float:
     """How well a typed search matches a book's fields, 0.0 when it does not match.
 
     Every query word must turn up among the words of ``fields`` (title, author,
-    series, ...) in any order: exactly, as the start of a word (3+ letters), or
-    within a typo (4+ letters). Numbers match only exactly, so "3" never finds
-    "302". A query that is an ISBN matches only that ISBN.
+    series, ...) in any order: exactly, as the start of a word (3+ letters), or,
+    with ``typos``, within a typo (4+ letters). Numbers match only exactly, so
+    "3" never finds "302". A query that is an ISBN matches only that ISBN.
     For searches a person types; never use it to pair books automatically.
     """
     query_isbn = isbn13(query)
@@ -106,7 +106,7 @@ def catalog_search_score(query: str, *fields: object, isbn: object = "") -> floa
             return 0.0
         elif len(term) >= 3 and any(word.startswith(term) for word in words):
             total += 0.75
-        elif len(term) >= 4 and any(
+        elif typos and len(term) >= 4 and any(
             abs(len(word) - len(term)) <= 2 and calculate_similarity(term, word) >= 0.8 for word in words
         ):
             total += 0.5
