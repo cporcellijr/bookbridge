@@ -691,7 +691,7 @@
         const bars = hours.map(h => {
             const secs = Number(h.seconds || 0);
             const pct = max ? Math.round((secs / max) * 100) : 0;
-            return `<div class="bar-col" title="${h.hour}:00 · ${escapeHtml(formatDurationLong(secs))}"><div class="bar-fill ${secs ? "" : "muted"}" style="height:${Math.max(pct, 2)}%"></div><div class="bar-label">${h.hour % 3 === 0 ? hr(h.hour) : ""}</div></div>`;
+            return `<div class="bar-col" title="${h.hour}:00 · ${escapeHtml(formatDurationLong(secs))}"><div class="bar-track"><div class="bar-fill ${secs ? "" : "muted"}" style="height:${Math.max(pct, 2)}%"></div></div><div class="bar-label">${h.hour % 3 === 0 ? hr(h.hour) : ""}</div></div>`;
         }).join("");
         return `<section class="panel"><div class="panel-head"><h3>${escapeHtml({{ _('Time of day')|tojson }})}</h3><span>${escapeHtml(bbFormat({{ _('Peak around {hour}')|tojson }}, { hour: hr(peak.hour) }))}</span></div><div class="bar-row">${bars}</div></section>`;
     }
@@ -720,7 +720,7 @@
             const secs = Number(mo.seconds || 0);
             const pct = max ? Math.round((secs / max) * 100) : 0;
             const fin = mo.finished ? " · " + bbFormat({{ _('{count} finished')|tojson }}, { count: mo.finished }) : "";
-            return `<div class="bar-col" title="${escapeHtml(monthFull(i))}: ${escapeHtml(formatDurationLong(secs))}${escapeHtml(fin)}"><div class="bar-fill ${secs ? "" : "muted"}" style="height:${Math.max(pct, 2)}%"></div><div class="bar-label">${labels[i]}</div></div>`;
+            return `<div class="bar-col" title="${escapeHtml(monthFull(i))}: ${escapeHtml(formatDurationLong(secs))}${escapeHtml(fin)}"><div class="bar-track"><div class="bar-fill ${secs ? "" : "muted"}" style="height:${Math.max(pct, 2)}%"></div></div><div class="bar-label">${labels[i]}</div></div>`;
         }).join("");
         const years = Array.isArray(recap.availableYears) ? recap.availableYears : [];
         const minYear = years.length ? years[0] : recap.year;

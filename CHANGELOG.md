@@ -87,6 +87,11 @@ All notable changes to BookBridge will be documented in this file.
   in white, so on the day theme only the legend's colour boxes showed, floating above the bars. They now
   take the theme's colours, and the chart redraws when you switch themes.
 
+- **Stats bar charts show their bars again.** The Year in review months and the Time of day hours were
+  drawn as thin lines at the bottom of the chart, whatever the time, because each bar's height had nothing
+  to be measured against. They now rise to their share of the busiest month or hour, and empty ones show
+  faintly on the day theme too.
+
 - **A highlight note edited on your e-reader is no longer undone by BookFusion or Grimmory.** If the
   edit couldn't be sent right away, or landed while BookBridge was already sending, the next pull put
   the older note from BookFusion or Grimmory back on every device. The edit now waits and is sent on
