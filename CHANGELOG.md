@@ -71,6 +71,10 @@ All notable changes to BookBridge will be documented in this file.
 
 ### Fixed
 
+- **Stats shows the whole year in Last 12 months.** The heatmap shared a row with Recent sessions, so only
+  about five months fitted and the rest was hidden off to the side. It now has a row of its own, and days with
+  no activity show as empty squares on the day theme too.
+
 - **Stats bar charts show their bars again.** The Year in review months and the Time of day hours were
   drawn as thin lines at the bottom of the chart, whatever the time, because each bar's height had nothing
   to be measured against. They now rise to their share of the busiest month or hour, and empty ones show
