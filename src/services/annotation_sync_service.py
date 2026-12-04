@@ -36,6 +36,7 @@ from src.api.bookorbit_client import BookOrbitClient
 from src.services.readest_annotation_sync import ReadestAnnotationSync
 from src.services.hardcover_annotation_sync import HardcoverAnnotationSync
 from src.services.bookfusion_annotation_sync import BookFusionAnnotationSync
+from src.services.bookorbit_hash_compatibility import reader_bookorbit_ebook_id
 from src.services.kavita_annotation_sync import KavitaAnnotationSync
 from src.services.audio_bookmark_sync import AudioBookmarkSync
 from src.services.highlight_audio_bookmark_sync import HighlightAudioBookmarkSync
@@ -73,6 +74,8 @@ BOOKLORE_SPOKE_KEY = "@booklore"
 BOOKLORE_NOTES_SPOKE_KEY = "@booklore-notes"
 _MAX_BOOKS_PER_CALL = 20
 _MAX_CHANGES_PER_BOOK = 50
+_MAX_CHANGES_PER_REQUEST = 50
+_MD5_HEX = re.compile(r"[0-9a-f]{32}")
 _MAX_PULL_ROUNDS = 5
 _UNMATCHED_RECHECK_SECONDS = 6 * 3600
 
@@ -371,8 +374,17 @@ class AnnotationSyncService:
     # Per-user exchange
     # ------------------------------------------------------------------
 
-    def _candidate_md5s(self, user_id) -> list[str]:
-        md5s = set(self.database_service.get_annotation_md5s_for_user(user_id) or [])
+    def _candidate_hashes(self, user_id) -> dict[str, str | None]:
+        """Hashes to exchange, each mapped to the BookOrbit book it must resolve to.
+
+        ``None`` accepts any book (primary hashes and hashes with local highlights).
+        A sibling with no local highlight is a discovery probe for a BookOrbit
+        rewrite, so it must resolve to this reader's mapped BookOrbit book.
+        """
+        hashes: dict[str, str | None] = {
+            md5: None for md5 in self.database_service.get_annotation_md5s_for_user(user_id) or []
+        }
+        siblings: dict[str, str] = {}
         # Linked/active books too, so web-first highlights get pulled.
         try:
             linked = None
@@ -382,34 +394,49 @@ class AnnotationSyncService:
             for book in self.database_service.get_books_by_status("active") or []:
                 if linked is not None and book.abs_id not in linked:
                     continue
-                doc_hash = str(getattr(book, "kosync_doc_id", "") or "").strip().lower()
-                if doc_hash and len(doc_hash) == 32:
-                    md5s.add(doc_hash)
+                hashes[str(getattr(book, "kosync_doc_id", "") or "")] = None
+                # BookOrbit answers only for a file's current hash, which a rewrite
+                # leaves on a linked sibling rather than the book's primary hash.
+                ebook_id = reader_bookorbit_ebook_id(self.database_service, book, user_id)
+                if not ebook_id:
+                    continue
+                for doc in self.database_service.get_kosync_documents_for_book(book.abs_id) or []:
+                    if doc.user_id in (None, user_id):
+                        siblings.setdefault(str(doc.document_hash or ""), ebook_id)
         except Exception as e:
             logger.debug("Annotation sync book enumeration failed for user %s: %s", user_id, e)
-        return sorted(md5s)
+        result = {}
+        # Primary/annotated entries come last so their "any book" wins over a probe.
+        for doc_hash, expected in [*siblings.items(), *hashes.items()]:
+            doc_hash = doc_hash.strip().lower()
+            if _MD5_HEX.fullmatch(doc_hash):  # BookOrbit rejects the whole batch otherwise
+                result[doc_hash] = expected
+        return result
 
     def sync_user(self, user_id, client: BookOrbitClient, kosync_user: str, kosync_key: str) -> None:
-        md5s = [
-            m for m in self._candidate_md5s(user_id)
-            if not self._is_unmatched(user_id, m)
-        ]
+        candidates = self._candidate_hashes(user_id)
+        md5s = [m for m in sorted(candidates) if not self._is_unmatched(user_id, m)]
         if not md5s:
             return
 
         for start in range(0, len(md5s), _MAX_BOOKS_PER_CALL):
             chunk = md5s[start:start + _MAX_BOOKS_PER_CALL]
-            self._exchange_chunk(user_id, client, kosync_user, kosync_key, chunk)
+            self._exchange_chunk(user_id, client, kosync_user, kosync_key, chunk, candidates)
 
-    def _exchange_chunk(self, user_id, client, kosync_user, kosync_key, md5s: list[str]) -> None:
+    def _exchange_chunk(self, user_id, client, kosync_user, kosync_key, md5s: list[str],
+                        expected_book_ids: dict | None = None) -> None:
+        expected_book_ids = expected_book_ids or {}
         for _round in range(_MAX_PULL_ROUNDS):
             books_payload = []
             uploaded_ids_by_hash = {}
             sent_versions_by_hash = {}
             tombstone_ids_by_hash = {}
+            change_budget = _MAX_CHANGES_PER_REQUEST
             for doc_md5 in md5s:
                 state = self.database_service.get_annotation_spoke_state(user_id, doc_md5, SPOKE_KEY)
-                changes = state["changes"][:_MAX_CHANGES_PER_BOOK]
+                # BookOrbit rejects a whole request over its cap; the rest stay pending.
+                changes = state["changes"][:min(_MAX_CHANGES_PER_BOOK, change_budget)]
+                change_budget -= len(changes)
                 sent_versions_by_hash[doc_md5] = {c["_id"]: c.get("version") for c in changes}
                 uploaded_ids_by_hash[doc_md5] = [c.pop("_id") for c in changes]
                 tombstone_ids_by_hash[doc_md5] = state["pending_delete_acks"]
@@ -426,7 +453,9 @@ class AnnotationSyncService:
                 books_payload.append({
                     "hash": doc_md5,
                     "keys": state["keys"],
-                    "keysComplete": True,
+                    # An empty list with nothing to delete is only a probe: a complete one would
+                    # let BookOrbit retire highlights this hash was acked for elsewhere.
+                    "keysComplete": bool(state["keys"] or state["pending_delete_acks"]),
                     "changes": changes,
                 })
                 if state.get("has_pending_audio_bookmark_deletes"):
@@ -442,7 +471,9 @@ class AnnotationSyncService:
                 logger.warning("Annotation exchange with BookOrbit failed for user %s", user_id)
                 return
 
-            for unmatched_hash in response.get("unmatched") or []:
+            # positionIncompatible: BookOrbit knows the hash but only as an old rewrite.
+            for unmatched_hash in [*(response.get("unmatched") or []),
+                                   *(response.get("positionIncompatible") or [])]:
                 self._unmatched[(user_id, str(unmatched_hash).lower())] = time.time()
 
             more = False
@@ -451,12 +482,21 @@ class AnnotationSyncService:
                 doc_md5 = str(result.get("hash") or "").lower()
                 if not doc_md5:
                     continue
+                expected = expected_book_ids.get(doc_md5)
+                if expected and str(result.get("bookId")) != str(expected):
+                    logger.info(
+                        "Annotation sync: BookOrbit resolved hash %s to book %s, not %s; skipping it",
+                        doc_md5, result.get("bookId"), expected,
+                    )
+                    self._unmatched[(user_id, doc_md5)] = time.time()
+                    continue
                 to_apply = result.get("toApply") or {}
                 acks = self.database_service.apply_spoke_annotations(
                     user_id, doc_md5, SPOKE_KEY,
                     adds=to_apply.get("add") or [],
                     edits=to_apply.get("edit") or [],
                     deletes=to_apply.get("delete") or [],
+                    skip_other_hash_matches=True,
                 )
                 # Upload bookkeeping: BookOrbit ingested our changes + processed
                 # our key-omission deletions on receipt.

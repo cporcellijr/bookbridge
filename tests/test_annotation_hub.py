@@ -457,7 +457,7 @@ class TestAnnotationSyncService(unittest.TestCase):
         }
 
         service = self._service_with_db(db)
-        service._candidate_md5s = lambda user_id: [DOC]
+        service._candidate_hashes = lambda user_id: {DOC: None}
         service.sync_user(1, client, "carl", "deadbeef" * 4)
 
         sent_books = client.koreader_exchange_annotations.call_args[0][2]
@@ -573,7 +573,7 @@ class TestAnnotationSyncService(unittest.TestCase):
         client.koreader_exchange_annotations.return_value = {"results": [], "unmatched": [DOC]}
 
         service = self._service_with_db(db)
-        service._candidate_md5s = lambda user_id: [DOC]
+        service._candidate_hashes = lambda user_id: {DOC: None}
         service.sync_user(1, client, "carl", "deadbeef" * 4)
         self.assertIn((1, DOC), service._unmatched)
         client.koreader_exchange_annotations.reset_mock()
@@ -590,7 +590,7 @@ class TestAnnotationSyncService(unittest.TestCase):
         client.koreader_exchange_annotations.return_value = {"results": [], "unmatched": [DOC]}
 
         service = self._service_with_db(db)
-        service._candidate_md5s = lambda user_id: [DOC]
+        service._candidate_hashes = lambda user_id: {DOC: None}
         service.sync_user(1, client, "carl", "deadbeef" * 4)
         # Age the entry past the recheck TTL.
         service._unmatched[(1, DOC)] = _time.time() - mod._UNMATCHED_RECHECK_SECONDS - 1
@@ -608,6 +608,138 @@ class TestAnnotationSyncService(unittest.TestCase):
             hashlib.md5(b"hunter2").hexdigest(),
         )
         self.assertEqual(BookOrbitClient.normalize_kosync_key(""), "")
+
+
+class TestBookOrbitSiblingDiscovery(unittest.TestCase):
+    """A BookOrbit rewrite leaves the book's primary on an old hash; the current
+    hash is a linked sibling that must be probed safely."""
+
+    OLD, CUR, FOREIGN = "1" * 32, "2" * 32, "3" * 32
+
+    def setUp(self):
+        from src.db.database_service import DatabaseService
+        from src.db.models import Book, KosyncDocument
+        self.temp_dir = tempfile.mkdtemp()
+        self.db = DatabaseService(str(Path(self.temp_dir) / "test.db"))
+        self.reader = self.db.create_user("reader", "pw", role="user")
+        other = self.db.create_user("other", "pw", role="user")
+        book = Book(abs_id="bookorbit:5817", abs_title="Book", ebook_filename="Book.epub",
+                    original_ebook_filename="Book.epub", ebook_source="BookOrbit",
+                    ebook_source_id="3546", kosync_doc_id=self.OLD, status="active",
+                    sync_mode="ebook_only")
+        self.db.save_book(book)
+        self.db.link_user_book(self.reader.id, book.abs_id)
+        self.db.link_user_book(other.id, book.abs_id)
+        for doc_hash, owner in ((self.OLD, self.reader.id), (self.CUR, self.reader.id),
+                                (self.FOREIGN, other.id)):
+            self.db.save_kosync_document(KosyncDocument(doc_hash, linked_abs_id=book.abs_id, user_id=owner))
+        self.web_highlight = dict(_entry(datetime="2026-12-03 23:44:04"), serverId=58, version=1)
+        self.sent = []
+        self.client = MagicMock()
+        self.client.koreader_exchange_annotations.side_effect = self._exchange
+        self.offers = {self.CUR: ("3546", [self.web_highlight])}
+        self.position_incompatible = [self.OLD]
+
+    def tearDown(self):
+        import shutil
+        if hasattr(self.db, "db_manager"):
+            self.db.db_manager.close()
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+    def _exchange(self, _user, _key, books):
+        self.sent.append({b["hash"]: b for b in books})
+        results = [
+            {"hash": h, "bookId": int(self.offers[h][0]),
+             "toApply": {"add": [dict(e) for e in self.offers[h][1]], "edit": [], "delete": []}, "more": False}
+            for h in self.sent[-1] if h in self.offers
+        ]
+        return {"results": results, "unmatched": [],
+                "positionIncompatible": [h for h in self.sent[-1] if h in self.position_incompatible]}
+
+    def _sync(self):
+        from src.services.annotation_sync_service import AnnotationSyncService
+        service = AnnotationSyncService(self.db)
+        service.sync_user(self.reader.id, self.client, "reader", "deadbeef" * 4)
+        return service
+
+    def _rows(self):
+        return self.db.get_user_annotations_for_md5s(
+            self.reader.id, [self.OLD, self.CUR, self.FOREIGN], include_deleted=True)
+
+    def _acked(self):
+        return [(b["hash"], [a["serverId"] for a in b["applied"]])
+                for call in self.client.koreader_exchange_annotations_ack.call_args_list
+                for b in call.args[2]]
+
+    def test_first_web_highlight_on_current_hash_is_pulled(self):
+        service = self._sync()
+
+        self.assertEqual(set(self.sent[0]), {self.OLD, self.CUR})
+        self.assertEqual(self.sent[0][self.CUR]["keys"], [])
+        self.assertFalse(self.sent[0][self.CUR]["keysComplete"])
+        self.assertEqual([(r.md5, r.bookorbit_server_id) for r in self._rows()], [(self.CUR, 58)])
+        self.assertEqual(self._acked(), [(self.CUR, [58])])
+        # The rewrite-history hash is cached like an unmatched one.
+        self.assertTrue(service._is_unmatched(self.reader.id, self.OLD))
+
+        # BookOrbit re-offers it: the current hash now lists it completely, still one row.
+        self._sync()
+        self.assertEqual(len(self.sent[-1][self.CUR]["keys"]), 1)
+        self.assertTrue(self.sent[-1][self.CUR]["keysComplete"])
+        self.assertEqual(len(self._rows()), 1)
+
+    def test_highlight_already_under_another_hash_is_not_moved_or_acked(self):
+        self.db.apply_spoke_annotations(self.reader.id, self.OLD, "@bookorbit",
+                                        adds=[dict(self.web_highlight)], edits=[], deletes=[])
+        self.offers[self.CUR] = ("3546", [dict(self.web_highlight, pos0="/body/DocFragment[9]/p[1]/text().0")])
+
+        self._sync()
+
+        rows = self._rows()
+        self.assertEqual([(r.md5, r.bookorbit_server_id, r.pos0, r.deleted) for r in rows],
+                         [(self.OLD, 58, self.web_highlight["pos0"], False)])
+        self.assertNotIn((self.CUR, [58]), self._acked())
+
+    def test_sibling_resolving_to_another_bookorbit_book_is_ignored(self):
+        self.offers[self.CUR] = ("9999", [self.web_highlight])
+
+        service = self._sync()
+
+        self.assertEqual(self._rows(), [])
+        self.assertEqual(self._acked(), [])
+        self.assertTrue(service._is_unmatched(self.reader.id, self.CUR))
+
+    def test_sibling_without_reader_bookorbit_mapping_is_not_probed(self):
+        self.db.set_user_bookorbit_link(self.reader.id, "bookorbit:5817", ebook_id=None, audio_id="1")
+        self.db.set_user_bookorbit_link(self.reader.id + 1, "bookorbit:5817", ebook_id="3546")
+
+        self._sync()
+
+        self.assertNotIn(self.CUR, self.sent[0])
+
+    def test_malformed_sibling_hash_is_not_sent(self):
+        from src.db.models import KosyncDocument
+        self.db.save_kosync_document(KosyncDocument("z" * 32, linked_abs_id="bookorbit:5817",
+                                                    user_id=self.reader.id))
+
+        self._sync()
+
+        self.assertEqual(set(self.sent[0]), {self.OLD, self.CUR})
+
+    def test_changes_are_capped_per_request_not_only_per_book(self):
+        from src.services.annotation_sync_service import AnnotationSyncService
+        db = MagicMock()
+        db.get_annotation_spoke_state.side_effect = lambda _u, md5, _s: {
+            "keys": [], "pending_delete_acks": [],
+            "changes": [dict(_entry(datetime=f"2026-07-01 10:{i:02d}:00"), _id=i) for i in range(30)],
+        }
+        client = MagicMock()
+        client.koreader_exchange_annotations.return_value = {"results": [], "unmatched": []}
+
+        AnnotationSyncService(db)._exchange_chunk(1, client, "reader", "key", ["a" * 32, "b" * 32])
+
+        books = client.koreader_exchange_annotations.call_args.args[2]
+        self.assertEqual([len(b["changes"]) for b in books], [30, 20])
 
 
 class TestGrimmoryAnnotationSyncService(unittest.TestCase):

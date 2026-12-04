@@ -93,6 +93,11 @@ All notable changes to BookBridge will be documented in this file.
 
 ### Fixed
 
+- **BookOrbit web highlights reach BookBridge again after BookOrbit rewrites a book's file.** When BookOrbit
+  writes metadata into an EPUB, the file gets a new fingerprint. BookBridge kept asking for highlights under the
+  old one, so a first highlight made in BookOrbit's web reader never arrived. It now also checks the copy
+  BookOrbit currently has, and only takes highlights when BookOrbit names the same book.
+
 - **The Stats chart is readable on the day theme.** Its dates, durations, legend and gridlines were drawn
   in white, so on the day theme only the legend's colour boxes showed, floating above the bars. They now
   take the theme's colours when you switch themes and keep your legend selection.

@@ -559,7 +559,8 @@ class AnnotationsMixin:
                                 content_fallback: bool = True,
                                 scope_to_book: bool = False,
                                 keep_unsent_edits: bool = False,
-                                merge_keys: tuple = ("drawer", "color", "note")) -> dict:
+                                merge_keys: tuple = ("drawer", "color", "note"),
+                                skip_other_hash_matches: bool = False) -> dict:
         """Apply a spoke's (e.g. BookOrbit's) toApply delta into the canonical store.
 
         ``trust_positions=False`` is for spokes whose positions are lossy
@@ -580,6 +581,10 @@ class AnnotationsMixin:
         content and stays unacked, so the next push sends it instead of the
         spoke's older copy undoing it. ``merge_keys`` names the content a lossy
         spoke may change on an existing row (one that sends no style omits drawer).
+        ``skip_other_hash_matches`` is for a spoke that tracks acks per document
+        hash (BookOrbit): an add/edit whose server id already lives under another
+        hash is neither applied nor acked, since this hash's key lists never list
+        that row and the spoke would read the ack plus the omission as a deletion.
 
         Returns the ack payload data: applied [{serverId, version}] and deleted
         [{serverId}] to report back to the spoke."""
@@ -605,6 +610,10 @@ class AnnotationsMixin:
                     if scope_to_book:
                         query = query.filter(KoreaderAnnotation.md5 == doc_md5)
                     row = query.first()
+                if skip_other_hash_matches and row is not None and row.md5 != doc_md5:
+                    # shortcut: the spoke re-offers this row on this hash every cycle; storing
+                    # highlights per book instead of per hash removes that.
+                    continue
                 ann_key = self._annotation_key(dt, fields)
                 if row is None:
                     row = (
