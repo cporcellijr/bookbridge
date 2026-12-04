@@ -16,6 +16,8 @@ from src.utils.string_utils import author_match_floor, calculate_similarity, cle
 logger = logging.getLogger(__name__)
 
 _MATCH_MISS_RETRY_SECONDS = 6 * 3600
+# Editions under this page count are usually bare records or audio CDs (numPages = disc count).
+_MIN_EDITION_PAGES = 50
 
 
 class GoodreadsSyncClient(SyncClient):
@@ -170,6 +172,15 @@ class GoodreadsSyncClient(SyncClient):
             return None
         book_id = str(match["book_id"])
         full = self.goodreads_client.get_book(book_id) or match
+        # A title search can land on an edition Goodreads refuses to shelve (HTTP 500, #645).
+        best_id = full.get("best_book_id")
+        if (matched_by in ("title_author", "title_author_llm") and best_id and best_id != book_id
+                and (full.get("pages") or 0) < _MIN_EDITION_PAGES):
+            best = self.goodreads_client.get_book(best_id)
+            if best:
+                logger.info("Goodreads: '%s' matched edition %s has %s pages; using the work's main edition %s",
+                            title, book_id, full.get("pages"), best_id)
+                book_id, full = best_id, best
         details = GoodreadsDetails(
             abs_id=book.abs_id, goodreads_book_id=book_id,
             goodreads_url=self.goodreads_client.book_url(book_id),

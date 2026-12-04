@@ -94,6 +94,44 @@ class TestGoodreadsSyncClient(unittest.TestCase):
         self.assertIsNone(self.sync._automatch(self.book))
         self.db.save_goodreads_details.assert_not_called()
 
+    def _editions(self, placeholder_pages):
+        editions = {
+            "257687853": {"book_id": "257687853", "title": "Example Book", "author": "Example Author",
+                          "pages": placeholder_pages, "best_book_id": "211721809"},
+            "211721809": {"book_id": "211721809", "title": "Example Book", "author": "Example Author",
+                          "pages": 532, "rating": 4.6, "best_book_id": "211721809"},
+        }
+        self.client.get_book.side_effect = editions.get
+        self.booklore.find_book_by_filename.return_value = {}
+
+    def test_title_match_on_placeholder_edition_posts_to_the_works_main_edition(self):
+        """#645: a bare/audio-CD edition 500s on add_to_shelf, so progress never posts."""
+        for placeholder_pages in (None, 1):
+            with self.subTest(pages=placeholder_pages):
+                self._editions(placeholder_pages)
+                self.sync._match_misses.clear()
+                self.db.get_goodreads_details.return_value = None
+                self.client.search_books.side_effect = [
+                    [], [{"book_id": "257687853", "title": "Example Book", "author": "Example Author"}],
+                ]
+                with self.assertLogs("src.sync_clients.goodreads_sync_client", "INFO") as logs:
+                    result = self.sync.update_progress(self.book, UpdateProgressRequest(LocatorResult(percentage=0.066)))
+                self.assertTrue(result.success)
+                saved = self.db.save_goodreads_details.call_args.args[0]
+                self.assertEqual((saved.goodreads_book_id, saved.goodreads_pages, saved.matched_by),
+                                 ("211721809", 532, "title_author"))
+                self.client.set_shelf.assert_called_with("211721809", "currently-reading")
+                self.client.update_progress.assert_called_with("211721809", 0.066)
+                self.assertIn("using the work's main edition 211721809", "\n".join(logs.output))
+
+    def test_isbn_match_keeps_its_exact_edition_even_when_page_count_is_tiny(self):
+        self._editions(1)
+        self.client.search_books.side_effect = [
+            [{"book_id": "257687853", "title": "Example Book", "author": "Example Author"}],
+        ]
+        details = self.sync._automatch(self.book)
+        self.assertEqual((details.goodreads_book_id, details.matched_by), ("257687853", "isbn"))
+
     def test_unmatched_book_is_not_searched_again_until_retry_window_expires(self):
         self.booklore.find_book_by_filename.return_value = {}
         self.client.search_books.return_value = []

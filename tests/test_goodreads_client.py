@@ -101,6 +101,37 @@ class TestGoodreadsClient(unittest.TestCase):
         self.assertEqual(book["pages"], 320)
         self.assertEqual(book["rating"], 4.2)
         self.assertEqual(book["review_count"], 120)
+        self.assertIsNone(book["best_book_id"])
+
+    def test_book_parse_reads_the_works_best_edition(self):
+        # Live shape (2026-12-04): Book.work -> Work.bestBook -> another Book record's legacyId.
+        page = self.fixture("book").replace(
+            '"title":"Example Book",',
+            '"title":"Example Book","work":{"__ref":"Work:EXAMPLE"},',
+        ).replace(
+            '"Shelving:EXAMPLE":',
+            '"Work:EXAMPLE":{"__typename":"Work","bestBook":{"__ref":"Book:BEST"}},'
+            '"Book:BEST":{"__typename":"Book","legacyId":211721809},"Shelving:EXAMPLE":',
+        )
+        with patch.object(self.client, "_request", return_value=response(text=page)):
+            book = self.client.get_book("123456")
+        self.assertEqual((book["pages"], book["best_book_id"]), (320, "211721809"))
+
+    def test_failed_posts_log_the_step_and_http_status(self):
+        home = response(text=self.fixture("home"))
+
+        def routed(path, **kwargs):
+            return response(500) if kwargs.get("method") == "POST" else home
+
+        self.client._known_shelves["123456"] = ("to-read", time.monotonic())
+        with patch.object(self.client, "_request", side_effect=routed), \
+                self.assertLogs("src.api.goodreads_client", "WARNING") as logs:
+            self.assertFalse(self.client.set_shelf("123456", "currently-reading"))
+            self.assertFalse(self.client.update_progress("123456", 0.066))
+        self.assertEqual(logs.output, [
+            "WARNING:src.api.goodreads_client:Goodreads shelf move to 'currently-reading' failed for 123456: HTTP 500",
+            "WARNING:src.api.goodreads_client:Goodreads progress post failed for 123456: HTTP 500",
+        ])
 
     @patch("src.api.goodreads_client.requests.post")
     @patch("src.api.goodreads_client.requests.get")

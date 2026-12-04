@@ -93,6 +93,12 @@ All notable changes to BookBridge will be documented in this file.
 
 ### Fixed
 
+- **Goodreads progress no longer gets stuck on a bare or audio-CD edition.** Automatic matching by title could
+  pick an edition with no page count or a "1 page" audio CD. Goodreads refuses to shelve those, so progress for
+  that book never posted and kept retrying. New matches now use the book's main edition instead, and a failed
+  Goodreads post logs which step failed and the HTTP status. Books already linked to such an edition keep their
+  link: click the book's Goodreads entry and choose the main edition. Reported in #645.
+
 - **BookOrbit web highlights reach BookBridge again after BookOrbit rewrites a book's file.** When BookOrbit
   writes metadata into an EPUB, the file gets a new fingerprint. BookBridge kept asking for highlights under the
   old one, so a first highlight made in BookOrbit's web reader never arrived. It now also checks the copy

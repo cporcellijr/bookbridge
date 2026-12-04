@@ -380,6 +380,7 @@ class GoodreadsClient:
         pages = data.get("numberOfPages")
         shelf = None
         asin = None
+        best_book_id = None
         next_data = soup.select_one("#__NEXT_DATA__")
         if next_data:
             try:
@@ -392,6 +393,8 @@ class GoodreadsClient:
                     asin = details.get("asin")
                     ref = (book.get("viewerShelving") or {}).get("__ref")
                     shelf = (state.get(ref) or {}).get("shelf", {}).get("name") if ref else None
+                    work = state.get((book.get("work") or {}).get("__ref")) or {}
+                    best_book_id = (state.get((work.get("bestBook") or {}).get("__ref")) or {}).get("legacyId")
             except (ValueError, TypeError, KeyError, AttributeError):
                 pass
         self._known_shelves[book_id] = (shelf, time.monotonic())
@@ -400,6 +403,7 @@ class GoodreadsClient:
             "cover_url": data.get("image"), "url": self.book_url(book_id),
             "rating": rating.get("ratingValue"), "review_count": rating.get("reviewCount"),
             "pages": pages, "shelf": shelf, "isbn": data.get("isbn"), "asin": asin,
+            "best_book_id": str(best_book_id) if best_book_id else None,
         }
 
     def get_book(self, book_id: str) -> dict | None:
@@ -497,6 +501,8 @@ class GoodreadsClient:
             self._known_shelves[key] = (shelf, time.monotonic())
         else:
             self._session_meta_cache = None
+            logger.warning("Goodreads shelf move to '%s' failed for %s: HTTP %s", shelf, book_id,
+                           resp.status_code if resp is not None else "no response")
         return ok
 
     def update_progress(self, book_id: str, fraction: float) -> bool:
@@ -518,4 +524,6 @@ class GoodreadsClient:
         ok = resp is not None and resp.status_code in (200, 204) and not self._is_sign_in(resp)
         if not ok:
             self._session_meta_cache = None
+            logger.warning("Goodreads progress post failed for %s: HTTP %s", book_id,
+                           resp.status_code if resp is not None else "no response")
         return ok
