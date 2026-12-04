@@ -100,6 +100,32 @@ class TestDeviceExchange(AnnotationHubBase):
         )
         self.assertEqual(again["books"][0]["toApply"], {"add": [], "edit": [], "delete": []})
 
+    def test_ack_counts_only_for_the_hash_the_row_was_offered_under(self):
+        change = _entry()
+        self.db.exchange_koreader_annotations(
+            user_id=None, device_key="kobo",
+            books=[_book(changes=[change], keys=_keys_for(self.db, [change]))],
+        )
+        server_id = self.db.get_user_annotations_for_book(None, DOC)[0].id
+        for book in ({"hash": "f" * 32, "applied": [{"serverId": server_id, "version": 1}]},
+                     {"applied": [{"serverId": server_id, "version": 1}],
+                      "deleted": [{"serverId": server_id}]}):
+            self.assertEqual(self.db.ack_koreader_annotations(None, "kindle", [book])["acked"], 0)
+        # A hash-less ack must not match a malformed row stored under an empty hash either.
+        from src.db.models import KoreaderAnnotation
+        with self.db.get_session() as session:
+            blank = KoreaderAnnotation(md5="", user_id=None, ann_key="b" * 32,
+                                       datetime="2026-07-01 10:00:00", pos0="/body/p[1]")
+            session.add(blank)
+            session.flush()
+            blank_id = blank.id
+        self.assertEqual(self.db.ack_koreader_annotations(
+            None, "kindle", [{"applied": [{"serverId": blank_id, "version": 1}]}])["acked"], 0)
+
+        # The Kindle was never credited with it, so its complete empty list deletes nothing.
+        self.db.exchange_koreader_annotations(user_id=None, device_key="kindle", books=[_book()])
+        self.assertFalse(self.db.get_user_annotations_for_book(None, DOC, include_deleted=True)[0].deleted)
+
     def test_edit_bumps_version_and_flows_as_edit(self):
         change = _entry()
         self.db.exchange_koreader_annotations(

@@ -441,6 +441,10 @@ class AnnotationsMixin:
         acked = 0
         with self.get_session() as session:
             for book in books or []:
+                # An ack counts only for rows offered under the hash it names (none without one).
+                doc_md5 = str(book.get("hash") or "").strip().lower()
+                if not doc_md5:
+                    continue
                 for item in (book.get("applied") or []):
                     try:
                         server_id = int(item.get("serverId"))
@@ -450,6 +454,7 @@ class AnnotationsMixin:
                     row = session.query(KoreaderAnnotation).filter(
                         KoreaderAnnotation.id == server_id,
                         KoreaderAnnotation.user_id == user_id,
+                        KoreaderAnnotation.md5 == doc_md5,
                     ).first()
                     if row is None:
                         continue
@@ -464,6 +469,7 @@ class AnnotationsMixin:
                     row = session.query(KoreaderAnnotation).filter(
                         KoreaderAnnotation.id == server_id,
                         KoreaderAnnotation.user_id == user_id,
+                        KoreaderAnnotation.md5 == doc_md5,
                     ).first()
                     if row is None:
                         continue

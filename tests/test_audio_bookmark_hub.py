@@ -71,8 +71,9 @@ class AudioBookmarkHubTests(unittest.TestCase):
         self.create_audio()
         response = self.db.exchange_koreader_annotations(self.user.id, "reader", [{"hash": DOC}])
         entry = response["books"][0]["toApply"]["add"][0]
-        self.db.ack_koreader_annotations(self.user.id, "reader", [{"applied": [
+        ack = self.db.ack_koreader_annotations(self.user.id, "reader", [{"hash": DOC, "applied": [
             {"serverId": entry["serverId"], "version": entry["version"]}], "deleted": []}])
+        self.assertEqual(ack["acked"], 1)
         self.db.exchange_koreader_annotations(self.user.id, "reader", [{
             "hash": DOC, "keysComplete": True, "keys": [],
         }])
@@ -120,7 +121,7 @@ class AudioBookmarkHubTests(unittest.TestCase):
         repaired = "/body/DocFragment[2]/p[1]/text().2"
         response = self.db.exchange_koreader_annotations(self.user.id, "reader", [{"hash": DOC}])
         entry = response["books"][0]["toApply"]["add"][0]
-        self.db.ack_koreader_annotations(self.user.id, "reader", [{"applied": [
+        self.db.ack_koreader_annotations(self.user.id, "reader", [{"hash": DOC, "applied": [
             {"serverId": entry["serverId"], "version": entry["version"]}], "deleted": []}])
         self.db.exchange_koreader_annotations(self.user.id, "reader", [{
             "hash": DOC, "keysComplete": True,

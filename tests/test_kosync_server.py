@@ -4247,6 +4247,21 @@ class TestAnnotationExchangeEndpoints(unittest.TestCase):
             self.client.post(url, headers=self.auth_headers, json={**body, "capabilities": ["points"]})
         self.assertEqual(stored(), 1)
 
+    def test_device_ids_reserved_by_the_annotation_hub_are_rejected(self):
+        # "@bookorbit"-style keys hold spoke acks; a device using one would borrow them.
+        for device_id in ("@bookorbit", "@readest"):
+            for url, book in (('/koreader/device-sync/annotations/exchange',
+                               {"hash": "e" * 32, "keys": [], "keysComplete": True, "changes": []}),
+                              ('/koreader/device-sync/annotations/exchange-ack',
+                               {"hash": "e" * 32, "applied": [], "deleted": []})):
+                response = self.client.post(url, headers=self.auth_headers,
+                                            json={"device_id": device_id, "books": [book]})
+                self.assertEqual(response.status_code, 400, (device_id, url))
+        ok = self.client.post('/koreader/device-sync/annotations/exchange', headers=self.auth_headers,
+                              json={"device_id": "kindle@" + "f" * 32, "books": [
+                                  {"hash": "e" * 32, "keys": [], "keysComplete": False, "changes": []}]})
+        self.assertEqual(ok.status_code, 200)
+
     def test_exchange_roundtrip_between_two_devices(self):
         doc = "e" * 32
         entry = self._entry()

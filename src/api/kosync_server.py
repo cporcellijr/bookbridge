@@ -3574,6 +3574,9 @@ def koreader_exchange_annotations():
     device_key = (device_id or device).strip()
     if not device_key:
         return jsonify({"error": "Missing device identity"}), 400
+    if device_key.startswith("@"):
+        # The annotation hub keys spokes as "@name"; a device must not borrow their acks.
+        return jsonify({"error": "Invalid device identity"}), 400
 
     if not _database_service:
         return jsonify({"error": "Database service unavailable"}), 503
@@ -3631,6 +3634,9 @@ def koreader_exchange_annotations_ack():
     device_key = (device_id or device).strip()
     if not device_key:
         return jsonify({"error": "Missing device identity"}), 400
+    if device_key.startswith("@"):
+        # The annotation hub keys spokes as "@name"; a device must not borrow their acks.
+        return jsonify({"error": "Invalid device identity"}), 400
 
     if not _database_service:
         return jsonify({"error": "Database service unavailable"}), 503
