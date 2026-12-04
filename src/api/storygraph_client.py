@@ -88,6 +88,9 @@ logger = logging.getLogger(__name__)
 
 # Editions pages searched for the one on your lists before automatch falls back to its own pick.
 SHELVED_EDITION_MAX_PAGES = 5
+# Below this a page count is usually a placeholder or an audio CD's disc count (#645); progress
+# posted in pages would round to 0 or 100%.
+MIN_PAGE_COUNT = 50
 
 
 class StorygraphClient:
@@ -829,7 +832,7 @@ class StorygraphClient:
             total_pages = int(book_num_of_pages)
         except (TypeError, ValueError):
             total_pages = 0
-        if total_pages > 0:
+        if total_pages >= MIN_PAGE_COUNT:
             # The source position has no print-page map; this page is estimated.
             fraction = percentage if percentage <= 1 else percentage / 100
             progress_type = "pages"
