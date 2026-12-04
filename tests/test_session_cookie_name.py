@@ -38,6 +38,11 @@ def _app(secret=SECRET):
         session.permanent = True
         return "ok"
 
+    @app.route("/logout")
+    def logout():
+        session.clear()
+        return "bye"
+
     return app
 
 
@@ -85,8 +90,17 @@ def test_a_sign_in_from_before_the_rename_carries_over():
     cookies = _set_cookies(response)
     assert SESSION_COOKIE_NAME in cookies
     assert "Expires=" in cookies[SESSION_COOKIE_NAME]
-    # Another app may own a cookie by that name now; it is left alone.
-    assert LEGACY_SESSION_COOKIE_NAME not in cookies
+
+
+def test_sign_out_sticks_after_a_sign_in_carried_over():
+    """The old cookie is BookBridge's own once it verifies, so it is removed on adoption."""
+    client = _app().test_client()
+    client.set_cookie(LEGACY_SESSION_COOKIE_NAME, _signed({"user_id": 7, "_permanent": True}))
+    response = client.get("/whoami")
+    assert response.json == {"user_id": 7}
+    assert "Expires=Thu, 01 Jan 1970" in _set_cookies(response)[LEGACY_SESSION_COOKIE_NAME]
+    client.get("/logout")
+    assert client.get("/whoami").json == {"user_id": None}
 
 
 def test_another_apps_session_cookie_is_not_adopted():
@@ -95,6 +109,7 @@ def test_another_apps_session_cookie_is_not_adopted():
     response = client.get("/whoami")
     assert response.json == {"user_id": None}
     assert SESSION_COOKIE_NAME not in _set_cookies(response)
+    assert LEGACY_SESSION_COOKIE_NAME not in _set_cookies(response), "another app's cookie is left alone"
 
 
 def test_a_legacy_cookie_without_a_sign_in_is_not_adopted():
@@ -113,6 +128,6 @@ def test_the_current_cookie_wins_over_a_legacy_one():
 
 
 def test_create_app_uses_the_bookbridge_cookie():
-    source = (Path(__file__).parent.parent / "src" / "web_server.py").read_text()
+    source = (Path(__file__).parent.parent / "src" / "web_server.py").read_text(encoding="utf-8")
     assert "SESSION_COOKIE_NAME=SESSION_COOKIE_NAME," in source
     assert "app.session_interface = BookBridgeSessionInterface()" in source

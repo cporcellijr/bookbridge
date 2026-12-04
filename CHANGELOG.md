@@ -104,7 +104,7 @@ All notable changes to BookBridge will be documented in this file.
   Calibre-Web Automated and other Flask apps use. With one of them on the same host, using it replaced
   BookBridge's cookie, and BookBridge asked you to sign in again. The sign-in cookie is now called
   `bookbridge_session`. Existing sign-ins carry over to the new cookie, so nobody has to sign in again after
-  upgrading. Contributed by [@jeffhammett](https://github.com/jeffhammett).
+  upgrading. Contributed by [@jeffhammett](https://github.com/jeffhammett) in #646.
 
 - **Goodreads progress no longer gets stuck on a bare or audio-CD edition.** Automatic matching by title could
   pick an edition with no page count or a "1 page" audio CD. Goodreads refuses to shelve those, so progress for

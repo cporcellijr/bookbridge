@@ -22,7 +22,9 @@ class BookBridgeSessionInterface(SecureCookieSessionInterface):
     ``session``. When the request carries no cookie under the current name, a
     ``session`` cookie is read once more: it is used only if it verifies with this
     install's key, so another app's ``session`` cookie is ignored and left alone.
-    The next response writes the sign-in under the current name.
+    The next response writes the sign-in under the current name and deletes the
+    old cookie, which verified as BookBridge's own; left in place, it would sign
+    the user back in after they sign out.
     """
 
     def open_session(self, app, request):
@@ -48,4 +50,17 @@ class BookBridgeSessionInterface(SecureCookieSessionInterface):
         adopted = self.session_class(data)
         # Write the sign-in under the current name on this response.
         adopted.modified = True
+        adopted.legacy_adopted = True
         return adopted
+
+    def save_session(self, app, session, response):
+        super().save_session(app, session, response)
+        if getattr(session, "legacy_adopted", False):
+            response.delete_cookie(
+                LEGACY_SESSION_COOKIE_NAME,
+                domain=self.get_cookie_domain(app),
+                path=self.get_cookie_path(app),
+                secure=self.get_cookie_secure(app),
+                samesite=self.get_cookie_samesite(app),
+                httponly=self.get_cookie_httponly(app),
+            )
