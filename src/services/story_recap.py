@@ -129,6 +129,23 @@ def recap_enabled() -> bool:
     return llm_setting_truthy("OLLAMA_ENABLED", "false") and env_truthy("STORY_RECAP_ENABLED", "false")
 
 
+def recap_on_for_book(book: Any) -> bool:
+    """Whether Story so far is on for this book, by its own switch or the default.
+
+    A book's switch is ``books.story_recap``: True or False is the reader's
+    choice; NULL follows STORY_RECAP_ALL_BOOKS (on unless turned off).
+    """
+    choice = getattr(book, "story_recap", None)
+    if choice is not None:
+        return bool(choice)
+    return env_truthy("STORY_RECAP_ALL_BOOKS", "true")
+
+
+def recap_available(book: Any) -> bool:
+    """Whether this book shows a recap now: the feature, its switch, and an EPUB to read."""
+    return recap_enabled() and recap_on_for_book(book) and has_recap_text(book)
+
+
 def _recap_filenames(book: Any) -> list[str]:
     """The book's EPUB files a recap can be read from, original first."""
     names = (getattr(book, "original_ebook_filename", None), getattr(book, "ebook_filename", None))
@@ -571,7 +588,7 @@ class StoryRecapService:
                 abs_id, fraction, ahead = self._waiting.pop(key)
             try:
                 book = self.db.get_book(abs_id)
-                if book is not None:
+                if book is not None and recap_on_for_book(book):
                     self.ensure_built(book, fraction, ahead=ahead)
             except Exception as e:
                 logger.warning("📖 Story recap: waiting book %s could not start: %s", abs_id, e, exc_info=True)
@@ -612,7 +629,7 @@ class StoryRecapPrefetcher:
         for abs_id, states in furthest.items():
             try:
                 book = self.db.get_book(abs_id)
-                if book is not None:
+                if book is not None and recap_on_for_book(book):
                     fraction = service.reader_fraction(book, states)
                     if fraction:
                         service.ensure_built(book, fraction, ahead=1)

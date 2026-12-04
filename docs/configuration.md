@@ -709,10 +709,13 @@ Story so far — a recap and character list on each book page, written by the pr
 | Setting | Env Var | Default | Notes |
 | --- | --- | --- | --- |
 | Show a "Story so far" recap | `STORY_RECAP_ENABLED` | `false` | Needs **Enable** above. Off by default even then, because it is the heaviest AI feature. |
+| Turn Story so far on for every book | `STORY_RECAP_ALL_BOOKS` | `true` | Each book page has its own **Story so far** switch; this sets it for books where nobody has used the switch. Off, recaps are written only for the books you turn on, so a paid provider never reads the others. |
 | Model for recaps | `STORY_RECAP_MODEL` | empty | A model name for the provider above (for Ollama, as `ollama list` shows it). Empty uses **Chat / Judge Model**. Give the model at least 12,288 tokens of context; long books may need more for the recap. Recaps send most of each book to the model, so on a paid provider they cost more than the other AI features. |
 
 ??? note "How Story so far works"
 
+    - Each book page has a **Story so far** switch. Off, that book gets no recap: nothing is sent to the AI and
+      Bridge Sync does not offer one. The switch belongs to the book, so it applies to every reader of it.
     - The EPUB is read in parts of about 16,000 characters, cut at chapter breaks where possible. Each part
       is summarised once with the characters in it; then a short "previously on" recap is written from those
       summaries.
@@ -1180,6 +1183,7 @@ settings read only at startup, which restart the app when saved in Settings.
 | [`OLLAMA_TRACKER_MATCH`](#ai-llm-providers-optional) | `true` | server |  |
 | [`OLLAMA_LIBRARY_MATCH`](#ai-llm-providers-optional) | `true` | server |  |
 | [`STORY_RECAP_ENABLED`](#ai-llm-providers-optional) | `false` | server |  |
+| [`STORY_RECAP_ALL_BOOKS`](#ai-llm-providers-optional) | `true` | server |  |
 | [`STORY_RECAP_MODEL`](#ai-llm-providers-optional) | empty | server |  |
 
 ### Diagnostics { #every-setting-diagnostics }
