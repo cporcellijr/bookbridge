@@ -100,6 +100,10 @@ All notable changes to BookBridge will be documented in this file.
   link: click the book's Goodreads entry and choose the main edition. StoryGraph matching now also passes over
   editions listing under 50 pages, and progress on such an edition is posted as a percentage instead of a page
   number that would round to 0 or 100%. Reported in #645.
+- **Goodreads bot checks no longer look like "no match".** With the signed-in browser connection, a search that
+  hit Goodreads' bot check could be read before the check finished, so the book was treated as not on Goodreads
+  and skipped for 6 hours. BookBridge now waits for the check to clear, and when Goodreads can't be reached it
+  tries the book again in 15 minutes instead of 6 hours.
 
 - **BookOrbit web highlights reach BookBridge again after BookOrbit rewrites a book's file.** When BookOrbit
   writes metadata into an EPUB, the file gets a new fingerprint. BookBridge kept asking for highlights under the

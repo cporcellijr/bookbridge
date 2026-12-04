@@ -15,6 +15,7 @@ import requests
 from bs4 import BeautifulSoup
 
 from src.utils.string_utils import author_match_floor, calculate_similarity, clean_book_title, same_volume
+from src.utils.logging_utils import get_persistent_condition_logger
 from src.utils.user_config import resolve_setting
 
 logger = logging.getLogger(__name__)
@@ -22,6 +23,10 @@ logger = logging.getLogger(__name__)
 _COOKIE_PERSIST_INTERVAL_SECONDS = 900
 _SHELF_CACHE_SECONDS = 600
 _SESSION_META_SECONDS = 600
+# AWS WAF's challenge interstitial assigns window.gokuProps; real Goodreads pages don't.
+_WAF_CHALLENGE_RE = re.compile(r"window\.gokuProps\s*=")
+_WAF_SOURCE_WAIT_SECONDS = 2
+_WAF_SOURCE_DEADLINE_SECONDS = 15
 _BROWSER_LOCKS: dict[str, threading.Lock] = {}
 _BROWSER_LOCKS_GUARD = threading.Lock()
 
@@ -248,15 +253,25 @@ class GoodreadsClient:
             if method == "GET" and result.get("waf"):
                 target = urljoin(self.base_url + "/", path)
                 requests.post(endpoint + "/url", json={"url": target}, timeout=60).raise_for_status()
+                # Navigation returns while the challenge page is still solving; reading it then
+                # looks like an empty search or a missing book. Its reload can also redirect.
+                deadline = time.monotonic() + _WAF_SOURCE_DEADLINE_SECONDS
+                while True:
+                    source = requests.get(endpoint + "/source", timeout=30).json()["value"]
+                    if not isinstance(source, str):
+                        logger.warning("Goodreads browser request failed")
+                        return None
+                    if not _WAF_CHALLENGE_RE.search(source):
+                        break
+                    if time.monotonic() >= deadline:
+                        logger.warning("Goodreads browser still showed the WAF challenge after navigation; open its noVNC view")
+                        return None
+                    time.sleep(_WAF_SOURCE_WAIT_SECONDS)
                 current = requests.get(endpoint + "/url", timeout=self.timeout).json()["value"]
                 if not isinstance(current, str):
                     logger.warning("Goodreads browser request failed")
                     return None
                 if urlparse(current).netloc != urlparse(self.base_url).netloc:
-                    return None
-                source = requests.get(endpoint + "/source", timeout=30).json()["value"]
-                if not isinstance(source, str):
-                    logger.warning("Goodreads browser request failed")
                     return None
                 logger.info("Goodreads browser retried GET as navigation after WAF")
                 result = {"status": 200, "url": current, "body": source}
@@ -272,7 +287,7 @@ class GoodreadsClient:
                 logger.warning("Goodreads browser hit WAF; open its noVNC view to sign in")
             return resp
         except (requests.RequestException, KeyError, TypeError, ValueError):
-            logger.warning("Goodreads browser request failed")
+            logger.warning("Goodreads browser request failed", exc_info=True)
             return None
 
     def _request(self, path: str, *, method: str = "GET", data: dict | None = None,
@@ -413,13 +428,13 @@ class GoodreadsClient:
         resp = self._request(f"/book/show/{book_id}")
         return self._parse_book(str(book_id), resp.text) if resp is not None and resp.status_code == 200 else None
 
-    def search_books(self, query: str) -> list[dict]:
-        """Search Goodreads and return book cards or an exact-match redirect."""
+    def search_books(self, query: str) -> list[dict] | None:
+        """Search Goodreads: book cards or an exact-match redirect; None when the search failed."""
         if not query.strip():
             return []
         resp = self._request("/search?q=" + quote(query.strip()))
         if resp is None or resp.status_code != 200:
-            return []
+            return None
         redirected_id = self._book_id(getattr(resp, "url", "")) or self._book_id(resp.headers.get("Location"))
         if redirected_id:
             book = self._parse_book(redirected_id, resp.text) or self.get_book(redirected_id)
@@ -446,7 +461,7 @@ class GoodreadsClient:
     def resolve_book(self, title: str, author: str = "", isbn: str = "") -> dict | None:
         """Prefer an ISBN hit, then a title match with the shared author gate."""
         for query in filter(None, (isbn, f"{title} {author}".strip())):
-            candidates = self.search_books(query)
+            candidates = self.search_books(query) or []
             if query != isbn:
                 candidates = [item for item in candidates if same_volume(title, item.get("title", ""))]
             if not candidates:
@@ -499,10 +514,14 @@ class GoodreadsClient:
         ok = resp is not None and resp.status_code in (200, 204) and not self._is_sign_in(resp)
         if ok:
             self._known_shelves[key] = (shelf, time.monotonic())
+            get_persistent_condition_logger().resolve(
+                logger, f"goodreads_shelf:{book_id}", "Goodreads shelf move works again for %s", book_id)
         else:
             self._session_meta_cache = None
-            logger.warning("Goodreads shelf move to '%s' failed for %s: HTTP %s", shelf, book_id,
-                           resp.status_code if resp is not None else "no response")
+            get_persistent_condition_logger().warn(
+                logger, f"goodreads_shelf:{book_id}",
+                "Goodreads shelf move to '%s' failed for %s: HTTP %s", shelf, book_id,
+                resp.status_code if resp is not None else "no response")
         return ok
 
     def update_progress(self, book_id: str, fraction: float) -> bool:
@@ -522,8 +541,13 @@ class GoodreadsClient:
             extra_headers={"X-CSRF-Token": meta[0], "Referer": self.book_url(book_id)},
         )
         ok = resp is not None and resp.status_code in (200, 204) and not self._is_sign_in(resp)
-        if not ok:
+        if ok:
+            get_persistent_condition_logger().resolve(
+                logger, f"goodreads_progress:{book_id}", "Goodreads progress posts work again for %s", book_id)
+        else:
             self._session_meta_cache = None
-            logger.warning("Goodreads progress post failed for %s: HTTP %s", book_id,
-                           resp.status_code if resp is not None else "no response")
+            get_persistent_condition_logger().warn(
+                logger, f"goodreads_progress:{book_id}",
+                "Goodreads progress post failed for %s: HTTP %s", book_id,
+                resp.status_code if resp is not None else "no response")
         return ok

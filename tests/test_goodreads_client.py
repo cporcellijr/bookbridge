@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 from src.api import goodreads_client
 from src.api.goodreads_client import GoodreadsClient
 from src.utils.config_loader import ALL_SETTINGS, DEFAULT_CONFIG
+from src.utils.logging_utils import get_persistent_condition_logger
 from src.utils.secret_store import is_secret_key
 from src.utils.user_config import PER_USER_CREDENTIAL_KEYS, SERVICE_ENABLE_KEYS
 
@@ -123,11 +124,14 @@ class TestGoodreadsClient(unittest.TestCase):
         def routed(path, **kwargs):
             return response(500) if kwargs.get("method") == "POST" else home
 
+        get_persistent_condition_logger().reset()
+        self.addCleanup(get_persistent_condition_logger().reset)
         self.client._known_shelves["123456"] = ("to-read", time.monotonic())
         with patch.object(self.client, "_request", side_effect=routed), \
                 self.assertLogs("src.api.goodreads_client", "WARNING") as logs:
-            self.assertFalse(self.client.set_shelf("123456", "currently-reading"))
-            self.assertFalse(self.client.update_progress("123456", 0.066))
+            for _ in range(2):  # a link that keeps failing warns once, not every cycle
+                self.assertFalse(self.client.set_shelf("123456", "currently-reading"))
+                self.assertFalse(self.client.update_progress("123456", 0.066))
         self.assertEqual(logs.output, [
             "WARNING:src.api.goodreads_client:Goodreads shelf move to 'currently-reading' failed for 123456: HTTP 500",
             "WARNING:src.api.goodreads_client:Goodreads progress post failed for 123456: HTTP 500",
@@ -189,7 +193,6 @@ class TestGoodreadsClient(unittest.TestCase):
         session_status = Mock(json=lambda: {"value": {"nodes": [{"slots": [{"session": {"sessionId": "live"}}]}]}})
         start_url = Mock(json=lambda: {"value": "https://www.goodreads.com/"})
         bad_url = Mock(json=lambda: {"value": {"error": "invalid session id", "message": "gone"}})
-        good_url = Mock(json=lambda: {"value": "https://www.goodreads.com/book/show/123"})
         bad_source = Mock(json=lambda: {"value": {"error": "invalid session id", "message": "gone"}})
         challenge = {"value": {
             "status": 202, "url": "https://www.goodreads.com/book/show/123",
@@ -199,14 +202,15 @@ class TestGoodreadsClient(unittest.TestCase):
             "GOODREADS_ENABLED": "true", "GOODREADS_BROWSER_URL": "http://selenium:4444",
         }, user_id=7, enforce_global_gate=False)
 
-        for label, navigation_response, later_gets, final_endpoint in (
-            ("navigation URL error", bad_url, [], "/url"),
-            ("navigation source error", good_url, [bad_source], "/source"),
+        good_source = Mock(json=lambda: {"value": self.fixture("book")})
+        for label, later_gets, final_endpoint in (
+            ("navigation URL error", [good_source, bad_url], "/url"),
+            ("navigation source error", [bad_source], "/source"),
         ):
             with self.subTest(path=label):
                 get.reset_mock()
                 post.reset_mock()
-                get.side_effect = [session_status, start_url, navigation_response, *later_gets]
+                get.side_effect = [session_status, start_url, *later_gets]
                 post.side_effect = [Mock(json=lambda: challenge), Mock(status_code=200)]
                 self.assertIsNone(client._request("/book/show/123"))
                 self.assertTrue(get.call_args_list[-1].args[0].endswith(final_endpoint))
@@ -242,8 +246,8 @@ class TestGoodreadsClient(unittest.TestCase):
         get.side_effect = [
             Mock(json=lambda: {"value": {"nodes": [{"slots": [{"session": {"sessionId": "live"}}]}]}}),
             Mock(json=lambda: {"value": "https://www.goodreads.com/"}),
-            Mock(json=lambda: {"value": "https://www.goodreads.com/book/show/123"}),
             Mock(json=lambda: {"value": self.fixture("book")}),
+            Mock(json=lambda: {"value": "https://www.goodreads.com/book/show/123"}),
         ]
         post.side_effect = [
             Mock(json=lambda: {"value": {
@@ -259,6 +263,60 @@ class TestGoodreadsClient(unittest.TestCase):
         self.assertEqual(result.status_code, 200)
         self.assertIn("application/ld+json", result.text)
         self.assertEqual(post.call_args.args[0], "http://selenium:4444/session/live/url")
+
+    @patch("src.api.goodreads_client.requests.post")
+    @patch("src.api.goodreads_client.requests.get")
+    def test_browser_navigation_waits_out_the_waf_challenge_page(self, get, post):
+        interstitial = Mock(json=lambda: {"value": '<html><script>window.gokuProps = {"key":"k"};'
+                                                   '</script><script src="challenge.js"></script></html>'})
+        search_url = "https://www.goodreads.com/search?q=example"
+        client = GoodreadsClient({
+            "GOODREADS_ENABLED": "true", "GOODREADS_BROWSER_URL": "http://selenium:4444",
+        }, user_id=7, enforce_global_gate=False)
+
+        cases = (
+            # label, page sources read in turn, URL once the page settles, expected book ids
+            ("challenge clears", [interstitial, Mock(json=lambda: {"value": self.fixture("search")})],
+             search_url, None),
+            ("challenge clears into an exact-match redirect",
+             [interstitial, Mock(json=lambda: {"value": self.fixture("book")})],
+             "https://www.goodreads.com/book/show/123", ["123"]),
+            ("challenge never clears", [interstitial] * 9, None, None),
+        )
+        for label, sources, settled_url, expected_ids in cases:
+            clock = FakeClock()
+
+            def sleep(seconds, clock=clock):
+                clock.now += seconds
+
+            with self.subTest(label),                     patch("src.api.goodreads_client.time", SimpleNamespace(monotonic=clock.monotonic, sleep=sleep)),                     self.assertLogs("src.api.goodreads_client", "INFO") as logs:
+                get.side_effect = [
+                    Mock(json=lambda: {"value": {"nodes": [{"slots": [{"session": {"sessionId": "live"}}]}]}}),
+                    Mock(json=lambda: {"value": "https://www.goodreads.com/"}),
+                    *sources,
+                    *([Mock(json=lambda u=settled_url: {"value": u})] if settled_url else []),
+                ]
+                post.side_effect = [
+                    Mock(json=lambda: {"value": {
+                        "status": 202, "url": search_url, "body": "challenge", "waf": "challenge",
+                    }}),
+                    Mock(status_code=200),
+                ]
+                books = client.search_books("example")
+                still_challenged = any("still showed the WAF challenge" in line for line in logs.output)
+                if settled_url is None:
+                    self.assertIsNone(books)
+                    self.assertTrue(still_challenged)
+                    self.assertGreaterEqual(clock.now - 1000.0, goodreads_client._WAF_SOURCE_DEADLINE_SECONDS)
+                else:
+                    self.assertFalse(still_challenged)
+                    self.assertTrue(books)
+                    if expected_ids:
+                        self.assertEqual([book["book_id"] for book in books], expected_ids)
+
+    def test_waf_marker_needs_the_challenge_script_assignment(self):
+        self.assertFalse(goodreads_client._WAF_CHALLENGE_RE.search("<p>A book about gokuProps</p>"))
+        self.assertTrue(goodreads_client._WAF_CHALLENGE_RE.search("window.gokuProps = {};"))
 
     @patch("src.api.goodreads_client.requests.request")
     def test_bootstrap_redirect_merges_set_cookie_for_next_hop(self, request):

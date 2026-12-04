@@ -16,6 +16,8 @@ from src.utils.string_utils import author_match_floor, calculate_similarity, cle
 logger = logging.getLogger(__name__)
 
 _MATCH_MISS_RETRY_SECONDS = 6 * 3600
+# A failed Goodreads request (bot check, outage) is not a verdict on the book.
+_LOOKUP_FAILURE_RETRY_SECONDS = 15 * 60
 # Editions under this page count are usually bare records or audio CDs (numPages = disc count).
 _MIN_EDITION_PAGES = 50
 
@@ -116,11 +118,15 @@ class GoodreadsSyncClient(SyncClient):
                 return False
             return True
 
-    def _record_match_miss(self, abs_id: str, label: str) -> None:
+    def _record_match_miss(self, abs_id: str, label: str, lookup_failed: bool = False) -> None:
+        delay = _LOOKUP_FAILURE_RETRY_SECONDS if lookup_failed else _MATCH_MISS_RETRY_SECONDS
         with self._match_misses_lock:
-            self._match_misses[abs_id] = time.monotonic() + _MATCH_MISS_RETRY_SECONDS
-        logger.info("Goodreads: no match for '%s'; next automatch attempt in %dh",
-                    label, _MATCH_MISS_RETRY_SECONDS // 3600)
+            self._match_misses[abs_id] = time.monotonic() + delay
+        if lookup_failed:
+            logger.info("Goodreads: lookup failed while matching '%s'; next automatch attempt in %d min",
+                        label, delay // 60)
+        else:
+            logger.info("Goodreads: no match for '%s'; next automatch attempt in %dh", label, delay // 3600)
 
     def _clear_match_miss(self, abs_id: str) -> None:
         with self._match_misses_lock:
@@ -141,6 +147,7 @@ class GoodreadsSyncClient(SyncClient):
             return None
         match = None
         matched_by = None
+        lookup_failed = False
         grimmory_id = self._grimmory_goodreads_id(book)
         if grimmory_id:
             match = self.goodreads_client.get_book(grimmory_id)
@@ -151,16 +158,22 @@ class GoodreadsSyncClient(SyncClient):
         if not match:
             for strategy, query in (("isbn", isbn), ("asin", asin)):
                 if query:
-                    match = self._best(self.goodreads_client.search_books(query), title, author)
+                    results = self.goodreads_client.search_books(query)
+                    lookup_failed |= results is None
+                    match = self._best(results, title, author)
                     if match:
                         matched_by = strategy
                         break
         if not match and not use_llm:
-            match = self._best(self.goodreads_client.search_books(f"{title} {author}"), title, author, 0.65)
+            results = self.goodreads_client.search_books(f"{title} {author}")
+            lookup_failed |= results is None
+            match = self._best(results, title, author, 0.65)
             matched_by = "title_author" if match else None
         if not match and use_llm:
             craft_title, craft_author = craft_search_terms(self.ollama_client, title, author)
             candidates = self.goodreads_client.search_books(craft_title)
+            lookup_failed |= candidates is None
+            candidates = candidates or []
             confidence = float(os.environ.get("OLLAMA_JUDGE_CONFIDENCE_MIN", 85))
             index = judge_best_candidate(self.ollama_client, craft_title, craft_author,
                                          candidates, confidence, isbn=isbn or asin or "")
@@ -168,16 +181,24 @@ class GoodreadsSyncClient(SyncClient):
                 match = candidates[index]
                 matched_by = "title_author_llm"
         if not match or not match.get("book_id"):
-            self._record_match_miss(book.abs_id, title)
+            self._record_match_miss(book.abs_id, title, lookup_failed)
             return None
         book_id = str(match["book_id"])
-        full = self.goodreads_client.get_book(book_id) or match
+        title_match = matched_by in ("title_author", "title_author_llm")
+        full = self.goodreads_client.get_book(book_id)
+        if full is None and title_match:  # can't vet the edition yet; never save it unvetted
+            self._record_match_miss(book.abs_id, title, lookup_failed=True)
+            return None
+        full = full or match
         # A title search can land on an edition Goodreads refuses to shelve (HTTP 500, #645).
         best_id = full.get("best_book_id")
-        if (matched_by in ("title_author", "title_author_llm") and best_id and best_id != book_id
+        if (title_match and best_id and best_id != book_id
                 and (full.get("pages") or 0) < _MIN_EDITION_PAGES):
             best = self.goodreads_client.get_book(best_id)
-            if best:
+            if best is None:
+                self._record_match_miss(book.abs_id, title, lookup_failed=True)
+                return None
+            if (best.get("pages") or 0) >= _MIN_EDITION_PAGES:
                 logger.info("Goodreads: '%s' matched edition %s has %s pages; using the work's main edition %s",
                             title, book_id, full.get("pages"), best_id)
                 book_id, full = best_id, best

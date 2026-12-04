@@ -132,6 +132,52 @@ class TestGoodreadsSyncClient(unittest.TestCase):
         details = self.sync._automatch(self.book)
         self.assertEqual((details.goodreads_book_id, details.matched_by), ("257687853", "isbn"))
 
+    def test_title_match_waits_for_both_edition_lookups_before_saving(self):
+        hit = [{"book_id": "257687853", "title": "Example Book", "author": "Example Author"}]
+        for failing in ("257687853", "211721809"):
+            with self.subTest(failing_lookup=failing):
+                self._editions(1)
+                working = self.client.get_book.side_effect
+                self.client.get_book.side_effect = lambda book_id: None if book_id == failing else working(book_id)
+                self.sync._match_misses.clear()
+                self.db.save_goodreads_details.reset_mock()
+                self.client.search_books.side_effect = [[], hit, [], hit]
+                clock = FakeClock()
+                with clock.patch():
+                    with self.assertLogs("src.sync_clients.goodreads_sync_client", "INFO") as logs:
+                        self.assertIsNone(self.sync._automatch(self.book))
+                    self.assertIn("lookup failed while matching 'Example Book'; next automatch attempt in 15 min",
+                                  "\n".join(logs.output))
+                    self.db.save_goodreads_details.assert_not_called()
+                    self.client.get_book.side_effect = working
+                    clock.now += 15 * 60
+                    details = self.sync._automatch(self.book)
+                self.assertEqual(details.goodreads_book_id, "211721809")
+
+    def test_failed_search_is_retried_in_minutes_not_hours(self):
+        self.booklore.find_book_by_filename.return_value = {}
+        self.client.search_books.return_value = None
+        clock = FakeClock()
+        with clock.patch():
+            with self.assertLogs("src.sync_clients.goodreads_sync_client", "INFO") as logs:
+                self.assertIsNone(self.sync._automatch(self.book))
+            self.assertIn("next automatch attempt in 15 min", "\n".join(logs.output))
+            searches = self.client.search_books.call_count
+            clock.now += 15 * 60
+            self.assertIsNone(self.sync._automatch(self.book))
+            self.assertGreater(self.client.search_books.call_count, searches)
+
+    def test_short_main_edition_does_not_replace_the_matched_edition(self):
+        self._editions(32)
+        working = self.client.get_book.side_effect
+        self.client.get_book.side_effect = lambda book_id: (
+            {**working(book_id), "pages": 1} if book_id == "211721809" else working(book_id))
+        self.client.search_books.side_effect = [
+            [], [{"book_id": "257687853", "title": "Example Book", "author": "Example Author"}],
+        ]
+        details = self.sync._automatch(self.book)
+        self.assertEqual((details.goodreads_book_id, details.goodreads_pages), ("257687853", 32))
+
     def test_unmatched_book_is_not_searched_again_until_retry_window_expires(self):
         self.booklore.find_book_by_filename.return_value = {}
         self.client.search_books.return_value = []
