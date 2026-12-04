@@ -783,6 +783,20 @@ class BooksMixin:
             )
             return updated > 0
 
+    def set_story_recap(self, abs_id: str, enabled: Optional[bool]) -> bool:
+        """Turn Story so far on or off for one book; None follows STORY_RECAP_ALL_BOOKS.
+
+        A single-column UPDATE kept out of ``save_book``'s whitelist, like the
+        read-along intent, so no other save can change the reader's choice.
+        Returns True if the book was found.
+        """
+        with self.get_session() as session:
+            updated = session.query(Book).filter(Book.abs_id == abs_id).update(
+                {"story_recap": None if enabled is None else bool(enabled)},
+                synchronize_session=False,
+            )
+            return updated > 0
+
     def consume_readalong_epub_intent(self, abs_id: str) -> bool:
         """Atomically read-and-clear the read-along intent for one book.
 

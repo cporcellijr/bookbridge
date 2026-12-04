@@ -253,6 +253,9 @@ class Book(Base):
     # -- deliberately NOT part of save_book's update whitelist, so an unrelated
     # field save elsewhere can never silently clear or set it as a side effect.
     readalong_epub_requested = Column(Boolean, nullable=False, default=False)
+    # Story so far for this book: True on, False off, NULL follows STORY_RECAP_ALL_BOOKS.
+    # Set only through DatabaseService.set_story_recap, never by save_book.
+    story_recap = Column(Boolean, nullable=True)
     # Multi-user: the user who created this match. The catalog row is shared at
     # the schema level, but visibility/serving is scoped to the owner. NULL = the
     # default (admin) user (backfilled at migration time).

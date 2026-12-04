@@ -2089,6 +2089,12 @@
                         <label for="story_recap">{{ _('Show a "Story so far" recap and character list on each book page') }}</label>
                         <div class="help-text">{{ _('The AI prepares the current part for the furthest reader. Each reader sees only completed parts, using their own ebook or aligned audiobook position.') }}</div>
                     </div>
+                    <div class="checkbox-wrapper full-width">
+                        <input type="checkbox" id="story_recap_all_books" name="STORY_RECAP_ALL_BOOKS" {% if
+                            get_bool('STORY_RECAP_ALL_BOOKS') %}checked{% endif %}>
+                        <label for="story_recap_all_books">{{ _('Turn Story so far on for every book') }}</label>
+                        <div class="help-text">{{ _('Each book page has its own Story so far switch. This sets it for books where nobody has used the switch yet. Turn it off to have recaps only for the books you choose, which keeps a paid provider from reading every book you open.') }}</div>
+                    </div>
                     <div class="form-group">
                         <label>{{ _('Model for recaps') }}</label>
                         <input type="text" name="STORY_RECAP_MODEL" value="{{ get_val('STORY_RECAP_MODEL') }}" placeholder="{{ get_val('LLM_CHAT_MODEL') or get_val('OLLAMA_CHAT_MODEL') }}">

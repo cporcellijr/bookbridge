@@ -4,7 +4,12 @@ from io import BytesIO
 from typing import Any
 
 from src.api.llm_client import create_llm_client
-from src.services.story_recap import StoryRecapService, has_recap_text, recap_enabled
+from src.services.story_recap import (
+    StoryRecapService,
+    has_recap_text,
+    recap_enabled,
+    recap_on_for_book,
+)
 from src.services.highlights_markdown import (
     book_document_md5s,
     highlight_groups,
@@ -35,6 +40,7 @@ def register(app: Any, web_module: Any) -> None:
         ('/api/library/hero/<abs_id>', 'api_library_hero', api_library_hero, None),
         ('/api/book/<abs_id>/synopsis', 'api_book_synopsis', api_book_synopsis, None),
         ('/api/book/<abs_id>/recap', 'api_book_recap', api_book_recap, None),
+        ('/api/book/<abs_id>/recap/switch', 'api_book_recap_switch', api_book_recap_switch, ['POST']),
         ('/api/book/<abs_id>/highlights.md', 'api_book_highlights_markdown', api_book_highlights_markdown, ['GET']),
     )
     for rule, endpoint, view, methods in rules:
@@ -88,7 +94,8 @@ def book_page(abs_id: str) -> object:
         kosync_devices=web.database_service.get_user_kosync_progress_for_book(abs_id, user_id=user_id),
         recent_syncs=sorted(states, key=lambda state: state.last_updated or 0, reverse=True),
         show_diagnostics_modal=False,
-        story_recap=recap_enabled() and has_recap_text(book),
+        story_recap_switch=recap_enabled() and has_recap_text(book),
+        story_recap=recap_enabled() and has_recap_text(book) and recap_on_for_book(book),
     )
 
 
@@ -168,7 +175,7 @@ def api_book_recap(abs_id: str):
     book = web.database_service.get_book(abs_id)
     if book is None or not web.database_service.is_user_linked(user.id, abs_id):
         return web.jsonify({"error": "Not found"}), 404
-    if not recap_enabled():
+    if not recap_enabled() or not recap_on_for_book(book):
         return web.jsonify({"state": "off"}), 404
     states = web.database_service.get_states_for_book(abs_id, user_id=user.id)
     service = StoryRecapService(web.database_service, web.container.ebook_parser(), create_llm_client(),
@@ -179,6 +186,29 @@ def api_book_recap(abs_id: str):
         web.logger.warning("Story recap unavailable for %s: %s", abs_id, exc, exc_info=True)
         return web.jsonify({"state": "unavailable"})
     return web.jsonify(view), 200, {"Cache-Control": "private, no-store"}
+
+
+def api_book_recap_switch(abs_id: str):
+    """Turn Story so far on or off for one book.
+
+    JSON ``{"enabled": true|false}``; ``null`` goes back to the STORY_RECAP_ALL_BOOKS
+    default. The switch belongs to the book, so it applies to every reader of it.
+    """
+    web = _web_server()
+    user = web.current_user()
+    if user is None:
+        return web.jsonify({"error": "Authentication required"}), 401
+    book = web.database_service.get_book(abs_id)
+    if book is None or not web.database_service.is_user_linked(user.id, abs_id):
+        return web.jsonify({"error": "Not found"}), 404
+    payload = web.request.get_json(silent=True)
+    enabled = payload.get("enabled", ...) if isinstance(payload, dict) else ...
+    if enabled is not None and not isinstance(enabled, bool):
+        return web.jsonify({"error": "enabled must be true, false or null"}), 400
+    if not web.database_service.set_story_recap(abs_id, enabled):
+        return web.jsonify({"error": "Not found"}), 404
+    book.story_recap = enabled
+    return web.jsonify({"enabled": recap_on_for_book(book), "choice": enabled})
 
 
 def api_book_highlights_markdown(abs_id: str):

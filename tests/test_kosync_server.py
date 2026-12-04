@@ -2403,6 +2403,22 @@ class TestKosyncEndpoints(unittest.TestCase):
         for response in (found, theirs, unknown):
             self.assertEqual(response.headers.get("Cache-Control"), "private, no-store")
 
+    def test_device_book_recap_follows_the_books_switch(self):
+        """A book turned off on its page offers no Story so far on the device and builds nothing."""
+        from src import web_server
+        from src.services.story_recap import StoryRecapService
+        svc = web_server.database_service
+        self._save_claimed_book("abs-recap-off", title="Off Book", ebook_filename="o.epub")
+        svc.save_kosync_document(KosyncDocument(document_hash="9" * 32, linked_abs_id="abs-recap-off"))
+        svc.set_story_recap("abs-recap-off", False)
+        with patch.dict(os.environ, {"OLLAMA_ENABLED": "true", "STORY_RECAP_ENABLED": "true"}), \
+             patch.object(StoryRecapService, "ensure_built", side_effect=AssertionError("built")):
+            sheet = self.client.get(f'/koreader/device-sync/books/by-hash?hash={"9" * 32}',
+                                    headers=self.auth_headers).get_json()
+            off = self.client.get('/koreader/device-sync/books/abs-recap-off/recap', headers=self.auth_headers)
+        self.assertFalse(sheet["recap"])
+        self.assertEqual((off.status_code, off.get_json()), (404, {"state": "off"}))
+
     def test_device_book_recap_gives_story_and_characters_without_parts(self):
         """The plugin's Story so far: the web recap flow, parts left out, off with the web switch."""
         from src import web_server

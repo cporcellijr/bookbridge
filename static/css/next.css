@@ -162,6 +162,12 @@ summary::-webkit-details-marker { display: none; }
 .book-section h2 { font-size: 1.1rem; margin: 0 0 16px; }
 .book-about-text { margin: 0; white-space: pre-line; }
 .book-about-text.is-clamped { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 5; line-clamp: 5; overflow: hidden; }
+.book-recap-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.book-recap-head h2 { margin-bottom: 0; }
+.book-recap-switch { display: inline-flex; align-items: center; gap: 8px; font-size: .9em; cursor: pointer; }
+.book-recap-switch span { opacity: .75; }
+.book-recap-note { margin: 8px 0 0; opacity: .7; font-size: .9em; }
+.book-recap-head + .book-recap-note, [data-recap-body] { margin-top: 10px; }
 .book-recap-meta { margin: 0 0 8px; opacity: .7; font-size: .9em; }
 .book-recap-text p { margin: 0 0 10px; }
 .book-recap-more { margin-top: 10px; }

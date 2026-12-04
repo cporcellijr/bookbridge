@@ -418,7 +418,7 @@ class TestAudioBookmarkMigration(unittest.TestCase):
             cfg = Config(str(ROOT / "alembic.ini"))
             cfg.set_main_option("script_location", str(ROOT / "alembic"))
             cfg.set_main_option("sqlalchemy.url", f"sqlite:///{path.as_posix()}")
-            self.assertEqual(ScriptDirectory.from_config(cfg).get_heads(), ["a8d4e2f6c1b9"])
+            self.assertEqual(ScriptDirectory.from_config(cfg).get_heads(), ["c3f8a1d5e7b2"])
             command.upgrade(cfg, "head")
             engine = sa.create_engine(f"sqlite:///{path.as_posix()}")
             try:

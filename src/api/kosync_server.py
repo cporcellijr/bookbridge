@@ -46,7 +46,7 @@ from src.services.bookorbit_hash_compatibility import (
     reader_bookorbit_ebook_id,
 )
 from src.services.koreader_rating_push import push_koreader_ratings
-from src.services.story_recap import StoryRecapService, has_recap_text, recap_enabled
+from src.services.story_recap import StoryRecapService, recap_available, recap_enabled, recap_on_for_book
 from src.api.llm_client import create_llm_client
 from src.utils.user_config import (
     _ALLOW_GLOBAL_FALLBACK_KEY,
@@ -3051,7 +3051,7 @@ def device_sync_book_by_hash() -> ResponseReturnValue:
         "title": getattr(book, "abs_title", None),
         "status": getattr(book, "status", None),
         "positions": positions,
-        "recap": recap_enabled() and has_recap_text(book),
+        "recap": recap_available(book),
     }), 200, _NO_STORE
 
 
@@ -3071,7 +3071,7 @@ def device_sync_book_recap(abs_id: str) -> ResponseReturnValue:
     book = _device_claimed_book(abs_id)
     if book is None:
         return jsonify({"error": "Book not available"}), 404, _NO_STORE
-    if not recap_enabled():
+    if not recap_enabled() or not recap_on_for_book(book):
         return jsonify({"state": "off"}), 404, _NO_STORE
     try:
         states = _database_service.get_states_for_book(abs_id, user_id=getattr(g, "kosync_user_id", None))
