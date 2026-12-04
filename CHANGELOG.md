@@ -12,7 +12,7 @@ All notable changes to BookBridge will be documented in this file.
   **Turn Story so far on for every book**, chooses whether books start on or off. Turn the setting off to have
   recaps written only for the books you pick: no other book is sent to the AI, which keeps a paid provider's
   cost to the books you want. Books follow the setting until someone uses their switch, so nothing changes
-  until you choose. Contributed by [@jeffhammett](https://github.com/jeffhammett).
+  until you choose. Contributed by [@jeffhammett](https://github.com/jeffhammett) in #647.
 
 - **Smarter BookOrbit search in Discover Search and Forge.** Type the author, title and book number in any
   order ("bruce sentar dungeon 302"), part of a word, a word with a small typo, or an ISBN, and the BookOrbit

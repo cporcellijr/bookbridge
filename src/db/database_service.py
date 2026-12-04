@@ -636,7 +636,14 @@ class DatabaseService(
                         session.delete(link)
                     else:
                         link.abs_id = new_abs_id
-                
+
+                # A reader's Story so far choice follows the book unless the new mapping has its own.
+                choice = session.query(Book.story_recap).filter(Book.abs_id == old_abs_id).scalar()
+                if choice is not None:
+                    session.query(Book).filter(
+                        Book.abs_id == new_abs_id, Book.story_recap.is_(None)
+                    ).update({Book.story_recap: choice}, synchronize_session=False)
+
                 # Cleanup non-migratable data (Alignment/Hardcover/StoryGraph)
                 from .models import BookAlignment # Import here to avoid circulars if any, though likely safe at top
                 try:

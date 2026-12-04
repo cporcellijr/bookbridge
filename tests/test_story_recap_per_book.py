@@ -76,6 +76,20 @@ def test_the_switch_is_stored_and_save_book_leaves_it_alone(database):
     assert not database.set_story_recap("missing", True)
 
 
+def test_merging_a_book_into_a_new_mapping_keeps_its_switch(database):
+    database.save_book(Book(abs_id="pb-old", abs_title="Example", ebook_filename="e.epub", status="active"))
+    database.save_book(Book(abs_id="pb-new", abs_title="Example", ebook_filename="e.epub", status="active"))
+    database.set_story_recap("pb-old", False)
+    database.migrate_book_data("pb-old", "pb-new")
+    assert database.get_book("pb-new").story_recap is False, "a book turned off stays off after the merge"
+
+    database.save_book(Book(abs_id="pb-old2", abs_title="Example", ebook_filename="e.epub", status="active"))
+    database.set_story_recap("pb-old2", False)
+    database.set_story_recap("pb-new", True)
+    database.migrate_book_data("pb-old2", "pb-new")
+    assert database.get_book("pb-new").story_recap is True, "the new mapping's own choice wins"
+
+
 def _sync(database, llm, text, spine, pct=0.5):
     """A sync moves the reader's position; the prefetcher then looks at that book."""
     prefetcher = StoryRecapPrefetcher(database, lambda: _Parser(text, spine), lambda: llm)
