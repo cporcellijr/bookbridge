@@ -119,7 +119,7 @@ class HardcoverSyncClient(SyncClient):
 
         return title, author, isbn, asin
 
-    def _automatch_hardcover(self, book):
+    def _automatch_hardcover(self, book, *, add_to_shelf=True):
         """
         Match a book with Hardcover using various search strategies.
         Tries page-based editions first, falls back to audiobook editions.
@@ -263,11 +263,36 @@ class HardcoverSyncClient(SyncClient):
             )
 
             self.database_service.save_hardcover_details(hardcover_details)
-            self.hardcover_client.update_status(int(match.get('book_id')), 1, match.get('edition_id'))
-            self._sync_grimmory_shelves_to_hardcover_lists(book, hardcover_details)
-            logger.info(f"📚 Hardcover: '{sanitize_log_data(meta.get('title'))}' matched and set to Want to Read (matched by {matched_by})")
+            if add_to_shelf:
+                user_book = self.hardcover_client.get_or_add_user_book(
+                    hardcover_details.hardcover_book_id, hardcover_details.hardcover_edition_id
+                )
+                if user_book:
+                    self._use_shelved_edition(hardcover_details, user_book)
+                    self._sync_grimmory_shelves_to_hardcover_lists(book, hardcover_details)
+            logger.info(f"📚 Hardcover: '{sanitize_log_data(meta.get('title'))}' matched by {matched_by}")
         else:
             logger.warning(f"⚠️ Hardcover: No match found for '{sanitize_log_data(meta.get('title'))}'")
+
+    @staticmethod
+    def _use_shelved_edition(details: HardcoverDetails, user_book: dict) -> None:
+        """Use this reader's edition for this sync. The stored link is shared by readers."""
+        reads = user_book.get('user_book_reads') or []
+        source = user_book
+        if reads and not reads[0].get('finished_at') and reads[0].get('edition_id'):
+            source = reads[0]
+        if not source.get('edition_id'):
+            return
+        edition = source.get('edition') or {}
+        details.hardcover_edition_id = str(source['edition_id'])
+        # Hardcover format 2 is "Listened". A page count cannot replace a missing duration.
+        pages = edition.get('pages') or 0
+        if edition.get('reading_format_id') == 2 or pages <= 0:
+            details.hardcover_pages = -1
+            details.hardcover_audio_seconds = edition.get('audio_seconds') or 0
+        else:
+            details.hardcover_pages = pages
+            details.hardcover_audio_seconds = 0
 
     @staticmethod
     def _split_csv(value: str) -> list[str]:
@@ -386,15 +411,17 @@ class HardcoverSyncClient(SyncClient):
         """
         return None
 
-    def _handle_status_transition(self, book, hardcover_details, current_status, percentage, is_finished):
+    def _handle_status_transition(self, book, hardcover_details, ub, percentage, is_finished):
         """Handle status transitions and return the active read from the mutation."""
+        current_status = ub.get('status_id')
+        edition_id = None if ub.get('edition_id') else hardcover_details.hardcover_edition_id
         updated_user_book = None
         # If finished and not already marked as Read (3), promote to Read
         if is_finished and current_status != 3:
             updated_user_book = self.hardcover_client.update_status(
                 hardcover_details.hardcover_book_id,
                 3,
-                hardcover_details.hardcover_edition_id
+                edition_id
             )
             logger.info(f"📚 Hardcover: '{sanitize_log_data(book.abs_title)}' status promoted to Read")
             current_status = 3
@@ -404,7 +431,7 @@ class HardcoverSyncClient(SyncClient):
             updated_user_book = self.hardcover_client.update_status(
                 hardcover_details.hardcover_book_id,
                 2,
-                hardcover_details.hardcover_edition_id
+                edition_id
             )
             logger.info(f"📚 Hardcover: '{sanitize_log_data(book.abs_title)}' status promoted to Currently Reading")
             current_status = 2
@@ -412,7 +439,7 @@ class HardcoverSyncClient(SyncClient):
         reads = (
             updated_user_book.get('user_book_reads') or []
             if isinstance(updated_user_book, dict)
-            else []
+            else ub.get('user_book_reads') or []
         )
         active_read = reads[0] if reads else None
         return current_status, active_read
@@ -537,8 +564,8 @@ class HardcoverSyncClient(SyncClient):
         if not self.is_configured() or not self.database_service:
             return SyncResult(None, False)
 
-        # Ensure we have hardcover details (auto-match if needed)
-        self._automatch_hardcover(book)
+        # The shelf lookup below handles existing and newly matched books in one call.
+        self._automatch_hardcover(book, add_to_shelf=False)
 
         percentage = request.locator_result.percentage
 
@@ -546,28 +573,16 @@ class HardcoverSyncClient(SyncClient):
         hardcover_details = self.database_service.get_hardcover_details(book.abs_id)
         if not hardcover_details or not hardcover_details.hardcover_book_id:
             return SyncResult(None, False)
-        self._sync_grimmory_shelves_to_hardcover_lists(book, hardcover_details)
-
-        # Check if this is an audiobook edition
-        audio_seconds = getattr(hardcover_details, 'hardcover_audio_seconds', None) or 0
-        total_pages = hardcover_details.hardcover_pages or 0
-        if audio_seconds <= 0 and total_pages == -1:
-            # Already verified no valid edition exists; don't spend an API call on it.
-            return SyncResult(None, False)
-
-        # Get user book from Hardcover
-        ub = self.hardcover_client.get_user_book(hardcover_details.hardcover_book_id)
-        no_ub_key = f"hardcover_no_user_book:{hardcover_details.hardcover_book_id}"
-        if ub == {}:
-            created = self.hardcover_client.update_status(
-                hardcover_details.hardcover_book_id, 1, hardcover_details.hardcover_edition_id,
+        if hardcover_details.hardcover_pages == -1 and not hardcover_details.hardcover_audio_seconds:
+            # A website edition change can rescue an unusable link. Only look it up.
+            ub = self.hardcover_client.get_user_book(hardcover_details.hardcover_book_id)
+            if ub == {}:
+                return SyncResult(None, False)
+        else:
+            ub = self.hardcover_client.get_or_add_user_book(
+                hardcover_details.hardcover_book_id, hardcover_details.hardcover_edition_id
             )
-            if isinstance(created, dict) and created.get('id'):
-                ub = created
-                logger.info(
-                    f"📚 Hardcover: re-added '{sanitize_log_data(book.abs_title)}' to the Hardcover library "
-                    f"(no UserBook found)"
-                )
+        no_ub_key = f"hardcover_no_user_book:{hardcover_details.hardcover_book_id}"
         if not ub:
             get_persistent_condition_logger().warn(
                 logger,
@@ -581,6 +596,13 @@ class HardcoverSyncClient(SyncClient):
             logger, no_ub_key, "Hardcover: UserBook available again for book_id=%s",
             hardcover_details.hardcover_book_id,
         )
+
+        self._use_shelved_edition(hardcover_details, ub)
+        self._sync_grimmory_shelves_to_hardcover_lists(book, hardcover_details)
+        audio_seconds = hardcover_details.hardcover_audio_seconds or 0
+        total_pages = hardcover_details.hardcover_pages or 0
+        if audio_seconds <= 0 and total_pages == -1:
+            return SyncResult(None, False)
 
         if audio_seconds > 0:
             return self._update_audiobook_progress(book, hardcover_details, ub, percentage, audio_seconds)
@@ -615,11 +637,10 @@ class HardcoverSyncClient(SyncClient):
 
         page_num = int(total_pages * percentage)
         is_finished = percentage > 0.99
-        current_status = ub.get('status_id')
 
         # Handle status transitions
         current_status, active_read = self._handle_status_transition(
-            book, hardcover_details, current_status, percentage, is_finished
+            book, hardcover_details, ub, percentage, is_finished
         )
 
         latest_read = active_read or self.hardcover_client.get_latest_read(ub['id'])
@@ -676,11 +697,10 @@ class HardcoverSyncClient(SyncClient):
     def _update_audiobook_progress(self, book, hardcover_details, ub, percentage, audio_seconds):
         """Update Hardcover progress using progress_seconds for audiobook editions."""
         is_finished = percentage > 0.99
-        current_status = ub.get('status_id')
 
         # Handle status transitions
         current_status, active_read = self._handle_status_transition(
-            book, hardcover_details, current_status, percentage, is_finished
+            book, hardcover_details, ub, percentage, is_finished
         )
 
         latest_read = active_read or self.hardcover_client.get_latest_read(ub['id'])
