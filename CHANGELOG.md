@@ -99,6 +99,13 @@ All notable changes to BookBridge will be documented in this file.
 
 ### Fixed
 
+- **Hardcover keeps the edition you picked there.** BookBridge now posts progress to the edition on your
+  current Hardcover read, or on your shelf, and works out pages or listening time from that edition. Before,
+  it used the edition linked in BookBridge and could switch your read to it. Linking a book no longer moves
+  it back to *Want to Read* when it is already on your Hardcover shelf. If your chosen edition has no page
+  count or duration on Hardcover, BookBridge skips the post and says so in the log. Contributed by
+  [@tejassharma96](https://github.com/tejassharma96) in #651.
+
 - **Storyteller no longer adds a day-long listening session to Audiobookshelf.** When Storyteller led a sync,
   BookBridge counted the whole distance Audiobookshelf's position moved as listening time. On the first sync
   after a book was mapped, that could be most of the book, and Audiobookshelf's stats showed more than 24 hours
