@@ -99,6 +99,19 @@ All notable changes to BookBridge will be documented in this file.
 
 ### Fixed
 
+- **Storyteller no longer adds a day-long listening session to Audiobookshelf.** When Storyteller led a sync,
+  BookBridge counted the whole distance Audiobookshelf's position moved as listening time. On the first sync
+  after a book was mapped, that could be most of the book, and Audiobookshelf's stats showed more than 24 hours
+  of listening for one day. Listening time now counts only Storyteller's own advance since its last sync, and
+  no more than the time that passed. Sessions Audiobookshelf already recorded stay as they are. Contributed by
+  [@chemicalsno](https://github.com/chemicalsno) in #648.
+
+- **Read-alongs whose last audio file ends in music or credits now line up with the audiobook.** BookBridge
+  placed a read-along's audio files only when each file's last line of text ended within a minute of the file's
+  end, so closing music or credits longer than that stopped the whole book from lining up. The last file may now
+  end in untimed audio, as long as the files still end where the audiobook does. Contributed by
+  [@chemicalsno](https://github.com/chemicalsno) in #649.
+
 - **Signing in to Calibre-Web no longer signs you out of BookBridge.** Browsers share cookies between ports on
   the same host, and BookBridge kept its sign-in in a cookie named `session`, the same name Calibre-Web,
   Calibre-Web Automated and other Flask apps use. With one of them on the same host, using it replaced
