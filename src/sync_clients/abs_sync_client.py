@@ -321,7 +321,9 @@ class ABSSyncClient(SyncClient):
                 )
 
             prev_ts = abs_ts if abs_ts is not None else 0.0
-            time_listened = (ts_for_text - prev_ts) if request.credit_listening else 0.0
+            # A lagging ABS position is old progress, not listening, so the forward
+            # move only caps the credit the cycle measured.
+            time_listened = min(request.listening_seconds, max(0.0, ts_for_text - prev_ts))
             result, final_ts = self._update_abs_progress_with_offset(
                 item_id, ts_for_text, prev_ts, time_listened=time_listened
             )
