@@ -164,7 +164,7 @@ class TestHardcoverClient(unittest.TestCase):
         self.client.query.assert_called_once()
         variables = self.client.query.call_args.args[1]
         self.assertEqual(variables["id"], 22)
-        self.assertEqual(variables["pages"], 50)
+        self.assertEqual(variables["progress"]["progress_pages"], 50)
 
     def test_ensure_list_reuses_existing_list(self):
         self.client.get_user_id = Mock(return_value=7)

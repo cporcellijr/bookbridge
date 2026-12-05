@@ -7,13 +7,14 @@ import sys
 import tempfile
 import unittest
 import os
+from functools import partial
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 # Add project root to path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from src.api.hardcover_client import HardcoverRateLimitError
+from src.api.hardcover_client import HardcoverClient, HardcoverRateLimitError
 from src.sync_clients.hardcover_sync_client import HardcoverSyncClient
 from src.sync_clients.sync_client_interface import UpdateProgressRequest, LocatorResult
 from src.db.models import Book, HardcoverDetails
@@ -41,6 +42,10 @@ class TestHardcoverSyncClient(unittest.TestCase):
 
         # Configure hardcover client mock
         self.mock_hardcover_client.is_configured.return_value = True
+        self.mock_hardcover_client.get_user_book.return_value = None
+        self.mock_hardcover_client.get_or_add_user_book.side_effect = partial(
+            HardcoverClient.get_or_add_user_book, self.mock_hardcover_client
+        )
         self.mock_hardcover_client.get_latest_read.return_value = None
 
         # Create HardcoverSyncClient instance
@@ -118,8 +123,8 @@ class TestHardcoverSyncClient(unittest.TestCase):
         self.mock_abs_client.get_item_details.assert_called_once_with('test-hardcover-book')
         self.mock_hardcover_client.search_by_isbn.assert_called_once_with('9781234567890')
 
-        # Verify initial status was set to "Want to Read" (1)
-        self.mock_hardcover_client.update_status.assert_any_call(12345, 1, '67890')
+        # This book is already on the shelf. The only status write is promotion.
+        self.mock_hardcover_client.update_status.assert_called_once_with('12345', 2, '67890')
 
         # Verify hardcover details were saved to database
         saved_details = self.database_service.get_hardcover_details('test-hardcover-book')
@@ -268,6 +273,62 @@ class TestHardcoverSyncClient(unittest.TestCase):
             abs_id='test-hardcover-book', hardcover_book_id='427554',
             hardcover_edition_id='999', hardcover_pages=200, matched_by='pre-existing',
         ))
+
+    def test_website_edition_change_is_used_on_the_next_post(self):
+        self._save_matched_details()
+        api = HardcoverClient(credentials={'HARDCOVER_TOKEN': 'test'})
+        api.user_id = 7
+        self.hardcover_sync_client.hardcover_client = api
+        request = UpdateProgressRequest(locator_result=LocatorResult(percentage=0.5))
+        for edition_id, metadata, pages, seconds in [
+            (41, {'pages': 400}, 200, None),
+            (42, {'reading_format_id': 2, 'audio_seconds': 3600}, None, 1800),
+        ]:
+            read = {'id': 88, 'edition_id': edition_id, 'edition': metadata}
+            shelf = {'id': 7, 'status_id': 2, 'edition_id': 39, 'edition': {'pages': 100},
+                     'user_book_reads': [read]}
+            api.query = Mock(side_effect=[
+                {'user_books': [shelf]}, {'update_user_book_read': {'user_book_read': {'id': 88}}},
+            ])
+            with patch.object(api, 'is_configured', return_value=True):
+                result = self.hardcover_sync_client.update_progress(self.test_book, request)
+            self.assertTrue(result.success)
+            mutation, variables = api.query.call_args.args
+            self.assertIn('update_user_book_read', mutation)
+            self.assertEqual(variables['id'], 88)
+            self.assertEqual(variables['progress']['progress_pages'], pages)
+            self.assertEqual(variables['progress']['progress_seconds'], seconds)
+            self.assertNotIn('edition_id', variables['progress'])
+        self.assertEqual(self.database_service.get_hardcover_details(self.test_book.abs_id).hardcover_edition_id, '999')
+
+    def test_finished_read_does_not_supply_the_next_reads_edition(self):
+        self._save_matched_details()
+        self.mock_hardcover_client.get_user_book.return_value = {
+            'id': 7, 'status_id': 1, 'edition_id': 41, 'edition': {'pages': 400},
+            'user_book_reads': [{'id': 8, 'finished_at': '2026-01-01', 'edition_id': 40,
+                                 'edition': {'pages': 300}}],
+        }
+        new_read = {'id': 9, 'edition_id': 41}
+        self.mock_hardcover_client.update_status.return_value = {'user_book_reads': [new_read]}
+        result = self.hardcover_sync_client.update_progress(
+            self.test_book, UpdateProgressRequest(locator_result=LocatorResult(percentage=0.5)))
+        self.assertTrue(result.success)
+        self.mock_hardcover_client.update_status.assert_called_once_with('427554', 2, None)
+        self.mock_hardcover_client.update_progress.assert_called_once_with(
+            7, 200, edition_id='41', is_finished=False, current_percentage=0.5,
+            allow_new_read=False, active_read=new_read)
+
+    def test_shelf_edition_without_a_usable_length_skips_progress(self):
+        self._save_matched_details()
+        for metadata in [None, {'reading_format_id': 2, 'pages': 300}]:
+            self.mock_hardcover_client.get_user_book.return_value = {
+                'id': 7, 'status_id': 2, 'edition_id': 41, 'edition': metadata,
+            }
+            result = self.hardcover_sync_client.update_progress(
+                self.test_book, UpdateProgressRequest(locator_result=LocatorResult(percentage=0.5)))
+            self.assertFalse(result.success)
+        self.mock_hardcover_client.update_progress.assert_not_called()
+        self.mock_hardcover_client.get_default_edition.assert_not_called()
 
     def test_update_progress_recreates_missing_user_book(self):
         """A confirmed-empty UserBook lookup is re-created as Want to Read and progress continues."""
