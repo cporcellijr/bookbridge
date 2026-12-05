@@ -19,7 +19,8 @@ AUDIO_DURATIONS_ENTRY = "META-INF/bookbridge-audio-durations.json"
 # A read-along's last clip in each audio file ends at, or shortly before, the end of
 # that file: within 0.1 s in most StoryAlign builds, and 32 s at most in the ones
 # measured. An audio file is placed with a length only when its clips end no more
-# than UNTIMED_TAIL_SECONDS before that length and no more than OVERRUN_SECONDS past it.
+# than UNTIMED_TAIL_SECONDS before that length (the last file excepted) and no more
+# than OVERRUN_SECONDS past it.
 UNTIMED_TAIL_SECONDS = 60.0
 OVERRUN_SECONDS = 2.0
 # Each audio file a read-along builder re-encodes comes out a little longer than the
@@ -281,7 +282,9 @@ class SmilExtractor:
             # short of the decoded audio; clips past it can't move another file.
             if spare < -(padding if name == last else OVERRUN_SECONDS):
                 problems.append(f"{name} has clips {-spare:.0f}s past its {lengths[name]:.0f}s")
-            elif spare > UNTIMED_TAIL_SECONDS:
+            # The last file often closes with music or credits that have no text, and no
+            # file comes after it to move; the audiobook-end check after this loop still applies.
+            elif spare > UNTIMED_TAIL_SECONDS and name != last:
                 problems.append(f"{name} ends {spare:.0f}s before its {lengths[name]:.0f}s")
         # Files with no clips can't be checked one by one, but a wrong length for one
         # of them still moves the files' end away from the audiobook's.
