@@ -324,9 +324,12 @@ class TestHardcoverSyncClient(unittest.TestCase):
             self.mock_hardcover_client.get_user_book.return_value = {
                 'id': 7, 'status_id': 2, 'edition_id': 41, 'edition': metadata,
             }
-            result = self.hardcover_sync_client.update_progress(
-                self.test_book, UpdateProgressRequest(locator_result=LocatorResult(percentage=0.5)))
+            # Repeats of a persistent condition drop to DEBUG, so capture DEBUG.
+            with self.assertLogs('src.sync_clients.hardcover_sync_client', level='DEBUG') as logs:
+                result = self.hardcover_sync_client.update_progress(
+                    self.test_book, UpdateProgressRequest(locator_result=LocatorResult(percentage=0.5)))
             self.assertFalse(result.success)
+            self.assertIn("has no page count or duration", "\n".join(logs.output))
         self.mock_hardcover_client.update_progress.assert_not_called()
         self.mock_hardcover_client.get_default_edition.assert_not_called()
 

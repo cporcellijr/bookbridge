@@ -601,8 +601,21 @@ class HardcoverSyncClient(SyncClient):
         self._sync_grimmory_shelves_to_hardcover_lists(book, hardcover_details)
         audio_seconds = hardcover_details.hardcover_audio_seconds or 0
         total_pages = hardcover_details.hardcover_pages or 0
+        no_length_key = f"hardcover_no_usable_edition:{hardcover_details.hardcover_book_id}"
         if audio_seconds <= 0 and total_pages == -1:
+            get_persistent_condition_logger().warn(
+                logger,
+                no_length_key,
+                "Hardcover: edition %s for '%s' has no page count or duration; skipping progress until one is set on Hardcover",
+                hardcover_details.hardcover_edition_id,
+                sanitize_log_data(book.abs_title),
+                level=logging.INFO,
+            )
             return SyncResult(None, False)
+        get_persistent_condition_logger().resolve(
+            logger, no_length_key, "Hardcover: usable edition available again for book_id=%s",
+            hardcover_details.hardcover_book_id,
+        )
 
         if audio_seconds > 0:
             return self._update_audiobook_progress(book, hardcover_details, ub, percentage, audio_seconds)

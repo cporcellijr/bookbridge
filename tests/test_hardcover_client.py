@@ -166,6 +166,18 @@ class TestHardcoverClient(unittest.TestCase):
         self.assertEqual(variables["id"], 22)
         self.assertEqual(variables["progress"]["progress_pages"], 50)
 
+    def test_update_progress_defers_when_read_is_on_another_edition(self):
+        """A read on a different edition is the reader's choice; never post pages from ours."""
+        self.client.query = Mock()
+
+        updated = self.client.update_progress(
+            11, 50, edition_id=44, current_percentage=0.25,
+            active_read={"id": 22, "started_at": None, "finished_at": None, "edition_id": 45},
+        )
+
+        self.assertFalse(updated)
+        self.client.query.assert_not_called()
+
     def test_ensure_list_reuses_existing_list(self):
         self.client.get_user_id = Mock(return_value=7)
         self.client.query = Mock(return_value={
