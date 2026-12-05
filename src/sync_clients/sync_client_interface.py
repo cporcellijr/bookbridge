@@ -55,10 +55,10 @@ class UpdateProgressRequest:
     txt: Optional[str] = None
     # can be percentage or timestamp (ABS)
     previous_location: Optional[float] = None
-    # When True, the ABS push credits the forward audio delta as listening time
-    # instead of zero (used when an audiobook-companion leader like Storyteller
-    # advances the position — see STORYTELLER_LISTENING_SESSIONS).
-    credit_listening: bool = False
+    # The most listening time the ABS push may credit, measured by the sync cycle
+    # from an audiobook-companion leader's own advance (STORYTELLER_LISTENING_SESSIONS).
+    # Zero for reading-driven pushes.
+    listening_seconds: float = 0.0
     # The ServiceState this same cycle already read from the client being written
     # to. Lets a client reuse its own read instead of re-fetching state it just
     # had; None whenever the caller has no prior read (resets, ebook-only path),
