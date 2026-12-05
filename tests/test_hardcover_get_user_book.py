@@ -18,6 +18,12 @@ class TestGetUserBookResultKinds(unittest.TestCase):
         with patch.object(self.client, 'query', return_value={'user_books': [{'id': 1, 'status_id': 2}]}):
             self.assertEqual(self.client.get_user_book('42'), {'id': 1, 'status_id': 2})
 
+    def test_incomplete_shelf_result_does_not_add_the_book(self):
+        for rows in [None, [{}]]:
+            with patch.object(self.client, 'query', return_value={'user_books': rows}) as query:
+                self.assertIsNone(self.client.get_or_add_user_book(42, 51))
+            query.assert_called_once()
+
     def test_query_failure_returns_none(self) -> None:
         with patch.object(self.client, 'query', return_value=None):
             self.assertIsNone(self.client.get_user_book('42'))

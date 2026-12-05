@@ -34,7 +34,7 @@ How soon progress is posted is under **Settings → Reading & Sync → Posting t
 Then **Save integrations**.
 
 ??? info "Other options"
-    - Pick the edition you are reading from the book's page in BookBridge, so page counts are right.
+    - BookBridge uses the edition on your current Hardcover read or shelf to calculate pages or listening time. If Hardcover has no edition selected, BookBridge uses the edition linked on the book's page in BookBridge.
     - **Grimmory shelves to Hardcover lists** (My Integrations, with defaults on the Settings card) adds each matched
       Grimmory book to a Hardcover list named after its shelf.
     - Hardcover lists can also become KOReader collections; see [KOReader](koreader.md#koreader-collections-optional).

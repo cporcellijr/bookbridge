@@ -63,7 +63,7 @@ class TestHardcoverRereadConfirmation(unittest.TestCase):
 
         # Already finished on Hardcover, and already at status 3 so no status
         # transition fires and _handle_status_transition yields no active read.
-        self.mock_hardcover_client.get_user_book.return_value = {
+        self.mock_hardcover_client.get_or_add_user_book.return_value = {
             'id': 'user-book-1',
             'status_id': 3,
         }

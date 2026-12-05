@@ -271,10 +271,10 @@ def link_hardcover(abs_id):
 
             database_service.save_hardcover_details(hardcover_details)
 
-            # Force status to 'Want to Read' (1)
+            # Preserve the reader's existing shelf status.
             try:
-                _hardcover_client(container).update_status(
-                    int(book_id), 1, int(edition_id) if edition_id else None
+                _hardcover_client(container).get_or_add_user_book(
+                    int(book_id), int(edition_id) if edition_id else None
                 )
             except Exception as e:
                 logger.warning(f"⚠️ Failed to set Hardcover status: {e}", exc_info=True)
@@ -308,10 +308,10 @@ def link_hardcover(abs_id):
 
         database_service.save_hardcover_details(hardcover_details)
 
-        # Force status to 'Want to Read' (1)
+        # Preserve the reader's existing shelf status.
         try:
-            hardcover_client.update_status(
-                book_data["book_id"], 1, book_data.get("edition_id")
+            hardcover_client.get_or_add_user_book(
+                book_data["book_id"], book_data.get("edition_id")
             )
         except Exception as e:
             logger.warning(f"⚠️ Failed to set Hardcover status: {e}", exc_info=True)

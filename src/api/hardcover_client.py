@@ -300,6 +300,12 @@ class HardcoverClient:
             user_books(where: {book_id: {_eq: $book_id}, user_id: {_eq: $user_id}}) {
                 id
                 status_id
+                edition_id
+                edition { pages audio_seconds reading_format_id }
+                user_book_reads(order_by: {id: desc}, limit: 1) {
+                    id started_at finished_at edition_id
+                    edition { pages audio_seconds reading_format_id }
+                }
             }
         }
         """
@@ -308,14 +314,25 @@ class HardcoverClient:
                 query, {"book_id": int(book_id), "user_id": int(user_id)}
             )
 
-            if response and "user_books" in response:
+            if response and isinstance(response.get("user_books"), list):
                 books = response["user_books"]
-                return books[0] if books else {}
+                if not books:
+                    return {}
+                return books[0] if books[0] and books[0].get("id") else None
 
         except Exception as e:
             logger.error(f"❌ Error fetching user book: {e}", exc_info=True)
 
         return None
+
+    def get_or_add_user_book(self, book_id, edition_id=None) -> Optional[Dict]:
+        """Only a confirmed empty shelf lookup may add the book as Want to Read."""
+        user_book = self.get_user_book(book_id)
+        if user_book == {}:
+            user_book = self.update_status(book_id, 1, edition_id)
+            if not user_book or not user_book.get("id"):
+                return None
+        return user_book
 
     def _extract_authors_from_cached(self, cached_contributors) -> list[str]:
         """
@@ -822,10 +839,13 @@ class HardcoverClient:
                     id
                     status_id
                     edition_id
+                    edition { pages audio_seconds reading_format_id }
                     user_book_reads(order_by: {id: desc}, limit: 1) {
                         id
                         started_at
                         finished_at
+                        edition_id
+                        edition { pages audio_seconds reading_format_id }
                     }
                 }
             }
@@ -1036,6 +1056,7 @@ class HardcoverClient:
                 id
                 started_at
                 finished_at
+                edition_id
             }
         }
         """
@@ -1124,52 +1145,34 @@ class HardcoverClient:
                 finished_at_val = today
                 logger.info(f"🔄 Hardcover: Setting finished_at to '{today}'")
 
-            # Use progress_seconds for audiobooks, progress_pages for page-based editions
+            # An edition already on the read belongs to the reader. A mismatch can
+            # occur if a status transition returned a new read on a different edition.
+            read_edition_id = existing_read.get("edition_id")
+            if read_edition_id and str(read_edition_id) != str(edition_id):
+                logger.info("Hardcover: read %s changed editions; deferring progress", read_id)
+                return False
+
+            progress = {
+                "started_at": started_at_val,
+                "finished_at": finished_at_val,
+                "progress_pages": page,
+                "progress_seconds": None,
+            }
             if audio_seconds and audio_seconds > 0:
-                progress_seconds = int(audio_seconds * current_percentage)
-                query = """
-                mutation UpdateBookProgress($id: Int!, $seconds: Int, $editionId: Int, $startedAt: date, $finishedAt: date) {
-                    update_user_book_read(id: $id, object: {
-                        progress_seconds: $seconds,
-                        progress_pages: null,
-                        edition_id: $editionId,
-                        started_at: $startedAt,
-                        finished_at: $finishedAt
-                    }) {
-                        error
-                        user_book_read { id }
-                    }
+                progress["progress_seconds"] = int(audio_seconds * current_percentage)
+                progress["progress_pages"] = None
+            if not read_edition_id and edition_id:
+                progress["edition_id"] = int(edition_id)
+
+            query = """
+            mutation UpdateBookProgress($id: Int!, $progress: DatesReadInput!) {
+                update_user_book_read(id: $id, object: $progress) {
+                    error
+                    user_book_read { id }
                 }
-                """
-                variables = {
-                    "id": read_id,
-                    "seconds": progress_seconds,
-                    "editionId": int(edition_id),
-                    "startedAt": started_at_val,
-                    "finishedAt": finished_at_val,
-                }
-            else:
-                query = """
-                mutation UpdateBookProgress($id: Int!, $pages: Int, $editionId: Int, $startedAt: date, $finishedAt: date) {
-                    update_user_book_read(id: $id, object: {
-                        progress_pages: $pages,
-                        progress_seconds: null,
-                        edition_id: $editionId,
-                        started_at: $startedAt,
-                        finished_at: $finishedAt
-                    }) {
-                        error
-                        user_book_read { id }
-                    }
-                }
-                """
-                variables = {
-                    "id": read_id,
-                    "pages": page,
-                    "editionId": int(edition_id),
-                    "startedAt": started_at_val,
-                    "finishedAt": finished_at_val,
-                }
+            }
+            """
+            variables = {"id": read_id, "progress": progress}
 
             result = self.query(query, variables)
 
