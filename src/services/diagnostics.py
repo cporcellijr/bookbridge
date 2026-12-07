@@ -330,6 +330,14 @@ class DiagnosticsLogHandler(logging.Handler):
             with open(buf_path, 'r', encoding='utf-8') as f:
                 data = json.load(f)
             entries = data.get('entries', [])
+            if data.get('app_version') != APP_VERSION:
+                # The payload is labelled with the sending build, so another build's
+                # entries would be reported as this version (false regressions).
+                logger.info(
+                    "Diagnostics: discarded %d buffered entries from build %s",
+                    len(entries), data.get('app_version') or 'unknown',
+                )
+                return
             for entry in entries:
                 key = (entry.get('logger', ''), entry.get('level', ''), entry.get('template', ''))
                 if key in self._entries:
@@ -434,6 +442,7 @@ class DiagnosticsLogHandler(logging.Handler):
         ``_write_buffer`` can safely happen after the lock is released.
         """
         payload = {
+            'app_version': APP_VERSION,
             'entries': list(self._entries.values()),
             'dropped': self._dropped,
             'window_start': self._window_start,

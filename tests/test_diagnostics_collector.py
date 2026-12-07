@@ -896,6 +896,20 @@ class TestPersistence(unittest.TestCase):
             self.assertEqual(entry['count'], 1)
             self.assertIn("Persistent warning A", entry['message'])
 
+    def test_buffer_from_another_build_is_discarded(self):
+        """Payloads carry the sending build's version, so a buffer kept across an
+        upgrade would report the old build's warnings as the new version."""
+        buf_path = Path(self._data_dir) / 'diagnostics_buffer.json'
+        entry = {'logger': 'x', 'level': 'WARNING', 'template': 'Old build warning',
+                 'message': 'Old build warning', 'count': 3,
+                 'first_seen': '2026-12-01T00:00:00+00:00', 'last_seen': '2026-12-01T00:00:00+00:00'}
+        for stored in ({'app_version': 'older-build'}, {}):
+            buf_path.write_text(json.dumps({'entries': [entry], 'dropped': 0, **stored}), encoding='utf-8')
+            handler = self._make_handler()
+            with handler._lock:
+                self.assertEqual(handler._entries, {}, stored)
+            self._test_logger.handlers.clear()
+
     def test_merge_adds_counts(self):
         handler = self._make_handler()
         self._test_logger.warning("Merge test message")
