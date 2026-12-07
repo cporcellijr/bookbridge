@@ -106,6 +106,9 @@ All notable changes to BookBridge will be documented in this file.
 
 ### Fixed
 
+- **Calibre libraries whose folder name contains `#` now work.** The Calibre identifier lookup (`CALIBRE_USE_ABS_IDENTIFIER`)
+  could not open `metadata.db` in a folder such as `Library #2` and quietly found nothing.
+
 - **The AI features work with OpenAI's reasoning models** (#639). Those models refuse the usual length and
   temperature settings, so every request failed with "returned 400". BookBridge now switches to the settings
   the model accepts and retries, and the log line for a refused request includes the server's reason.

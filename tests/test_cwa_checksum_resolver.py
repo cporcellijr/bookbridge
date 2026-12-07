@@ -134,3 +134,12 @@ def test_epub_path_refuses_escape_from_library(tmp_path, monkeypatch):
     monkeypatch.setenv("CALIBRE_LIBRARY_PATH", str(library))
 
     assert cwa_checksum_resolver.find_calibre_epub_path("95") is None
+
+
+def test_library_path_with_hash_sign(tmp_path, monkeypatch):
+    library = tmp_path / "Library #2"
+    library.mkdir()
+    make_metadata_db(library, [(9, "EPUB", "d" * 32, "2026-10-08T00:00:00")])
+    monkeypatch.setenv("CALIBRE_LIBRARY_PATH", str(library))
+
+    assert find_calibre_book_id("d" * 32) == "9"

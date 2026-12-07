@@ -59,7 +59,7 @@ def find_calibre_book_id(doc_hash: str) -> Optional[str]:
         return None
 
     try:
-        with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)) as conn:
+        with closing(sqlite3.connect(f"{db_path.absolute().as_uri()}?mode=ro", uri=True, timeout=5)) as conn:
             row = conn.execute(
                 "SELECT book FROM book_format_checksums "
                 "WHERE checksum = ? AND format = 'EPUB' "
@@ -120,7 +120,7 @@ def find_calibre_book_id_for_path(path: Path, library_dirs: Iterable[Path] = ())
     if relative is None:
         return None
     try:
-        with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)) as conn:
+        with closing(sqlite3.connect(f"{db_path.absolute().as_uri()}?mode=ro", uri=True, timeout=5)) as conn:
             row = conn.execute(
                 "SELECT b.id FROM books b JOIN data d ON d.book = b.id "
                 "WHERE b.path = ? AND d.name = ? AND d.format = 'EPUB' LIMIT 1",
@@ -138,7 +138,7 @@ def find_calibre_epub_path(calibre_book_id: str, library_dirs: Iterable[Path] = 
     if db_path is None or not calibre_book_id:
         return None
     try:
-        with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)) as conn:
+        with closing(sqlite3.connect(f"{db_path.absolute().as_uri()}?mode=ro", uri=True, timeout=5)) as conn:
             row = conn.execute(
                 "SELECT b.path, d.name FROM books b JOIN data d ON d.book = b.id "
                 "WHERE b.id = ? AND d.format = 'EPUB' LIMIT 1",
