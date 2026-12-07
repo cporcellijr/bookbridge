@@ -3,6 +3,7 @@ Annotation hub tests: DB exchange semantics (two devices + tombstones),
 the BookOrbit spoke service, and key/normalization helpers.
 """
 
+import logging
 import os
 import sys
 import tempfile
@@ -860,6 +861,49 @@ class TestGrimmoryAnnotationSyncService(unittest.TestCase):
         client.create_annotation.assert_called_once()
         client.update_annotation.assert_not_called()
         db.mark_spoke_annotations_uploaded.assert_not_called()
+
+    def test_cfi_taken_by_a_different_remote_warns_once_and_changes_nothing(self):
+        """Fleet finding 11052: Grimmory answers 409 for a second annotation at one CFI
+        (existsByCfiAndBookIdAndUserId). A copy there with other text was never adopted,
+        so every cycle logged 'annotation create failed ... status=409'."""
+        from src.api.booklore_client import BookloreClient
+        from src.utils.logging_utils import get_persistent_condition_logger
+
+        get_persistent_condition_logger().reset()
+        self.addCleanup(get_persistent_condition_logger().reset)
+        db = MagicMock()
+        db.get_annotation_spoke_state.return_value = {
+            "keys": [], "pending_delete_acks": [], "pending_deletes": [],
+            "changes": [dict(_entry(), _id=5, _spoke_server_id=None, _spoke_version=None, color="yellow")],
+        }
+        db.get_spoke_server_ids_for_book.return_value = []
+        taken = {"id": 77, "cfi": "local-cfi", "text": "other capture of the words", "chapterTitle": None,
+                 "createdAt": "2026-07-01T10:00:00Z", "updatedAt": None, "color": "#FFC107", "style": "highlight"}
+        client = MagicMock()
+        client.get_annotations.return_value = [taken]
+        client.get_book_notes.return_value = []
+        conflict = MagicMock(status_code=409)
+        client.create_annotation.side_effect = (
+            lambda *a: BookloreClient.create_annotation(SimpleNamespace(
+                _make_request=lambda *_: conflict), *a))
+        resolver = MagicMock()
+        resolver.xpointer_range_to_cfi.return_value = "local-cfi"
+        resolver.cfi_range_to_xpointers.return_value = ("xp0", "xp1")
+        service = self._service_with_db(db)
+        service._resolve_booklore_epub_path = MagicMock(return_value=Path("book.epub"))
+
+        with self.assertLogs("src", level="DEBUG") as captured, \
+                patch("src.services.annotation_sync_service.GrimmoryCFIResolver", return_value=resolver):
+            for _ in range(2):
+                service.sync_booklore_book(
+                    7, client, {"doc_md5": DOC, "book_id": "22", "filename": "book.epub", "title": "Book"},
+                )
+
+        warnings = [r.getMessage() for r in captured.records if r.levelno >= logging.WARNING]
+        self.assertEqual(warnings, ["Grimmory already has a different highlight at the same spot in book 22; "
+                                    "local highlight 5 is not synced (its text or chapter differs)"])
+        client.update_annotation.assert_not_called()
+        client.delete_annotation.assert_not_called()
 
     def test_unbound_reader_annotation_does_not_adopt_generated_id_created_earlier(self):
         db = MagicMock()

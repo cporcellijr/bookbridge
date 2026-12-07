@@ -33,6 +33,7 @@ from pathlib import Path
 
 from src.api.booklore_client import BookloreClient
 from src.api.bookorbit_client import BookOrbitClient
+from src.utils.logging_utils import get_persistent_condition_logger
 from src.services.readest_annotation_sync import ReadestAnnotationSync
 from src.services.hardcover_annotation_sync import HardcoverAnnotationSync
 from src.services.bookfusion_annotation_sync import BookFusionAnnotationSync
@@ -775,6 +776,16 @@ class AnnotationSyncService:
                                   if key not in known_audio_ids
                                   and self._same_remote_anchor(payload, item)), None)
                 if remote_id is None:
+                    # Grimmory refuses a second annotation at one CFI (409); a copy there whose
+                    # text or chapter differs is never adopted, so this would retry every cycle.
+                    if any(str(item.get("cfi") or "") == str(payload.get("cfi") or "")
+                           for item in remote_by_id.values()):
+                        get_persistent_condition_logger().warn(
+                            logger, f"grimmory-cfi-taken:{user_id}:{book_id}:{annotation_id}",
+                            "Grimmory already has a different highlight at the same spot in book %s; "
+                            "local highlight %s is not synced (its text or chapter differs)",
+                            book_id, annotation_id,
+                        )
                     continue
 
             if self._same_remote_anchor(payload, remote_by_id.get(remote_id)):

@@ -2120,6 +2120,10 @@ class BookloreClient:
             "note": note,
         }
         response = self._make_request("POST", "/api/v1/annotations", payload)
+        if response is not None and response.status_code == 409:
+            # Grimmory already holds an annotation at this CFI; the sync service adopts or reports it.
+            logger.debug("Grimmory: annotation already exists at this location for book %s", book_id)
+            return None
         if response is None or response.status_code not in (200, 201):
             logger.warning(
                 "Grimmory: annotation create failed for book %s status=%s body=%s",
