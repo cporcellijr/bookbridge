@@ -106,6 +106,17 @@ All notable changes to BookBridge will be documented in this file.
 
 ### Fixed
 
+- **Books stored with their Calibre folder are found again after a Calibre rename.** A book whose ebook
+  name includes its folder (`Author/Title (176)/Title - Author.epub`) stopped syncing once its title changed
+  in Calibre, and logged "Refused book path lookup" on every sync. It now follows the rename the way
+  plain file names already did, and the warning is logged once.
+
+- **Grimmory highlights that start on an image sync both ways.** They no longer log "Grimmory annotation
+  CFI conversion failed" on every sync.
+
+- **Startup no longer says a connection is verified when it failed.** A rejected token (for example a 401
+  from Audiobookshelf) now logs "connection failed" instead of "connection verified".
+
 - **Calibre libraries whose folder name contains `#` now work.** The Calibre identifier lookup (`CALIBRE_USE_ABS_IDENTIFIER`)
   could not open `metadata.db` in a folder such as `Library #2` and quietly found nothing.
 
