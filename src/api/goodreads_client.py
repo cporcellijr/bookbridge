@@ -185,6 +185,14 @@ class GoodreadsClient:
             except requests.RequestException as exc:
                 logger.warning("Goodreads request failed: %s", type(exc).__name__)
                 return None, cookie
+            except UnicodeEncodeError:
+                # HTTP headers are latin-1; a '…' means the cookie was copied from a shortened display.
+                get_persistent_condition_logger().warn(
+                    logger, f"goodreads-cookie-encoding:{self._user_id}",
+                    "Goodreads cookie contains characters a browser never sends (often a '…' from a "
+                    "shortened copy) — copy the whole cookie again",
+                )
+                return None, cookie
             cookie = self._merge_cookies(cookie, resp)
             location = resp.headers.get("Location")
             if method != "GET" or not location or self._is_sign_in(resp):

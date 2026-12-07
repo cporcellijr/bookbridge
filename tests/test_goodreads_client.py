@@ -319,6 +319,17 @@ class TestGoodreadsClient(unittest.TestCase):
         self.assertTrue(goodreads_client._WAF_CHALLENGE_RE.search("window.gokuProps = {};"))
 
     @patch("src.api.goodreads_client.requests.request")
+    def test_truncated_cookie_fails_the_request_with_a_clear_warning(self, request):
+        """Fleet finding 10853: a cookie copied with a trailing '…' raised UnicodeEncodeError
+        out of every request ("'latin-1' codec can't encode character '\\u2026'")."""
+        request.side_effect = UnicodeEncodeError("latin-1", "session=abc…", 11, 12, "ordinal not in range(256)")
+        get_persistent_condition_logger().reset()
+        self.addCleanup(get_persistent_condition_logger().reset)
+        with self.assertLogs("src.api.goodreads_client", level="WARNING") as captured:
+            self.assertIsNone(self.client._request("/search?q=example"))
+        self.assertIn("copy the whole cookie again", captured.output[0])
+
+    @patch("src.api.goodreads_client.requests.request")
     def test_bootstrap_redirect_merges_set_cookie_for_next_hop(self, request):
         request.side_effect = [
             response(302, headers={"Location": "/book/show/123456", "Set-Cookie": "_session_id2=new; Path=/"}),
