@@ -114,6 +114,14 @@ All notable changes to BookBridge will be documented in this file.
 - **Grimmory highlights that start on an image sync both ways.** They no longer log "Grimmory annotation
   CFI conversion failed" on every sync.
 
+- **A Goodreads cookie copied with a trailing "…" gets a clear message.** A cookie copied from a shortened
+  display made every Goodreads request fail with a "'latin-1' codec can't encode" error. BookBridge now
+  says once to copy the whole cookie again.
+
+- **Grimmory no longer retries a highlight it refuses every sync.** Grimmory keeps one highlight per spot;
+  when it already holds a different one there, BookBridge now says so once instead of logging "annotation
+  create failed ... status=409" on every sync.
+
 - **Startup no longer says a connection is verified when it failed.** A rejected token (for example a 401
   from Audiobookshelf) now logs "connection failed" instead of "connection verified".
 
