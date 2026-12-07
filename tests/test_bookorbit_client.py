@@ -85,6 +85,23 @@ def test_is_configured_requires_all_fields(client):
         assert client.is_configured() is False
 
 
+def test_a_track_download_without_a_token_says_why(client, caplog, tmp_path):
+    """Fleet finding 10986: 'BookOrbit track download failed for book_id=...' carried no
+    cause when the login was cooling down, the one path in _read_book_file that logged nothing."""
+    from src.utils.logging_utils import get_persistent_condition_logger
+
+    get_persistent_condition_logger().reset()
+    with patch.object(client.session, "post", return_value=_Resp(status_code=400)), \
+            caplog.at_level(logging.WARNING, logger="src.api.bookorbit_client"):
+        assert client.download_file_to_path(4158, tmp_path / "track.mp3") is False
+        assert client.download_file_to_path(4159, tmp_path / "track.mp3") is False
+    get_persistent_condition_logger().reset()
+
+    skipped = [r.getMessage() for r in caplog.records if "file download skipped" in r.getMessage()]
+    assert skipped == ["BookOrbit file download skipped: not signed in (no API key or login, or login retry "
+                       "cooling down after a failed login): file_id=4158"]
+
+
 def test_login_failure_cooldown_prevents_per_request_retries(client):
     failed = _Resp(status_code=400)
     with patch.object(client.session, "post", return_value=failed) as login:

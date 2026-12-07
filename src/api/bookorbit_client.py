@@ -2315,8 +2315,18 @@ class BookOrbitClient:
 
     def _read_book_file(self, file_id, consume):
         token = self._get_fresh_token()
+        conditions = get_persistent_condition_logger()
         if not token:
+            # Every other failure below logs its cause; without this the caller's error had none.
+            conditions.warn(
+                logger, f"bookorbit_download_no_token:{self._get_base_url()}",
+                "BookOrbit file download skipped: not signed in (no API key or login, or login retry "
+                "cooling down after a failed login): file_id=%s", file_id,
+            )
             return False
+        conditions.resolve(
+            logger, f"bookorbit_download_no_token:{self._get_base_url()}", "BookOrbit file downloads signed in again",
+        )
         url = f"{self._get_base_url()}/api/v1/books/files/{file_id}/download"
         headers = {"Authorization": f"Bearer {token}", "Accept-Encoding": "identity"}
         for attempt in range(1, _DOWNLOAD_ATTEMPTS + 1):
