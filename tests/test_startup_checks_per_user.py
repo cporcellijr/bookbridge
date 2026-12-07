@@ -113,6 +113,20 @@ class StartupCheckTargetTests(unittest.TestCase):
         warnings = [r.getMessage() for r in captured.records if r.levelno >= logging.WARNING]
         self.assertEqual([], warnings, warnings)
 
+    def test_a_check_returning_false_is_not_reported_as_verified(self):
+        """Fleet finding 9996: ABS answered 401, check_connection returned False,
+        and startup still logged "connection verified"."""
+        client = _Client("ABS")
+        client.check_connection = lambda: False
+        manager = _manager({"ABS": client})
+
+        with self.assertLogs("src.sync_manager", level="DEBUG") as captured:
+            manager.startup_checks()
+
+        messages = [r.getMessage() for r in captured.records]
+        self.assertNotIn("✅ 'ABS' connection verified", messages)
+        self.assertIn("⚠️ 'ABS' connection failed: the connection check returned False", messages)
+
     def test_a_service_the_admin_does_not_use_is_skipped_not_failed(self):
         """An admin without CWA must not generate a CWA failure for everyone."""
         manager = _manager(

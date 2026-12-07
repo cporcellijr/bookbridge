@@ -1836,7 +1836,10 @@ class SyncManager:
                 if not client.is_configured():
                     logger.debug("Startup check skipped: '%s' is not configured", client_name)
                     continue
-                client.check_connection()
+                # Most clients report failure (e.g. a 401) by returning False, not raising.
+                if client.check_connection() is False:
+                    logger.warning(f"⚠️ '{client_name}' connection failed: the connection check returned False")
+                    continue
                 logger.info(f"✅ '{client_name}' connection verified")
             except Exception as e:
                 logger.warning(f"⚠️ '{client_name}' connection failed: {e}", exc_info=True)
@@ -6254,8 +6257,9 @@ class SyncManager:
                     else:
                         get_persistent_condition_logger().warn(
                             logger, f"write-retry:{retry_key[0]}:{abs_id}",
-                            "⚠️ '%s' '%s' Follower write still failing after %d retries; waiting for a new read event instead",
+                            "⚠️ '%s' '%s' Follower write still failing after %d retries; waiting for a new read event instead; failing: %s",
                             abs_id, title_snip, _MAX_WRITE_RETRIES,
+                            self._write_retry_state()[retry_key].get("failed") or "unknown",
                         )
                 if (significant_diff and not any_significant_delta and not char_delta_triggered and not page_delta_triggered
                         and not new_client_in_config and not is_instant_target and not force_write_retry):
@@ -6705,6 +6709,10 @@ class SyncManager:
                     entry = self._write_retry_state().setdefault(retry_key, {"spent": 0})
                     entry["leader"] = leader
                     entry["completion"] = bool(propagating_completion)
+                    entry["failed"] = ", ".join(sorted(
+                        f"{name} ({result.error_code})" if result.error_code else name
+                        for name, result in results.items() if not result.success
+                    ))
                 elif results and self._write_retry_state().pop(retry_key, None) is not None:
                     get_persistent_condition_logger().resolve(
                         logger, f"write-retry:{retry_key[0]}:{abs_id}",
