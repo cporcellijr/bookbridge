@@ -3741,6 +3741,169 @@ class TestKosyncEndpoints(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         start_mock.assert_called()  # prebuilder starts lazily on real use
 
+    def _calibre_manifest(self, *abs_ids):
+        return {
+            "generated_at": 1, "revision": "abc", "delete_mode": "mirror",
+            "books": [
+                {"abs_id": abs_id, "title": abs_id, "filename": f"{abs_id}.epub",
+                 "content_hash": "h1", "download_path": "/x", "size": 1}
+                for abs_id in abs_ids
+            ],
+        }
+
+    def _calibre_library(self):
+        import tempfile
+        from src.services import calibre_columns
+        from tests.test_calibre_columns import build_library
+        library = Path(tempfile.mkdtemp(prefix="calibre_manifest_"))
+        self.addCleanup(shutil.rmtree, library, ignore_errors=True)
+        calibre_columns._cache.clear()
+        self.addCleanup(calibre_columns._cache.clear)
+        return library, build_library(library)
+
+    def _calibre_env(self, library, **extra):
+        env = {
+            "DEVICE_SYNC_COLLECTION_SOURCE": "calibre",
+            "DEVICE_SYNC_CALIBRE_COLUMNS": "#readinglist, #mood",
+            "DEVICE_SYNC_CALIBRE_COLLECTION_PREFIX": "",
+            "CALIBRE_LIBRARY_PATH": str(library),
+        }
+        env.update(extra)
+        return patch.dict(os.environ, env, clear=False)
+
+    def test_device_sync_manifest_calibre_columns_name_collections(self):
+        """Calibre source: CWA and local books get their column values, unvalued
+        linked books Unsorted, unlinked books no shelves, and the prefix applies."""
+        from src.api import kosync_server
+        from src import web_server
+
+        library, _ = self._calibre_library()
+        svc = web_server.database_service
+        admin_id = svc._default_user_id()
+        svc.save_book(Book(abs_id="cal-cwa", abs_title="CWA", ebook_filename="cwa.epub",
+                           ebook_source="CWA", ebook_source_id="1",
+                           status="active", user_id=admin_id))
+        svc.save_book(Book(abs_id="cal-local", abs_title="Local", ebook_filename="local.epub",
+                           status="active", user_id=admin_id))
+        svc.remember_calibre_book_id("local.epub", "2")
+        svc.save_book(Book(abs_id="cal-none", abs_title="None", ebook_filename="none.epub",
+                           status="active", user_id=admin_id))
+        svc.remember_calibre_book_id("none.epub", "3")
+        svc.save_book(Book(abs_id="cal-foreign", abs_title="Foreign", ebook_filename="foreign.epub",
+                           status="active", user_id=admin_id))
+        manifest = self._calibre_manifest("cal-cwa", "cal-local", "cal-none", "cal-foreign")
+        manifest["books"][3]["shelves"] = ["stale"]
+
+        with self._calibre_env(library):
+            scoped = kosync_server._scope_manifest_to_user(manifest, admin_id)
+        by_id = {item["abs_id"]: item for item in scoped["books"]}
+        self.assertEqual(by_id["cal-cwa"]["shelves"], ["Favourites", "Next"])
+        self.assertEqual(by_id["cal-local"]["shelves"], ["Next", "Cozy"])
+        self.assertEqual(by_id["cal-none"]["shelves"], ["Unsorted"])
+        self.assertNotIn("shelves", by_id["cal-foreign"])
+
+        with self._calibre_env(library, DEVICE_SYNC_CALIBRE_COLLECTION_PREFIX="Cal: "):
+            scoped = kosync_server._scope_manifest_to_user(manifest, admin_id)
+        by_id = {item["abs_id"]: item for item in scoped["books"]}
+        self.assertEqual(by_id["cal-local"]["shelves"], ["Cal: Next", "Cal: Cozy"])
+        self.assertEqual(by_id["cal-none"]["shelves"], ["Cal: Unsorted"])
+
+    def test_device_sync_manifest_calibre_empty_columns_leaves_items_untouched(self):
+        from src.api import kosync_server
+        from src import web_server
+
+        library, _ = self._calibre_library()
+        svc = web_server.database_service
+        admin_id = svc._default_user_id()
+        svc.save_book(Book(abs_id="cal-cwa", abs_title="CWA", ebook_filename="cwa.epub",
+                           ebook_source="CWA", ebook_source_id="1",
+                           status="active", user_id=admin_id))
+        with self._calibre_env(library, DEVICE_SYNC_CALIBRE_COLUMNS=""):
+            scoped = kosync_server._scope_manifest_to_user(self._calibre_manifest("cal-cwa"), admin_id)
+        self.assertNotIn("shelves", scoped["books"][0])
+
+    def test_device_sync_manifest_calibre_isolated_for_regular_user(self):
+        """A regular user without their own Calibre settings must not inherit the admin's."""
+        from src.api import kosync_server
+        from src import web_server
+
+        library, _ = self._calibre_library()
+        svc = web_server.database_service
+        member = svc.create_user(f"cal_reader_{time.time_ns()}", "pw", role="user")
+        svc.save_book(Book(abs_id="cal-reader", abs_title="Reader", ebook_filename="r.epub",
+                           ebook_source="CWA", ebook_source_id="1",
+                           status="active", user_id=member.id))
+        with self._calibre_env(library):
+            scoped = kosync_server._scope_manifest_to_user(self._calibre_manifest("cal-reader"), member.id)
+        self.assertNotIn("shelves", scoped["books"][0])
+
+    def test_device_sync_manifest_revision_changes_when_calibre_value_changes(self):
+        import sqlite3
+        from contextlib import closing
+        from src.api import kosync_server
+        from src import web_server
+
+        library, db = self._calibre_library()
+        svc = web_server.database_service
+        admin_id = svc._default_user_id()
+        svc.save_book(Book(abs_id="cal-cwa", abs_title="CWA", ebook_filename="cwa.epub",
+                           ebook_source="CWA", ebook_source_id="3",
+                           status="active", user_id=admin_id))
+        manifest = self._calibre_manifest("cal-cwa")
+        with self._calibre_env(library):
+            before = kosync_server._scope_manifest_to_user(manifest, admin_id)
+            self.assertEqual(before["books"][0]["shelves"], ["Unsorted"])
+            with closing(sqlite3.connect(db)) as conn:
+                conn.execute("INSERT INTO books_custom_column_1_link (book, value) VALUES (3, 1)")
+                conn.commit()
+            stat = db.stat()
+            os.utime(db, ns=(stat.st_atime_ns, stat.st_mtime_ns + 5_000_000_000))
+            after = kosync_server._scope_manifest_to_user(manifest, admin_id)
+        self.assertEqual(after["books"][0]["shelves"], ["Next"])
+        self.assertNotEqual(before["revision"], after["revision"])
+
+    def test_device_sync_manifest_calibre_uses_original_ebook_filename(self):
+        """Device sync delivers the original EPUB, so its Calibre id names the collections."""
+        from src.api import kosync_server
+        from src import web_server
+
+        library, _ = self._calibre_library()
+        svc = web_server.database_service
+        admin_id = svc._default_user_id()
+        svc.save_book(Book(abs_id="cal-orig", abs_title="Orig", ebook_filename="storyteller_orig.epub",
+                           original_ebook_filename="orig.epub", status="active", user_id=admin_id))
+        svc.remember_calibre_book_id("orig.epub", "2")
+        with self._calibre_env(library):
+            scoped = kosync_server._scope_manifest_to_user(self._calibre_manifest("cal-orig"), admin_id)
+        self.assertEqual(scoped["books"][0]["shelves"], ["Next", "Cozy"])
+
+    def test_device_sync_manifest_calibre_outage_keeps_collections(self):
+        """A Calibre or bridge DB outage must not change the manifest, or the device
+        would delete the reader's collections until the outage ends."""
+        from src.api import kosync_server
+        from src import web_server
+
+        library, db = self._calibre_library()
+        svc = web_server.database_service
+        admin_id = svc._default_user_id()
+        svc.save_book(Book(abs_id="cal-cwa", abs_title="CWA", ebook_filename="cwa.epub",
+                           ebook_source="CWA", ebook_source_id="1",
+                           status="active", user_id=admin_id))
+        manifest = self._calibre_manifest("cal-cwa")
+        with self._calibre_env(library):
+            before = kosync_server._scope_manifest_to_user(manifest, admin_id)
+            db.unlink()
+            missing = kosync_server._scope_manifest_to_user(manifest, admin_id)
+            # A bridge DB error leaves items as they came instead of failing the request.
+            with patch.object(svc, "get_calibre_book_id", side_effect=RuntimeError("db down")):
+                broken = kosync_server._scope_manifest_to_user(
+                    {**manifest, "books": [dict(manifest["books"][0], shelves=["Favourites", "Next"])]},
+                    admin_id,
+                )
+        self.assertEqual(before["books"][0]["shelves"], ["Favourites", "Next"])
+        self.assertEqual(missing["books"][0]["shelves"], ["Favourites", "Next"])
+        self.assertEqual(missing["revision"], before["revision"])
+        self.assertEqual(broken["books"][0]["shelves"], ["Favourites", "Next"])
 
 class TestKosyncAuthStubs(unittest.TestCase):
     """Security regression: the KOReader login/create stubs must not disclose

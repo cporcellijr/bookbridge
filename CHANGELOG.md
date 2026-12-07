@@ -8,6 +8,13 @@ All notable changes to BookBridge will be documented in this file.
 
 ### Added
 
+- **Calibre columns become KOReader collections.** Set **Collection source** to **Calibre Columns** in My
+  Integrations, list the custom columns to use (for example `#readinglist, #vls`) and every value in those
+  columns shows up on your KOReader as a collection. Books with no value land in `Unsorted`, and an optional
+  prefix keeps these collections apart from your others. Text, enumeration and series columns work. It needs
+  the Calibre library reachable (`CALIBRE_LIBRARY_PATH`, or the library folder as an ebook folder) and covers books whose ebook comes from that library
+  or from CWA. Edits in Calibre reach the device on its next sync. Requested in #652.
+
 - **Story so far, book by book.** Each book page now has a **Story so far** switch, and a new setting,
   **Turn Story so far on for every book**, chooses whether books start on or off. Turn the setting off to have
   recaps written only for the books you pick: no other book is sent to the AI, which keeps a paid provider's

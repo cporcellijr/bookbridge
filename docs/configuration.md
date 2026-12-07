@@ -338,7 +338,7 @@ Grimmory is a supported ebook and audiobook source. You can use it for ebook syn
     - Use **Find IDs** next to **Library ID** under **Account → My Integrations → Grimmory** to load your available Grimmory libraries and fill the field from a dropdown.
     - The **KOReader Collections** settings only matter if you use the optional **Bridge Sync** KOReader plugin.
     - KOReader collections are configured per reader under **Account → My Integrations → KOReader Collections**.
-    - **Collection Source** chooses whether Bridge Sync should use Grimmory shelves or Hardcover lists.
+    - **Collection Source** chooses whether Bridge Sync should use Grimmory shelves, Hardcover lists or Calibre custom columns (for example a reading-list or virtual-library column).
     - When the source is Grimmory, **Grimmory shelf mode** controls which Grimmory shelves become KOReader collections. **Magic Shelves Only** means Bridge Sync uses shelves in Grimmory that fill themselves based on rules.
     - **Grimmory shelves to exclude** lets you list Grimmory shelf names you do not want turned into KOReader collections.
     - **Find Shelves** helps you pick shelf names from Grimmory instead of typing them by hand.
@@ -348,12 +348,14 @@ KOReader Collections per-reader settings:
 
 | Setting | Env Var | Default | Notes |
 | --- | --- | --- | --- |
-| Collection Source | `DEVICE_SYNC_COLLECTION_SOURCE` | `grimmory` | `off`, `grimmory`, or `hardcover`. Choose one source to avoid collection-name collisions. |
+| Collection Source | `DEVICE_SYNC_COLLECTION_SOURCE` | `grimmory` | `off`, `grimmory`, `hardcover`, or `calibre`. Choose one source to avoid collection-name collisions. |
 | Grimmory Shelf Mode | `DEVICE_SYNC_COLLECTIONS` | `off` | `off`, `all`, `magic`, or `shelf`. Used when Collection Source is `grimmory`. |
 | Excluded Grimmory Shelves | `DEVICE_SYNC_EXCLUDED_SHELVES` | empty | Comma-separated shelf names to skip. |
 | Only download books on these Grimmory shelves | `DEVICE_SYNC_SHELF_FILTER` | empty | Under **KOReader / KoSync**. Comma-separated Grimmory shelf names, case-insensitive. Blank downloads every matched book. |
 | Hardcover List Mode | `DEVICE_SYNC_HARDCOVER_LISTS` | `all` | `all` or `selected`. Used when Collection Source is `hardcover`. |
 | Hardcover List Names | `DEVICE_SYNC_HARDCOVER_LIST_NAMES` | empty | Comma-separated list names when Hardcover List Mode is `selected`. |
+| Calibre Columns | `DEVICE_SYNC_CALIBRE_COLUMNS` | empty | Comma-separated Calibre custom-column labels, for example `#readinglist, #vls`. Used when Collection Source is `calibre`. Text, enumeration and series columns work; each value becomes a collection. Needs the Calibre library's `metadata.db`: set `CALIBRE_LIBRARY_PATH`, or use the library folder itself as an ebook folder. Applies to books whose ebook comes from that library or from CWA. Books with no value go in `Unsorted`. |
+| Calibre Collection Prefix | `DEVICE_SYNC_CALIBRE_COLLECTION_PREFIX` | empty | Text added to the front of every Calibre collection name, including `Unsorted`. |
 
 Advanced Grimmory cache tuning:
 
@@ -995,6 +997,8 @@ settings read only at startup, which restart the app when saved in Settings.
 | [`DEVICE_SYNC_SHELF_FILTER`](#grimmory) | empty | each reader |  |
 | [`DEVICE_SYNC_HARDCOVER_LISTS`](#grimmory) | `all` | each reader |  |
 | [`DEVICE_SYNC_HARDCOVER_LIST_NAMES`](#grimmory) | empty | each reader |  |
+| [`DEVICE_SYNC_CALIBRE_COLUMNS`](#grimmory) | empty | each reader |  |
+| [`DEVICE_SYNC_CALIBRE_COLLECTION_PREFIX`](#grimmory) | empty | each reader |  |
 | `DEVICE_SYNC_EBOOK_CACHE_TTL_MINUTES` | `360` | server |  |
 | [`BOOKLORE_SHELF_REQUIRE_ALIGNMENT`](#grimmory) | `false` | server |  |
 | [`BOOKLORE_SHELF_OWNER`](#grimmory) | empty | server |  |
