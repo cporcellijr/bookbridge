@@ -57,7 +57,7 @@ class KOReaderDeviceSyncService:
         self.kavita_client = kavita_client
         self.epub_cache_dir = Path(epub_cache_dir) if epub_cache_dir is not None else Path("/data/epub_cache")
         self.bookorbit_client = bookorbit_client
-        self._content_hash_cache: dict[str, tuple[float, int, str]] = {}
+        self._content_hash_cache: dict[str, tuple[tuple[int, int, int], str]] = {}
         self._content_hash_cache_lock = threading.Lock()
 
     def _get_active_books(self, all_users: bool = False) -> list:
@@ -222,11 +222,12 @@ class KOReaderDeviceSyncService:
         return value or None
 
     def _content_hash_for_path(self, source_path: Path) -> Optional[str]:
-        """Return cached content hash for ``source_path`` if mtime and size match, else compute and cache."""
+        """Return cached content hash for ``source_path`` if its file identity matches, else compute and cache."""
         signature = None
         try:
             stat = source_path.stat()
-            signature = (stat.st_mtime, stat.st_size)
+            # The inode too: a swapped-in copy can share size and mtime tick (coarse on Windows).
+            signature = (stat.st_mtime_ns, stat.st_size, stat.st_ino)
         except OSError:
             pass
 
@@ -234,8 +235,8 @@ class KOReaderDeviceSyncService:
         if signature is not None:
             with self._content_hash_cache_lock:
                 cached = self._content_hash_cache.get(path_str)
-                if cached and cached[0] == signature[0] and cached[1] == signature[1]:
-                    return cached[2]
+                if cached and cached[0] == signature:
+                    return cached[1]
 
         try:
             content_hash = self.ebook_parser.get_kosync_content_id(source_path)
@@ -251,7 +252,7 @@ class KOReaderDeviceSyncService:
         content_hash = str(content_hash or "").strip()
         if signature is not None and content_hash:
             with self._content_hash_cache_lock:
-                self._content_hash_cache[path_str] = (signature[0], signature[1], content_hash)
+                self._content_hash_cache[path_str] = (signature, content_hash)
         return content_hash
 
     def _requires_bookorbit_sibling_proof(self, book) -> bool:

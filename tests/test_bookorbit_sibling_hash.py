@@ -317,6 +317,24 @@ def test_unpinned_book_with_several_files_compares_the_primary_and_skips_the_dow
     assert not service._hosted_cache_expired(cached)
 
 
+def test_content_hash_cache_sees_a_swapped_copy_with_the_same_size_and_mtime(setup, tmp_path):
+    # Suite flake 2026-12-07: a refresh swapped new bytes in within one Windows mtime
+    # tick and at the same size, and the (mtime, size) key served the old hash.
+    db, reader, _, book, old, new, orbit, parser = setup
+    service = KOReaderDeviceSyncService(db, parser, None, None, None, epub_cache_dir=tmp_path,
+                                       user_id=reader.id)
+    cached = tmp_path / "Swap.epub"
+    cached.write_bytes(b"a" * 4096)
+    first = service._content_hash_for_path(cached)
+    stamp = cached.stat().st_mtime_ns
+    staged = tmp_path / "Swap.epub.part"
+    staged.write_bytes(b"b" * 4096)
+    os.utime(staged, ns=(stamp, stamp))
+    os.replace(staged, cached)
+
+    assert service._content_hash_for_path(cached) == parser.get_kosync_content_id(cached) != first
+
+
 @pytest.mark.parametrize("changed", [False, True])
 def test_bookorbit_hosted_refresh_checks_staged_bytes_before_swap(setup, tmp_path, monkeypatch, changed):
     db, reader, _, book, old, new, orbit, parser = setup
