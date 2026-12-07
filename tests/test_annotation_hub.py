@@ -1213,6 +1213,16 @@ class TestGrimmoryCFIRealParser(unittest.TestCase):
         self.assertEqual(resolver._cfi_point_to_xpointer("epubcfi(/6/16!/4/2/5:3)"),
                          root + "/text()[3].3")
 
+    def test_image_anchor_round_trips_as_the_bare_element(self):
+        """#535 follow-up: an image-anchored device highlight converted to '.../1:0' and
+        could not convert back, logging 'Grimmory annotation CFI conversion failed' every cycle."""
+        resolver = self.resolver("<html><head><title>Fixture</title></head><body><div>"
+                                 "<p>text</p><img src='a.png'/></div></body></html>")
+        xp = "/body/DocFragment[8]/body/div/img"
+        cfi = resolver.xpointer_to_cfi(xp)
+        self.assertEqual(cfi, "epubcfi(/6/16!/4/2/4/1:0)")
+        self.assertEqual(resolver._cfi_point_to_xpointer(cfi), xp)
+
     def test_unresolved_text_node_fails_closed(self):
         resolver = self.resolver("<html><head><title>Fixture</title></head><body><p>one<br/>two</p></body></html>")
         with self.assertRaises(ValueError):

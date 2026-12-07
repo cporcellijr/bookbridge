@@ -206,6 +206,9 @@ class GrimmoryCFIResolver:
         if text_step is None:
             text_step = 1
         children = self._element_children(current)
+        if text_step == 1 and offset == 0 and not children and not current.xpath("text()"):
+            # An image (or other empty element) anchor: KOReader names the element itself.
+            return f"/body/DocFragment[{fragment_index}]/{xpath}"
         if text_step == 1:
             expected_parent = current
             expected_tail = False
