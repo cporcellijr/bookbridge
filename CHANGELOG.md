@@ -106,6 +106,10 @@ All notable changes to BookBridge will be documented in this file.
 
 ### Fixed
 
+- **Read-along builds no longer refuse books with a block inside a paragraph.** EPUBs that put a list,
+  table, heading or `<div>` inside a `<p>` stopped with "Refusing to build read-along EPUB ... could not map
+  original XHTML for spine item N". Those chapters now build, and the book's own markup is kept.
+
 - **Books stored with their Calibre folder are found again after a Calibre rename.** A book whose ebook
   name includes its folder (`Author/Title (176)/Title - Author.epub`) stopped syncing once its title changed
   in Calibre, and logged "Refused book path lookup" on every sync. It now follows the rename the way
