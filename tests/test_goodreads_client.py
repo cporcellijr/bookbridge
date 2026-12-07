@@ -328,6 +328,19 @@ class TestGoodreadsClient(unittest.TestCase):
         with self.assertLogs("src.api.goodreads_client", level="WARNING") as captured:
             self.assertIsNone(self.client._request("/search?q=example"))
         self.assertIn("copy the whole cookie again", captured.output[0])
+        self.assertIsNotNone(captured.records[0].exc_info)
+
+    @patch("src.api.goodreads_client.requests.request")
+    def test_a_fixed_cookie_then_a_bad_one_warns_again(self, request):
+        bad = UnicodeEncodeError("latin-1", "session=abc…", 11, 12, "ordinal not in range(256)")
+        request.side_effect = [bad, response(200, text="ok"), bad]
+        get_persistent_condition_logger().reset()
+        self.addCleanup(get_persistent_condition_logger().reset)
+        with self.assertLogs("src.api.goodreads_client", level="INFO") as captured:
+            for _ in range(3):
+                self.client._request("/search?q=example")
+        warnings = [r for r in captured.records if "copy the whole cookie again" in r.getMessage()]
+        self.assertEqual([r.levelname for r in warnings], ["WARNING", "WARNING"])
 
     @patch("src.api.goodreads_client.requests.request")
     def test_bootstrap_redirect_merges_set_cookie_for_next_hop(self, request):

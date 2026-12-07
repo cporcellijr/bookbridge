@@ -713,7 +713,15 @@ class AnnotationSyncService:
         # _MAX_CHANGES_PER_BOOK failing creates would otherwise re-fetch the
         # full remote list for no new information.
         refreshed_after_failed_create = False
-        for raw_change in (state.get("changes") or [])[:_MAX_CHANGES_PER_BOOK]:
+        taken_cfi_warning = (
+            "Grimmory already has a different highlight at the same spot in book %s; "
+            "local highlight %s is not synced (its text or chapter differs)"
+        )
+        attempted = 0
+        # A highlight held back by a taken CFI uses no slot, so it can't starve later ones.
+        for raw_change in state.get("changes") or []:
+            if attempted >= _MAX_CHANGES_PER_BOOK:
+                break
             change = dict(raw_change)
             annotation_id = change.pop("_id", None)
             remote_id = change.pop("_spoke_server_id", None)
@@ -741,6 +749,16 @@ class AnnotationSyncService:
                     remote_id = next((key for key, item in remote_by_id.items()
                                       if key not in known_audio_ids
                                       and self._same_remote_anchor(payload, item)), None)
+                    # Grimmory refuses a second annotation at one CFI (409), so don't POST.
+                    if remote_id is None and any(key not in known_audio_ids
+                                                 and str(item.get("cfi") or "") == str(payload.get("cfi") or "")
+                                                 for key, item in remote_by_id.items()):
+                        get_persistent_condition_logger().warn(
+                            logger, f"grimmory-cfi-taken:{user_id}:{book_id}:{annotation_id}",
+                            taken_cfi_warning, book_id, annotation_id,
+                        )
+                        continue
+            attempted += 1
             if remote_id is None:
                 created = client.create_annotation(
                     book_id,
@@ -782,9 +800,7 @@ class AnnotationSyncService:
                            for item in remote_by_id.values()):
                         get_persistent_condition_logger().warn(
                             logger, f"grimmory-cfi-taken:{user_id}:{book_id}:{annotation_id}",
-                            "Grimmory already has a different highlight at the same spot in book %s; "
-                            "local highlight %s is not synced (its text or chapter differs)",
-                            book_id, annotation_id,
+                            taken_cfi_warning, book_id, annotation_id,
                         )
                     continue
 
@@ -812,6 +828,11 @@ class AnnotationSyncService:
                     self.database_service.set_annotation_spoke_fields(
                         user_id, {annotation_id: {"booklore_server_id": None}})
 
+        for annotation_id in uploaded_ids:
+            get_persistent_condition_logger().resolve(
+                logger, f"grimmory-cfi-taken:{user_id}:{book_id}:{annotation_id}",
+                "Grimmory highlight %s in book %s synced", annotation_id, book_id,
+            )
         if uploaded_ids or tombstone_acks:
             self.database_service.mark_spoke_annotations_uploaded(
                 user_id,

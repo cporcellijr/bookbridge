@@ -164,6 +164,7 @@ class GrimmoryCFIResolver:
         tree = html.fromstring(item["content"])
         current = tree
         offset = 0
+        offset_malformed = False
         text_step = None
 
         for part in parts:
@@ -173,6 +174,7 @@ class GrimmoryCFIResolver:
                     offset = int(offset_text or 0)
                 except ValueError:
                     offset = 0
+                    offset_malformed = True
             else:
                 step = part
             try:
@@ -206,7 +208,7 @@ class GrimmoryCFIResolver:
         if text_step is None:
             text_step = 1
         children = self._element_children(current)
-        if text_step == 1 and offset == 0 and not children and not current.xpath("text()"):
+        if text_step == 1 and offset == 0 and not offset_malformed and not children and not current.xpath("text()"):
             # An image (or other empty element) anchor: KOReader names the element itself.
             return f"/body/DocFragment[{fragment_index}]/{xpath}"
         if text_step == 1:

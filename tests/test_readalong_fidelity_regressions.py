@@ -145,6 +145,32 @@ def test_original_mapping_refuses_different_text_with_different_structure():
     assert _resolve_spine_injection_target(original, ref, expected, canonical) is None
 
 
+def _ebooklib_reference(original: bytes) -> tuple[SpineDomMap, str, bytes]:
+    from ebooklib import epub
+
+    item = epub.EpubHtml(file_name="ch1.xhtml", content=original)
+    item.book = epub.EpubBook()
+    canonical = item.get_content()
+    nodes = content_string_nodes(BeautifulSoup(canonical, "html.parser"))
+    runs = runs_from_nodes(nodes)
+    expected = joined_text(nodes, runs)
+    return SpineDomMap(1, "OEBPS/ch1.xhtml", 0, len(expected), runs, len(nodes)), expected, canonical
+
+
+def test_in_order_fallback_refuses_when_only_dropping_body_tails_makes_the_text_line_up():
+    """ebooklib drops only the text before body's first element. Dropping
+    every body-level string let a ruby pronunciation stand in for the real
+    "Echo." and put its marker inside <rt>."""
+    original = (
+        b'<?xml version="1.0" encoding="utf-8"?><html xmlns="http://www.w3.org/1999/xhtml">'
+        b'<head><title>t</title></head><body><p>One <div>two.</div> three</p>'
+        b'<p><ruby>Base<rt>Echo.</rt></ruby> Echo.</p>Echo.</body></html>'
+    )
+    ref, expected, canonical = _ebooklib_reference(original)
+
+    assert _resolve_spine_injection_target(original, ref, expected, canonical) is None
+
+
 def test_block_inside_a_paragraph_still_builds():
     """Diagnostics 9177: "Refusing to build read-along EPUB ... could not map
     original XHTML for spine item N". ebooklib's HTML parser closes a <p>

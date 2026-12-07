@@ -116,6 +116,26 @@ def test_a_stored_name_with_its_folder_follows_a_calibre_rename(tmp_path, librar
     assert len(refusals) == 1
 
 
+def test_a_followed_folder_rename_is_reused_and_a_found_name_clears_the_refusal(tmp_path, library, caplog):
+    caplog.set_level("INFO")
+    store = _Store()
+    stored = f"{OLD_DIR}/{OLD_NAME}.epub"
+    parser = _parser(tmp_path, library, store)
+    parser.resolve_book_path(stored)
+    new_path = _rename_in_calibre(library)
+
+    assert parser.resolve_book_path(stored) == new_path.resolve()
+    assert parser.resolve_book_path(stored) == new_path.resolve()
+    assert len([r for r in caplog.records if "was renamed in Calibre" in r.getMessage()]) == 1
+
+    late = "Someone/Late Arrival (7)/Late Arrival.epub"
+    with pytest.raises(FileNotFoundError):
+        parser.resolve_book_path(late)
+    _place_epub(library, "Someone/Late Arrival (7)", "Late Arrival")
+    parser.resolve_book_path(late)
+    assert any("Book path found again" in r.getMessage() for r in caplog.records)
+
+
 def test_finding_a_library_file_records_its_calibre_id(tmp_path, library):
     store = _Store()
 

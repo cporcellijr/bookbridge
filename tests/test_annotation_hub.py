@@ -904,6 +904,39 @@ class TestGrimmoryAnnotationSyncService(unittest.TestCase):
                                     "local highlight 5 is not synced (its text or chapter differs)"])
         client.update_annotation.assert_not_called()
         client.delete_annotation.assert_not_called()
+        self.assertEqual(client.create_annotation.call_count, 0,
+                         "a CFI Grimmory already holds must not be POSTed (409) again")
+
+    def test_a_taken_cfi_uses_no_push_slot(self):
+        from src.services import annotation_sync_service as module
+
+        db = MagicMock()
+        db.get_annotation_spoke_state.return_value = {
+            "keys": [], "pending_delete_acks": [], "pending_deletes": [],
+            "changes": [
+                dict(_entry(), _id=5, _spoke_server_id=None, _spoke_version=None, color="yellow"),
+                dict(_entry(), _id=6, _spoke_server_id=None, _spoke_version=None, color="yellow"),
+            ],
+        }
+        db.get_spoke_server_ids_for_book.return_value = []
+        taken = {"id": 77, "cfi": "taken-cfi", "text": "other capture of the words", "chapterTitle": None,
+                 "createdAt": "2026-07-01T10:00:00Z", "updatedAt": None, "color": "#FFC107", "style": "highlight"}
+        client = MagicMock()
+        client.get_annotations.return_value = [taken]
+        client.get_book_notes.return_value = []
+        client.create_annotation.return_value = {"id": 90}
+        resolver = MagicMock()
+        resolver.xpointer_range_to_cfi.side_effect = ["taken-cfi", "free-cfi"]
+        resolver.cfi_range_to_xpointers.return_value = ("xp0", "xp1")
+        service = self._service_with_db(db)
+        service._resolve_booklore_epub_path = MagicMock(return_value=Path("book.epub"))
+
+        with patch.object(module, "_MAX_CHANGES_PER_BOOK", 1),                 patch("src.services.annotation_sync_service.GrimmoryCFIResolver", return_value=resolver):
+            service.sync_booklore_book(
+                7, client, {"doc_md5": DOC, "book_id": "22", "filename": "book.epub", "title": "Book"},
+            )
+
+        self.assertEqual([c.args[1] for c in client.create_annotation.call_args_list], ["free-cfi"])
 
     def test_unbound_reader_annotation_does_not_adopt_generated_id_created_earlier(self):
         db = MagicMock()
@@ -1266,6 +1299,8 @@ class TestGrimmoryCFIRealParser(unittest.TestCase):
         cfi = resolver.xpointer_to_cfi(xp)
         self.assertEqual(cfi, "epubcfi(/6/16!/4/2/4/1:0)")
         self.assertEqual(resolver._cfi_point_to_xpointer(cfi), xp)
+        with self.assertRaises(ValueError):
+            resolver._cfi_point_to_xpointer("epubcfi(/6/16!/4/2/4/1:garbage)")
 
     def test_unresolved_text_node_fails_closed(self):
         resolver = self.resolver("<html><head><title>Fixture</title></head><body><p>one<br/>two</p></body></html>")

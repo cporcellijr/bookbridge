@@ -102,6 +102,27 @@ def test_a_track_download_without_a_token_says_why(client, caplog, tmp_path):
                        "cooling down after a failed login): file_id=4158"]
 
 
+def test_another_accounts_download_does_not_resolve_a_missing_sign_in(caplog, tmp_path):
+    from src.utils.logging_utils import get_persistent_condition_logger
+
+    get_persistent_condition_logger().reset()
+    clients = {}
+    for user in ("alice", "bob"):
+        with patch.dict(os.environ, {"BOOKORBIT_SERVER": "http://mock", "BOOKORBIT_USER": user,
+                                     "BOOKORBIT_PASSWORD": "p"}):
+            clients[user] = BookOrbitClient()
+    with patch.dict(os.environ, {"BOOKORBIT_SERVER": "http://mock", "BOOKORBIT_USER": "alice",
+                                 "BOOKORBIT_PASSWORD": "p"}),             patch.object(clients["alice"], "_get_fresh_token", return_value=None),             patch.object(clients["bob"], "_get_fresh_token", return_value="tok"),             patch.object(clients["bob"], "_get_username", return_value="bob"),             patch.object(clients["bob"].session, "get", side_effect=OSError("offline")),             patch("src.api.bookorbit_client.time.sleep"),             caplog.at_level(logging.INFO, logger="src.api.bookorbit_client"):
+        for _ in range(2):
+            clients["alice"].download_file_to_path(4158, tmp_path / "a.mp3")
+            clients["bob"].download_file_to_path(4159, tmp_path / "b.mp3")
+    get_persistent_condition_logger().reset()
+
+    messages = [r.getMessage() for r in caplog.records]
+    assert sum("file download skipped" in m for m in messages if "4158" in m) == 1
+    assert not any("signed in again" in m for m in messages)
+
+
 def test_login_failure_cooldown_prevents_per_request_retries(client):
     failed = _Resp(status_code=400)
     with patch.object(client.session, "post", return_value=failed) as login:

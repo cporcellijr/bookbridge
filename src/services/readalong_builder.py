@@ -179,6 +179,7 @@ import bisect
 import copy
 import html
 import json
+import itertools
 import logging
 import mimetypes
 import os
@@ -1635,9 +1636,10 @@ def _resolve_spine_injection_target(
             # The HTML parser behind the canonical content closes a <p> before a
             # nested block (div, list, table, heading...), so element paths differ
             # although the text is the same. Accept the item only when the
-            # original's runs, minus the body-level text ebooklib drops, equal the
-            # canonical runs one for one in order.
-            in_order = [run for run in local_runs if nodes[run.node_index].parent is not body]
+            # original's runs, minus the text before body's first element (the
+            # only text ebooklib drops), equal the canonical runs one for one in order.
+            leading = set(map(id, itertools.takewhile(lambda child: getattr(child, "name", None) is None, body.children)))
+            in_order = [run for run in local_runs if id(nodes[run.node_index]) not in leading]
             if [run.text for run in in_order] != [run.text for run in canonical_runs]:
                 return None
             mapped_runs = list(zip(ref_entry.runs, in_order))

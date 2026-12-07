@@ -277,10 +277,24 @@ class EbookParser:
                 self._remember_resolved_path(filename, path)
                 if not known:  # this step runs on every lookup; record the Calibre id once
                     self._note_calibre_book(filename, path)
+                get_persistent_condition_logger().resolve(
+                    logger, f"non-basename-path:{filename}", "Book path found again: %s", filename,
+                )
                 return path
+            # A rename already followed is cached; don't reopen metadata.db on every lookup.
+            with self._path_cache_lock:
+                followed = self._path_cache.get(filename)
+            try:
+                if followed is not None and followed.is_file():
+                    return followed
+            except OSError as e:
+                logger.debug("Could not check cached ebook path '%s': %s", followed, e)
             # Only the Calibre id recorded for this exact name, never a same-named file.
             renamed = self._follow_calibre_rename(filename)
             if renamed is not None:
+                get_persistent_condition_logger().resolve(
+                    logger, f"non-basename-path:{filename}", "Book path found again: %s", filename,
+                )
                 return renamed
             get_persistent_condition_logger().warn(
                 logger, f"non-basename-path:{filename}",
