@@ -92,6 +92,30 @@ def test_a_book_calibre_renamed_is_found_by_its_recorded_id(tmp_path, library):
     assert found == new_path.resolve()
 
 
+def test_a_stored_name_with_its_folder_follows_a_calibre_rename(tmp_path, library, caplog):
+    """Fleet finding 10935: 'Author/Title (176)/file.epub' was refused on every sync
+    once Calibre renamed the folder, and warned each time."""
+    store = _Store()
+    stored = f"{OLD_DIR}/{OLD_NAME}.epub"
+    parser = _parser(tmp_path, library, store)
+    parser.resolve_book_path(stored)
+    assert store.ids == {stored: "494"}
+    store.ids.clear()
+    parser.resolve_book_path(stored)
+    assert store.ids == {}, "a repeat lookup must not query metadata.db again"
+    store.ids[stored] = "494"
+    new_path = _rename_in_calibre(library)
+
+    assert _parser(tmp_path, library, store).resolve_book_path(stored) == new_path.resolve()
+
+    gone = "Nobody/Never Here (9)/Never Here.epub"
+    for _ in range(3):
+        with pytest.raises(FileNotFoundError):
+            _parser(tmp_path, library, store).resolve_book_path(gone)
+    refusals = [r for r in caplog.records if r.levelname == "WARNING" and gone in r.getMessage()]
+    assert len(refusals) == 1
+
+
 def test_finding_a_library_file_records_its_calibre_id(tmp_path, library):
     store = _Store()
 

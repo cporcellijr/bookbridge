@@ -272,9 +272,20 @@ class EbookParser:
         if not is_plain_basename(filename):
             path = contained_library_file(self.search_dirs(), filename)
             if path:
+                with self._path_cache_lock:
+                    known = self._path_cache.get(filename) == path
                 self._remember_resolved_path(filename, path)
+                if not known:  # this step runs on every lookup; record the Calibre id once
+                    self._note_calibre_book(filename, path)
                 return path
-            logger.warning("Refused book path lookup for a non-basename filename: %s", filename)
+            # Only the Calibre id recorded for this exact name, never a same-named file.
+            renamed = self._follow_calibre_rename(filename)
+            if renamed is not None:
+                return renamed
+            get_persistent_condition_logger().warn(
+                logger, f"non-basename-path:{filename}",
+                "Refused book path lookup for a non-basename filename: %s", filename,
+            )
             raise FileNotFoundError(f"Could not locate {filename}")
 
         # 1. Path-resolution cache: avoid repeated recursive scans for the same file.
