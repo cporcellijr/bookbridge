@@ -99,6 +99,10 @@ All notable changes to BookBridge will be documented in this file.
 
 ### Fixed
 
+- **The AI features work with OpenAI's reasoning models** (#639). Those models refuse the usual length and
+  temperature settings, so every request failed with "returned 400". BookBridge now switches to the settings
+  the model accepts and retries, and the log line for a refused request includes the server's reason.
+
 - **Hardcover keeps the edition you picked there.** BookBridge now posts progress to the edition on your
   current Hardcover read, or on your shelf, and works out pages or listening time from that edition. Before,
   it used the edition linked in BookBridge and could switch your read to it. Linking a book no longer moves

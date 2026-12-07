@@ -17,6 +17,8 @@ from src.api.llm_settings import llm_setting_truthy
 logger = logging.getLogger(__name__)
 
 _JUDGE_MAX_TOKENS = 200
+# Reasoning models count hidden reasoning in max_completion_tokens; OpenAI suggests reserving ~25k.
+_REASONING_TOKEN_FLOOR = 25000
 
 
 def _env_first(*keys: str, default: str = "") -> str:
@@ -25,6 +27,17 @@ def _env_first(*keys: str, default: str = "") -> str:
         if value is not None and str(value).strip() != "":
             return str(value).strip()
     return default
+
+
+def _error_detail(response: requests.Response) -> tuple[str, str]:
+    """(param, message) from an OpenAI-style error body, or empty strings."""
+    try:
+        error = (response.json() or {}).get("error")
+    except (ValueError, AttributeError):
+        return "", ""
+    if not isinstance(error, dict):
+        return "", str(error or "")
+    return str(error.get("param") or ""), str(error.get("message") or "")
 
 
 def _provider() -> str:
@@ -39,6 +52,8 @@ class OpenAICompatibleClient:
         self.provider = (provider or _provider()).strip().lower()
         self._schema_format_unsupported = False
         self._json_object_unsupported = False
+        self._max_completion_tokens_models = set()
+        self._default_temperature_models = set()
 
     @property
     def base_url(self) -> str:
@@ -142,13 +157,18 @@ class OpenAICompatibleClient:
     def _chat_payload(self, prompt: str, schema: Optional[dict], use_json_object: bool,
                       model: Optional[str] = None, max_tokens: int = _JUDGE_MAX_TOKENS,
                       temperature: float = 0) -> dict:
+        model = model or self.chat_model
         payload = {
-            "model": model or self.chat_model,
+            "model": model,
             "messages": [{"role": "user", "content": prompt}],
             "stream": False,
-            "temperature": temperature,
-            "max_tokens": max_tokens,
         }
+        if model not in self._default_temperature_models:
+            payload["temperature"] = temperature
+        if model in self._max_completion_tokens_models:
+            payload["max_completion_tokens"] = max(max_tokens, _REASONING_TOKEN_FLOOR)
+        else:
+            payload["max_tokens"] = max_tokens
         if schema and not self._schema_format_unsupported:
             payload["response_format"] = {
                 "type": "json_schema",
@@ -164,13 +184,28 @@ class OpenAICompatibleClient:
 
     def _post_chat(self, prompt: str, schema: Optional[dict], use_json_object: bool,
                    timeout: int = 120, **payload_options: Any) -> requests.Response:
-        return self._request(
-            "POST",
-            f"{self.base_url}/chat/completions",
-            json=self._chat_payload(prompt, schema, use_json_object, **payload_options),
-            headers=self._headers(),
-            timeout=timeout,
-        )
+        model = payload_options.get("model") or self.chat_model
+        for _attempt in range(3):
+            r = self._request(
+                "POST",
+                f"{self.base_url}/chat/completions",
+                json=self._chat_payload(prompt, schema, use_json_object, **payload_options),
+                headers=self._headers(),
+                timeout=timeout,
+            )
+            if r.status_code != 400:
+                return r
+            # Reasoning models reject max_tokens and non-default temperature, one parameter per 400.
+            param, _message = _error_detail(r)
+            if param == "max_tokens" and model not in self._max_completion_tokens_models:
+                self._max_completion_tokens_models.add(model)
+                logger.info(f"OpenAI-compatible model {model} rejected max_tokens; retrying with max_completion_tokens")
+            elif param == "temperature" and model not in self._default_temperature_models:
+                self._default_temperature_models.add(model)
+                logger.info(f"OpenAI-compatible model {model} rejected temperature; retrying with its default")
+            else:
+                return r
+        return r
 
     def recap_json(self, prompt: str, model: str, num_predict: int = 2000) -> Optional[dict]:
         """Long-form JSON answer for story recaps, or None.
@@ -188,7 +223,7 @@ class OpenAICompatibleClient:
                 logger.info("OpenAI-compatible server rejected JSON object mode; falling back to prompt-only JSON")
                 r = self._post_chat(prompt, None, False, **options)
             if r.status_code != 200:
-                logger.warning(f"OpenAI-compatible recap /chat/completions returned {r.status_code}")
+                logger.warning(f"OpenAI-compatible recap /chat/completions returned {r.status_code}: {_error_detail(r)[1]}")
                 return None
             choice = ((r.json() or {}).get("choices") or [{}])[0]
             if choice.get("finish_reason") == "length":
@@ -214,7 +249,7 @@ class OpenAICompatibleClient:
                 logger.info("OpenAI-compatible server rejected JSON object mode; falling back to prompt-only JSON")
                 r = self._post_chat(prompt, None, False)
             if r.status_code != 200:
-                logger.warning(f"OpenAI-compatible /chat/completions returned {r.status_code}")
+                logger.warning(f"OpenAI-compatible /chat/completions returned {r.status_code}: {_error_detail(r)[1]}")
                 return None
             choices = (r.json() or {}).get("choices") or []
             if not choices:

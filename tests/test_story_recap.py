@@ -155,6 +155,45 @@ def test_openai_compatible_recap_rejects_a_truncated_answer_and_retries_without_
     assert "response_format" not in post.call_args.kwargs["json"]
 
 
+def _openai_error(param, message):
+    response = Mock(status_code=400)
+    response.json.return_value = {"error": {"message": message, "type": "invalid_request_error",
+                                            "param": param, "code": "unsupported_parameter"}}
+    return response
+
+
+def test_openai_reasoning_model_recap_adapts_to_rejected_parameters(caplog):
+    """#639: a reasoning model 400s on max_tokens, then on temperature; JSON mode is not the cause."""
+    replies = [
+        _openai_error("max_tokens", "Unsupported parameter: 'max_tokens' is not supported with this model. "
+                                    "Use 'max_completion_tokens' instead."),
+        _openai_error("temperature", "Unsupported value: 'temperature' does not support 0.2 with this model. "
+                                     "Only the default (1) value is supported."),
+        _openai_response('{"summary": "Ada left."}'),
+    ]
+    with patch.dict(os.environ, {"OPENAI_BASE_URL": "https://api.openai.com/v1"}):
+        client = OpenAICompatibleClient(provider="openai")
+        with caplog.at_level("INFO"), patch.object(client, "_request", side_effect=replies) as post:
+            assert client.recap_json("One part of the book.", "gpt-6-luna") == {"summary": "Ada left."}
+        payload = post.call_args.kwargs["json"]
+        assert "max_tokens" not in payload and "temperature" not in payload
+        assert payload["max_completion_tokens"] >= 2000
+        assert payload["response_format"] == {"type": "json_object"}
+        assert "rejected JSON object mode" not in caplog.text
+        assert "returned 400" not in caplog.text
+        other = client._chat_payload("Same book?", None, True, model="gpt-4o-mini")
+        assert (other["max_tokens"], other["temperature"]) == (200, 0), "other models keep their parameters"
+
+
+def test_openai_compatible_400_logs_the_servers_reason(caplog):
+    with patch.dict(os.environ, {"LLM_BASE_URL": "http://llm:8080/v1"}):
+        client = OpenAICompatibleClient(provider="openai_compatible")
+        with caplog.at_level("INFO"), patch.object(
+                client, "_request", return_value=_openai_error("model", "The model 'nope' does not exist")):
+            assert client.recap_json("One part of the book.", "nope") is None
+    assert "OpenAI-compatible recap /chat/completions returned 400: The model 'nope' does not exist" in caplog.text
+
+
 def test_ollama_recap_rejects_a_truncated_answer_without_overriding_model_context():
     client = OllamaClient()
     response = Mock(status_code=200)
