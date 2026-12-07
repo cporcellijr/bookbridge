@@ -28,6 +28,7 @@ from flask.typing import ResponseReturnValue
 
 from src.api.bookorbit_client import BookOrbitClient, BookOrbitHashUnresolved
 from src.api.booklore_client import BookloreClient
+from src.services.calibre_columns import calibre_column_memberships
 from src.utils.language_key import language_key
 from src.api.hardcover_client import HardcoverClient
 from src.utils.cache_paths import safe_cache_path
@@ -384,7 +385,7 @@ def _compute_manifest_revision(items, unavailable_abs_ids=()) -> str:
 
 def _device_collection_source(credentials: Optional[dict] = None) -> str:
     source = str(resolve_setting(credentials, "DEVICE_SYNC_COLLECTION_SOURCE", "off") or "off").strip().lower()
-    if source not in {"off", "grimmory", "hardcover"}:
+    if source not in {"off", "grimmory", "hardcover", "calibre"}:
         source = "off"
     mode = str(resolve_setting(credentials, "DEVICE_SYNC_COLLECTIONS", "off") or "off").strip().lower()
     if source == "grimmory" and mode == "off":
@@ -609,6 +610,51 @@ def _apply_booklore_shelf_collections(manifest: dict, user_id) -> None:
         item["shelves"] = mapping.get(source_id) or ["Unsorted"]
 
 
+def _apply_calibre_column_collections(manifest: dict, user_id) -> None:
+    """Set each item's shelves from the user's Calibre custom columns."""
+    credentials = _booklore_credentials_for_manifest(user_id)
+    labels = _split_csv(str(resolve_setting(credentials, "DEVICE_SYNC_CALIBRE_COLUMNS", "") or ""))
+    if not labels or _database_service is None:
+        return
+    prefix = str(resolve_setting(credentials, "DEVICE_SYNC_CALIBRE_COLLECTION_PREFIX", "") or "")
+    try:
+        library_dirs = _container.ebook_parser().search_dirs() if _container is not None else ()
+    except Exception as e:
+        logger.warning("Manifest Calibre library folders unavailable (user_id=%s): %s", user_id, e, exc_info=True)
+        library_dirs = ()
+    mapping = calibre_column_memberships(labels, library_dirs)
+    if mapping is None:
+        return
+    try:
+        books = _database_service.get_books_by_status("active", user_id=user_id) if user_id else _database_service.get_books_by_status("active")
+    except Exception as e:
+        logger.warning("Manifest Calibre collection book lookup failed (user_id=%s): %s", user_id, e, exc_info=True)
+        return
+    books_by_abs = {str(book.abs_id): book for book in books}
+    items = manifest.get("books") or []
+    calibre_ids = []
+    try:
+        for item in items:
+            book = books_by_abs.get(str(item.get("abs_id") or ""))
+            calibre_id = None
+            if book is not None:
+                if getattr(book, "ebook_source", None) == "CWA":
+                    calibre_id = str(getattr(book, "ebook_source_id", "") or "").strip() or None
+                # Device sync delivers original_ebook_filename first, so try it first too.
+                for filename in (getattr(book, "original_ebook_filename", None), book.ebook_filename):
+                    if calibre_id is None and filename:
+                        calibre_id = _database_service.get_calibre_book_id(filename)
+            calibre_ids.append(calibre_id)
+    except Exception as e:
+        logger.warning("Manifest Calibre book id lookup failed (user_id=%s): %s", user_id, e, exc_info=True)
+        return
+    for item, calibre_id in zip(items, calibre_ids):
+        if calibre_id is None:
+            item.pop("shelves", None)
+            continue
+        item["shelves"] = [prefix + name for name in mapping.get(str(calibre_id)) or ["Unsorted"]]
+
+
 def _apply_user_collection_source(manifest: dict, user_id) -> None:
     credentials = _booklore_credentials_for_manifest(user_id)
     source = _device_collection_source(credentials)
@@ -616,6 +662,8 @@ def _apply_user_collection_source(manifest: dict, user_id) -> None:
         _apply_booklore_shelf_collections(manifest, user_id)
     elif source == "hardcover":
         _apply_hardcover_list_collections(manifest, user_id)
+    elif source == "calibre":
+        _apply_calibre_column_collections(manifest, user_id)
 
 
 class ManifestShelfFilterUnavailable(Exception):

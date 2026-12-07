@@ -32,7 +32,7 @@ PER_USER_CREDENTIAL_KEYS = frozenset({
     "KOSYNC_USER", "KOSYNC_KEY", "KOSYNC_ENABLED", "KOSYNC_AUTH_METHOD",
     "DEVICE_SYNC_COLLECTION_SOURCE", "DEVICE_SYNC_COLLECTIONS",
     "DEVICE_SYNC_EXCLUDED_SHELVES", "DEVICE_SYNC_SHELF_FILTER", "DEVICE_SYNC_HARDCOVER_LISTS",
-    "DEVICE_SYNC_HARDCOVER_LIST_NAMES",
+    "DEVICE_SYNC_HARDCOVER_LIST_NAMES", "DEVICE_SYNC_CALIBRE_COLUMNS", "DEVICE_SYNC_CALIBRE_COLLECTION_PREFIX",
     # Storyteller
     "STORYTELLER_USER", "STORYTELLER_PASSWORD", "STORYTELLER_ENABLED", "STORYTELLER_AUTO_LINK",
     # Calibre-Web (Automated)
@@ -175,6 +175,7 @@ PER_USER_FIELD_GROUPS = [
                 ("off", N_("Off / Disabled")),
                 ("grimmory", N_("Grimmory Shelves")),
                 ("hardcover", N_("Hardcover Lists")),
+                ("calibre", N_("Calibre Columns")),
             ),
         ),
         (
@@ -197,6 +198,8 @@ PER_USER_FIELD_GROUPS = [
             ),
         ),
         ("DEVICE_SYNC_HARDCOVER_LIST_NAMES", N_("Hardcover list names"), "text"),
+        ("DEVICE_SYNC_CALIBRE_COLUMNS", N_("Calibre columns to use as collections (comma-separated, e.g. #readinglist)"), "text"),
+        ("DEVICE_SYNC_CALIBRE_COLLECTION_PREFIX", N_("Prefix for Calibre collection names (optional)"), "text"),
     ]),
     (N_("Highlights export"), [
         ("HIGHLIGHTS_EXPORT_ENABLED", N_("Write my highlights and notes to a Markdown file for each book"), "bool"),

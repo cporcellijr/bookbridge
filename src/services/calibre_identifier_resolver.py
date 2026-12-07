@@ -80,7 +80,7 @@ class CalibreIdentifierResolver:
         if db_path is None:
             return None
         try:
-            with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5) as conn:
+            with sqlite3.connect(f"{db_path.absolute().as_uri()}?mode=ro", uri=True, timeout=5) as conn:
                 rows = conn.execute(
                     "SELECT book, val FROM identifiers WHERE LOWER(type) = ?",
                     (IDENTIFIER_TYPE,),
@@ -142,7 +142,7 @@ class CalibreIdentifierResolver:
             return None
 
         try:
-            uri = f"file:{db_path}?mode=ro"
+            uri = f"{db_path.absolute().as_uri()}?mode=ro"
             with sqlite3.connect(uri, uri=True, timeout=5) as conn:
                 row = conn.execute(
                     "SELECT val FROM identifiers "

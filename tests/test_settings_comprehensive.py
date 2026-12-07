@@ -395,6 +395,8 @@ class TestSettingsComprehensive(unittest.TestCase):
         self.assertNotIn('name="DEVICE_SYNC_COLLECTION_SOURCE"', html)
         self.assertNotIn('name="DEVICE_SYNC_HARDCOVER_LISTS"', html)
         self.assertNotIn('name="DEVICE_SYNC_HARDCOVER_LIST_NAMES"', html)
+        self.assertNotIn('name="DEVICE_SYNC_CALIBRE_COLUMNS"', html)
+        self.assertNotIn('name="DEVICE_SYNC_CALIBRE_COLLECTION_PREFIX"', html)
 
     @patch('src.web_server.restart_server')
     def test_custom_whisper_model_is_saved_without_being_forced_to_builtin(self, mock_restart):

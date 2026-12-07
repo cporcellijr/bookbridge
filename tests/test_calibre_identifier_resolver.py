@@ -81,6 +81,15 @@ class TestCalibreIdentifierResolver(unittest.TestCase):
         self.assertIsNone(resolver.get_abs_id(44))
         self.assertIsNone(resolver.get_abs_id(9999))
 
+    def test_library_path_with_hash_sign(self):
+        library = Path(self.tmp_dir) / "Library #2"
+        library.mkdir()
+        _build_calibre_db(library / "metadata.db", [(7, "audiobookshelf_id", "abs-uuid-7")])
+        os.environ["CALIBRE_LIBRARY_PATH"] = str(library)
+        resolver = CalibreIdentifierResolver()
+        self.assertEqual(resolver.get_abs_id(7), "abs-uuid-7")
+        self.assertEqual(resolver.get_abs_ids([7]), {"7": "abs-uuid-7"})
+
     def test_string_book_id_accepted(self):
         resolver = CalibreIdentifierResolver()
         self.assertEqual(resolver.get_abs_id("42"), "abs-uuid-42")

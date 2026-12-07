@@ -47,7 +47,7 @@ function page() {
         password: text('BOOKLORE_PASSWORD', '', 'password'),
         libraryId: text('BOOKLORE_LIBRARY_ID', '3'),
         pref: select('AUTO_SHELF', [option(''), option('true', true), option('false')]),
-        source: select('DEVICE_SYNC_COLLECTION_SOURCE', [option('off'), option('grimmory'), option('hardcover')]),
+        source: select('DEVICE_SYNC_COLLECTION_SOURCE', [option('off'), option('grimmory'), option('hardcover'), option('calibre')]),
         scan: select('SHELFMARK_AUDIOBOOK_LIBRARY_ID', [option(''), option('7', true)]),
         hidden: text('BOOKORBIT_ENABLED', 'on', 'hidden'),
     };
