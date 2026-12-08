@@ -11,6 +11,7 @@ write URL without ``key=`` and the timestamp formats.
 """
 
 import base64
+import copy
 import hashlib
 import logging
 import os
@@ -49,6 +50,7 @@ _DOWNLOAD_TIMEOUT = 120
 
 _listing_lock = threading.Lock()
 _next_listing_at: dict = {}
+_recent_listing: dict = {}
 
 
 class KindleError(Exception):
@@ -253,6 +255,8 @@ class KindleClient:
             raise KindleDocumentNotFound(doc_id)
         if r.status_code in (429, 503) and "Retry-After" in (r.headers or {}):
             raise KindleRateLimited(_int_or_none(r.headers.get("Retry-After")) or MIN_LISTING_INTERVAL)
+        if r.status_code == 429:
+            raise KindleRateLimited(MIN_LISTING_INTERVAL)
         if not 200 <= r.status_code < 300:
             raise KindleError(f"Amazon returned HTTP {r.status_code}")
         return r
@@ -260,7 +264,7 @@ class KindleClient:
     def _listing_key(self) -> str:
         return hashlib.sha256(self._adp_token.encode()).hexdigest()[:16]
 
-    def list_documents(self) -> dict:
+    def list_documents(self, allow_recent: bool = False) -> dict:
         """Send-to-Kindle documents: ``{"documents": [...], "complete": bool}``.
 
         Each document has ``doc_id``, ``title``, ``authors``, ``content_size``.
@@ -268,12 +272,17 @@ class KindleClient:
         or does not say, so callers must not treat a missing document as deleted.
         A reply that is not a ``<response>`` listing raises ``KindleError``. Amazon allows one
         listing per ``min_sync_metadata_request_interval`` (300 s); an earlier call,
-        or Amazon's own throttling, raises ``KindleRateLimited``.
+        or Amazon's own throttling, raises ``KindleRateLimited``; with ``allow_recent``
+        a listing this device fetched less than 300 s ago is returned instead, when there is one.
         """
         key = self._listing_key()
         with _listing_lock:
-            wait = _next_listing_at.get(key, 0.0) - time.monotonic()
+            now = time.monotonic()
+            wait = _next_listing_at.get(key, 0.0) - now
             if wait > 0:
+                fetched_at, recent = _recent_listing.get(key, (None, None))
+                if allow_recent and fetched_at is not None and now - fetched_at < MIN_LISTING_INTERVAL:
+                    return copy.deepcopy(recent)
                 raise KindleRateLimited(wait)
             _next_listing_at[key] = time.monotonic() + MIN_LISTING_INTERVAL
         try:
@@ -312,7 +321,15 @@ class KindleClient:
                 _next_listing_at[key] = time.monotonic() + interval
         if has_more is not False:
             logger.info("📚 Kindle library listing reports more pages; only the first page was read (%d documents)", len(docs))
-        return {"documents": docs, "complete": has_more is False}
+        listing = {"documents": docs, "complete": has_more is False}
+        with _listing_lock:
+            now = time.monotonic()
+            for stale in [k for k, (fetched_at, _l) in _recent_listing.items() if now - fetched_at >= MIN_LISTING_INTERVAL]:
+                del _recent_listing[stale]
+            for stale in [k for k, until in _next_listing_at.items() if until <= now]:
+                del _next_listing_at[stale]
+            _recent_listing[key] = (now, copy.deepcopy(listing))
+        return listing
 
     def get_position(self, doc_id: str) -> Optional[dict]:
         """Positions of one document: ``guid``, ``most_recent``, ``furthest`` (MOBI byte offsets).

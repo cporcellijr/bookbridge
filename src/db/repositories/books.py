@@ -24,6 +24,7 @@ from ..models import (
     BookSyncMarker,
     UserBookFusionLink,
     UserBookOrbitLink,
+    UserKindleLink,
     KosyncUserProgress,
 )
 from src.services.map_quality import ALIGNMENT_QUALITY_REALIGN_THRESHOLD, quality_detail_json, score_map
@@ -948,6 +949,7 @@ class BooksMixin:
             session.query(UserBookFusionLink).filter(
                 UserBookFusionLink.abs_id == abs_id
             ).delete(synchronize_session=False)
+            session.query(UserKindleLink).filter(UserKindleLink.abs_id == abs_id).delete(synchronize_session=False)
             session.query(UserBook).filter(
                 UserBook.abs_id == abs_id
             ).delete(synchronize_session=False)
@@ -989,6 +991,9 @@ class BooksMixin:
             bookfusion_links = session.query(UserBookFusionLink).filter(
                 ~UserBookFusionLink.abs_id.in_(valid_book_ids)
             ).delete(synchronize_session=False)
+            kindle_links = session.query(UserKindleLink).filter(
+                ~UserKindleLink.abs_id.in_(valid_book_ids)
+            ).delete(synchronize_session=False)
             kosync_links = session.query(KosyncDocument).filter(
                 KosyncDocument.linked_abs_id.isnot(None),
                 ~KosyncDocument.linked_abs_id.in_(valid_book_ids),
@@ -996,6 +1001,7 @@ class BooksMixin:
             return {
                 "user_books": int(user_book_links or 0),
                 "user_bookfusion_links": int(bookfusion_links or 0),
+                "user_kindle_links": int(kindle_links or 0),
                 "kosync_documents": int(kosync_links or 0),
             }
 

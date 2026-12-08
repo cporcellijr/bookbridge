@@ -811,6 +811,19 @@ class TestMultiUserAuth(unittest.TestCase):
         self.assertIsNone(self.svc.get_user(target.id))
         socket_manager.stop_user.assert_called_once_with(target.id)
 
+    def test_deleting_user_removes_their_kindle_downloads(self):
+        self.mock_container.user_client_registry = MagicMock(return_value=MagicMock())
+        target = self.svc.create_user('kindle-target', 'pw', role='user')
+        keep = self.svc.create_user('kindle-keep', 'pw', role='user')
+        with tempfile.TemporaryDirectory() as data_dir, patch.dict(os.environ, {'DATA_DIR': data_dir}):
+            for user in (target, keep):
+                (Path(data_dir) / 'kindle' / str(user.id) / 'SERIAL').mkdir(parents=True)
+            self._login()
+            self.client.post('/admin/users', data={'action': 'delete', 'user_id': str(target.id)})
+            self.assertIsNone(self.svc.get_user(target.id))
+            self.assertFalse((Path(data_dir) / 'kindle' / str(target.id)).exists())
+            self.assertTrue((Path(data_dir) / 'kindle' / str(keep.id) / 'SERIAL').is_dir())
+
     def test_admin_only_pages_forbidden_for_regular_users(self):
         self.svc.create_user("reg", "pw", role="user")
         self.client.post('/login', data={'username': 'reg', 'password': 'pw'})

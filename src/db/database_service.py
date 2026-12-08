@@ -24,6 +24,7 @@ from .models import (
     ReadingSession,
     User,
     UserBook,
+    UserKindleLink,
     Base,
 )
 
@@ -42,6 +43,7 @@ from .repositories.jobs import JobsMixin
 from .repositories.goodreads import GoodreadsMixin
 from .repositories.fable import FableMixin
 from .repositories.user_links import UserLinksMixin
+from .repositories.kindle_links import KindleLinksMixin
 from .repositories.memberships import MembershipsMixin
 from .repositories.kosync_progress import KoSyncProgressMixin
 from .repositories.koreader_stats import KOReaderStatsMixin
@@ -69,6 +71,7 @@ class DatabaseService(
     GoodreadsMixin,
     FableMixin,
     UserLinksMixin,
+    KindleLinksMixin,
     MembershipsMixin,
     KoSyncProgressMixin,
     KOReaderStatsMixin,
@@ -636,6 +639,16 @@ class DatabaseService(
                         session.delete(link)
                     else:
                         link.abs_id = new_abs_id
+
+                # Kindle documents follow the book; one already synced with the new id keeps it.
+                kindle_linked = {
+                    r[0] for r in session.query(UserKindleLink.user_id).filter(
+                        UserKindleLink.abs_id == new_abs_id, UserKindleLink.status == "linked").all()
+                }
+                for link in session.query(UserKindleLink).filter(UserKindleLink.abs_id == old_abs_id).all():
+                    if link.status == "linked" and link.user_id in kindle_linked:
+                        link.status = "suggested"
+                    link.abs_id = new_abs_id
 
                 # A reader's Story so far choice follows the book unless the new mapping has its own.
                 choice = session.query(Book.story_recap).filter(Book.abs_id == old_abs_id).scalar()

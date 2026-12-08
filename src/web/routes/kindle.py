@@ -14,6 +14,7 @@ from typing import Any
 from flask_babel import gettext as _
 
 from src.api import kindle_client
+from src.services import kindle_discovery
 from src.utils import secret_store
 
 logger = logging.getLogger(__name__)
@@ -43,6 +44,9 @@ def register(app: Any, web_module: Any) -> None:
     app.add_url_rule('/api/kindle/connect/start', 'api_kindle_connect_start', api_kindle_connect_start, methods=['POST'])
     app.add_url_rule('/api/kindle/connect/finish', 'api_kindle_connect_finish', api_kindle_connect_finish, methods=['POST'])
     app.add_url_rule('/api/kindle/disconnect', 'api_kindle_disconnect', api_kindle_disconnect, methods=['POST'])
+    app.add_url_rule('/api/kindle/discover', 'api_kindle_discover', api_kindle_discover, methods=['POST'])
+    app.add_url_rule('/api/kindle/links', 'api_kindle_links', api_kindle_links, methods=['GET'])
+    app.add_url_rule('/api/kindle/links/<doc_id>/<action>', 'api_kindle_link_action', api_kindle_link_action, methods=['POST'])
 
 
 def _signed_in_user():
@@ -123,6 +127,7 @@ def api_kindle_connect_finish() -> object:
             logger.info("📱 Kindle connection for user %s was cancelled before it finished", user.id)
             return web.jsonify({"ok": False, "message": _("This Kindle sign-in was cancelled. Start again.")}), 409
         del _registering[user.id]
+        previous_serial = (web.database_service.get_user_credentials(user.id) or {}).get("KINDLE_DEVICE_SERIAL")
         saved = web.database_service.set_user_credentials(user.id, {
             "KINDLE_ADP_TOKEN": creds["adp_token"],
             "KINDLE_DEVICE_KEY": creds["device_private_key"],
@@ -132,6 +137,8 @@ def api_kindle_connect_finish() -> object:
         })
     if not saved:
         return web.jsonify({"ok": False, "message": _("Your account no longer exists")}), 404
+    if previous_serial and previous_serial != creds["device_serial"]:
+        kindle_discovery.forget_device(web.database_service, user.id, previous_serial)
     _invalidate_clients(user.id)
     logger.info("📱 Kindle connected for user %s as device %s", user.id, creds["device_name"])
     return web.jsonify({"ok": True, "device_name": creds["device_name"]})
@@ -146,7 +153,62 @@ def api_kindle_disconnect() -> object:
     with _pending_lock:
         _pending.pop(user.id, None)
         _registering.pop(user.id, None)
+        serial = (web.database_service.get_user_credentials(user.id) or {}).get("KINDLE_DEVICE_SERIAL")
         web.database_service.set_user_credentials(user.id, {key: "" for key in KINDLE_CREDENTIAL_KEYS})
+    kindle_discovery.forget_device(web.database_service, user.id, serial)
     _invalidate_clients(user.id)
     logger.info("📱 Kindle disconnected for user %s", user.id)
     return web.jsonify({"ok": True})
+
+
+def api_kindle_discover() -> object:
+    """Start finding which of the reader's Kindle documents are which books (in the background)."""
+    web = _web_server()
+    user, refusal = _signed_in_user()
+    if refusal:
+        return refusal
+    if kindle_discovery.connected_device(web.database_service, user.id) is None:
+        return web.jsonify({"ok": False, "message": _("Connect a Kindle and switch it on first")}), 400
+    # Reserved before replying, so the page's first poll already sees the run.
+    if not kindle_discovery.reserve(user.id):
+        return web.jsonify({"ok": True, "running": True}), 202
+    try:
+        web._spawn_user_background(kindle_discovery.discover, web.database_service, web.container.ebook_parser(),
+                                   user.id, True, label="kindle discovery")
+    except Exception:
+        kindle_discovery.release(user.id)
+        raise
+    return web.jsonify({"ok": True, "running": True}), 202
+
+
+def api_kindle_links() -> object:
+    """The reader's Kindle documents found so far, with the book each is paired with."""
+    web = _web_server()
+    user, refusal = _signed_in_user()
+    if refusal:
+        return refusal
+    device = kindle_discovery.connected_device(web.database_service, user.id)
+    links = [{key: link[key] for key in ("doc_id", "status", "title", "author", "abs_id")}
+             | {"book_title": link["book_title"] or link["abs_id"]}
+             for link in (web.database_service.get_kindle_links(user.id, device["device_serial"]) if device else [])]
+    return web.jsonify({"ok": True, "connected": device is not None, "links": links,
+                        **kindle_discovery.discovery_state(user.id)})
+
+
+def api_kindle_link_action(doc_id: str, action: str) -> object:
+    """Confirm (``confirm``) or reject (``dismiss``) the book paired with one Kindle document."""
+    web = _web_server()
+    user, refusal = _signed_in_user()
+    if refusal:
+        return refusal
+    status = {"confirm": "linked", "dismiss": "dismissed"}.get(action)
+    device = kindle_discovery.connected_device(web.database_service, user.id)
+    saved = (web.database_service.update_kindle_link_status(user.id, doc_id, device["device_serial"], status)
+             if status and device else None)
+    if saved is None:
+        return web.jsonify({"ok": False, "message": _("That Kindle document is not paired with a book")}), 404
+    if status == "linked" and saved["status"] != "linked":
+        return web.jsonify({"ok": False, "message": _("That book already syncs with another Kindle document"),
+                            "status": saved["status"]}), 409
+    logger.info("📱 Kindle document %s %s by user %s", doc_id, saved["status"], user.id)
+    return web.jsonify({"ok": True, "status": saved["status"]})

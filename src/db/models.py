@@ -6,7 +6,7 @@ import logging
 import os
 import zlib
 
-from sqlalchemy import create_engine, event, Column, Integer, BigInteger, String, Float, Text, DateTime, ForeignKey, Numeric, Index, Boolean, UniqueConstraint, JSON
+from sqlalchemy import create_engine, event, Column, Integer, BigInteger, String, Float, Text, DateTime, ForeignKey, Numeric, Index, Boolean, UniqueConstraint, JSON, text
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker, relationship
 from sqlalchemy.types import TypeDecorator
@@ -1522,6 +1522,35 @@ class UserBookFusionLink(Base):
 
     def __repr__(self):
         return f"<UserBookFusionLink(user_id={self.user_id}, abs_id='{self.abs_id}', bookfusion_id='{self.bookfusion_id}')>"
+
+
+class UserKindleLink(Base):
+    """A reader's Send-to-Kindle document paired with a shared BookBridge book.
+
+    One row per reader and Amazon document. ``status`` is ``linked`` (synced),
+    ``suggested`` (waiting for the reader to confirm) or ``dismissed`` (the reader
+    said no; discovery does not offer this pair again). ``device_serial`` is the
+    Kindle device the document was found through: a document id belongs to one
+    Amazon account, so a row from another device is never used.
+    """
+    __tablename__ = 'user_kindle_links'
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(Integer, ForeignKey('users.id', ondelete='CASCADE'), nullable=False, index=True)
+    abs_id = Column(String(255), ForeignKey('books.abs_id', ondelete='CASCADE'), nullable=False, index=True)
+    doc_id = Column(String(255), nullable=False)
+    device_serial = Column(String(64), nullable=False)
+    status = Column(String(16), nullable=False)
+    title = Column(String(500), nullable=True)
+    author = Column(String(500), nullable=True)
+    created_at = Column(DateTime, nullable=True)
+    updated_at = Column(DateTime, nullable=True)
+
+    __table_args__ = (
+        Index('ix_user_kindle_links_user_doc', 'user_id', 'doc_id', unique=True),
+        Index('ix_user_kindle_links_user_book_linked', 'user_id', 'abs_id', unique=True,
+              sqlite_where=text("status = 'linked'")),
+    )
 
 
 class UserCompanionAudio(Base):

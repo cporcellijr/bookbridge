@@ -4,6 +4,7 @@ import json
 import os
 import struct
 import tempfile
+import time
 import unittest
 import urllib.parse
 from datetime import datetime, timedelta, timezone
@@ -337,12 +338,40 @@ _LIBRARY = b"""<?xml version="1.0" encoding="UTF-8"?>
 
 class KindleLibraryTest(_KeyMixin, unittest.TestCase):
     def setUp(self):
-        self._saved = dict(kindle_client._next_listing_at)
+        self._saved = dict(kindle_client._next_listing_at), dict(kindle_client._recent_listing)
         kindle_client._next_listing_at.clear()
+        kindle_client._recent_listing.clear()
 
     def tearDown(self):
         kindle_client._next_listing_at.clear()
-        kindle_client._next_listing_at.update(self._saved)
+        kindle_client._next_listing_at.update(self._saved[0])
+        kindle_client._recent_listing.clear()
+        kindle_client._recent_listing.update(self._saved[1])
+
+    def test_recent_listing_is_reused_during_the_cooldown_only_when_asked(self):
+        client, session = self._client([_Resp(200, _LIBRARY % (b"false", 300))])
+        first = client.list_documents()
+        first["documents"].clear()
+        with self.assertRaises(KindleRateLimited):
+            client.list_documents()
+        again = client.list_documents(allow_recent=True)
+        self.assertEqual(len(session.calls), 1)
+        self.assertEqual((len(again["documents"]), again["complete"]), (1, True))
+        again["documents"][0]["authors"].clear()
+        self.assertEqual(client.list_documents(allow_recent=True)["documents"][0]["authors"],
+                         ["First Author", "Second Author"])
+        # A listing fetched 300 s or more ago is not reused, even while Amazon still says wait.
+        key = client._listing_key()
+        fetched_at, listing = kindle_client._recent_listing[key]
+        kindle_client._recent_listing[key] = (fetched_at - kindle_client.MIN_LISTING_INTERVAL, listing)
+        with self.assertRaises(KindleRateLimited):
+            client.list_documents(allow_recent=True)
+        # Another device's cooldown has no listing of its own to fall back on.
+        other, _ = self._client([])
+        other._listing_key = lambda: "another device"
+        kindle_client._next_listing_at["another device"] = time.monotonic() + 60
+        with self.assertRaises(KindleRateLimited):
+            other.list_documents(allow_recent=True)
 
     def test_lists_pdocs_only_flags_partial_listing_and_enforces_floor(self):
         client, session = self._client([_Resp(200, _LIBRARY % (b"true", 300))])
@@ -390,6 +419,23 @@ class KindleLibraryTest(_KeyMixin, unittest.TestCase):
             client.list_documents()
         self.assertGreater(ctx.exception.retry_after, 890)
         self.assertEqual(len(session.calls), 1)
+
+    def test_amazon_throttle_without_retry_after_waits_the_floor(self):
+        client, session = self._client([_Resp(429, b"")])
+        with self.assertRaises(KindleRateLimited) as ctx:
+            client.list_documents()
+        self.assertEqual(ctx.exception.retry_after, kindle_client.MIN_LISTING_INTERVAL)
+        with self.assertRaises(KindleRateLimited):
+            client.list_documents()
+        self.assertEqual(len(session.calls), 1)
+
+    def test_expired_cooldowns_and_listings_are_pruned(self):
+        kindle_client._next_listing_at["gone"] = time.monotonic() - 1
+        kindle_client._recent_listing["gone"] = (time.monotonic() - kindle_client.MIN_LISTING_INTERVAL, {})
+        client, _ = self._client([_Resp(200, _LIBRARY % (b"false", 300))])
+        client.list_documents()
+        self.assertEqual(set(kindle_client._next_listing_at), {client._listing_key()})
+        self.assertEqual(set(kindle_client._recent_listing), {client._listing_key()})
 
 
 def _mobi(text_records, text_length, flags=0x3, prefix=b"\xAA" * 60, compression=2, header_length=0xE8, name=b"fixture"):

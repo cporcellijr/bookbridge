@@ -2,6 +2,8 @@
 
 from importlib import import_module
 
+from src.services import kindle_discovery
+
 _WEB_MODULE = None
 
 def _web_server():
@@ -107,6 +109,7 @@ def _apply_user_admin_action(form):
                         web._invalidate_user_clients(uid)
                         if web.abs_socket_manager is not None:
                             web.abs_socket_manager.stop_user(uid)
+                        kindle_discovery.forget_user(uid)
                         message = f"Deleted '{target.username}'"
                     else:
                         error = "User not found"

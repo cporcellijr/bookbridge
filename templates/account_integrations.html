@@ -197,6 +197,13 @@
                     {% if group == 'Kindle' %}
                     <div class="note">{% trans trimmed %}Syncs books you sent to your Kindle by email or with Send to Kindle. Store purchases and books copied over USB are not included. BookBridge joins your Amazon account as one more Kindle app, through Amazon's unofficial app interface, which Amazon may change. It is listed under <strong>Manage Your Content and Devices</strong>; removing it there disconnects BookBridge.{% endtrans %}</div>
                     <div id="kindle_connected" class="note" {% if not creds.get('KINDLE_ADP_TOKEN') %}hidden{% endif %}>{{ _('Connected as') }} <strong id="kindle_device_name">{{ creds.get('KINDLE_DEVICE_NAME', '') }}</strong></div>
+                    <div id="kindle_books" {% if not creds.get('KINDLE_ADP_TOKEN') %}hidden{% endif %}>
+                        <div class="note">{{ _('BookBridge pairs each document with your book when its title and its text both match. Anything less certain is listed for you to confirm.') }}</div>
+                        <div class="link-actions">
+                            <button type="button" class="btn btn-secondary" onclick="findKindleBooks()">{{ _('Find my Kindle books') }}</button>
+                        </div>
+                        <ul id="kindle_links_list" style="list-style: none; padding: 0; margin: 8px 0 0;"></ul>
+                    </div>
                     <div id="kindle_connect" {% if creds.get('KINDLE_ADP_TOKEN') %}hidden{% endif %}>
                         <div class="link-actions">
                             <button type="button" class="btn btn-secondary" onclick="startKindleConnect()">{{ _('Connect Kindle') }}</button>

@@ -8,6 +8,7 @@ from ..models import (
     User,
     UserBook,
     TranscriptionPreflight,
+    UserKindleLink,
 )
 from src.utils.time_utils import utcnow
 import logging
@@ -124,6 +125,9 @@ class MembershipsMixin:
                 session.query(TranscriptionPreflight).filter(
                     TranscriptionPreflight.user_id == user_id,
                     TranscriptionPreflight.abs_id == abs_id
+                ).delete(synchronize_session=False)
+                session.query(UserKindleLink).filter(
+                    UserKindleLink.user_id == user_id, UserKindleLink.abs_id == abs_id
                 ).delete(synchronize_session=False)
         if deleted:
             self._notify_catalog_change()
