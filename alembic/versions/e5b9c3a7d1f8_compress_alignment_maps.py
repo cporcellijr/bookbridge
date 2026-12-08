@@ -6,10 +6,10 @@ reads plain rows, so this only converts existing rows. Deleted books also left
 their backup maps behind (no ORM cascade, and SQLite does not enforce the
 foreign key on established installs): one install held 283 MB of them.
 
-Compression and VACUUM run outside the migration transaction. Each row
-commits on its own, so the rollback journal never holds more than one map,
-and a failure (a full disk, a lock) only leaves the remaining maps as plain
-text, which still reads. Startup is never blocked by either step.
+Every step runs outside the migration transaction. Each row is deleted or
+compressed in its own commit, so the rollback journal never holds more than
+one map, and a failure (a full disk, a lock) only leaves the remaining maps
+as they were, which still read. Startup is never blocked by any step.
 
 Revision ID: e5b9c3a7d1f8
 Revises: d2a6f1c8e3b4
@@ -53,23 +53,32 @@ def upgrade() -> None:
     tables = _tables(bind)
     if "books" not in set(sa.inspect(bind).get_table_names()):
         return
-    for table in tables:
-        removed = bind.execute(sa.text(
-            f"DELETE FROM {table} WHERE abs_id NOT IN (SELECT abs_id FROM books)")).rowcount
-        logger.info("Alignment maps: %s removed %d without a book", table, removed)
     with op.get_context().autocommit_block():
+        try:
+            for table in tables:
+                orphans = [r[0] for r in bind.execute(sa.text(
+                    f"SELECT abs_id FROM {table} WHERE abs_id NOT IN (SELECT abs_id FROM books)"))]
+                for abs_id in orphans:
+                    bind.execute(sa.text(f"DELETE FROM {table} WHERE abs_id = :id"), {"id": abs_id})
+                logger.info("Alignment maps: %s removed %d without a book", table, len(orphans))
+        except Exception:
+            logger.warning("Alignment maps: removing maps of deleted books stopped; the rest stay in the "
+                           "database (needs free disk about the size of one map; not retried)", exc_info=True)
         try:
             for table in tables:
                 converted = _convert(bind, table, "text", lambda v: zlib.compress(v.encode("utf-8"), 6))
                 logger.info("Alignment maps: %s compressed %d", table, converted)
         except Exception:
             logger.warning("Alignment maps: compression stopped; the remaining maps stay uncompressed "
-                           "and still read", exc_info=True)
+                           "and still read (needs free disk about the size of one map; not retried)",
+                           exc_info=True)
             return
         try:
             bind.execute(sa.text("VACUUM"))
         except Exception:
-            logger.warning("Alignment maps: VACUUM failed; the database keeps its old file size", exc_info=True)
+            logger.warning("Alignment maps: VACUUM failed; the database keeps its old file size (needs free "
+                           "disk about the database's size in /data and in the container's temp folder; "
+                           "not retried)", exc_info=True)
 
 
 def downgrade() -> None:

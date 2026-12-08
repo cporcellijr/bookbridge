@@ -5,8 +5,11 @@ the copy-of-live rehearsal of this migration took the file from 1013 MB to 197 M
 """
 
 import json
+import re
 import shutil
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 import zlib
@@ -135,6 +138,33 @@ class TestCompressAlignmentMapsMigration(unittest.TestCase):
         finally:
             db.db_manager.close()
 
+    def test_a_failure_while_removing_orphans_keeps_startup_and_compresses_the_rest(self):
+        # A full disk during the orphan DELETE used to fail the migration, and start.sh refused to start.
+        with self.engine.begin() as conn:
+            conn.execute(sa.text("CREATE TRIGGER no_delete BEFORE DELETE ON book_alignment_backups "
+                                 "BEGIN SELECT RAISE(FAIL, 'database or disk is full'); END"))
+        command.upgrade(self.cfg, "head")
+        with self.engine.connect() as conn:
+            self.assertEqual(conn.execute(sa.text("SELECT version_num FROM alembic_version")).scalar(), HEAD)
+        self.assertEqual([(r[0], r[1]) for r in self._rows("book_alignments")],
+                         [("kept", "blob"), ("kept2", "blob")])
+        self.assertEqual([(r[0], r[1]) for r in self._rows("book_alignment_backups")],
+                         [("gone", "blob"), ("kept", "blob"), ("kept2", "blob")])
+
+    def test_the_start_sh_run_shows_what_the_migration_did(self):
+        # start.sh runs alembic in a fresh process with no logging set up; its lines were discarded.
+        self.engine.dispose()
+        script = ("import sys\nfrom alembic import command\nfrom alembic.config import Config\n"
+                  "cfg = Config(sys.argv[1])\ncfg.set_main_option('script_location', sys.argv[2])\n"
+                  "cfg.set_main_option('sqlalchemy.url', sys.argv[3])\ncommand.upgrade(cfg, 'head')\n")
+        result = subprocess.run(
+            [sys.executable, "-c", script, str(ROOT / "alembic.ini"), str(ROOT / "alembic"),
+             f"sqlite:///{self.path.as_posix()}"],
+            cwd=ROOT, capture_output=True, text=True, encoding="utf-8", timeout=120)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Alignment maps: book_alignments removed 1 without a book", result.stderr)
+        self.assertIn("Alignment maps: book_alignments compressed 2", result.stderr)
+
     def test_downgrade_restores_plain_text_and_upgrade_again_is_clean(self):
         command.upgrade(self.cfg, "head")
         command.downgrade(self.cfg, PREVIOUS)
@@ -143,6 +173,13 @@ class TestCompressAlignmentMapsMigration(unittest.TestCase):
                              [("kept", "text", _MAP), ("kept2", "text", _MAP)])
         command.upgrade(self.cfg, "head")
         self.assertEqual([r[1] for r in self._rows("book_alignments")], ["blob", "blob"])
+
+
+def test_the_healthcheck_waits_out_a_long_first_start():
+    # The map migration took ~3 min on a 1 GB database; a restart mid-VACUUM starts it over.
+    period = re.search(r"--start-period=(\d+)([sm])", (ROOT / "Dockerfile").read_text(encoding="utf-8"))
+    seconds = int(period.group(1)) * (60 if period.group(2) == "m" else 1)
+    assert seconds >= 15 * 60
 
 
 if __name__ == "__main__":
