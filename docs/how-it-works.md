@@ -73,8 +73,8 @@ See [Supported apps](supported-apps.md) for what BookBridge syncs with each app:
 ### Automation and Reliability
 
 - **Background daemon** with configurable polling.
-- **Instant sync** from ABS playback events and KOReader pushes when enabled.
+- **Instant sync** from ABS playback events, KOReader pushes and BookOrbit's recently read list (checked every 10 seconds) when enabled.
 - **Per-client polling** for Storyteller, Grimmory, BookOrbit, Kavita, and CWA/Kobo sync.
 - **Library refresh and backfill tools** for connected ebook/audio sources and Storyteller alignment data.
-- **Optional local-LLM assist (Ollama)** for smarter match suggestions and alignment rescue — off by default.
+- **Optional AI assist (Ollama, OpenAI or an OpenAI-compatible server)** for smarter match suggestions, alignment rescue and Story so far — off by default.
 

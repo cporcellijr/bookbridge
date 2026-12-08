@@ -104,7 +104,7 @@ Each reader signs in with their own service accounts and their own progress, and
 - Discover finds audiobook and ebook pairs, including books in the same folder, and queues them in bulk; scheduled scans keep it current.
 - Watched collections in Grimmory, BookOrbit and Kavita link anything you drop into them.
 - A Job Queue shows waiting, running and finished work, and lets you reorder what is staged.
-- Optional local-LLM assist (Ollama) for match suggestions and alignment rescue, off by default.
+- Optional AI assist (Ollama, OpenAI or an OpenAI-compatible server) for match suggestions, alignment rescue and Story so far, off by default.
 
 #### Setup and security
 

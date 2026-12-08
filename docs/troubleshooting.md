@@ -50,7 +50,7 @@ the corrected alignment accounts for timestamp gaps between audio chapters.
 
 ### KOReader sends progress under the wrong book
 
-Install the current **Bridge Sync** plugin (0.9.26) on each device. Close affected managed books, then run
+Install the current **Bridge Sync** plugin (0.9.28) on each device. Close affected managed books, then run
 **Bridge Sync → Settings → Reading stats & status → Sync stats now** to repair their saved book identities.
 Positions and highlights are retained; do not delete the books' metadata to repair
 the checksum. The plugin also uses KOReader's metadata handling when managed books

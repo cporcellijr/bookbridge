@@ -58,7 +58,17 @@ The last two lines are about Audiobookshelf and Storyteller listening time.
 
 With the plugin installed and the highlights preference on, highlights and notes you make in KOReader sync on their own. In the plugin menu, **Settings → Highlights → Sync highlights now** exchanges them now, and **Sweep all highlights** sends highlights that were on the device before you installed the plugin.
 
-Web readers join in when the reader has them set up in **My Integrations**: Grimmory (turn on **Highlight Sync**), BookOrbit (your BookOrbit KOReader sync login), BookFusion (**Highlight Sync**), and Readest or Hardcover.
+Web readers join in when the reader has them set up in **My Integrations**: Grimmory (turn on **Highlight Sync**), BookOrbit (your BookOrbit KOReader sync login), BookFusion (**Highlight Sync**), Kavita (**Highlight sync**), and Readest or Hardcover.
+
+### Page bookmarks and audiobook bookmarks
+
+Under **Audiobook bookmarks** in **My Integrations**:
+
+- **Sync my KOReader page bookmarks (dog-ears) between my devices** shows a dog-ear you add or remove on your other devices. It needs Bridge Sync 0.9.28 on each device.
+- **Turn my ebook highlights into audiobook bookmarks** adds a bookmark at the matching moment of the audiobook in BookOrbit, Audiobookshelf or Grimmory. With dog-ear sync on, a dog-ear becomes a bookmark at the top of its page.
+- **Copy audiobook bookmarks into my ebooks as highlights** (under Audiobookshelf, BookOrbit or Grimmory) highlights the sentence at each bookmark you make while listening, with its title, time and note. A sentence you already highlighted keeps your own highlight.
+
+Both directions need the book's alignment map, and a copy is never copied back.
 
 ### Reading and keeping your highlights
 
@@ -74,7 +84,7 @@ Web readers join in when the reader has them set up in **My Integrations**: Grim
 ## Collections and delivery
 
 - **Settings → Library → Sync library now** in the plugin downloads your matched books to the device. They arrive identical to the library copy, so they link to BookBridge by themselves.
-- **KOReader Collections** (My Integrations) turns your Grimmory shelves or Hardcover lists into KOReader collections. See [KOReader collections](../apps/koreader.md#koreader-collections-optional).
+- **KOReader Collections** (My Integrations) turns your Grimmory shelves, Hardcover lists or Calibre custom columns into KOReader collections. See [KOReader collections](../apps/koreader.md#koreader-collections-optional).
 - **Only download books on these Grimmory shelves** (My Integrations) limits which books **Sync library now** puts on the device. Leave it blank for all of them.
 
 ??? info "When two devices disagree about your position"

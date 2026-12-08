@@ -6,6 +6,8 @@ All notable changes to BookBridge will be documented in this file.
 
 ## [Unreleased]
 
+## [7.16.0] - 2026-12-07
+
 ### Added
 
 - **Calibre columns become KOReader collections.** Set **Collection source** to **Calibre Columns** in My
@@ -20,11 +22,6 @@ All notable changes to BookBridge will be documented in this file.
   recaps written only for the books you pick: no other book is sent to the AI, which keeps a paid provider's
   cost to the books you want. Books follow the setting until someone uses their switch, so nothing changes
   until you choose. Contributed by [@jeffhammett](https://github.com/jeffhammett) in #647.
-
-- **Smarter BookOrbit search in Discover Search and Forge.** Type the author, title and book number in any
-  order ("bruce sentar dungeon 302"), part of a word, a word with a small typo, or an ISBN, and the BookOrbit
-  book now turns up. Before, BookOrbit only found books whose title or author contained your exact words in
-  that order. Automatic pairing still uses the strict matching it always has.
 
 - **See your highlights on the book page, and keep them as Markdown.** In the New interface, a book's page
   now has a **Highlights** section: your highlights and notes from KOReader and the other apps BookBridge
@@ -43,9 +40,19 @@ All notable changes to BookBridge will be documented in this file.
   calendar, where you can click a day to see what you read.
   Contributed by [@jeffhammett](https://github.com/jeffhammett) in #644.
 
+- **Audiobook bookmarks and ebook highlights cross over.** Under **Audiobook bookmarks** in Account
+  Integrations, **Turn my ebook highlights into audiobook bookmarks** adds a bookmark at the matching moment
+  of the audiobook in BookOrbit, Audiobookshelf or Grimmory (on the right track for folder audiobooks). Under
+  each of those apps, **Copy audiobook bookmarks into my ebooks as highlights** highlights the sentence at each
+  bookmark you make while listening, with its title, listening time and note. Edits and deletions follow while
+  you're reading or listening to the book, and a copy is never copied back. A sentence you already highlighted
+  keeps your own highlight, and an audiobook bookmark you already have at that moment is left alone. Both need
+  the book's alignment map. With Bridge Sync 0.9.28 a copy and your own highlight on the same sentence stay two
+  separate highlights on KOReader.
+
 - **KOReader dog-ears sync between devices and become audiobook bookmarks.** Turn on **Sync my
   KOReader page bookmarks (dog-ears) between my devices** under Audiobook bookmarks in Account
-  Integrations and update Bridge Sync to 0.9.27. A dog-ear you add or remove shows up on your other
+  Integrations and update Bridge Sync to 0.9.28. A dog-ear you add or remove shows up on your other
   updated devices, and with **Turn my ebook highlights into audiobook bookmarks** on it also becomes an
   audiobook bookmark at the top of that page. Older Bridge Sync versions keep syncing highlights as before.
 
@@ -54,36 +61,16 @@ All notable changes to BookBridge will be documented in this file.
   show up in Kavita on the same text. Deleting one on either side deletes the other. This works for books
   whose Kavita file is the same EPUB file as your linked ebook (matched by its KOReader document hash).
 
-- **Copy BookOrbit audiobook bookmarks to your ebook.** Turn on **Copy audiobook
-  bookmarks into my ebooks as highlights** in Account Integrations. On recently
-  active mappings with a matching EPUB and timing map, BookBridge highlights the
-  sentence at the bookmark and includes its title, listening time and note. A sentence you already
-  highlighted keeps your own highlight; with Bridge Sync 0.9.28 a copy and your own highlight on the
-  same sentence also stay two separate highlights on KOReader.
-
-- **Grimmory audiobook bookmarks work both ways too.** Turn on **Copy audiobook bookmarks into my
-  ebooks as highlights** under Grimmory in Account Integrations, and **Turn my ebook highlights
-  into audiobook bookmarks** also sends new highlights to the Grimmory audiobook, on the right
-  track for folder audiobooks.
-
-- **Audiobookshelf bookmarks become ebook highlights, and ebook highlights become audiobook
-  bookmarks.** Turn on **Copy audiobook bookmarks into my ebooks as highlights** under
-  Audiobookshelf, and **Turn my ebook highlights into audiobook bookmarks** under Audiobook
-  bookmarks, in Account Integrations. Bookmarks you add while listening show up as highlights on
-  the matching sentence; new highlights show up as bookmarks in BookOrbit or Audiobookshelf at the
-  matching moment. Edits and deletions follow while you're reading or listening to the book, and a
-  copy is never copied back. An audiobook bookmark you already have at that moment is left alone.
+- **KOReader finds Kavita ebooks by their exact file.** Kavita stores the same file hash KOReader uses, so
+  when you open a book BookBridge doesn't know yet, it now asks Kavita for that hash. It downloads the
+  matching EPUB, checks it is the same file and links it, even when the filename on your device is different.
+  Before, a Kavita ebook matched only when the filenames agreed.
 
 - **Reading or listening in BookOrbit now reaches your other apps within about 10 seconds.** While
   **Instant Sync** is on, BookBridge checks BookOrbit's list of your recently read books every 10 seconds, with
   one request per reader, and only reads the books on it that changed. You no longer need BookOrbit on its own
   poll timer, which read every book one by one, to get quick hand-offs. With **Wait until you pause** on, the
   sync runs once you have stopped for about 90 seconds, not after every position BookOrbit saves while you listen.
-
-- **KOReader finds Kavita ebooks by their exact file.** Kavita stores the same file hash KOReader uses, so
-  when you open a book BookBridge doesn't know yet, it now asks Kavita for that hash. It downloads the
-  matching EPUB, checks it is the same file and links it, even when the filename on your device is different.
-  Before, a Kavita ebook matched only when the filenames agreed.
 
 ### Changed
 
@@ -104,44 +91,15 @@ All notable changes to BookBridge will be documented in this file.
   **Enable** toggle. If you turned on Story so far without turning on that toggle, turn it on to keep your
   recaps.
 
+- **BookOrbit search in Discover Search and Forge is more forgiving.** Type the author, title and book number in any
+  order ("bruce sentar dungeon 302"), part of a word, a word with a small typo, or an ISBN, and the BookOrbit
+  book now turns up. Before, BookOrbit only found books whose title or author contained your exact words in
+  that order. Automatic pairing still uses the strict matching it always has.
+
 ### Fixed
-
-- **Read-along builds no longer refuse books with a block inside a paragraph.** EPUBs that put a list,
-  table, heading or `<div>` inside a `<p>` stopped with "Refusing to build read-along EPUB ... could not map
-  original XHTML for spine item N". Those chapters now build, and the book's own markup is kept.
-
-- **Books stored with their Calibre folder are found again after a Calibre rename.** A book whose ebook
-  name includes its folder (`Author/Title (176)/Title - Author.epub`) stopped syncing once its title changed
-  in Calibre, and logged "Refused book path lookup" on every sync. It now follows the rename the way
-  plain file names already did, and the warning is logged once.
-
-- **Grimmory highlights that start on an image sync both ways.** They no longer log "Grimmory annotation
-  CFI conversion failed" on every sync.
-
-- **A Goodreads cookie copied with a trailing "…" gets a clear message.** A cookie copied from a shortened
-  display made every Goodreads request fail with a "'latin-1' codec can't encode" error. BookBridge now
-  says once to copy the whole cookie again.
-
-- **Grimmory no longer retries a highlight it refuses every sync.** Grimmory keeps one highlight per spot;
-  when it already holds a different one there, BookBridge now says so once instead of logging "annotation
-  create failed ... status=409" on every sync.
 
 - **Startup no longer says a connection is verified when it failed.** A rejected token (for example a 401
   from Audiobookshelf) now logs "connection failed" instead of "connection verified".
-
-- **Calibre libraries whose folder name contains `#` now work.** The Calibre identifier lookup (`CALIBRE_USE_ABS_IDENTIFIER`)
-  could not open `metadata.db` in a folder such as `Library #2` and quietly found nothing.
-
-- **The AI features work with OpenAI's reasoning models** (#639). Those models refuse the usual length and
-  temperature settings, so every request failed with "returned 400". BookBridge now switches to the settings
-  the model accepts and retries, and the log line for a refused request includes the server's reason.
-
-- **Hardcover keeps the edition you picked there.** BookBridge now posts progress to the edition on your
-  current Hardcover read, or on your shelf, and works out pages or listening time from that edition. Before,
-  it used the edition linked in BookBridge and could switch your read to it. Linking a book no longer moves
-  it back to *Want to Read* when it is already on your Hardcover shelf. If your chosen edition has no page
-  count or duration on Hardcover, BookBridge skips the post and says so in the log. Contributed by
-  [@tejassharma96](https://github.com/tejassharma96) in #651.
 
 - **Storyteller no longer adds a day-long listening session to Audiobookshelf.** When Storyteller led a sync,
   BookBridge counted the whole distance Audiobookshelf's position moved as listening time. On the first sync
@@ -150,50 +108,51 @@ All notable changes to BookBridge will be documented in this file.
   no more than the time that passed. Sessions Audiobookshelf already recorded stay as they are. Contributed by
   [@chemicalsno](https://github.com/chemicalsno) in #648.
 
+- **Library-wide background passes no longer search your whole library for every book.** With more than 100
+  books syncing, BookBridge forgot where each ebook file was before it needed it again, so the device-sync
+  manifest and the hash check searched the library folders once per book on every pass (minutes per pass on a
+  network share). It now remembers up to 5000 file locations by default (`EBOOK_PATH_CACHE_SIZE`). The debug log
+  also stops repeating "keeping primary kosync_doc_id" for the same books on every pass; it now appears only when
+  a link is actually added.
+
+- **KOReader finds BookOrbit ebooks by their exact file.** BookBridge checks the content hashes in the
+  reader's own BookOrbit details (or their read-only BookOrbit KOReader catalog) before guessing from a
+  filename, so a renamed ebook can match without being downloaded, and same-name files with different hashes
+  can't. Candidates are checked before linking, ambiguous matches stay unresolved, and existing mappings are
+  not replaced. A title with a subtitle in the EPUB filename now matches too.
+
+- **Books stored with their Calibre folder are found again after a Calibre rename.** A book whose ebook
+  name includes its folder (`Author/Title (176)/Title - Author.epub`) stopped syncing once its title changed
+  in Calibre, and logged "Refused book path lookup" on every sync. It now follows the rename the way
+  plain file names already did, and the warning is logged once.
+
+- **Calibre libraries whose folder name contains `#` now work.** The Calibre identifier lookup (`CALIBRE_USE_ABS_IDENTIFIER`)
+  could not open `metadata.db` in a folder such as `Library #2` and quietly found nothing.
+
+- **BookOrbit audiobooks are read from the shared folder even when BookOrbit mounts it at a different
+  path.** If BookOrbit sees your audiobooks at `/books/Audiobooks/<book>/` while BookBridge has the
+  same folder at `/audiobooks/<book>/`, BookBridge now finds the file under `AUDIOBOOKS_DIR` (same
+  name and size) instead of downloading a full copy for every read-along build. On one library
+  those copies took 27 GB.
+
+- **Book Requests now adds newly paired BookOrbit ebooks to your configured shelf (Kobo by default).**
+  The exact ebook is added when its audiobook pairing is saved, including when the audio is in
+  Audiobookshelf. Existing pairings are not re-shelved, so books you remove stay removed. A shelf
+  error is logged without undoing the successful pairing. A blank collection name uses Kobo.
+
+- **Discover Search finds Audiobookshelf audiobooks by author and by series.** Searching for an
+  author's name or a series name used to show no Audiobookshelf audiobooks, because only title matches were
+  read. Those books now show up alongside the title matches. Reported in #638.
+
+- **Read-along builds no longer refuse books with a block inside a paragraph.** EPUBs that put a list,
+  table, heading or `<div>` inside a `<p>` stopped with "Refusing to build read-along EPUB ... could not map
+  original XHTML for spine item N". Those chapters now build, and the book's own markup is kept.
+
 - **Read-alongs whose last audio file ends in music or credits now line up with the audiobook.** BookBridge
   placed a read-along's audio files only when each file's last line of text ended within a minute of the file's
   end, so closing music or credits longer than that stopped the whole book from lining up. The last file may now
   end in untimed audio, as long as the files still end where the audiobook does. Contributed by
   [@chemicalsno](https://github.com/chemicalsno) in #649.
-
-- **Signing in to Calibre-Web no longer signs you out of BookBridge.** Browsers share cookies between ports on
-  the same host, and BookBridge kept its sign-in in a cookie named `session`, the same name Calibre-Web,
-  Calibre-Web Automated and other Flask apps use. With one of them on the same host, using it replaced
-  BookBridge's cookie, and BookBridge asked you to sign in again. The sign-in cookie is now called
-  `bookbridge_session`. Existing sign-ins carry over to the new cookie, so nobody has to sign in again after
-  upgrading. Contributed by [@jeffhammett](https://github.com/jeffhammett) in #646.
-
-- **Goodreads progress no longer gets stuck on a bare or audio-CD edition.** Automatic matching by title could
-  pick an edition with no page count or a "1 page" audio CD. Goodreads refuses to shelve those, so progress for
-  that book never posted and kept retrying. New matches now use the book's main edition instead, and a failed
-  Goodreads post logs which step failed and the HTTP status. Books already linked to such an edition keep their
-  link: click the book's Goodreads entry and choose the main edition. StoryGraph matching now also passes over
-  editions listing under 50 pages, and progress on such an edition is posted as a percentage instead of a page
-  number that would round to 0 or 100%. Reported in #645.
-- **Goodreads bot checks no longer look like "no match".** With the signed-in browser connection, a search that
-  hit Goodreads' bot check could be read before the check finished, so the book was treated as not on Goodreads
-  and skipped for 6 hours. BookBridge now waits for the check to clear, and when Goodreads can't be reached it
-  tries the book again in 15 minutes instead of 6 hours.
-
-- **BookOrbit web highlights reach BookBridge again after BookOrbit rewrites a book's file.** When BookOrbit
-  writes metadata into an EPUB, the file gets a new fingerprint. BookBridge kept asking for highlights under the
-  old one, so a first highlight made in BookOrbit's web reader never arrived. It now also checks the copy
-  BookOrbit currently has, and only takes highlights when BookOrbit names the same book.
-
-- **The Stats chart is readable on the day theme.** Its dates, durations, legend and gridlines were drawn
-  in white, so on the day theme only the legend's colour boxes showed, floating above the bars. They now
-  take the theme's colours when you switch themes and keep your legend selection.
-  Contributed by [@jeffhammett](https://github.com/jeffhammett) in #641.
-
-- **Stats shows the whole year in Last 12 months.** The heatmap shared a row with Recent sessions, so only
-  about five months fitted and the rest was hidden off to the side. It now has a row of its own, and days with
-  no activity show as empty squares on the day theme too. Recent sessions scrolls within its panel and
-  long titles fit on phones. Contributed by [@jeffhammett](https://github.com/jeffhammett) in #643.
-
-- **Stats bar charts show their bars again.** The Year in review months and the Time of day hours were
-  drawn as thin lines at the bottom of the chart, whatever the time, because each bar's height had nothing
-  to be measured against. They now rise to their share of the busiest month or hour, and empty ones show
-  faintly on the day theme too. Contributed by [@jeffhammett](https://github.com/jeffhammett) in #642.
 
 - **A highlight note edited on your e-reader is no longer undone by BookFusion or Grimmory.** If the
   edit couldn't be sent right away, or landed while BookBridge was already sending, the next pull put
@@ -207,51 +166,62 @@ All notable changes to BookBridge will be documented in this file.
   recreate fails. A Grimmory web note edited on your e-reader is also no longer held back behind
   other highlights waiting to sync.
 
-- **Discover Search finds Audiobookshelf audiobooks by author and by series.** Searching for an
-  author's name or a series name used to show no Audiobookshelf audiobooks, because only title matches were
-  read. Those books now show up alongside the title matches. Reported in #638.
+- **Grimmory highlights that start on an image sync both ways.** They no longer log "Grimmory annotation
+  CFI conversion failed" on every sync.
 
-- **BookOrbit audiobooks are read from the shared folder even when BookOrbit mounts it at a different
-  path.** If BookOrbit sees your audiobooks at `/books/Audiobooks/<book>/` while BookBridge has the
-  same folder at `/audiobooks/<book>/`, BookBridge now finds the file under `AUDIOBOOKS_DIR` (same
-  name and size) instead of downloading a full copy for every read-along build. On one library
-  those copies took 27 GB.
+- **Grimmory no longer retries a highlight it refuses every sync.** Grimmory keeps one highlight per spot;
+  when it already holds a different one there, BookBridge now says so once instead of logging "annotation
+  create failed ... status=409" on every sync.
 
-- **KOReader discovery uses BookOrbit content hashes to identify the exact ebook file.** BookBridge checks
-  current hashes in the reader’s own BookOrbit details before guessing from a filename. Renamed ebooks
-  can match without downloading them to calculate a hash, same-name files with different known hashes
-  cannot match, and competing candidates are checked before linking. Missing provider hashes require
-  exact-file byte verification within the configured download budget. Ambiguous or inconclusive matches
-  stay unresolved; new mappings record the verified file ID and are saved only if the hash claim succeeds.
-  Existing mappings are not replaced by this discovery path.
+- **BookOrbit web highlights reach BookBridge again after BookOrbit rewrites a book's file.** When BookOrbit
+  writes metadata into an EPUB, the file gets a new fingerprint. BookBridge kept asking for highlights under the
+  old one, so a first highlight made in BookOrbit's web reader never arrived. It now also checks the copy
+  BookOrbit currently has, and only takes highlights when BookOrbit names the same book.
 
-- **BookOrbit cold hash discovery uses the reader's read-only KOReader catalog.** Readers who
-  have linked their own BookOrbit KOReader credentials can discover an ebook without title
-  searches or per-book catalog scans. A fresh detail check confirms the exact file before
-  linking; duplicate hashes across books remain unresolved. Existing mappings accept a new
-  content-hash sibling only when the available EPUB copies prove position compatibility.
-  Device Sync can keep serving the verified copy while background reconciliation checks a
-  replacement. Reading stats uploads cannot link an unverified copy through its filename.
-  Restart BookBridge to load this change; no database migration or plugin update is needed.
+- **Hardcover keeps the edition you picked there.** BookBridge now posts progress to the edition on your
+  current Hardcover read, or on your shelf, and works out pages or listening time from that edition. Before,
+  it used the edition linked in BookBridge and could switch your read to it. Linking a book no longer moves
+  it back to *Want to Read* when it is already on your Hardcover shelf. If your chosen edition has no page
+  count or duration on Hardcover, BookBridge skips the post and says so in the log. Contributed by
+  [@tejassharma96](https://github.com/tejassharma96) in #651.
 
-- **KOReader can auto-match BookOrbit ebooks with a subtitle in the EPUB filename.** BookBridge searches
-  the title before the subtitle separator and checks the candidate's file before linking it.
+- **Goodreads progress no longer gets stuck on a bare or audio-CD edition.** Automatic matching by title could
+  pick an edition with no page count or a "1 page" audio CD. Goodreads refuses to shelve those, so progress for
+  that book never posted and kept retrying. New matches now use the book's main edition instead, and a failed
+  Goodreads post logs which step failed and the HTTP status. Books already linked to such an edition keep their
+  link: click the book's Goodreads entry and choose the main edition. StoryGraph matching now also passes over
+  editions listing under 50 pages, and progress on such an edition is posted as a percentage instead of a page
+  number that would round to 0 or 100%. Reported in #645.
 
-- **Book Requests now adds newly paired BookOrbit ebooks to your configured shelf (Kobo by default).**
-  The exact ebook is added when its audiobook pairing is saved, including when the audio is in
-  Audiobookshelf. Existing pairings are not re-shelved, so books you remove stay removed. A shelf
-  error is logged without undoing the successful pairing. A blank collection name uses Kobo.
+- **Goodreads bot checks no longer look like "no match".** With the signed-in browser connection, a search that
+  hit Goodreads' bot check could be read before the check finished, so the book was treated as not on Goodreads
+  and skipped for 6 hours. BookBridge now waits for the check to clear, and when Goodreads can't be reached it
+  tries the book again in 15 minutes instead of 6 hours.
 
-- **Library-wide background passes no longer search your whole library for every book.** With more than 100
-  books syncing, BookBridge forgot where each ebook file was before it needed it again, so the device-sync
-  manifest and the hash check searched the library folders once per book on every pass (minutes per pass on a
-  network share). It now remembers up to 5000 file locations by default (`EBOOK_PATH_CACHE_SIZE`). The debug log
-  also stops repeating "keeping primary kosync_doc_id" for the same books on every pass; it now appears only when
-  a link is actually added.
+- **A Goodreads cookie copied with a trailing "…" gets a clear message.** A cookie copied from a shortened
+  display made every Goodreads request fail with a "'latin-1' codec can't encode" error. BookBridge now
+  says once to copy the whole cookie again.
+
+- **The AI features work with OpenAI's reasoning models** (#639). Those models refuse the usual length and
+  temperature settings, so every request failed with "returned 400". BookBridge now switches to the settings
+  the model accepts and retries, and the log line for a refused request includes the server's reason.
 
 - **Choosing "OpenAI-compatible (llama-server / llama-swap)" under Settings → AI now actually uses that
   server.** Since 7.1.0 the AI features quietly kept calling Ollama with that choice, even though **Test**
   passed against the OpenAI-compatible server.
+
+- **Signing in to Calibre-Web no longer signs you out of BookBridge.** Browsers share cookies between ports on
+  the same host, and BookBridge kept its sign-in in a cookie named `session`, the same name Calibre-Web,
+  Calibre-Web Automated and other Flask apps use. With one of them on the same host, using it replaced
+  BookBridge's cookie, and BookBridge asked you to sign in again. The sign-in cookie is now called
+  `bookbridge_session`. Existing sign-ins carry over to the new cookie, so nobody has to sign in again after
+  upgrading. Contributed by [@jeffhammett](https://github.com/jeffhammett) in #646.
+
+- **Stats charts read properly.** On the day theme the chart's dates, durations, legend and gridlines were
+  drawn in white and now follow the theme (#641). Year in review and Time of day bars rise to their share of the
+  busiest month or hour instead of sitting as thin lines (#642). Last 12 months has a row of its own, so the whole
+  year shows, and Recent sessions scrolls within its panel and fits on phones (#643). Contributed by
+  [@jeffhammett](https://github.com/jeffhammett) in #641, #642 and #643.
 
 ## [7.15.0] - 2026-12-01
 

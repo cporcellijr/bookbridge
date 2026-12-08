@@ -38,6 +38,9 @@ Then **Save integrations**.
 **Web-reader highlights and KOReader reading statistics** need your BookOrbit **KOReader sync username** and **password** further down: the separate KOReader sync login from BookOrbit's own settings, not your web account. Keep your BookOrbit **Username** filled in when using an API key. **KOReader sync owner**, or the sync username when owner is blank, must match that BookOrbit username. See [BookOrbit reading statistics](../bookorbit-session-deduplication.md).
 
 ??? info "Other options"
+    - **Copy audiobook bookmarks into my ebooks as highlights** (My Integrations): bookmarks you make while
+      listening in BookOrbit become highlights on the matching sentence. See
+      [Page bookmarks and audiobook bookmarks](../using/koreader-devices.md#page-bookmarks-and-audiobook-bookmarks).
     - **Collection name** (My Integrations): matched books are moved to this BookOrbit collection.
     - **Follow audiobook requests I make in BookOrbit and pair them with my ebook** (My Integrations).
     - **Pair requested audiobooks with my Audiobookshelf copy of the same files** (My Integrations): when you listen

@@ -41,4 +41,9 @@ Then **Save integrations**.
     - **Public URL** (Settings): the address used for links when the Server URL only works inside Docker.
     - A watched **"Up Next" collection** that matches whatever you add to it is under
       **Settings → Library & Matching**.
+    - **Highlight sync** (My Integrations) sends highlights and notes both ways between Kavita's reader and your
+      other readers, for books whose Kavita file is the same EPUB as your linked ebook. Deleting one on either side
+      deletes the other.
+    - When KOReader opens a book BookBridge doesn't know yet, BookBridge asks Kavita for that file's KOReader hash
+      and links the matching EPUB, even when the filename on the device is different.
     - EPUB only: comics and PDFs are not synced.

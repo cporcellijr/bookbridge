@@ -4,6 +4,53 @@ For the full history of changes, please refer to the **[GitHub Releases](https:/
 
 ---
 
+## [7.16.0]
+
+Audiobook bookmarks and ebook highlights cross over in BookOrbit, Audiobookshelf and Grimmory,
+Kavita highlights sync both ways, KOReader dog-ears sync between devices, and Calibre columns
+become KOReader collections. Update Bridge Sync to 0.9.28 on every device.
+
+### What's New
+
+- **Audiobook bookmarks ↔ ebook highlights**: bookmarks you make while listening become
+  highlights, and highlights become bookmarks in BookOrbit, Audiobookshelf or Grimmory.
+- **KOReader dog-ears** sync between your devices and can become audiobook bookmarks.
+- **Kavita highlights** sync both ways; KOReader finds Kavita ebooks by their exact file.
+- **Calibre columns as KOReader collections** (#652).
+- **Highlights on the book page** with **Download as Markdown**, and an optional Markdown
+  export per book ([@jeffhammett](https://github.com/jeffhammett), #640).
+- **Story so far, book by book**, with a default for the rest
+  ([@jeffhammett](https://github.com/jeffhammett), #647).
+- **Stats tells reading from listening** ([@jeffhammett](https://github.com/jeffhammett), #644).
+- **BookOrbit reading reaches your other apps in about 10 seconds** with Instant Sync on.
+
+### Changed
+
+- A much smaller database (compressed alignment maps); cached ebooks aren't downloaded again
+  when unchanged; Story so far uses your chosen AI provider and the main AI switch; BookOrbit
+  search accepts any word order, partial words, small typos and ISBNs.
+
+### Fixed
+
+- Trackers: Hardcover keeps your chosen edition
+  ([@tejassharma96](https://github.com/tejassharma96), #651); Goodreads no longer sticks on a
+  bare or audio-CD edition (#645), waits out bot checks and explains a truncated cookie;
+  StoryGraph skips placeholder page counts.
+- Highlights: e-reader note edits are no longer undone by BookFusion or Grimmory; styles kept;
+  Grimmory image highlights sync and a taken spot is reported once; BookOrbit web highlights
+  arrive after a file rewrite.
+- Finding books: exact-file BookOrbit matching for KOReader; Calibre folder renames followed;
+  `#` in Calibre folder names; BookOrbit audiobooks read from a differently mounted shared
+  folder; Discover finds Audiobookshelf audiobooks by author and series (#638).
+- Read-alongs build with blocks inside paragraphs and line up with trailing music or credits
+  ([@chemicalsno](https://github.com/chemicalsno), #649); Storyteller no longer adds day-long
+  Audiobookshelf sessions ([@chemicalsno](https://github.com/chemicalsno), #648).
+- Calibre-Web on the same host no longer signs you out
+  ([@jeffhammett](https://github.com/jeffhammett), #646); OpenAI reasoning models work (#639)
+  and the OpenAI-compatible choice uses that server; Stats charts fixed on the day theme
+  ([@jeffhammett](https://github.com/jeffhammett), #641-#643); faster library-wide passes;
+  startup reports a failed connection as failed; Book Requests shelves paired BookOrbit ebooks.
+
 ## [7.15.0]
 
 Switching between KOReader and your other reading apps is faster, Bridge Sync gets a grouped

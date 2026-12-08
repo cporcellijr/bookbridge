@@ -35,6 +35,9 @@ BookBridge reads and writes your listening position in Audiobookshelf, and hears
 Then **Save integrations**.
 
 ??? info "Other options"
+    - **Copy audiobook bookmarks into my ebooks as highlights** (My Integrations): bookmarks you make while
+      listening in Audiobookshelf become highlights on the matching sentence. See
+      [Page bookmarks and audiobook bookmarks](../using/koreader-devices.md#page-bookmarks-and-audiobook-bookmarks).
     - **Collection name** (My Integrations): matched audiobooks are added to this Audiobookshelf collection.
       **Keep every match in its auto-add collection** (Settings) adds back any that went missing.
     - **Only search the chosen Audiobookshelf library:** searches only each reader's Library ID instead of every library.
