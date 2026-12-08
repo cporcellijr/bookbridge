@@ -1,0 +1,167 @@
+# Plan: stock Kindle sync (Send-to-Kindle documents)
+
+Status: **Phase 1 built 2026-12-08** (`src/api/kindle_client.py`, `src/utils/mobi_text.py`, `tests/test_kindle_client.py`; branch `feature/kindle-sync`, worktree `bb-wt-kindle-sync`, not committed). Live read + download through the new client match the spike. Phases 2–5 not started; Phase 2 waits for the owner's go-ahead.
+
+## Goal
+
+Sync reading position between BookBridge and the **stock Kindle reader** (no jailbreak, no KOReader) for books the reader sent with Send to Kindle (email or the web uploader), in both directions:
+
+- Kindle → BookBridge: the Kindle's position drives ABS, KoSync, Storyteller and the rest like any other leader.
+- BookBridge → Kindle: a position from listening or reading elsewhere reaches the Kindle as its own "Go to that location?" prompt.
+
+Out of scope: Kindle Store purchases (DRM; never downloaded), USB-sideloaded books (they never reach Amazon's cloud), PDFs (no text positions).
+
+## Why this works (spike results, 2026-12-08)
+
+There is no Kobo-style "point the device at our server" switch. The Kindle's sync addresses are built into the firmware and it authenticates with a certificate stored on the device. So BookBridge joins the account as one more Kindle app and talks to Amazon's cloud, which the Kindle already syncs with.
+
+Proven live against the owner's amazon.com account and a physical Kindle, with a standalone script (not BookBridge code):
+
+| Step | Call | Result |
+|---|---|---|
+| Register a device | browser sign-in, paste back the `/ap/maplanding` URL, `POST api.amazon.com/auth/register` | device "BookBridge Spike" added; `adp_token` + RSA key returned |
+| List emailed books | signed `GET todo-ta-g7g.amazon.com/FionaTodoListProxy/syncMetaData?type=EBOK` | every document in the account's Docs (3 of 3), plus store books |
+| Read position | signed `GET cde-ta-g7g.amazon.com/FionaCDEServiceEngine/sidecar?type=PDOC&key=<id>` | JSON with `guid`, `kindle.lpr` (furthest) and `kindle.most_recent_read`; 46401 matched the owner's screen exactly (7%) |
+| Get the text | signed `GET …/FSDownloadContent?type=PDOC&key=<id>` | plain MOBI, no DRM; position = byte offset into the decoded MOBI HTML |
+| Write position | signed `POST …/sidecar?type=PDOC` with a `<last_read>` XML body | 200, confirmed by reading it back; the Kindle prompted and landed on the target chapter |
+
+The spike scripts are kept, git-ignored, in `.local-review-notes/kindle-spike/` (`kspike.py`: login/register/library/sidecar/lastread/write; `mobitext.py`: MOBI decode + text at an offset). They are a working reference for Phase 1, not code to ship. Credentials were not copied. The scripts write `state/` next to themselves, so to use them again, re-run `login` + `register`.
+
+Existing books need no re-sending. Reads work by document ID for documents never delivered to the new device.
+
+### Protocol rules (each one fails silently: HTTP 200, nothing stored)
+
+- Signature: RSA PKCS#1 v1.5 SHA-256 over `METHOD\npath?query\nDATE\nBODY\nadp_token`. Headers: `x-adp-token`, `x-adp-alg: SHA256withRSA:1.0`, `x-adp-signature: <base64 sig>:<DATE>`. DATE is `YYYY-MM-DDTHH:MM:SSZ`.
+- Register as the legacy "Kindle for iOS" device type `AGZZ1ST63LKBW`. That identity is why downloads come back as MOBI rather than KFX.
+- Write URL has **no `key=`** (only `?type=PDOC`). `Content-Type: application/xml`. No XML prolog, no whitespace between elements.
+- Body: `<annotations version="1.0" timestamp="T"><book key="ID" type="PDOC" guid="GUID"><last_read begin="N" pos="N" timestamp="T"/></book></annotations>`. T is local time with a colon-less offset (`2026-12-08T13:08:00-0600`).
+- `guid` must be the document's real one, from the sidecar read. A document gets one only after its **first open in the stock reader or a Kindle app**; before that, writes are dropped.
+- Write only `last_read` (most recent). Amazon raises furthest-read itself when the new position is ahead.
+- The signature covers the exact body bytes sent.
+- The MOBI download carries a 60-byte Amazon prefix before the `BOOKMOBI` header. Text is PalmDOC-compressed UTF-8, and trailing record entries must be stripped (extra-data flags were 0x3).
+
+## Limits the design must respect
+
+1. **The Kindle only prompts when the furthest position moves.** Forward pushes appear on the Kindle; backward pushes are stored but the Kindle won't offer them. (Two independent sources say so; we have tested forward only.)
+2. **First open.** A book must be opened once in the stock reader before BookBridge can write to it. Reads work before that (position 0 or empty).
+3. **Rate limits.** Amazon asks for at most one `syncMetaData` call per 300 s. The first call right after registering returned only 15 default items; a later call returned the full list. Setup must retry the listing after 5 minutes.
+4. **Positions outlive deletion.** Documents removed from Docs still answer by ID. Only link documents that appear in the listing.
+5. **Unofficial API.** Not documented by Amazon, and it could change. Using it is an opt-in, with a plain warning in Settings.
+6. **Token lifetime is unverified.** Prior art says the device key doesn't expire. We check this in Phase 5 rather than assuming it.
+
+## Licences
+
+All BookBridge code is written fresh. The prior art is reference only:
+
+| Project | Licence | Use |
+|---|---|---|
+| bunkford/whispersync.koplugin | none | protocol facts (write rules); no code |
+| tldev/flyleaf | none | protocol facts (PDOC read); no code |
+| mkb79/kindle, mkb79/audible | AGPL-3.0 | concepts only; never a dependency (BookBridge is MIT) |
+| crosspoint-reader/crosspoint-sync | MIT | code may be ported, with attribution |
+| dkuester/NickelInkSync | MIT | not needed (KFX path); reference only |
+
+Dependencies: `requests` and `cryptography`, both already installed. Nothing new.
+
+## Phases
+
+Each phase is one change that can be checked on its own. The order puts the riskiest assumptions first.
+
+### Phase 1: Amazon client (`src/api/kindle_client.py`)
+
+A stateless client built from per-user device credentials:
+
+- `build_login()` → sign-in URL plus the PKCE state to keep (serial, verifier, client id).
+- `register(pasted_url, login_state)` → `adp_token`, private key, serial, and the device name as Amazon reports it.
+- `list_documents()` → `{documents: [PDOC id, title, authors, content_size], complete}`, honouring the 300 s floor (`min_sync_metadata_request_interval`) and Amazon's own 429/503 `Retry-After` (`KindleRateLimited`). `complete` is False when Amazon reports `has_more`.
+- `get_position(doc_id)` → `{guid, most_recent, furthest}`, or `None` when the body is empty. No timestamp: see "Found while building Phase 1".
+- `download(doc_id, dest)` → the MOBI file.
+- `set_position(doc_id, guid, pos)` → POST, then read back. Success only if the read-back shows `pos`.
+- A MOBI text extractor (PalmDOC + trailing entries), plus a map from plain-text characters to raw byte offsets.
+
+Tests, with no network:
+- Signing bytes against a synthetic key, for both PKCS#1 and PKCS#8 keys.
+- The exact write body, byte for byte.
+- Sidecar parsing for empty, lpr-only and both-records responses.
+- A small synthetic MOBI fixture for decoding, including trailing-entry stripping.
+- 404 / `ResourceNotAvailableException` handled as "not found".
+
+### Phase 2: Connect the account (settings + credentials)
+
+- Per-user settings `KINDLE_ENABLED` and `KINDLE_POLL_MODE` / `KINDLE_POLL_SECONDS`, added with the `/add-setting` skill. Booleans go in `bool_keys` and are read with `env_truthy`.
+- Device credentials stored per user through `secret_store`, never in plain settings.
+- The UI on the Settings form:
+  1. **Connect Kindle** opens the sign-in link.
+  2. The user pastes the address they land on.
+  3. BookBridge registers and shows "Connected as \<device name\>".
+- An opt-in warning next to the button: unofficial API, the device appears under Manage Your Devices, and removing it there disconnects.
+- Disconnect deletes the stored credentials and tells the user to remove the device on Amazon. A deregister call is unverified, so we don't promise one.
+- Live check: connect the owner's account from the UI, then confirm the device appears on Amazon.
+
+### Phase 3: Link documents to books
+
+- A new table `user_kindle_links` (user_id, abs_id, doc_id, guid, title, author, created/updated), shaped like `user_bookfusion_links`. Queries go in a `src/db/repositories/` mixin. The migration is additive only.
+- Discovery: list documents, then for each unlinked one:
+  - Score title and author against the catalogue, reusing the existing title/author matching rather than a new matcher.
+  - Confirm by text: download the MOBI once and check that samples of its text occur in the book's EPUB.
+- Accept a link only when both agree. Show the rest as suggestions to confirm, like the BookFusion link UI.
+- Cache the decoded MOBI text under `/data` (not `/static`), keyed by doc_id. It is downloaded once and re-downloaded if Amazon's size changes.
+- Live check: the owner's 3 documents get matched correctly, or are correctly left unmatched.
+
+### Phase 4: `KindleSyncClient`
+
+- Internal key `'Kindle'`, display name "Kindle". The client goes in the DI container like `BookFusionSyncClient`. `supports_book` is true only for linked books.
+- `get_service_state`:
+  - Read the sidecar and take `most_recent_read`.
+  - `pct = offset / len(mobi_text_bytes)`, a 0–1 fraction converted here at the boundary.
+  - Timestamp: NOT the sidecar's `creationTime` (it never moves). Either detect change by location against the poller cache, or use `getAnnotations?filter=last_read` per-device `time` (unverified). Decide here.
+- `get_text_from_current_state`: the plain text starting at the offset (tags stripped). `sync_manager` then finds it in the EPUB through the existing `get_locator_from_text`.
+- `update_progress`:
+  - Find `request.txt` in the MOBI plain-text map, using the hint percentage to tell repeated phrases apart.
+  - Snap to the start of the enclosing `<p` (what the spike wrote), then `set_position`.
+  - `record_write('Kindle', abs_id)` once the read-back confirms.
+  - Refuse when the guid is missing, with a clear one-line message: "open this book once on the Kindle".
+- Backward targets: write them anyway, since most-recent-read is correct data. Log at INFO that the Kindle won't prompt for a backward move.
+- Polling: `ClientPoller`, using the same `{CLIENT}_POLL_MODE` pattern as the others, one sidecar read per linked book. `syncMetaData` is never called on the poll path.
+- `is_own_write('Kindle', …)` is checked before reacting to a change, as with every client.
+- Tests:
+  - Using the BaseSyncCycleTestCase pattern: Kindle leads into ABS/KoSync, ABS leads into Kindle, own-write suppression, missing guid, and an empty sidecar.
+  - A regression test pinning the spike's real values: offset 46401 → the "Dinner tonight. On me! —Erica" passage.
+
+### Phase 5: Live verification (owner's Kindle)
+
+1. Read the Kindle into BookBridge: the dashboard shows the Kindle position, and other services follow.
+2. Push forward from ABS (listen ahead): the Kindle prompts and lands on the right paragraph.
+3. Push backward: confirm and document what the Kindle does.
+4. Leave it running for a few days: check that the token still works and that the request rate stays polite.
+
+Evidence is captured as log lines and read-backs. Test positions are reset afterwards.
+
+### Later (not in this plan)
+
+- **BookBridge sends books to Kindle.** There is no email (SMTP) code in BookBridge today, so this needs either SMTP settings or Amazon's web uploader (unverified). For v1, readers keep sending books themselves.
+- **Highlights and notes.** The same sidecar carries them, and the write rules are known from the prior art. They would go through the annotation hub.
+- **Store purchases.** Reading the position works for them too, but turning it into text would need the book's content. Not planned.
+
+## Deploy
+
+Phases 1, 2 and 4: restart. Phase 3: migration + restart (start.sh runs `alembic upgrade head`). No rebuild; no new dependencies.
+
+## Found while building Phase 1 (live, 2026-12-08)
+
+- **`creationTime` is not an update time.** Both sidecar records still said `2026-12-08 18:57:39.0` after their locations moved twice (our write, then the Kindle's own sync: most_recent 93645, furthest 93792). Phase 4 cannot use it for freshness.
+- **Downloads are not byte-stable.** A second download was the same size (534592) with 70 bytes changed in the header area (offsets 4203–4402). The decoded text was identical. Phase 3's cache must key on `content_size` or the decoded text, never on a file hash.
+- **`has_more` was `true`** in the full listing that held all 3 documents. Whether later pages exist (and how to ask for them) is unknown. The client reads the first page and logs at INFO when `has_more` is set.
+
+## Carried into later phases (Codex review of Phase 1, 2026-12-08)
+
+- **Phase 2:** bind the pending PKCE state to the signed-in BookBridge user, keep the verifier server-side, expire it and use it once. The client already refuses a malformed token or an unusable key; show that as "reconnect". Token expiry and renewal remain unverified.
+- **Phase 3:** keep "listing incomplete" (`complete: False`), "listing throttled" (`KindleRateLimited`, a deferred outcome, not an error or an empty library) and "confirmed absent" apart; never unlink because a document is missing from an incomplete listing. Scope the MOBI cache per account. `content_size` is an invalidation hint, not proof the text is unchanged. Concurrent downloads to one path are safe (unique temp file + atomic replace, last valid copy wins).
+- **Phase 4:** read the guid fresh from the sidecar before each write rather than trusting the one saved at link time. Reject negative or past-the-end offsets before computing pct. Snap to the real enclosing block, not just the nearest preceding `<p`. `set_position` returning False means the POST was accepted but not confirmed: still `record_write`, so a late-landing write is not mistaken for Kindle movement. Detect movement by comparing successive positions; never use `creationTime`.
+
+## Decisions (owner, 2026-12-08)
+
+1. **Who gets it:** per-user. Every reader connects their own Amazon account.
+2. **Backward moves:** write them anyway; log at INFO that the Kindle won't prompt.
+3. **Poll interval:** 5 minutes per linked book by default.
+4. **v1 scope** (not asked; the build prompt already scopes it): documents the reader already sent; sending books from BookBridge comes later.

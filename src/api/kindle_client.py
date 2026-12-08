@@ -1,0 +1,355 @@
+"""Amazon Kindle cloud client for Send-to-Kindle documents (type PDOC).
+
+BookBridge registers as one more Kindle app (legacy "Kindle for iOS") on the
+reader's Amazon account and uses the same signed endpoints the apps use: the
+library listing, the per-document sidecar (reading positions) and the content
+download. A PDOC position is a byte offset into the document's decoded MOBI HTML.
+
+Every rule below fails silently on Amazon's side (HTTP 200, nothing stored), so
+the request bytes are pinned by tests: the signature input, the write body, the
+write URL without ``key=`` and the timestamp formats.
+"""
+
+import base64
+import hashlib
+import logging
+import os
+import secrets
+import tempfile
+import threading
+import time
+import urllib.parse
+from datetime import datetime, timezone
+from typing import Optional
+from xml.etree import ElementTree
+from xml.sax.saxutils import escape
+
+import requests
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
+
+from src.utils.mobi_text import mobi_html
+
+logger = logging.getLogger(__name__)
+
+# shortcut: amazon.com accounts only (assoc handle + hosts); add a domain map when another store is needed.
+DOMAIN = "amazon.com"
+DEVICE_TYPE = "AGZZ1ST63LKBW"  # legacy Kindle for iOS: PDOCs download as plain MOBI
+APP_NAME = "Kindle for iOS"
+APP_VERSION = "6.38.0.100"
+SOFTWARE_VERSION = "1184366692"
+DEFAULT_DEVICE_NAME = "BookBridge"
+USER_AGENT = "okhttp/3.12.1"
+TODO_URL = "https://todo-ta-g7g.amazon.com"
+CDE_URL = "https://cde-ta-g7g.amazon.com"
+MIN_LISTING_INTERVAL = 300
+
+_REQUEST_TIMEOUT = 30
+_DOWNLOAD_TIMEOUT = 120
+
+_listing_lock = threading.Lock()
+_next_listing_at: dict = {}
+
+
+class KindleError(Exception):
+    """Base class for Kindle cloud errors."""
+
+
+class KindleAuthError(KindleError):
+    """Sign-in or device registration failed."""
+
+
+class KindleDocumentNotFound(KindleError):
+    """Amazon no longer knows the document id."""
+
+
+class KindleRateLimited(KindleError):
+    """The library listing is cooling down (Amazon's minimum interval or its own throttling)."""
+
+    def __init__(self, retry_after: float) -> None:
+        super().__init__(f"Kindle library listing allowed again in {int(retry_after)}s")
+        self.retry_after = retry_after
+
+
+def _b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def build_login() -> tuple[str, dict]:
+    """Return the Amazon sign-in URL and the PKCE state to keep until ``register``."""
+    serial = secrets.token_hex(16)
+    verifier = _b64url(secrets.token_bytes(32))
+    challenge = _b64url(hashlib.sha256(verifier.encode()).digest())
+    client_id = f"{serial}#{DEVICE_TYPE}".encode().hex()
+    params = [
+        ("openid.ns", "http://specs.openid.net/auth/2.0"),
+        ("openid.mode", "checkid_setup"),
+        ("openid.claimed_id", "http://specs.openid.net/auth/2.0/identifier_select"),
+        ("openid.identity", "http://specs.openid.net/auth/2.0/identifier_select"),
+        ("openid.assoc_handle", "amzn_device_us"),
+        ("openid.return_to", f"https://www.{DOMAIN}/ap/maplanding"),
+        ("openid.pape.max_auth_age", "0"),
+        ("openid.ns.oa2", "http://www.amazon.com/ap/ext/oauth/2"),
+        ("openid.oa2.response_type", "code"),
+        ("openid.oa2.code_challenge_method", "S256"),
+        ("openid.oa2.code_challenge", challenge),
+        ("openid.oa2.client_id", "device:" + client_id),
+        ("openid.oa2.scope", "device_auth_access"),
+        ("openid.ns.pape", "http://specs.openid.net/extensions/pape/1.0"),
+        ("accountStatusPolicy", "P1"),
+        ("pageId", "amzn_device_common_dark"),
+        ("language", "en_US"),
+    ]
+    url = f"https://www.{DOMAIN}/ap/signin?" + urllib.parse.urlencode(params)
+    return url, {"serial": serial, "verifier": verifier, "client_id": client_id}
+
+
+def register(pasted_url: str, login_state: dict, device_name: str = DEFAULT_DEVICE_NAME,
+             session: Optional[requests.Session] = None) -> dict:
+    """Register a device from the pasted ``/ap/maplanding`` address; return its credentials."""
+    query = urllib.parse.parse_qs(urllib.parse.urlsplit((pasted_url or "").strip()).query)
+    code = (query.get("openid.oa2.authorization_code") or [""])[0]
+    if not code:
+        raise KindleAuthError("The pasted address has no authorization code")
+    body = {
+        "requested_token_type": ["bearer", "mac_dms", "website_cookies", "store_authentication_cookie"],
+        "cookies": {"website_cookies": [], "domain": "." + DOMAIN},
+        "registration_data": {
+            "domain": "Device", "app_version": APP_VERSION, "device_type": DEVICE_TYPE,
+            "device_name": device_name, "os_version": "17.0", "device_serial": login_state["serial"],
+            "device_model": "iPhone", "app_name": APP_NAME, "software_version": SOFTWARE_VERSION,
+        },
+        "auth_data": {
+            "client_id": login_state["client_id"], "authorization_code": code,
+            "code_verifier": login_state["verifier"], "code_algorithm": "SHA-256",
+            "client_domain": "DeviceLegacy",
+        },
+        "requested_extensions": ["device_info", "customer_info"],
+    }
+    try:
+        # no redirects: the body carries the auth code and PKCE verifier
+        r = (session or requests).post(f"https://api.{DOMAIN}/auth/register", json=body, timeout=_REQUEST_TIMEOUT,
+                                       allow_redirects=False, headers={
+            "Accept-Language": "en-US",
+            "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
+        })
+    except requests.RequestException as exc:
+        raise KindleAuthError(f"Kindle registration request failed ({type(exc).__name__})") from None
+    try:
+        resp = r.json().get("response") or {}
+    except ValueError:
+        resp = {}
+    success = resp.get("success") or {}
+    mac_dms = (success.get("tokens") or {}).get("mac_dms") or {}
+    if r.status_code != 200 or not mac_dms.get("adp_token") or not mac_dms.get("device_private_key"):
+        error = resp.get("error") or {}
+        raise KindleAuthError(f"Amazon refused the device registration (HTTP {r.status_code}, {error.get('code') or 'no code'})")
+    info = (success.get("extensions") or {}).get("device_info") or {}
+    return {
+        "adp_token": mac_dms["adp_token"],
+        "device_private_key": mac_dms["device_private_key"],
+        "device_serial": login_state["serial"],
+        "device_type": DEVICE_TYPE,
+        "device_name": info.get("device_name") or device_name,
+    }
+
+
+def _load_private_key(raw: str) -> rsa.RSAPrivateKey:
+    try:
+        raw = raw.strip()
+        if raw.startswith("-----BEGIN"):
+            key = serialization.load_pem_private_key(raw.encode(), None)
+        else:
+            key = serialization.load_der_private_key(base64.b64decode(raw), None)
+    except (ValueError, TypeError, AttributeError):
+        key = None
+    if not isinstance(key, rsa.RSAPrivateKey):
+        raise KindleAuthError("Stored Kindle device key is not a usable RSA key")
+    return key
+
+
+def sign_headers(method: str, path_and_query: str, body: bytes, adp_token: str, private_key: rsa.RSAPrivateKey,
+                 now: Optional[datetime] = None) -> dict:
+    """Headers that sign ``METHOD\\npath?query\\nDATE\\nBODY\\nadp_token`` with RSA SHA-256."""
+    date = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    message = b"\n".join([method.encode(), path_and_query.encode(), date.encode(), body, adp_token.encode()])
+    signature = private_key.sign(message, padding.PKCS1v15(), hashes.SHA256())
+    return {
+        "x-adp-token": adp_token,
+        "x-adp-alg": "SHA256withRSA:1.0",
+        "x-adp-signature": base64.b64encode(signature).decode() + ":" + date,
+        "User-Agent": USER_AGENT,
+    }
+
+
+def last_read_body(doc_id: str, guid: str, pos: int, now: Optional[datetime] = None) -> bytes:
+    """The exact sidecar write body: no prolog, no whitespace, local time with a colon-less offset."""
+    when = now if now is not None and now.tzinfo is not None else (now or datetime.now()).astimezone()
+    stamp = when.strftime("%Y-%m-%dT%H:%M:%S%z")
+    q = lambda v: escape(str(v), {'"': "&quot;"})
+    return (f'<annotations version="1.0" timestamp="{q(stamp)}">'
+            f'<book key="{q(doc_id)}" type="PDOC" guid="{q(guid)}">'
+            f'<last_read begin="{pos}" pos="{pos}" timestamp="{q(stamp)}"/></book></annotations>').encode()
+
+
+def _local_tag(element) -> str:
+    return element.tag.rsplit("}", 1)[-1]
+
+
+def _int_or_none(raw) -> Optional[int]:
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+class KindleClient:
+    """Signed calls for one registered device (credentials: ``adp_token``, ``device_private_key``)."""
+
+    def __init__(self, credentials: dict, session: Optional[requests.Session] = None) -> None:
+        token = str(credentials.get("adp_token") or "")
+        if not token or not token.isprintable() or any(ch.isspace() for ch in token):
+            raise KindleAuthError("Stored Kindle device token is malformed")
+        self._adp_token = token
+        self._key = _load_private_key(str(credentials.get("device_private_key") or ""))
+        self.session = session or requests.Session()
+
+    def _signed(self, method: str, base: str, path_and_query: str, body: bytes = b"",
+                content_type: Optional[str] = None, timeout: int = _REQUEST_TIMEOUT,
+                doc_id: Optional[str] = None) -> requests.Response:
+        """Send a signed request; raise a Kindle error (never carrying request data) unless it is 2xx."""
+        headers = sign_headers(method, path_and_query, body, self._adp_token, self._key)
+        if content_type:
+            headers["Content-Type"] = content_type
+        try:
+            # no redirects: the signed headers must never follow a request to another host
+            r = self.session.request(method, base + path_and_query, data=body or None, headers=headers,
+                                     timeout=timeout, allow_redirects=False)
+        except requests.RequestException as exc:
+            raise KindleError(f"Kindle request failed ({type(exc).__name__})") from None
+        if r.status_code == 404 and doc_id:
+            raise KindleDocumentNotFound(doc_id)
+        if r.status_code in (429, 503) and "Retry-After" in (r.headers or {}):
+            raise KindleRateLimited(_int_or_none(r.headers.get("Retry-After")) or MIN_LISTING_INTERVAL)
+        if not 200 <= r.status_code < 300:
+            raise KindleError(f"Amazon returned HTTP {r.status_code}")
+        return r
+
+    def _listing_key(self) -> str:
+        return hashlib.sha256(self._adp_token.encode()).hexdigest()[:16]
+
+    def list_documents(self) -> dict:
+        """Send-to-Kindle documents: ``{"documents": [...], "complete": bool}``.
+
+        Each document has ``doc_id``, ``title``, ``authors``, ``content_size``.
+        ``complete`` is False when Amazon reports more pages (paging is not known),
+        so callers must not treat a missing document as deleted. Amazon allows one
+        listing per ``min_sync_metadata_request_interval`` (300 s); an earlier call,
+        or Amazon's own throttling, raises ``KindleRateLimited``.
+        """
+        key = self._listing_key()
+        with _listing_lock:
+            wait = _next_listing_at.get(key, 0.0) - time.monotonic()
+            if wait > 0:
+                raise KindleRateLimited(wait)
+            _next_listing_at[key] = time.monotonic() + MIN_LISTING_INTERVAL
+        try:
+            r = self._signed("GET", TODO_URL, "/FionaTodoListProxy/syncMetaData?type=EBOK")
+        except KindleRateLimited as exc:
+            with _listing_lock:
+                _next_listing_at[key] = time.monotonic() + max(exc.retry_after, MIN_LISTING_INTERVAL)
+            raise
+        root = ElementTree.fromstring(r.content)
+        docs, interval, has_more = [], None, False
+        for el in root.iter():
+            tag = _local_tag(el)
+            if tag == "min_sync_metadata_request_interval":
+                interval = _int_or_none(el.text)
+            elif tag == "has_more":
+                has_more = (el.text or "").strip().lower() == "true"
+            elif tag == "meta_data":
+                fields = {_local_tag(child): child for child in el}
+                if (fields.get("cde_contenttype") is None or fields["cde_contenttype"].text != "PDOC"
+                        or fields.get("ASIN") is None):
+                    continue
+                authors = fields.get("authors")
+                docs.append({
+                    "doc_id": (fields["ASIN"].text or "").strip(),
+                    "title": (fields["title"].text or "").strip() if fields.get("title") is not None else "",
+                    "authors": [(a.text or "").strip() for a in (authors if authors is not None else []) if a.text],
+                    "content_size": _int_or_none(fields["content_size"].text) if fields.get("content_size") is not None else None,
+                })
+        if interval and interval > MIN_LISTING_INTERVAL:
+            with _listing_lock:
+                _next_listing_at[key] = time.monotonic() + interval
+        if has_more:
+            logger.info("📚 Kindle library listing reports more pages; only the first page was read (%d documents)", len(docs))
+        return {"documents": docs, "complete": not has_more}
+
+    def get_position(self, doc_id: str) -> Optional[dict]:
+        """Positions of one document: ``guid``, ``most_recent``, ``furthest`` (MOBI byte offsets).
+
+        No timestamp: each record's ``creationTime`` is fixed when the record is
+        created and does not move when its location changes. Returns None when the
+        document was never opened (empty body); raises ``KindleDocumentNotFound``
+        when Amazon no longer knows the id.
+        """
+        r = self._signed("GET", CDE_URL, f"/FionaCDEServiceEngine/sidecar?type=PDOC&key={urllib.parse.quote(doc_id, safe='')}",
+                         doc_id=doc_id)
+        if not r.content.strip():
+            return None
+        payload = r.json().get("payload") or {}
+        records = {rec.get("type"): rec for rec in payload.get("records") or [] if isinstance(rec, dict)}
+        most_recent = records.get("kindle.most_recent_read") or {}
+        furthest = records.get("kindle.lpr") or {}
+        return {
+            "guid": payload.get("guid") or None,
+            "most_recent": _int_or_none(most_recent.get("location")),
+            "furthest": _int_or_none(furthest.get("location")),
+        }
+
+    def download(self, doc_id: str, dest: str) -> str:
+        """Download the document's MOBI to ``dest``; return ``dest``.
+
+        The file replaces ``dest`` only if it decodes, through a unique temporary
+        file, so an error page or a concurrent download never leaves a broken copy.
+        """
+        r = self._signed("GET", CDE_URL, f"/FionaCDEServiceEngine/FSDownloadContent?type=PDOC&key={urllib.parse.quote(doc_id, safe='')}",
+                         timeout=_DOWNLOAD_TIMEOUT, doc_id=doc_id)
+        try:
+            mobi_html(r.content)
+        except ValueError as exc:
+            raise KindleError(f"Kindle download of {doc_id} is not a readable MOBI") from exc
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(dest)), suffix=".part")
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(r.content)
+            os.replace(tmp, dest)
+        except OSError:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+            raise
+        return dest
+
+    def set_position(self, doc_id: str, guid: str, pos: int) -> bool:
+        """Write most-recent-read, then read it back; True only if the read-back shows ``pos``.
+
+        A failed POST raises. False means the POST was accepted but not confirmed:
+        it may still land, so callers record it as their own write either way.
+        """
+        if not guid:
+            raise ValueError("A Kindle document needs its guid before a write (open it once on the Kindle)")
+        pos = int(pos)
+        if pos < 0:
+            raise ValueError("A Kindle position cannot be negative")
+        self._signed("POST", CDE_URL, "/FionaCDEServiceEngine/sidecar?type=PDOC",
+                     last_read_body(doc_id, guid, pos), content_type="application/xml")
+        try:
+            after = self.get_position(doc_id) or {}
+        except KindleError:
+            logger.warning("⚠️ Kindle write not confirmed for %s: read-back failed", doc_id, exc_info=True)
+            return False
+        if after.get("most_recent") != pos:
+            logger.warning("⚠️ Kindle write not confirmed for %s: wrote %d, read back %s", doc_id, pos, after.get("most_recent"))
+            return False
+        return True
