@@ -568,6 +568,7 @@ class TestPhaseDArrivals(unittest.TestCase):
         }
 
         # BookOrbit's search has not indexed the new copy yet; the named book is read by its ID.
+        self.service.shelf_watch_service = MagicMock()
         self.refresh()
         saved = self.db.get_acquisition_job(self.reader.id, job["id"])
         arrived = self.db.get_acquisition_request(self.reader.id, receipt["id"])
@@ -578,6 +579,10 @@ class TestPhaseDArrivals(unittest.TestCase):
         self.assertTrue(self.db.is_user_linked(self.reader.id, "bookorbit:6509"))
         self.assertEqual(self.bo.get_book_detail.call_args.kwargs,
                          {"force": True, "fresh_only": True, "strict": True})
+        self.bo.add_book_id_to_shelf.assert_called_once_with("6508")
+        self.service.shelf_watch_service._request_readalong_for_audio_match.assert_called_once()
+        readalong_book = self.service.shelf_watch_service._request_readalong_for_audio_match.call_args.args[0]
+        self.assertEqual(readalong_book.abs_id, "bookorbit:6509")
 
     def test_bookorbit_metadata_conflict_stays_needs_review_without_fallback(self):
         title = "Love in the Age of Mechanical Reproduction"
@@ -787,6 +792,134 @@ class TestPhaseDArrivals(unittest.TestCase):
             self.bo.get_book_detail.return_value = None
             self.refresh()
         self.assertEqual(self.db.get_acquisition_job(self.reader.id, job["id"])["ebook_library_state"], "waiting_import")
+
+    def _request_bookorbit_ebook_for_abs_audio(self):
+        # BookOrbit's title search misses the named ebook; ABS already has the audio.
+        title = "Comma Title, Second Half"
+        job = self.db.create_acquisition_job(
+            self.reader.id, title, ["ebook"], authors="Some Author",
+            audiobook={"source": "ABS", "source_id": "aud-14"},
+        )
+        self.add_receipt(
+            job, "ebook", service="BookOrbit", status="in_progress",
+            remote_status="downloading", remote_id=job["id"],
+        )
+        self.bo.get_request.return_value = {"status": "available", "matchedBookId": 7273}
+        self.bo.get_book_detail.return_value = {
+            "id": 7273, "title": "Comma Title Second Half",
+            "authors": [{"name": "Some Author"}],
+            "files": [{"id": 5, "format": "epub", "role": "primary", "filename": "Comma Title Second Half.epub"}],
+        }
+        self.candidates["ebook"] = []
+        self.candidates["audiobook"] = [dict(audio(), title=title, authors="Some Author")]
+        return job
+
+    def _mock_reader_shelf_api(self, shelf=None, *, allow_global_fallback=False):
+        from src.api.bookorbit_client import BookOrbitClient
+        # Exercise the real API method's per-client shelf resolution, but no network.
+        credentials = {"__allow_global_fallback__": allow_global_fallback}
+        if shelf is not None:
+            credentials["BOOKORBIT_SHELF_NAME"] = shelf
+        client = BookOrbitClient(credentials=credentials)
+        client.ensure_shelf_exists = MagicMock(return_value=42)
+        client._make_request = MagicMock(return_value=MagicMock(status_code=201))
+        self.bo.add_book_id_to_shelf.side_effect = client.add_book_id_to_shelf
+        return client
+
+    def test_new_bookorbit_request_pair_shelves_exact_ebook_for_reader_once(self):
+        job = self._request_bookorbit_ebook_for_abs_audio()
+        client = self._mock_reader_shelf_api("Reader's Kobo")
+        with patch.dict(os.environ, {"BOOKORBIT_SHELF_NAME": "Admin shelf"}):
+            self.refresh()
+            saved = self.db.get_acquisition_job(self.reader.id, job["id"])
+            self.assertEqual(saved["linked_abs_id"], "aud-14")
+            self.assertEqual(saved["ebook_source_id"], "7273")
+            self.bo.add_book_id_to_shelf.assert_called_once_with("7273")
+            client.ensure_shelf_exists.assert_called_once_with("Reader's Kobo")
+            client._make_request.assert_called_once_with(
+                "POST", "/api/v1/collections/42/books", {"bookIds": [7273]},
+            )
+            # A normal refresh, then a distinct request recognizing the same mapping,
+            # must not put back a book the reader may have removed.
+            self.service.refresh_user(self.reader.id, None, library_clients=self.clients, force=True)
+            other_job = self._request_bookorbit_ebook_for_abs_audio()
+            self.refresh()
+            self.assertEqual(
+                self.db.get_acquisition_job(self.reader.id, other_job["id"])["linked_abs_id"],
+                "aud-14",
+            )
+            self.assertEqual(len(self.pairer.calls), 1)
+            self.bo.add_book_id_to_shelf.assert_called_once_with("7273")
+            client._make_request.assert_called_once()
+
+    def test_new_bookorbit_request_pair_defaults_to_kobo(self):
+        job = self._request_bookorbit_ebook_for_abs_audio()
+        client = self._mock_reader_shelf_api()
+        with patch.dict(os.environ, {"BOOKORBIT_SHELF_NAME": "Admin shelf"}):
+            self.refresh()
+        self.assertEqual(self.db.get_acquisition_job(self.reader.id, job["id"])["linked_abs_id"], "aud-14")
+        client.ensure_shelf_exists.assert_called_once_with("Kobo")
+
+    def test_new_bookorbit_request_pair_with_blank_inherited_shelf_defaults_to_kobo(self):
+        self._request_bookorbit_ebook_for_abs_audio()
+        client = self._mock_reader_shelf_api("", allow_global_fallback=True)
+        with patch.dict(os.environ, {"BOOKORBIT_SHELF_NAME": ""}):
+            self.refresh()
+        client.ensure_shelf_exists.assert_called_once_with("Kobo")
+
+    def test_new_bookorbit_request_pair_with_whitespace_shelf_defaults_to_kobo(self):
+        self._request_bookorbit_ebook_for_abs_audio()
+        client = self._mock_reader_shelf_api("   ")
+        with patch.dict(os.environ, {"BOOKORBIT_SHELF_NAME": "Admin shelf"}):
+            self.refresh()
+        client.ensure_shelf_exists.assert_called_once_with("Kobo")
+
+    def test_bookorbit_request_pair_survives_shelf_write_failure(self):
+        job = self._request_bookorbit_ebook_for_abs_audio()
+        self.bo.add_book_id_to_shelf.return_value = False
+        with self.assertLogs("src.services.acquisition_service", level="WARNING") as logs:
+            self.refresh()
+        self.assertIn("could not add BookOrbit ebook 7273 to shelf", "\n".join(logs.output))
+        self.assertEqual(self.db.get_acquisition_job(self.reader.id, job["id"])["linked_abs_id"], "aud-14")
+        self.assertTrue(self.db.is_user_linked(self.reader.id, "aud-14"))
+        self.bo.add_book_id_to_shelf.assert_called_once_with("7273")
+        self.service.refresh_user(self.reader.id, None, library_clients=self.clients, force=True)
+        self.bo.add_book_id_to_shelf.assert_called_once()
+
+    def test_bookorbit_request_pair_survives_shelf_write_exception(self):
+        job = self._request_bookorbit_ebook_for_abs_audio()
+        self.bo.add_book_id_to_shelf.side_effect = RuntimeError("shelf unavailable")
+        with self.assertLogs("src.services.acquisition_service", level="WARNING") as logs:
+            self.refresh()
+        self.assertIn("could not add BookOrbit ebook 7273 to shelf", "\n".join(logs.output))
+        self.assertEqual(self.db.get_acquisition_job(self.reader.id, job["id"])["linked_abs_id"], "aud-14")
+        self.bo.add_book_id_to_shelf.assert_called_once_with("7273")
+
+    def test_failed_bookorbit_request_mapping_does_not_shelve(self):
+        job = self._request_bookorbit_ebook_for_abs_audio()
+        with patch.object(self.pairer, "create_audio_mapping_from_match", return_value=None):
+            self.refresh()
+        self.assertIsNone(self.db.get_acquisition_job(self.reader.id, job["id"])["linked_abs_id"])
+        self.bo.add_book_id_to_shelf.assert_not_called()
+
+    def test_non_bookorbit_request_pair_does_not_write_bookorbit_shelf(self):
+        job = self.make_job()
+        self.candidates["ebook"] = [ebook("BookLore", "13")]
+        self.refresh()
+        self.assertEqual(self.db.get_acquisition_job(self.reader.id, job["id"])["linked_abs_id"], "aud-14")
+        self.bo.add_book_id_to_shelf.assert_not_called()
+
+    def test_bookorbit_audio_pair_still_requests_readalong_when_shelving_fails(self):
+        job = self.make_job()
+        self.candidates["audiobook"] = [audio("BookOrbit", "14")]
+        self.service.shelf_watch_service = MagicMock()
+        self.bo.add_book_id_to_shelf.side_effect = RuntimeError("shelf unavailable")
+        with self.assertLogs("src.services.acquisition_service", level="WARNING") as logs:
+            self.refresh()
+        self.assertIn("could not add BookOrbit ebook 13 to shelf", "\n".join(logs.output))
+        self.assertEqual(self.db.get_acquisition_job(self.reader.id, job["id"])["linked_abs_id"], "bookorbit:14")
+        self.bo.add_book_id_to_shelf.assert_called_once_with("13")
+        self.service.shelf_watch_service._request_readalong_for_audio_match.assert_called_once()
 
     def test_saved_bookorbit_half_without_a_receipt_is_revalidated_by_its_id(self):
         # A reader-chosen (or already-owned) BookOrbit copy has no receipt handle; the title
@@ -1419,6 +1552,7 @@ class TestPhaseDArrivals(unittest.TestCase):
         self.assertIsNone(saved["linked_abs_id"])
         self.assertEqual(saved["pairing_state"], "needs_review")
         self.assertEqual(self.pairer.calls, [])
+        self.bo.add_book_id_to_shelf.assert_not_called()
 
     def test_completed_scan_reason_clears_when_file_is_later_indexed(self):
         job = self.make_job()

@@ -125,12 +125,109 @@ def test_crlf_preservation_leaves_cdata_and_comments_untouched():
     assert "&#13;" not in str(soup)
 
 
-def test_original_mapping_refuses_same_text_with_different_structure():
+def test_original_mapping_maps_same_text_with_different_structure_in_order():
     canonical = b"<html><body><p>Repeat.</p><p>Repeat.</p></body></html>"
     original = b"<html><body><p>Repeat.</p><div><p>Repeat.</p></div></body></html>"
     ref, expected = _reference(canonical)
 
+    resolved = _resolve_spine_injection_target(original, ref, expected, canonical)
+
+    assert resolved is not None
+    dom_entry, _soup, nodes = resolved
+    assert [nodes[run.node_index].parent.parent.name for run in dom_entry.runs] == ["body", "div"]
+
+
+def test_original_mapping_refuses_different_text_with_different_structure():
+    canonical = b"<html><body><p>Repeat.</p><p>Repeat.</p></body></html>"
+    original = b"<html><body><p>Repeat.</p><div><p>Changed.</p></div></body></html>"
+    ref, expected = _reference(canonical)
+
     assert _resolve_spine_injection_target(original, ref, expected, canonical) is None
+
+
+def _ebooklib_reference(original: bytes) -> tuple[SpineDomMap, str, bytes]:
+    from ebooklib import epub
+
+    item = epub.EpubHtml(file_name="ch1.xhtml", content=original)
+    item.book = epub.EpubBook()
+    canonical = item.get_content()
+    nodes = content_string_nodes(BeautifulSoup(canonical, "html.parser"))
+    runs = runs_from_nodes(nodes)
+    expected = joined_text(nodes, runs)
+    return SpineDomMap(1, "OEBPS/ch1.xhtml", 0, len(expected), runs, len(nodes)), expected, canonical
+
+
+def test_in_order_fallback_refuses_when_only_dropping_body_tails_makes_the_text_line_up():
+    """ebooklib drops only the text before body's first element. Dropping
+    every body-level string let a ruby pronunciation stand in for the real
+    "Echo." and put its marker inside <rt>."""
+    original = (
+        b'<?xml version="1.0" encoding="utf-8"?><html xmlns="http://www.w3.org/1999/xhtml">'
+        b'<head><title>t</title></head><body><p>One <div>two.</div> three</p>'
+        b'<p><ruby>Base<rt>Echo.</rt></ruby> Echo.</p>Echo.</body></html>'
+    )
+    ref, expected, canonical = _ebooklib_reference(original)
+
+    assert _resolve_spine_injection_target(original, ref, expected, canonical) is None
+
+
+def test_block_inside_a_paragraph_still_builds():
+    """Diagnostics 9177: "Refusing to build read-along EPUB ... could not map
+    original XHTML for spine item N". ebooklib's HTML parser closes a <p>
+    before a nested block (here a <div> and a <ul>), so the canonical node
+    paths no longer match the original XHTML even though the text does."""
+    from ebooklib import epub
+
+    original = (
+        b'<?xml version="1.0" encoding="utf-8"?><html xmlns="http://www.w3.org/1999/xhtml">'
+        b'<head><title>t</title></head><body>Loose<p class="tx">One <div>two.</div> three</p>'
+        b'<p>Intro<ul><li>item</li></ul> tail</p></body></html>'
+    )
+    item = epub.EpubHtml(file_name="ch1.xhtml", content=original)
+    item.book = epub.EpubBook()
+    canonical = item.get_content()
+    soup = BeautifulSoup(canonical, "html.parser")
+    canonical_nodes = content_string_nodes(soup)
+    runs = runs_from_nodes(canonical_nodes)
+    expected = joined_text(canonical_nodes, runs)
+    ref = SpineDomMap(1, "OEBPS/ch1.xhtml", 0, len(expected), runs, len(canonical_nodes))
+
+    resolved = _resolve_spine_injection_target(original, ref, expected, canonical)
+
+    assert resolved is not None
+    dom_entry, soup, nodes = resolved
+    # "Loose" (text before body's first element) is in the canonical runs only on ebooklib 0.21+.
+    assert [run.text for run in dom_entry.runs] == [run.text for run in runs]
+    assert [run.text for run in dom_entry.runs][-6:] == ["One", "two.", "three", "Intro", "item", "tail"]
+    three = next(run for run in dom_entry.runs if run.text == "three")
+    modified = _inject_markers_into_original(
+        soup, nodes, [(three.node_index, three.node_offset_start, three.node_index, three.node_offset_end, "c1-s2")]
+    )
+    assert b'<span id="c1-s2">three</span></p>' in modified
+    assert b'class="tx"' in modified
+
+
+def test_block_inside_a_paragraph_builds_when_ebooklib_keeps_the_leading_body_text():
+    """ebooklib 0.21 (the shipped image) keeps the text before body's first
+    element; 0.20 drops it. The fallback refused every such chapter on 0.21."""
+    original = (
+        b'<?xml version="1.0" encoding="utf-8"?><html xmlns="http://www.w3.org/1999/xhtml">'
+        b'<head><title>t</title></head><body>Loose<p class="tx">One <div>two.</div> three</p></body></html>'
+    )
+    canonical = (  # ebooklib 0.21's get_content() for the original above
+        b'<?xml version=\'1.0\' encoding=\'utf-8\'?>\n<!DOCTYPE html>\n'
+        b'<html xmlns="http://www.w3.org/1999/xhtml" lang="en" xml:lang="en">\n  <head/>\n'
+        b'  <body>Loose<p class="tx">One </p><div>two.</div> three</body>\n</html>\n'
+    )
+    canonical_nodes = content_string_nodes(BeautifulSoup(canonical, "html.parser"))
+    runs = runs_from_nodes(canonical_nodes)
+    expected = joined_text(canonical_nodes, runs)
+    ref = SpineDomMap(1, "OEBPS/ch1.xhtml", 0, len(expected), runs, len(canonical_nodes))
+
+    resolved = _resolve_spine_injection_target(original, ref, expected, canonical)
+
+    assert resolved is not None
+    assert [run.text for run in resolved[0].runs] == ["Loose", "One", "two.", "three"]
 
 
 def test_original_mapping_resolves_duplicate_text_runs_under_same_parent():

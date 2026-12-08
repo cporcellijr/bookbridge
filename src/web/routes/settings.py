@@ -141,6 +141,7 @@ def settings():
             'OLLAMA_LIBRARY_MATCH',
             'OLLAMA_EBOOK_TEXT_FALLBACK',
             'STORY_RECAP_ENABLED',
+            'STORY_RECAP_ALL_BOOKS',
             'DIAGNOSTICS_OPT_IN',
             'WHISPER_CPP_SEND_ORIGINAL',
             'WHISPER_VAD_FILTER',

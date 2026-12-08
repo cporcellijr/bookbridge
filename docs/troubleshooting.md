@@ -50,7 +50,7 @@ the corrected alignment accounts for timestamp gaps between audio chapters.
 
 ### KOReader sends progress under the wrong book
 
-Install the current **Bridge Sync** plugin (0.9.26) on each device. Close affected managed books, then run
+Install the current **Bridge Sync** plugin (0.9.28) on each device. Close affected managed books, then run
 **Bridge Sync → Settings → Reading stats & status → Sync stats now** to repair their saved book identities.
 Positions and highlights are retained; do not delete the books' metadata to repair
 the checksum. The plugin also uses KOReader's metadata handling when managed books
@@ -172,6 +172,7 @@ New progress posts after the usual cooldown once the book is matched.
 - For BookFusion, enable **BookFusion → Highlight Sync** in that reader's Integrations and confirm the book is linked to BookFusion.
 - For Readest, enable **Readest → Highlight Sync** and enter that reader's Readest email/password.
 - For Hardcover, enable **Hardcover → Highlight Sync** and enter that reader's Hardcover API token.
+- For Markdown files, turn on **Highlights export** in that reader's Integrations and check that **Sync highlights every** is above 0. Look in the reader's `user-<id>` export folder. The log identifies invalid subfolders and files with incomplete export markers.
 
 ### Sync stats now fails with "no such table: book"
 

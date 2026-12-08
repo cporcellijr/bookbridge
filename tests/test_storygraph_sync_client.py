@@ -81,6 +81,29 @@ class TestStorygraphSyncClient(unittest.TestCase):
         self.client.update_status.assert_called_once_with("linked-ed-1", 2)
         self.client.update_progress.assert_called_once_with("linked-ed-1", 0.75)
 
+    def _edition(self, ed_id, pages, is_audio=False):
+        return {"id": ed_id, "book_id": ed_id, "title": "Title", "format": "Paperback",
+                "pages": pages, "language": "English", "is_audio": is_audio}
+
+    def test_automatch_skips_placeholder_page_counts(self):
+        """#645: an edition listing "1 page" is a placeholder or a disc count, not a book."""
+        self.client.get_book_editions.return_value = [
+            self._edition("ed-tiny", 1), self._edition("ed-real", 532),
+        ]
+        self.client.switch_edition.return_value = True
+        self.sync._automatch_storygraph(_Book())
+        saved = self.database_service.save_storygraph_details.call_args.args[0]
+        self.assertEqual((saved.storygraph_edition_id, saved.storygraph_pages), ("ed-real", 532))
+
+    def test_automatch_still_links_a_book_whose_editions_are_all_short(self):
+        self.client.get_book_editions.return_value = [
+            self._edition("ed-audio", 0, is_audio=True), self._edition("ed-short", 12),
+        ]
+        self.client.switch_edition.return_value = True
+        self.sync._automatch_storygraph(_Book())
+        saved = self.database_service.save_storygraph_details.call_args.args[0]
+        self.assertEqual((saved.storygraph_edition_id, saved.storygraph_pages), ("ed-short", 12))
+
     def test_automatch_storygraph_saves_selected_edition(self):
         self.database_service.get_storygraph_details.return_value = None
         self.client.resolve_book.return_value = {"book_id": "sg-1"}

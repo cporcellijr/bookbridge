@@ -14,7 +14,9 @@ import time
 from collections.abc import Mapping, Sequence
 
 from src.services import observation_trail
+from src.utils.config_loader import env_truthy
 from src.utils.fixed_page_progress import coerce_page, is_cbz_book
+from src.utils.logging_utils import get_persistent_condition_logger
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +61,12 @@ class ClientPoller:
         # a detected change is held until a later poll shows no further movement
         # (the reader paused/stopped), then the sync cycle runs once.
         self._pending_sync: dict[tuple, float] = {}  # {(client_name, abs_id): pct at detection}
+        # BookOrbit recently-read list as last seen: {user_id: [(bookorbit_id, signature), ...]}
+        self._recent_snapshot: dict = {}
+        # Books whose read failed after their row changed: {(user_id, client_name): {abs_id: tries}}
+        self._recent_retry: dict = {}
+        # When each book's recently-read row last moved: {(user_id, abs_id): time}
+        self._recent_moved_at: dict = {}
         self._running = False
         # Allow real user jumps through even inside self-write suppression windows.
         self._echo_tolerance = float(
@@ -142,6 +150,10 @@ class ClientPoller:
                 self._poll_cycle()
             except Exception as e:
                 logger.debug(f"ClientPoller: cycle error: {e}")
+            try:
+                self._watch_bookorbit_recent()
+            except Exception as e:
+                logger.debug(f"ClientPoller: BookOrbit recently-read check error: {e}")
             time.sleep(10)
 
     def stop(self) -> None:
@@ -279,6 +291,147 @@ class ClientPoller:
         except Exception as e:
             logger.debug(f"ClientPoller: shelf-watch run failed for user {user_id}: {e}")
 
+    _RECENT_WATCH_CLIENTS = ('BookOrbit', 'BookOrbitAudio')
+    _RECENT_WATCH_SIZE = 20
+    _RECENT_RETRY_TICKS = 3
+    _RECENT_SETTLE_SECONDS = 90
+
+    @staticmethod
+    def _recent_row_signature(row: dict) -> tuple:
+        """What changes on a recently-read row when its book is read or listened to."""
+        read_status = row.get('readStatus') if isinstance(row.get('readStatus'), dict) else {}
+        return (row.get('readingProgress'), read_status.get('updatedAt'))
+
+    @staticmethod
+    def _recent_touched(previous, current) -> tuple:
+        """(BookOrbit ids read or listened to since ``previous``, whether some may have scrolled off).
+
+        A row is touched when its signature changed, it is new to the list, or it
+        moved above a row that was above it before. Untouched rows stay in order
+        below every touched one, so when the bottom row is untouched nothing touched
+        can have dropped off the end of the list.
+        """
+        if previous is None:
+            return set(), False
+        before_sig = dict(previous)
+        before_rank = {bid: i for i, (bid, _) in enumerate(previous)}
+        kept = [bid for bid, _ in current if bid in before_rank]
+        touched = {bid for bid, sig in current if before_sig.get(bid) != sig}
+        for i, bid in enumerate(kept):
+            if any(before_rank[other] < before_rank[bid] for other in kept[i + 1:]):
+                touched.add(bid)
+        overflow = len(current) >= ClientPoller._RECENT_WATCH_SIZE and current[-1][0] in touched
+        return touched, overflow
+
+    def _books_for_bookorbit_id(self, user_id, bookorbit_id: str) -> set:
+        """abs_ids this reader's mappings resolve to ``bookorbit_id`` (ebook, audio or companion audio)."""
+        db = self._db
+        abs_ids = {
+            b.abs_id for b in db.find_books_by_bookorbit_id(user_id, bookorbit_id)
+            if bookorbit_id in (db.resolve_bookorbit_ebook_id(user_id, b), db.resolve_bookorbit_audio_id(user_id, b))
+        }
+        companion = db.find_book_by_companion_audio(user_id, 'BookOrbit', bookorbit_id)
+        if companion is not None:
+            abs_ids.add(companion.abs_id)
+        return abs_ids
+
+    def _watch_bookorbit_recent(self) -> None:
+        """Poll only the BookOrbit books whose recently-read row changed since last tick.
+
+        One request per user instead of one per book, so it runs on every poller tick
+        while instant sync is on, whatever the BookOrbit poll mode. Each reader is
+        checked on its own, so one failure never skips the others.
+        """
+        if not env_truthy('INSTANT_SYNC_ENABLED'):
+            return
+        by_user: dict = {}
+        for client_name in self._RECENT_WATCH_CLIENTS:
+            for user_id, sync_client in self._poll_targets(client_name):
+                by_user.setdefault(user_id, []).append((client_name, sync_client))
+
+        conditions = get_persistent_condition_logger()
+        for user_id, clients in by_user.items():
+            condition_key = f"bookorbit_recent_watch_failed:{user_id}"
+            try:
+                ok = self._watch_bookorbit_recent_for_user(user_id, clients)
+            except Exception as e:
+                logger.debug(f"ClientPoller: BookOrbit recently-read check for user {user_id} failed: {e}", exc_info=True)
+                ok = False
+            if ok:
+                conditions.resolve(
+                    logger, condition_key, "✅ BookOrbit recently-read check works again for user %s", user_id
+                )
+            else:
+                conditions.warn(
+                    logger, condition_key,
+                    "⚠️ BookOrbit recently-read check failed for user %s; BookOrbit changes "
+                    "wait for the scheduled sync", user_id,
+                )
+
+    def _watch_bookorbit_recent_for_user(self, user_id, clients) -> bool:
+        """One reader's watch tick; False when the list could not be read.
+
+        The new list is kept only once its changes were handed on, so an error
+        part-way leaves them to be found again next tick. Books whose read failed
+        are retried for a few ticks; books held for settling are re-checked once their
+        row has been still for ``_RECENT_SETTLE_SECONDS``.
+        """
+        rows = clients[0][1].client.get_recently_read(self._RECENT_WATCH_SIZE)
+        if rows is None:
+            return False
+        current = [(row['id'], self._recent_row_signature(row))
+                   for row in rows if isinstance(row, dict) and row.get('id') is not None]
+        touched, overflow = self._recent_touched(self._recent_snapshot.get(user_id), current)
+        touched_abs_ids: set = set()
+        for bid in touched:
+            touched_abs_ids |= self._books_for_bookorbit_id(user_id, str(bid))
+        now = time.time()
+        for abs_id in touched_abs_ids:
+            self._recent_moved_at[(user_id, abs_id)] = now
+
+        active_books = None
+        for client_name, sync_client in clients:
+            retry = self._recent_retry.setdefault((user_id, client_name), {})
+            # A held book is released only after its row stayed still for the whole
+            # settle window; BookOrbit saves a playing book only every 30-60 s.
+            settled = {
+                abs_id for (uid, name, abs_id) in self._pending_sync
+                if uid == user_id and name == client_name
+                and now - self._recent_moved_at.get((user_id, abs_id), 0) >= self._RECENT_SETTLE_SECONDS
+            }
+            wanted = touched_abs_ids | set(retry) | settled
+            if not wanted and not overflow:
+                continue
+            if active_books is None:
+                active_books = self._db.get_books_by_status('active')
+            # A cold book only syncs when the bridge has not just written either
+            # BookOrbit side: that write moves the row too, and is not the reader's.
+            unseen_ok = {
+                abs_id for abs_id in wanted
+                if not any(self._recent_self_write(name, abs_id, user_id) for name in self._RECENT_WATCH_CLIENTS)
+            }
+            settle = self._is_settle_wait_enabled(client_name)
+            failed: set = set()
+            self._poll_client_for_user(
+                client_name, sync_client, user_id, [b for b in active_books if b.abs_id in wanted],
+                settle, sync_unseen=unseen_ok, failed=failed, settle_ready=settled,
+            )
+            if overflow:
+                logger.info(f"📡 {client_name}: recently-read list turned over — checking every book once")
+                self._poll_client_for_user(
+                    client_name, sync_client, user_id, [b for b in active_books if b.abs_id not in wanted], settle,
+                )
+            for abs_id in wanted:
+                tries = retry.pop(abs_id, 0) + 1
+                if abs_id in failed and tries < self._RECENT_RETRY_TICKS:
+                    retry[abs_id] = tries
+        for key in [k for k, t in self._recent_moved_at.items()
+                    if k[0] == user_id and now - t >= self._RECENT_SETTLE_SECONDS
+                    and not any((user_id, name, k[1]) in self._pending_sync for name in self._RECENT_WATCH_CLIENTS)]:
+            del self._recent_moved_at[key]
+        self._recent_snapshot[user_id] = current
+        return True
+
     def _poll_client(self, client_name: str) -> None:
         """Poll this client for every target user (or globally) and trigger
         per-user sync on change."""
@@ -336,9 +489,16 @@ class ClientPoller:
             recent = get_recent_write(client_name, abs_id, suppression_window=window, user_id=None)
         return recent
 
-    def _poll_client_for_user(self, client_name, sync_client, user_id, active_books, wait_for_settle) -> int:
+    def _poll_client_for_user(self, client_name, sync_client, user_id, active_books, wait_for_settle,
+                              sync_unseen=(), failed=None, settle_ready=None) -> int:
         """Fetch current position for each active book for one user and trigger
-        sync on change. Returns the number of books checked."""
+        sync on change. Returns the number of books checked.
+
+        ``sync_unseen``: abs_ids the caller already knows moved, so one with no cached
+        position syncs instead of only being cached. ``failed``: a set that collects
+        abs_ids whose position could not be read. ``settle_ready``: when given, only
+        these held books may be released as settled; the rest stay held.
+        """
         if not sync_client or not sync_client.is_configured():
             return 0
 
@@ -365,11 +525,10 @@ class ClientPoller:
                 if hasattr(sync_client, "supports_book") and not sync_client.supports_book(book):
                     continue
                 current_state = sync_client.get_service_state(book, prev_state=None)
-                if current_state is None:
-                    continue
-
-                current_pct = current_state.current.get('pct')
+                current_pct = current_state.current.get('pct') if current_state is not None else None
                 if current_pct is None:
+                    if failed is not None:
+                        failed.add(book.abs_id)
                     continue
 
                 checked += 1
@@ -388,11 +547,11 @@ class ClientPoller:
                     # turn must not fit inside the ordinary ebook echo margin.
                     echo_tolerance = 1e-9
 
-                if last_marker is None:
+                if last_marker is None and book.abs_id not in sync_unseen:
                     logger.debug(
                         f"📡 {client_name} poll: '{book.abs_title}' initial position cached ({current_pct:.1%})"
                     )
-                elif marker_changed:
+                elif marker_changed or last_marker is None:
                     # Check write-suppression before acting.
                     recent = self._recent_self_write(client_name, book.abs_id, user_id)
                     # A client-supplied position marker (#447) is judged by identity
@@ -426,7 +585,8 @@ class ClientPoller:
                         self._trigger_or_defer_sync(
                             client_name, book, last_pct, current_pct, wait_for_settle, user_id=user_id
                         )
-                elif self._pending_sync.pop((user_id, client_name, book.abs_id), None) is not None:
+                elif (settle_ready is None or book.abs_id in settle_ready) and self._pending_sync.pop(
+                        (user_id, client_name, book.abs_id), None) is not None:
                     # A deferred change has settled. Re-check write-suppression: a
                     # settle wait spans two poll intervals and can outlast the 60s
                     # suppression window, so a position that is still just an echo of
@@ -461,6 +621,8 @@ class ClientPoller:
                 self._last_known[cache_key] = current_marker
 
             except Exception as e:
+                if failed is not None:
+                    failed.add(book.abs_id)
                 logger.debug(f"ClientPoller: poll check failed for {client_name}/{getattr(book, 'abs_title', '?')}: {e}")
 
         return checked

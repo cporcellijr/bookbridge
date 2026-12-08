@@ -33,9 +33,15 @@ from pathlib import Path
 
 from src.api.booklore_client import BookloreClient
 from src.api.bookorbit_client import BookOrbitClient
+from src.utils.logging_utils import get_persistent_condition_logger
 from src.services.readest_annotation_sync import ReadestAnnotationSync
 from src.services.hardcover_annotation_sync import HardcoverAnnotationSync
 from src.services.bookfusion_annotation_sync import BookFusionAnnotationSync
+from src.services.bookorbit_hash_compatibility import reader_bookorbit_ebook_id
+from src.services.kavita_annotation_sync import KavitaAnnotationSync
+from src.services.audio_bookmark_sync import AudioBookmarkSync
+from src.services.highlight_audio_bookmark_sync import HighlightAudioBookmarkSync
+from src.services.highlights_export_sync import HighlightsExportSync
 from src.utils.cache_paths import safe_cache_path
 from src.utils.provider_ebook_files import mapped_ebook_selection
 from src.utils.config_loader import DEFAULT_CONFIG, MERGED_SETTINGS
@@ -69,6 +75,8 @@ BOOKLORE_SPOKE_KEY = "@booklore"
 BOOKLORE_NOTES_SPOKE_KEY = "@booklore-notes"
 _MAX_BOOKS_PER_CALL = 20
 _MAX_CHANGES_PER_BOOK = 50
+_MAX_CHANGES_PER_REQUEST = 50
+_MD5_HEX = re.compile(r"[0-9a-f]{32}")
 _MAX_PULL_ROUNDS = 5
 _UNMATCHED_RECHECK_SECONDS = 6 * 3600
 
@@ -98,7 +106,7 @@ DEFAULT_GRIMMORY_STYLE = KOREADER_TO_GRIMMORY_STYLE[DEFAULT_KOREADER_STYLE]
 
 
 class AnnotationSyncService:
-    def __init__(self, database_service, ebook_parser=None, epub_cache_dir=None):
+    def __init__(self, database_service, ebook_parser=None, epub_cache_dir=None, alignment_service=None, display_metadata=None):
         self.database_service = database_service
         self.ebook_parser = ebook_parser
         self.epub_cache_dir = Path(epub_cache_dir) if epub_cache_dir is not None else Path(
@@ -110,6 +118,16 @@ class AnnotationSyncService:
         self._readest_sync = ReadestAnnotationSync(database_service, ebook_parser)
         self._hardcover_sync = HardcoverAnnotationSync(database_service)
         self._bookfusion_sync = BookFusionAnnotationSync(database_service, ebook_parser)
+        self._kavita_sync = KavitaAnnotationSync(database_service, ebook_parser)
+        self._audio_bookmark_sync = (
+            AudioBookmarkSync(database_service, alignment_service, ebook_parser)
+            if alignment_service is not None and ebook_parser is not None else None
+        )
+        self._highlight_audio_sync = (
+            HighlightAudioBookmarkSync(database_service, alignment_service, ebook_parser)
+            if alignment_service is not None and ebook_parser is not None else None
+        )
+        self._export_sync = HighlightsExportSync(database_service, display_metadata=display_metadata)
 
     def _is_unmatched(self, user_id, doc_md5: str) -> bool:
         checked_at = self._unmatched.get((user_id, doc_md5))
@@ -230,6 +248,22 @@ class AnnotationSyncService:
             synced_users = 0
             for user_id, creds in users:
                 synced_this_user = False
+                if highlights and self._audio_bookmark_sync is not None:
+                    try:
+                        if self._audio_bookmark_sync.sync_user(user_id, creds):
+                            synced_this_user = True
+                    except Exception as e:
+                        logger.error("🎧 Audio bookmark sync failed for user %s: %s", user_id, e, exc_info=True)
+                    try:
+                        if self._audio_bookmark_sync.sync_abs_user(user_id, creds):
+                            synced_this_user = True
+                    except Exception as e:
+                        logger.error("🎧 ABS audio bookmark sync failed for user %s: %s", user_id, e, exc_info=True)
+                    try:
+                        if self._audio_bookmark_sync.sync_grimmory_user(user_id, creds):
+                            synced_this_user = True
+                    except Exception as e:
+                        logger.error("🎧 Grimmory audio bookmark sync failed for user %s: %s", user_id, e, exc_info=True)
                 kosync_user = str(resolve_setting(creds, "BOOKORBIT_KOSYNC_USER", "") or "").strip()
                 kosync_key = BookOrbitClient.normalize_kosync_key(
                     resolve_setting(creds, "BOOKORBIT_KOSYNC_KEY", "")
@@ -286,12 +320,34 @@ class AnnotationSyncService:
                     except Exception as e:
                         logger.error("BookFusion annotation sync failed for user %s: %s", user_id, e, exc_info=True)
 
+                if highlights:
+                    try:
+                        if self._kavita_sync.sync_user(user_id, creds):
+                            synced_this_user = True
+                    except Exception as e:
+                        logger.error("Kavita annotation sync failed for user %s: %s", user_id, e, exc_info=True)
+
                 if highlights and self._truthy(resolve_setting(creds, "HARDCOVER_ANNOTATION_SYNC", "false")):
                     try:
                         if self._hardcover_sync.sync_user(user_id, creds):
                             synced_this_user = True
                     except Exception as e:
                         logger.error("Hardcover annotation sync failed for user %s: %s", user_id, e, exc_info=True)
+
+                if highlights and self._highlight_audio_sync is not None:
+                    try:
+                        if self._highlight_audio_sync.sync_user(user_id, creds):
+                            synced_this_user = True
+                    except Exception as e:
+                        logger.error("📖 Ebook highlight to audio bookmark sync failed for user %s: %s",
+                                     user_id, e, exc_info=True)
+
+                if highlights and self._truthy(resolve_setting(creds, "HIGHLIGHTS_EXPORT_ENABLED", "false")):
+                    try:
+                        if self._export_sync.sync_user(user_id, creds):
+                            synced_this_user = True
+                    except Exception as e:
+                        logger.error("Highlights export failed for user %s: %s", user_id, e, exc_info=True)
 
                 if synced_this_user:
                     synced_users += 1
@@ -319,8 +375,17 @@ class AnnotationSyncService:
     # Per-user exchange
     # ------------------------------------------------------------------
 
-    def _candidate_md5s(self, user_id) -> list[str]:
-        md5s = set(self.database_service.get_annotation_md5s_for_user(user_id) or [])
+    def _candidate_hashes(self, user_id) -> dict[str, str | None]:
+        """Hashes to exchange, each mapped to the BookOrbit book it must resolve to.
+
+        ``None`` accepts any book (primary hashes and hashes with local highlights).
+        A sibling with no local highlight is a discovery probe for a BookOrbit
+        rewrite, so it must resolve to this reader's mapped BookOrbit book.
+        """
+        hashes: dict[str, str | None] = {
+            md5: None for md5 in self.database_service.get_annotation_md5s_for_user(user_id) or []
+        }
+        siblings: dict[str, str] = {}
         # Linked/active books too, so web-first highlights get pulled.
         try:
             linked = None
@@ -330,37 +395,55 @@ class AnnotationSyncService:
             for book in self.database_service.get_books_by_status("active") or []:
                 if linked is not None and book.abs_id not in linked:
                     continue
-                doc_hash = str(getattr(book, "kosync_doc_id", "") or "").strip().lower()
-                if doc_hash and len(doc_hash) == 32:
-                    md5s.add(doc_hash)
+                hashes[str(getattr(book, "kosync_doc_id", "") or "")] = None
+                # BookOrbit answers only for a file's current hash, which a rewrite
+                # leaves on a linked sibling rather than the book's primary hash.
+                ebook_id = reader_bookorbit_ebook_id(self.database_service, book, user_id)
+                if not ebook_id:
+                    continue
+                for doc in self.database_service.get_kosync_documents_for_book(book.abs_id) or []:
+                    if doc.user_id in (None, user_id):
+                        siblings.setdefault(str(doc.document_hash or ""), ebook_id)
         except Exception as e:
             logger.debug("Annotation sync book enumeration failed for user %s: %s", user_id, e)
-        return sorted(md5s)
+        result = {}
+        # Primary/annotated entries come last so their "any book" wins over a probe.
+        for doc_hash, expected in [*siblings.items(), *hashes.items()]:
+            doc_hash = doc_hash.strip().lower()
+            if _MD5_HEX.fullmatch(doc_hash):  # BookOrbit rejects the whole batch otherwise
+                result[doc_hash] = expected
+        return result
 
     def sync_user(self, user_id, client: BookOrbitClient, kosync_user: str, kosync_key: str) -> None:
-        md5s = [
-            m for m in self._candidate_md5s(user_id)
-            if not self._is_unmatched(user_id, m)
-        ]
+        candidates = self._candidate_hashes(user_id)
+        md5s = [m for m in sorted(candidates) if not self._is_unmatched(user_id, m)]
         if not md5s:
             return
 
         for start in range(0, len(md5s), _MAX_BOOKS_PER_CALL):
             chunk = md5s[start:start + _MAX_BOOKS_PER_CALL]
-            self._exchange_chunk(user_id, client, kosync_user, kosync_key, chunk)
+            self._exchange_chunk(user_id, client, kosync_user, kosync_key, chunk, candidates)
 
-    def _exchange_chunk(self, user_id, client, kosync_user, kosync_key, md5s: list[str]) -> None:
+    def _exchange_chunk(self, user_id, client, kosync_user, kosync_key, md5s: list[str],
+                        expected_book_ids: dict | None = None) -> None:
+        expected_book_ids = expected_book_ids or {}
         for _round in range(_MAX_PULL_ROUNDS):
             books_payload = []
             uploaded_ids_by_hash = {}
+            sent_versions_by_hash = {}
             tombstone_ids_by_hash = {}
+            change_budget = _MAX_CHANGES_PER_REQUEST
             for doc_md5 in md5s:
                 state = self.database_service.get_annotation_spoke_state(user_id, doc_md5, SPOKE_KEY)
-                changes = state["changes"][:_MAX_CHANGES_PER_BOOK]
+                # BookOrbit rejects a whole request over its cap; the rest stay pending.
+                changes = state["changes"][:min(_MAX_CHANGES_PER_BOOK, change_budget)]
+                change_budget -= len(changes)
+                sent_versions_by_hash[doc_md5] = {c["_id"]: c.get("version") for c in changes}
                 uploaded_ids_by_hash[doc_md5] = [c.pop("_id") for c in changes]
                 tombstone_ids_by_hash[doc_md5] = state["pending_delete_acks"]
                 for change in changes:
                     # BookOrbit's DTO rejects unknown/null-required fields.
+                    change.pop("_audio_bookmark", None)
                     change.pop("_spoke_server_id", None)
                     change.pop("_spoke_version", None)
                     change.pop("serverId", None)
@@ -371,9 +454,15 @@ class AnnotationSyncService:
                 books_payload.append({
                     "hash": doc_md5,
                     "keys": state["keys"],
-                    "keysComplete": True,
+                    # An empty list with nothing to delete is only a probe: a complete one would
+                    # let BookOrbit retire highlights this hash was acked for elsewhere.
+                    "keysComplete": bool(state["keys"] or state["pending_delete_acks"]),
                     "changes": changes,
                 })
+                if state.get("has_pending_audio_bookmark_deletes"):
+                    # Tell current BookOrbit that this full key list came from
+                    # the known device copy, so removed generated marks retire.
+                    books_payload[-1]["sidecarState"] = "known"
 
             if not books_payload:
                 return
@@ -383,7 +472,9 @@ class AnnotationSyncService:
                 logger.warning("Annotation exchange with BookOrbit failed for user %s", user_id)
                 return
 
-            for unmatched_hash in response.get("unmatched") or []:
+            # positionIncompatible: BookOrbit knows the hash but only as an old rewrite.
+            for unmatched_hash in [*(response.get("unmatched") or []),
+                                   *(response.get("positionIncompatible") or [])]:
                 self._unmatched[(user_id, str(unmatched_hash).lower())] = time.time()
 
             more = False
@@ -392,12 +483,21 @@ class AnnotationSyncService:
                 doc_md5 = str(result.get("hash") or "").lower()
                 if not doc_md5:
                     continue
+                expected = expected_book_ids.get(doc_md5)
+                if expected and str(result.get("bookId")) != str(expected):
+                    logger.info(
+                        "Annotation sync: BookOrbit resolved hash %s to book %s, not %s; skipping it",
+                        doc_md5, result.get("bookId"), expected,
+                    )
+                    self._unmatched[(user_id, doc_md5)] = time.time()
+                    continue
                 to_apply = result.get("toApply") or {}
                 acks = self.database_service.apply_spoke_annotations(
                     user_id, doc_md5, SPOKE_KEY,
                     adds=to_apply.get("add") or [],
                     edits=to_apply.get("edit") or [],
                     deletes=to_apply.get("delete") or [],
+                    skip_other_hash_matches=True,
                 )
                 # Upload bookkeeping: BookOrbit ingested our changes + processed
                 # our key-omission deletions on receipt.
@@ -405,6 +505,7 @@ class AnnotationSyncService:
                     user_id, SPOKE_KEY,
                     annotation_ids=uploaded_ids_by_hash.get(doc_md5) or [],
                     tombstone_ids=tombstone_ids_by_hash.get(doc_md5) or [],
+                    acked_versions_by_annotation_id=sent_versions_by_hash.get(doc_md5),
                 )
                 if acks["applied"] or acks["deleted"]:
                     ack_books.append({
@@ -584,7 +685,6 @@ class AnnotationSyncService:
             for item in remote_annotations
             if item.get("id") is not None
         }
-
         state = self.database_service.get_annotation_spoke_state(
             user_id,
             doc_md5,
@@ -596,6 +696,7 @@ class AnnotationSyncService:
             # duplicate every web note into the annotations store.
             exclude_if_set="booklore_note_id",
         )
+        known_audio_ids = set(state.get("_audio_bookmark_server_ids") or [])
 
         tombstone_acks = []
         for pending in state.get("pending_deletes") or []:
@@ -604,6 +705,7 @@ class AnnotationSyncService:
                 tombstone_acks.append(pending["_id"])
 
         uploaded_ids = []
+        sent_versions = {}
         server_ids_by_annotation_id = {}
         # A competing create can win after our first GET (Grimmory answers 409).
         # Refresh the remote map at most once per invocation — if Grimmory is
@@ -611,13 +713,23 @@ class AnnotationSyncService:
         # _MAX_CHANGES_PER_BOOK failing creates would otherwise re-fetch the
         # full remote list for no new information.
         refreshed_after_failed_create = False
-        for raw_change in (state.get("changes") or [])[:_MAX_CHANGES_PER_BOOK]:
+        taken_cfi_warning = (
+            "Grimmory already has a different highlight at the same spot in book %s; "
+            "local highlight %s is not synced (its text or chapter differs)"
+        )
+        attempted = 0
+        # A highlight held back by a taken CFI uses no slot, so it can't starve later ones.
+        for raw_change in state.get("changes") or []:
+            if attempted >= _MAX_CHANGES_PER_BOOK:
+                break
             change = dict(raw_change)
             annotation_id = change.pop("_id", None)
             remote_id = change.pop("_spoke_server_id", None)
             change.pop("_spoke_version", None)
+            is_audio_bookmark = bool(change.pop("_audio_bookmark", False))
             if not annotation_id:
                 continue
+            sent_versions[annotation_id] = change.get("version")
 
             try:
                 payload = self._booklore_payload_from_change(resolver, book_id, change)
@@ -627,8 +739,26 @@ class AnnotationSyncService:
 
             remote_id = int(remote_id) if remote_id is not None else None
             if remote_id is None:
-                remote_id = next((key for key, item in remote_by_id.items()
-                                  if self._same_remote_anchor(payload, item)), None)
+                if is_audio_bookmark:
+                    # An unbound generated bookmark must never claim a reader
+                    # annotation merely because Grimmory reports the same CFI.
+                    if any(str(payload.get("cfi") or "") == str(item.get("cfi") or "")
+                           for item in remote_by_id.values()):
+                        continue
+                else:
+                    remote_id = next((key for key, item in remote_by_id.items()
+                                      if key not in known_audio_ids
+                                      and self._same_remote_anchor(payload, item)), None)
+                    # Grimmory refuses a second annotation at one CFI (409), so don't POST.
+                    if remote_id is None and any(key not in known_audio_ids
+                                                 and str(item.get("cfi") or "") == str(payload.get("cfi") or "")
+                                                 for key, item in remote_by_id.items()):
+                        get_persistent_condition_logger().warn(
+                            logger, f"grimmory-cfi-taken:{user_id}:{book_id}:{annotation_id}",
+                            taken_cfi_warning, book_id, annotation_id,
+                        )
+                        continue
+            attempted += 1
             if remote_id is None:
                 created = client.create_annotation(
                     book_id,
@@ -643,6 +773,12 @@ class AnnotationSyncService:
                     uploaded_ids.append(annotation_id)
                     server_ids_by_annotation_id[str(annotation_id)] = int(created["id"])
                     remote_by_id[int(created["id"])] = {**payload, **created}
+                    if is_audio_bookmark:
+                        known_audio_ids.add(int(created["id"]))
+                    continue
+                if is_audio_bookmark:
+                    # A 409/failed create is not permission to adopt or update
+                    # a reader-owned annotation at the same CFI.
                     continue
                 # Only an exact anchor match permits adoption; a failed POST
                 # alone does not. Refresh at most once per invocation (see
@@ -655,8 +791,17 @@ class AnnotationSyncService:
                         remote_by_id = {int(item["id"]): item for item in refreshed
                                         if item.get("id") is not None}
                 remote_id = next((key for key, item in remote_by_id.items()
-                                  if self._same_remote_anchor(payload, item)), None)
+                                  if key not in known_audio_ids
+                                  and self._same_remote_anchor(payload, item)), None)
                 if remote_id is None:
+                    # Grimmory refuses a second annotation at one CFI (409); a copy there whose
+                    # text or chapter differs is never adopted, so this would retry every cycle.
+                    if any(str(item.get("cfi") or "") == str(payload.get("cfi") or "")
+                           for item in remote_by_id.values()):
+                        get_persistent_condition_logger().warn(
+                            logger, f"grimmory-cfi-taken:{user_id}:{book_id}:{annotation_id}",
+                            taken_cfi_warning, book_id, annotation_id,
+                        )
                     continue
 
             if self._same_remote_anchor(payload, remote_by_id.get(remote_id)):
@@ -678,7 +823,16 @@ class AnnotationSyncService:
                 if created and created.get("id") is not None:
                     uploaded_ids.append(annotation_id)
                     server_ids_by_annotation_id[str(annotation_id)] = int(created["id"])
+                else:
+                    # The old copy is gone: unbind it so the pull doesn't read its absence as a deletion.
+                    self.database_service.set_annotation_spoke_fields(
+                        user_id, {annotation_id: {"booklore_server_id": None}})
 
+        for annotation_id in uploaded_ids:
+            get_persistent_condition_logger().resolve(
+                logger, f"grimmory-cfi-taken:{user_id}:{book_id}:{annotation_id}",
+                "Grimmory highlight %s in book %s synced", annotation_id, book_id,
+            )
         if uploaded_ids or tombstone_acks:
             self.database_service.mark_spoke_annotations_uploaded(
                 user_id,
@@ -689,6 +843,7 @@ class AnnotationSyncService:
                 version_field="booklore_version",
                 synced_at_field="booklore_synced_at",
                 server_ids_by_annotation_id=server_ids_by_annotation_id,
+                acked_versions_by_annotation_id=sent_versions,
             )
 
         # Pull after push so Grimmory reflects local changes before merging.
@@ -727,6 +882,7 @@ class AnnotationSyncService:
                 # Grimmory positions are CFI round-trips — never let a pull
                 # rewrite canonical identity (the ann_key cascade bug).
                 trust_positions=False,
+                keep_unsent_edits=True,
             )
 
         notes_did_work = self.sync_booklore_notes(user_id, client, doc_md5, book_id, resolver)
@@ -770,7 +926,9 @@ class AnnotationSyncService:
         # Device edits of web-authored notes -> write back. Rows without a
         # note id belong to devices/the annotations store — never pushed here.
         uploaded_ids = []
-        for raw_change in (state.get("changes") or [])[:_MAX_CHANGES_PER_BOOK]:
+        sent_versions = {}
+        note_changes = [c for c in state.get("changes") or [] if c.get("_spoke_server_id") is not None]
+        for raw_change in note_changes[:_MAX_CHANGES_PER_BOOK]:
             change = dict(raw_change)
             annotation_id = change.pop("_id", None)
             remote_id = change.pop("_spoke_server_id", None)
@@ -785,6 +943,7 @@ class AnnotationSyncService:
                 color=self._booklore_color_from_koreader(change.get("color")),
             ):
                 uploaded_ids.append(annotation_id)
+                sent_versions[annotation_id] = change.get("version")
 
         if uploaded_ids or tombstone_acks:
             self.database_service.mark_spoke_annotations_uploaded(
@@ -795,6 +954,7 @@ class AnnotationSyncService:
                 server_id_field="booklore_note_id",
                 version_field="booklore_version",
                 synced_at_field="booklore_synced_at",
+                acked_versions_by_annotation_id=sent_versions,
             )
             # Re-fetch so the merge below sees our just-written content.
             remote_notes = client.get_book_notes(book_id)
@@ -830,6 +990,8 @@ class AnnotationSyncService:
                 version_field="booklore_version",
                 synced_at_field="booklore_synced_at",
                 trust_positions=False,
+                keep_unsent_edits=True,
+                merge_keys=("color", "note"),  # web notes carry no style
             )
         return bool(uploaded_ids or tombstone_acks or adds or deletes)
 

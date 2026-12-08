@@ -49,19 +49,19 @@ def test_reading_checkpoint_is_opt_in(abs_sync, monkeypatch, setting, expected):
     api.close_session.assert_called_once_with("checkpoint-session")
 
 
-@pytest.mark.parametrize("target,offset,credit_listening,expected", [
-    (100.0, 0.0, False, 0.0),  # unchanged
-    (50.0, 0.0, False, 0.0),  # approved rewind
-    (0.0, 0.0, False, 0.0),  # reset
-    (0.0, 10.0, False, 0.0),  # reset with an offset
-    (150.0, -60.0, False, 0.0),  # offset makes the write move backward
-    (150.0, -50.0, False, 0.0),  # offset makes the write unchanged
-    (150.0, -40.0, False, 1.0),  # offset still leaves forward progress
-    (200.0, 0.0, True, 100.0),  # preserve audiobook listening credit
-    (50.0, 0.0, True, 0.0),  # audiobook rewind
+@pytest.mark.parametrize("target,offset,listening_seconds,expected", [
+    (100.0, 0.0, 0.0, 0.0),  # unchanged
+    (50.0, 0.0, 0.0, 0.0),  # approved rewind
+    (0.0, 0.0, 0.0, 0.0),  # reset
+    (0.0, 10.0, 0.0, 0.0),  # reset with an offset
+    (150.0, -60.0, 0.0, 0.0),  # offset makes the write move backward
+    (150.0, -50.0, 0.0, 0.0),  # offset makes the write unchanged
+    (150.0, -40.0, 0.0, 1.0),  # offset still leaves forward progress
+    (200.0, 0.0, 100.0, 100.0),  # preserve audiobook listening credit
+    (50.0, 0.0, 100.0, 0.0),  # audiobook rewind
 ])
 def test_checkpoints_only_credit_forward_reading(
-    abs_sync, monkeypatch, target, offset, credit_listening, expected,
+    abs_sync, monkeypatch, target, offset, listening_seconds, expected,
 ):
     client, api, book = abs_sync
     monkeypatch.setenv("ABS_READING_CHECKPOINTS", "true")
@@ -69,7 +69,7 @@ def test_checkpoints_only_credit_forward_reading(
 
     result = client.update_progress(book, UpdateProgressRequest(
         LocatorResult(percentage=target / book.duration), target_audio_ts=target,
-        allow_rewind=True, credit_listening=credit_listening,
+        allow_rewind=True, listening_seconds=listening_seconds,
     ))
 
     assert result.success

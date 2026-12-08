@@ -3,7 +3,7 @@ import os
 import time
 from typing import Optional
 
-from src.api.storygraph_client import StorygraphClient
+from src.api.storygraph_client import MIN_PAGE_COUNT, StorygraphClient
 from src.db.models import Book, State, StorygraphDetails
 from src.services.llm_matching import craft_search_terms, judge_best_candidate, tracker_match_enabled
 from src.sync_clients.sync_client_interface import SyncClient, SyncResult, UpdateProgressRequest, ServiceState
@@ -189,7 +189,7 @@ class StorygraphSyncClient(SyncClient):
         chosen_edition = shelved_edition
         if not chosen_edition:
             for edition in editions:
-                if edition.get('pages') and edition.get('pages') > 0 and not edition.get('is_audio'):
+                if (edition.get('pages') or 0) >= MIN_PAGE_COUNT and not edition.get('is_audio'):
                     chosen_edition = edition
                     break
         if not chosen_edition:

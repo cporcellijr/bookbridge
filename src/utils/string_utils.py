@@ -63,3 +63,53 @@ def calculate_similarity(a: str, b: str) -> float:
     b = b.lower().strip()
     
     return difflib.SequenceMatcher(None, a, b).ratio()
+
+
+def _search_words(text: object) -> list:
+    """Lower-case words of ``text``, apostrophes dropped so "Dragon's" is "dragons"."""
+    return re.findall(r"\w+", str(text or "").lower().replace("'", "").replace("’", ""))
+
+
+def isbn13(value: object) -> str:
+    """The ISBN-13 digits of an ISBN-10 or ISBN-13, or "" when ``value`` is neither."""
+    digits = re.sub(r"[\s-]", "", str(value or "")).upper()
+    if len(digits) == 13 and digits.isdigit() and digits.startswith(("978", "979")):
+        return digits
+    if len(digits) == 10 and digits[:9].isdigit() and (digits[9].isdigit() or digits[9] == "X"):
+        core = "978" + digits[:9]
+        check = (10 - sum(int(d) * (3 if i % 2 else 1) for i, d in enumerate(core)) % 10) % 10
+        return core + str(check)
+    return ""
+
+
+def catalog_search_score(query: str, *fields: object, isbn: object = "", typos: bool = True) -> float:
+    """How well a typed search matches a book's fields, 0.0 when it does not match.
+
+    Every query word must turn up among the words of ``fields`` (title, author,
+    series, ...) in any order: exactly, as the start of a word (3+ letters), or,
+    with ``typos``, within a typo (4+ letters). Numbers match only exactly, so
+    "3" never finds "302". A query that is an ISBN matches only that ISBN.
+    For searches a person types; never use it to pair books automatically.
+    """
+    query_isbn = isbn13(query)
+    if query_isbn:
+        return 1.0 if query_isbn == isbn13(isbn) else 0.0
+    terms = _search_words(query)
+    words = set(_search_words(" ".join(str(f or "") for f in fields)))
+    if not terms or not words:
+        return 0.0
+    total = 0.0
+    for term in terms:
+        if term in words:
+            total += 1.0
+        elif term.isdigit():
+            return 0.0
+        elif len(term) >= 3 and any(word.startswith(term) for word in words):
+            total += 0.75
+        elif typos and len(term) >= 4 and any(
+            abs(len(word) - len(term)) <= 2 and calculate_similarity(term, word) >= 0.8 for word in words
+        ):
+            total += 0.5
+        else:
+            return 0.0
+    return total / len(terms)

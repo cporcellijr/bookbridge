@@ -404,6 +404,23 @@ class TestSmilExtractorRobustness(unittest.TestCase):
         self.assertEqual(offsets(None, one_per_file, clip_ends=(119.9, 79.9, 42.6)), by_chapter)
         self.assertEqual(offsets(None, one_per_file, clip_ends=(119.9, 82.6, 39.9)), {})
 
+    def test_the_last_file_may_end_in_untimed_audio(self):
+        """Verify closing music or credits after the last clip don't stop placement."""
+        two_chapters = [{'start': 0.0, 'end': 200.0}, {'start': 200.0, 'end': 340.0}]
+
+        def offsets(lengths, chapters):
+            return self._offsets_by_name(
+                self._numbered_audio_epub(lengths, [119.9, 79.9, 39.9]), ['OEBPS/ch1.smil'], chapters)
+
+        # The last file runs 100 s past its last clip.
+        self.assertEqual(offsets([120.0, 80.0, 140.0], two_chapters),
+                         {'00000-00001.m4a': 0.0, '00000-00002.m4a': 120.0, '00000-00003.m4a': 200.0})
+        # The same untimed stretch in a middle file moves the next file, so it still fails.
+        self.assertEqual(offsets([120.0, 180.0, 40.0], two_chapters), {})
+        # Files that end 60 s before the audiobook still fail.
+        self.assertEqual(offsets([120.0, 80.0, 140.0], [{'start': 0.0, 'end': 200.0}, {'start': 200.0, 'end': 400.0}]),
+                         {})
+
     def test_chapters_that_disagree_with_recorded_lengths_give_way(self):
         """Verify chapter marks set away from the file boundaries don't override recorded lengths."""
         def offsets(lengths, chapters, clip_ends=(119.9, 79.9, None)):

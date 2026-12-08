@@ -160,7 +160,8 @@ class BookFusionOffsetMapper:
         def walk(element) -> None:
             add(element.text, element)
             for child in element:
-                walk(child)
+                if isinstance(child.tag, str):  # comments and processing instructions carry no text
+                    walk(child)
                 add(child.tail, child.getparent())
 
         walk(self.body)

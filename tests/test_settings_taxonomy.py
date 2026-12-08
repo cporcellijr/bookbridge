@@ -39,12 +39,19 @@ class TestServiceTaxonomyParity(unittest.TestCase):
         # after KOReader / KoSync; it has no admin-side card.
         self.assertIn("KOReader Collections", labels)
         labels.remove("KOReader Collections")
+        # Highlights export is the reader's own Markdown export, not a service;
+        # it follows the KOReader cards and has no admin-side card either.
+        self.assertIn("Highlights export", labels)
+        labels.remove("Highlights export")
         # Shelfmark's server address lives in the admin Library card; the per-user
         # card holds only each reader's own sign-in, so it comes last.
         self.assertEqual(labels.pop(), "Shelfmark")
         # Reading preferences is the reader's own non-service card, pinned first.
         self.assertEqual(labels[0], "Reading preferences")
-        self.assertEqual(labels[1:], CANONICAL_SERVICES)
+        # Audiobook bookmarks writes to whichever audio service a book uses, so it is
+        # a non-service card too, pinned second.
+        self.assertEqual(labels[1], "Audiobook bookmarks")
+        self.assertEqual(labels[2:], CANONICAL_SERVICES)
 
     def test_admin_integrations_panel_matches_canonical_order(self):
         source = "".join((TEMPLATES / n).read_text(encoding="utf-8") for n in ("settings.html", "next/_settings_styles.html", "next/_settings_form.html"))

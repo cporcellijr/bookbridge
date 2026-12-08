@@ -51,6 +51,81 @@ class MappingGuardBase(unittest.TestCase):
 
 
 class TestAutoMatchOwnership(MappingGuardBase):
+    def test_hash_selected_audio_mapping_does_not_replace_existing_owner_mapping(self):
+        result = self.svc.create_audio_mapping_from_match(
+            audio_source="ABS", audio_source_id="audio-1", audio_title="Shared",
+            ebook_filename="b.epub", kosync_doc_id=HASH_B, user_id=self.alice.id,
+            ebook_source="BookOrbit", ebook_source_id="6532",
+            ebook_source_file_id="16874", create_only=True,
+        )
+        self.assertIsNone(result)
+        book = self.db.get_book("audio-1")
+        self.assertEqual((book.ebook_filename, book.kosync_doc_id, book.status),
+                         ("a.epub", HASH_A, "active"))
+        self.assertIsNone(book.ebook_source_file_id)
+
+    def test_hash_selected_audio_mapping_does_not_absorb_existing_ebook(self):
+        self.db.save_book(Book(
+            abs_id="existing-ebook", abs_title="Original", ebook_filename="a.epub",
+            ebook_source="BookOrbit", ebook_source_id="6532", kosync_doc_id="c" * 32,
+            sync_mode="ebook_only", status="active", user_id=self.alice.id,
+        ))
+        result = self.svc.create_audio_mapping_from_match(
+            audio_source="ABS", audio_source_id="audio-new", audio_title="Shared",
+            ebook_filename="b.epub", kosync_doc_id=HASH_B, user_id=self.alice.id,
+            ebook_source="BookOrbit", ebook_source_id="6532",
+            ebook_source_file_id="16874", create_only=True,
+        )
+        self.assertIsNone(result)
+        self.assertIsNotNone(self.db.get_book("existing-ebook"))
+        self.assertIsNone(self.db.get_book("audio-new"))
+
+    def test_rejected_audio_hash_claim_leaves_no_mapping_or_tracker_work(self):
+        from src.db.models import KosyncDocument
+        self.db.save_kosync_document(KosyncDocument(
+            document_hash=HASH_B, linked_abs_id="audio-1", user_id=self.bob.id,
+            progress="/body/p[8]", percentage=0.7,
+        ))
+        with patch.object(self.svc, "_automatch_progress_trackers") as trackers:
+            result = self.svc.create_audio_mapping_from_match(
+                audio_source="ABS", audio_source_id="audio-new", audio_title="New",
+                ebook_filename="b.epub", kosync_doc_id=HASH_B, user_id=self.alice.id,
+                ebook_source="BookOrbit", ebook_source_id="6532",
+                ebook_source_file_id="16874", create_only=True,
+            )
+        self.assertIsNone(result)
+        self.assertIsNone(self.db.get_book("audio-new"))
+        self.assertIsNone(self.db.get_user_bookorbit_link(self.alice.id, "audio-new"))
+        self.assertFalse(self.db.is_user_linked(self.alice.id, "audio-new"))
+        doc = self.db.get_kosync_document(HASH_B)
+        self.assertEqual((doc.linked_abs_id, doc.user_id, doc.progress, float(doc.percentage)),
+                         ("audio-1", self.bob.id, "/body/p[8]", 0.7))
+        trackers.assert_not_called()
+        self.svc.abs_client.add_to_collection.assert_not_called()
+
+    def test_hash_claim_transaction_rejects_second_mapping_of_same_provider_book(self):
+        from src.api import kosync_server
+
+        def new_book(name, doc_hash):
+            return Book(abs_id=name, abs_title="Edition", ebook_filename=f"{name}.epub",
+                        ebook_source="BookOrbit", ebook_source_id="6532", ebook_source_file_id="16874",
+                        kosync_doc_id=doc_hash, status="active", sync_mode="ebook_only")
+
+        first = new_book("first-edition", HASH_B)
+        second = new_book("second-edition", "c" * 32)
+        # Both workers precheck before either can commit. Their document hashes
+        # differ, so only a provider identity check in the transaction can veto the loser.
+        with patch.object(kosync_server, "_database_service", self.db):
+            for book in (first, second):
+                self.assertTrue(kosync_server._bookorbit_new_mapping_allowed(
+                    book.kosync_doc_id, book.ebook_source_id, self.alice.id,
+                ))
+        self.assertIsNotNone(self.db.create_book_with_kosync_claim(first, self.alice.id))
+        self.assertIsNone(self.db.create_book_with_kosync_claim(second, self.alice.id))
+        self.assertIsNone(self.db.get_book("second-edition"))
+        self.assertIsNone(self.db.get_kosync_document("c" * 32))
+        self.assertIsNotNone(self.db.create_book_with_kosync_claim(second, self.bob.id))
+
     def test_second_user_auto_match_cannot_repoint_another_readers_book(self):
         self.assertIsNone(self.match(self.bob.id))
         book = self.db.get_book("audio-1")
@@ -138,7 +213,7 @@ class TestKosyncAutoMapRefusal(MappingGuardBase):
             ks._container = SimpleNamespace(book_mapping_service=lambda: self.svc)
             ks._database_service = self.db
             ks._manager = None
-            with patch.object(ks, "_resolve_library_ebook_source", return_value=(None, None)), \
+            with patch.object(ks, "_resolve_library_ebook_identity", return_value=(None, None, None, None)), \
                  patch.object(ks, "_resolve_abs_ebook_item", return_value=None):
                 result = ks._auto_map_ebook_to_audiobook(
                     HASH_B, "b.epub",

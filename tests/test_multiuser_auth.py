@@ -598,6 +598,9 @@ class TestMultiUserAuth(unittest.TestCase):
         self.assertIn(b'name="DEVICE_SYNC_COLLECTION_SOURCE"', resp.data)
         self.assertIn(b'value="hardcover"', resp.data)
         self.assertIn(b'name="DEVICE_SYNC_HARDCOVER_LIST_NAMES"', resp.data)
+        self.assertIn(b'value="calibre"', resp.data)
+        self.assertIn(b'name="DEVICE_SYNC_CALIBRE_COLUMNS"', resp.data)
+        self.assertIn(b'name="DEVICE_SYNC_CALIBRE_COLLECTION_PREFIX"', resp.data)
         self.assertIn(b'class="toggle-switch"', resp.data)
         self.assertIn(b'data-source-select="DEVICE_SYNC_COLLECTION_SOURCE"', resp.data)
 

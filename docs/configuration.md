@@ -157,6 +157,7 @@ Audiobookshelf remains the default audiobook source when a mapping is not explic
 | Server URL | `ABS_SERVER` | empty | Required unless Audiobookshelf is switched off. Server-wide. |
 | API Token | `ABS_KEY` | empty | Per-user (set in **Account → My Integrations**). The admin's token also powers global library scans. |
 | Library ID | `ABS_LIBRARY_ID` | empty | Per-user (set in user Integrations). Used by the matcher and search scoping. |
+| Copy audiobook bookmarks into my ebooks as highlights | `ABS_AUDIO_BOOKMARK_TO_EBOOK` | `false` | Set per reader in Account Integrations. Copies your Audiobookshelf bookmarks on recently active audiobooks with a matching ebook and alignment map as sentence highlights (the bookmark title and time become the note). Uses the highlight sync interval. |
 | Auto-add Collection | `ABS_COLLECTION_NAME` | `Synced with KOReader` | Per-user (set in user Integrations). Collection matched audiobooks are added to. The value here is the global default; the admin's value seeds from it on first startup. |
 | Keep every match in its auto-add collection | `ABS_COLLECTION_RECONCILE` | `false` | Global. Every sync cycle, each matched Audiobookshelf audiobook missing from its owner's auto-add collection is added again, so an add that failed at match time is not permanent. An Audiobookshelf collection only holds books from one library, so with several audiobook libraries a collection of that name is kept in each. Add-only: while on, a book removed from the collection by hand is added back. |
 | Progress Offset | `ABS_PROGRESS_OFFSET_SECONDS` | `0` | Rewinds progress written back to ABS by this many seconds. |
@@ -192,6 +193,9 @@ The bridge **is** a KoSync server — KOReader devices sync directly with it. De
 | KOReader: wait after the last page turn | `KOSYNC_PUT_DEBOUNCE_SECONDS` | `300` | Under **Reading & Sync → When BookBridge syncs**. Wait this long after KOReader stops pushing before running the sync cycle. |
 | Use Percentage from Server | `KOSYNC_USE_PERCENTAGE_FROM_SERVER` | `false` | Uses raw percentage instead of text matching. |
 | Highlight Sync | `KOREADER_ANNOTATION_SYNC` | `true` | Enables bridge-side annotation exchange for the Bridge Sync KOReader plugin. Requires the current Bridge Sync plugin on each device. |
+| Highlights export | `HIGHLIGHTS_EXPORT_ENABLED` | `false` | Per-reader, under **My Integrations → Highlights export**. Writes the reader's highlights and notes to one Markdown file per book under `user-<id>`, on the **Sync highlights every** schedule. BookBridge only rewrites the part of each file between its `BookBridge highlights: start` and `end` markers, preserving all text outside them exactly. |
+| Highlights export: my folder | `HIGHLIGHTS_EXPORT_FOLDER` | empty | Per-reader. Optional subfolder inside that reader's private `user-<id>` folder. Absolute paths, traversal outside the reader folder, and symlinked folders are refused. |
+| Highlights export folder | `HIGHLIGHTS_EXPORT_DIR` | empty | Global, under **Reading & Sync → Highlights & notes**. Parent directory for private reader folders; blank uses `highlights` in the data folder. To export into an Obsidian vault, mount the vault (or a folder in it) into the container and enter that path. |
 | Sync Reading Status Between Devices | `KOREADER_STATUS_SYNC_ENABLED` | `true` | Shares each book's KOReader status (reading / finished / abandoned) across your devices — including filling it in from your reading position, marking a book finished when the bridge decides it is complete, and clearing it when you clear progress. Requires the **BridgeSync 0.9.6** plugin (or newer) on each device. With **BridgeSync 0.9.16** or newer, the star rating you give a book on KOReader's end-of-book page also goes to the BookOrbit entry the book is linked to (one way: a rating changed in BookOrbit is not sent back to the device). |
 | KOReader: share recently-read books between devices | `KOREADER_SYNC_READ_HISTORY` | `false` | Under **Reading & Sync → Reading history & stats**. Adds a book you read on one device into KOReader's History on your others, so views built from History (like a "Recent" shelf) look the same everywhere. Bounded per sync: only books whose file is already on the device, nothing read more than 30 days ago, and at most 25 books. Requires the **BridgeSync 0.9.6** plugin (or newer) on each device. |
 | Target KOSync URL | `KOSYNC_SERVER` | empty | Under **Advanced** on the card. An empty value uses the built-in server at `http://127.0.0.1:<KOSYNC_PORT or 5757>`, including installs configured only through environment variables. Set another URL only to relay through a separate external KoSync instance. |
@@ -316,6 +320,7 @@ Grimmory is a supported ebook and audiobook source. You can use it for ebook syn
 | Record Reading Sessions | `GRIMMORY_READING_SESSIONS` | `true` | Sends reading or listening session updates back to Grimmory. |
 | Highlight Sync | `BOOKLORE_ANNOTATION_SYNC` | `false` | Enables Grimmory web-reader highlight/note relay for this reader. Requires the current Bridge Sync plugin for KOReader device annotations. |
 | Highlight Sync Interval | `BOOKLORE_ANNOTATION_SYNC_MINUTES` | `15` | Minutes between background Grimmory annotation relay cycles. |
+| Copy audiobook bookmarks into my ebooks as highlights | `BOOKLORE_AUDIO_BOOKMARK_TO_EBOOK` | `false` | Set per reader in Account Integrations. Copies bookmarks from recently active Grimmory audiobooks with a matching ebook and alignment map as sentence highlights (title, notes and time become the note). Works for single-file and folder audiobooks. Uses the highlight sync interval. |
 | Poll Mode | `BOOKLORE_POLL_MODE` | `global` | `global` uses the main sync cycle. `custom` polls Grimmory separately. |
 | Poll Interval | `BOOKLORE_POLL_SECONDS` | `300` | Used when Poll Mode is `custom`. |
 | Wait for Position to Settle | `BOOKLORE_POLL_WAIT_FOR_SETTLE` | `false` | Holds the sync back while your position is still moving between polls, and runs it once it stops. |
@@ -333,7 +338,7 @@ Grimmory is a supported ebook and audiobook source. You can use it for ebook syn
     - Use **Find IDs** next to **Library ID** under **Account → My Integrations → Grimmory** to load your available Grimmory libraries and fill the field from a dropdown.
     - The **KOReader Collections** settings only matter if you use the optional **Bridge Sync** KOReader plugin.
     - KOReader collections are configured per reader under **Account → My Integrations → KOReader Collections**.
-    - **Collection Source** chooses whether Bridge Sync should use Grimmory shelves or Hardcover lists.
+    - **Collection Source** chooses whether Bridge Sync should use Grimmory shelves, Hardcover lists or Calibre custom columns (for example a reading-list or virtual-library column).
     - When the source is Grimmory, **Grimmory shelf mode** controls which Grimmory shelves become KOReader collections. **Magic Shelves Only** means Bridge Sync uses shelves in Grimmory that fill themselves based on rules.
     - **Grimmory shelves to exclude** lets you list Grimmory shelf names you do not want turned into KOReader collections.
     - **Find Shelves** helps you pick shelf names from Grimmory instead of typing them by hand.
@@ -343,12 +348,14 @@ KOReader Collections per-reader settings:
 
 | Setting | Env Var | Default | Notes |
 | --- | --- | --- | --- |
-| Collection Source | `DEVICE_SYNC_COLLECTION_SOURCE` | `grimmory` | `off`, `grimmory`, or `hardcover`. Choose one source to avoid collection-name collisions. |
+| Collection Source | `DEVICE_SYNC_COLLECTION_SOURCE` | `grimmory` | `off`, `grimmory`, `hardcover`, or `calibre`. Choose one source to avoid collection-name collisions. |
 | Grimmory Shelf Mode | `DEVICE_SYNC_COLLECTIONS` | `off` | `off`, `all`, `magic`, or `shelf`. Used when Collection Source is `grimmory`. |
 | Excluded Grimmory Shelves | `DEVICE_SYNC_EXCLUDED_SHELVES` | empty | Comma-separated shelf names to skip. |
 | Only download books on these Grimmory shelves | `DEVICE_SYNC_SHELF_FILTER` | empty | Under **KOReader / KoSync**. Comma-separated Grimmory shelf names, case-insensitive. Blank downloads every matched book. |
 | Hardcover List Mode | `DEVICE_SYNC_HARDCOVER_LISTS` | `all` | `all` or `selected`. Used when Collection Source is `hardcover`. |
 | Hardcover List Names | `DEVICE_SYNC_HARDCOVER_LIST_NAMES` | empty | Comma-separated list names when Hardcover List Mode is `selected`. |
+| Calibre Columns | `DEVICE_SYNC_CALIBRE_COLUMNS` | empty | Comma-separated Calibre custom-column labels, for example `#readinglist, #vls`. Used when Collection Source is `calibre`. Text, enumeration and series columns work; each value becomes a collection. Needs the Calibre library's `metadata.db`: set `CALIBRE_LIBRARY_PATH`, or use the library folder itself as an ebook folder. Applies to books whose ebook comes from that library or from CWA. Books with no value go in `Unsorted`. |
+| Calibre Collection Prefix | `DEVICE_SYNC_CALIBRE_COLLECTION_PREFIX` | empty | Text added to the front of every Calibre collection name, including `Unsorted`. |
 
 Advanced Grimmory cache tuning:
 
@@ -377,6 +384,9 @@ BookOrbit is a supported ebook and audiobook source. You can use it for ebook sy
 | KOReader Sync Password | `BOOKORBIT_KOSYNC_KEY` | empty | BookOrbit KOReader-sync password used for web-reader highlights and KOReader reading statistics. |
 | KOReader Sync Owner | `BOOKORBIT_KOSYNC_OWNER` | empty | Optional owner assertion; it (or the sync username when blank) must match the BookOrbit username, or statistics stay pending. |
 | Highlight Sync Interval | `BOOKORBIT_ANNOTATION_SYNC_MINUTES` | `15` | Minutes between background BookOrbit annotation relay cycles. |
+| Copy audiobook bookmarks into my ebooks as highlights | `BOOKORBIT_AUDIO_BOOKMARK_TO_EBOOK` | `false` | Set per reader in Account Integrations. Copies bookmarks from recently active BookOrbit audiobooks with a matching ebook and alignment map. Uses the highlight sync interval. |
+| Turn my ebook highlights into audiobook bookmarks | `EBOOK_HIGHLIGHT_TO_AUDIO_BOOKMARK` | `false` | Set per reader in Account Integrations, under Audiobook bookmarks. Exports highlights made in the last 14 days on recently active books with a matching alignment map as bookmarks in the book's audiobook service (BookOrbit, Audiobookshelf or Grimmory; Audiobookshelf bookmarks carry the highlight's start as the title, no note). Editing the note updates the bookmark, deleting the highlight deletes it (once the book is active again), a bookmark you delete in the player is not recreated, and on Audiobookshelf one you rename or replace is left to you (in BookOrbit and Grimmory a renamed copy still follows the highlight). An existing bookmark at the same moment is never overwritten. Bookmarks copied from audio bookmarks are never sent back. Page bookmarks (dog-ears) are exported too when KOReader page bookmark sync is on; their title is the start of the page. Uses the highlight sync interval. |
+| Sync my KOReader page bookmarks (dog-ears) between my devices | `KOREADER_NATIVE_BOOKMARK_SYNC` | `false` | Set per reader in Account Integrations, under Audiobook bookmarks. Needs Bridge Sync 0.9.27 or later and KOReader highlight sync. Dog-ears you add or remove on one device appear on or disappear from your other updated devices; with **Turn my ebook highlights into audiobook bookmarks** on, they also become audiobook bookmarks at the top of the page. Older Bridge Sync versions keep syncing highlights only and never delete dog-ears. Dog-ears are not sent to BookOrbit, Grimmory, Readest, BookFusion or Hardcover. PDF page bookmarks are not synced. |
 | Poll Mode | `BOOKORBIT_POLL_MODE` | `global` | `global` uses the main sync cycle. `custom` polls BookOrbit separately. |
 | Poll Interval | `BOOKORBIT_POLL_SECONDS` | `300` | Used when Poll Mode is `custom`. |
 | Wait for Position to Settle | `BOOKORBIT_POLL_WAIT_FOR_SETTLE` | `false` | Holds the sync back while your position is still moving between polls, and runs it once it stops. |
@@ -434,6 +444,7 @@ clients.
 | Auth Key | `KAVITA_API_KEY` | empty | Per-reader Kavita auth key from **User Settings → 3rd Party Clients**. Treat it like a password. |
 | Library ID | `KAVITA_LIBRARY_ID` | empty | Per-reader optional numeric library ID; blank searches all EPUB libraries visible to that key. |
 | Collection Name | `KAVITA_COLLECTION_NAME` | `BookBridge` | Per-reader collection that successfully matched books are moved to. |
+| Highlight sync | `KAVITA_ANNOTATION_SYNC` | `false` | Per-reader. Two-way highlight and note sync between your Kavita account and your other readers, for books whose Kavita file has the same KOReader document hash as the linked ebook (in practice, the same EPUB file). Highlights you make in Kavita's reader reach KOReader and the other highlight apps; theirs appear in Kavita. Notes edit both ways; deleting a highlight on either side deletes it on the other. A highlight is sent to Kavita only when Kavita would show it on exactly the same text, so a few short highlights on repeated words may stay out. Kavita itself doesn't draw highlights over text the EPUB stores as character codes (such as `&amp;`), its own highlights included. If a highlight changes in Kavita and somewhere else between syncs, Kavita's version is kept, and a highlight edited in Kavita after you deleted it elsewhere comes back. A note saved in Kavita at the very moment BookBridge writes that same highlight can still be overwritten, because Kavita can't refuse an out-of-date write. Connecting a different Kavita account, or a reinstalled Kavita, copies your highlights there; nothing is deleted. Other readers' shared Kavita highlights are never copied. |
 | Poll Mode | `KAVITA_POLL_MODE` | `global` | `global` uses the main sync cycle. `custom` polls Kavita separately. |
 | Poll Interval | `KAVITA_POLL_SECONDS` | `300` | Used when Poll Mode is `custom`. |
 | Wait for Position to Settle | `KAVITA_POLL_WAIT_FOR_SETTLE` | `false` | Holds the sync back while your position is still moving between polls, and runs it once it stops. |
@@ -674,7 +685,7 @@ Connection:
 | API Key | `LLM_API_KEY` | empty | Optional for local OpenAI-compatible servers. OpenAI cloud uses `OPENAI_API_KEY` or this value. |
 | Generic Embedding Model | `LLM_EMBED_MODEL` | empty | Overrides the legacy Ollama embedding model setting for all providers. |
 | Generic Chat / Judge Model | `LLM_CHAT_MODEL` | empty | Overrides the legacy Ollama chat model setting for all providers. |
-| Enable | `OLLAMA_ENABLED` | `false` | Master switch for the matching and alignment features below. **Story so far** has its own switch. |
+| Enable | `OLLAMA_ENABLED` | `false` | Master switch for every AI feature below, including **Story so far**. |
 | Server URL | `OLLAMA_URL` | `http://ollama:11434` | Your Ollama server. Use container DNS (`http://ollama:11434`) or `http://localhost:11434`. |
 | Embedding Model | `OLLAMA_EMBED_MODEL` | `nomic-embed-text` | Used for similarity. Pull it first: `ollama pull nomic-embed-text`. |
 | Chat / Judge Model | `OLLAMA_CHAT_MODEL` | `qwen2.5:14b` | Used to judge ambiguous matches. Thinking models such as qwen3 work too: BookBridge turns thinking off for these calls. |
@@ -695,15 +706,18 @@ What it can do — each is a separate toggle, and the defaults below only take e
 | Tracker match verify | `OLLAMA_TRACKER_MATCH` | `true` | Double-checks Hardcover/StoryGraph matches before writing. |
 | Library match rescue | `OLLAMA_LIBRARY_MATCH` | `true` | When a Grimmory/BookOrbit ebook won't match by name, shortlists the library and lets the model pick the right book. |
 
-Story so far — a recap and character list on each book page, written by your Ollama server:
+Story so far — a recap and character list on each book page, written by the provider above:
 
 | Setting | Env Var | Default | Notes |
 | --- | --- | --- | --- |
-| Show a "Story so far" recap | `STORY_RECAP_ENABLED` | `false` | Works without **Enable** above. Uses the Ollama server URL above, whatever the provider. |
-| Model for recaps | `STORY_RECAP_MODEL` | empty | An Ollama model name as `ollama list` shows it. Empty uses **Chat / Judge Model**. Give the model at least 12,288 tokens of context; long books may need more for the recap. |
+| Show a "Story so far" recap | `STORY_RECAP_ENABLED` | `false` | Needs **Enable** above. Off by default even then, because it is the heaviest AI feature. |
+| Turn Story so far on for every book | `STORY_RECAP_ALL_BOOKS` | `true` | Each book page has its own **Story so far** switch; this sets it for books where nobody has used the switch. Off, recaps are written only for the books you turn on, so a paid provider never reads the others. |
+| Model for recaps | `STORY_RECAP_MODEL` | empty | A model name for the provider above (for Ollama, as `ollama list` shows it). Empty uses **Chat / Judge Model**. Give the model at least 12,288 tokens of context; long books may need more for the recap. Recaps send most of each book to the model, so on a paid provider they cost more than the other AI features. |
 
 ??? note "How Story so far works"
 
+    - Each book page has a **Story so far** switch. Off, that book gets no recap: nothing is sent to the AI and
+      Bridge Sync does not offer one. The switch belongs to the book, so it applies to every reader of it.
     - The EPUB is read in parts of about 16,000 characters, cut at chapter breaks where possible. Each part
       is summarised once with the characters in it; then a short "previously on" recap is written from those
       summaries.
@@ -839,7 +853,7 @@ Found under **Settings → Reading & Sync**, except the two job-retry rows, whic
 | --- | --- | --- | --- |
 | XPath Fallback | `XPATH_FALLBACK_TO_PREVIOUS_SEGMENT` | `false` | Tries the previous segment if a locator lookup fails. |
 | Reprocess on Clear | `REPROCESS_ON_CLEAR_IF_NO_ALIGNMENT` | `true` | Rebuilds missing data after resetting progress when needed. |
-| Instant Sync | `INSTANT_SYNC_ENABLED` | `true` | Turns ABS playback-triggered sync and KOReader push-triggered sync on or off together. |
+| Instant Sync | `INSTANT_SYNC_ENABLED` | `true` | Turns ABS playback-triggered sync, KOReader push-triggered sync and the BookOrbit recently-read check on or off together. The BookOrbit check reads each reader's recently read list every 10 seconds and syncs only the books on it that changed. |
 | ABS Socket Listener | `ABS_SOCKET_ENABLED` | `true` | Enables the ABS socket listener used by instant sync. |
 | ABS Socket Debounce | `ABS_SOCKET_DEBOUNCE_SECONDS` | `30` | Wait time after ABS playback activity before syncing. |
 
@@ -947,6 +961,9 @@ settings read only at startup, which restart the app when saved in Settings.
 | [`KOREADER_ANNOTATION_SYNC`](#koreader-kosync) | `true` | server default; each reader can override |  |
 | [`KOREADER_STATUS_SYNC_ENABLED`](#koreader-kosync) | `true` | server default; each reader can override |  |
 | [`KOREADER_SYNC_READ_HISTORY`](#koreader-kosync) | `false` | server default; each reader can override |  |
+| [`HIGHLIGHTS_EXPORT_ENABLED`](#koreader-kosync) | `false` | each reader |  |
+| [`HIGHLIGHTS_EXPORT_FOLDER`](#koreader-kosync) | empty | each reader |  |
+| [`HIGHLIGHTS_EXPORT_DIR`](#koreader-kosync) | empty | server |  |
 
 ### Storyteller { #every-setting-storyteller }
 
@@ -973,12 +990,15 @@ settings read only at startup, which restart the app when saved in Settings.
 | [`GRIMMORY_READING_SESSIONS`](#grimmory) | `true` | server |  |
 | [`BOOKLORE_ANNOTATION_SYNC`](#grimmory) | `false` | each reader |  |
 | [`BOOKLORE_ANNOTATION_SYNC_MINUTES`](#grimmory) | `15` | server |  |
+| [`BOOKLORE_AUDIO_BOOKMARK_TO_EBOOK`](#grimmory) | `false` | each reader |  |
 | [`DEVICE_SYNC_COLLECTION_SOURCE`](#grimmory) | `grimmory` | each reader |  |
 | [`DEVICE_SYNC_COLLECTIONS`](#grimmory) | `off` | each reader |  |
 | [`DEVICE_SYNC_EXCLUDED_SHELVES`](#grimmory) | empty | each reader |  |
 | [`DEVICE_SYNC_SHELF_FILTER`](#grimmory) | empty | each reader |  |
 | [`DEVICE_SYNC_HARDCOVER_LISTS`](#grimmory) | `all` | each reader |  |
 | [`DEVICE_SYNC_HARDCOVER_LIST_NAMES`](#grimmory) | empty | each reader |  |
+| [`DEVICE_SYNC_CALIBRE_COLUMNS`](#grimmory) | empty | each reader |  |
+| [`DEVICE_SYNC_CALIBRE_COLLECTION_PREFIX`](#grimmory) | empty | each reader |  |
 | `DEVICE_SYNC_EBOOK_CACHE_TTL_MINUTES` | `360` | server |  |
 | [`BOOKLORE_SHELF_REQUIRE_ALIGNMENT`](#grimmory) | `false` | server |  |
 | [`BOOKLORE_SHELF_OWNER`](#grimmory) | empty | server |  |
@@ -1000,6 +1020,10 @@ settings read only at startup, which restart the app when saved in Settings.
 | [`BOOKORBIT_SHELF_NAME`](#bookorbit) | `Kobo` | each reader |  |
 | `BOOKORBIT_ADOPT_REQUESTS` | `false` | each reader |  |
 | `BOOKORBIT_PAIR_ABS_COPY` | `false` | each reader |  |
+| [`BOOKORBIT_AUDIO_BOOKMARK_TO_EBOOK`](#bookorbit) | `false` | each reader |  |
+| [`ABS_AUDIO_BOOKMARK_TO_EBOOK`](#audiobookshelf) | `false` | each reader |  |
+| [`EBOOK_HIGHLIGHT_TO_AUDIO_BOOKMARK`](#bookorbit) | `false` | each reader |  |
+| [`KOREADER_NATIVE_BOOKMARK_SYNC`](#bookorbit) | `false` | each reader |  |
 | [`BOOKORBIT_POLL_MODE`](#bookorbit) | `global` | server |  |
 | [`BOOKORBIT_POLL_SECONDS`](#bookorbit) | `300` | server |  |
 | `BOOKORBIT_REQUEST_LIBRARY_EBOOK` | empty | each reader |  |
@@ -1030,6 +1054,7 @@ settings read only at startup, which restart the app when saved in Settings.
 | [`KAVITA_API_KEY`](#kavita) | empty | each reader |  |
 | [`KAVITA_LIBRARY_ID`](#kavita) | empty | each reader |  |
 | [`KAVITA_COLLECTION_NAME`](#kavita) | `BookBridge` | each reader |  |
+| [`KAVITA_ANNOTATION_SYNC`](#kavita) | `false` | each reader |  |
 | [`KAVITA_POLL_MODE`](#kavita) | `global` | server |  |
 | [`KAVITA_POLL_SECONDS`](#kavita) | `300` | server |  |
 | [`KAVITA_POLL_WAIT_FOR_SETTLE`](#kavita) | `false` | server |  |
@@ -1162,6 +1187,7 @@ settings read only at startup, which restart the app when saved in Settings.
 | [`OLLAMA_TRACKER_MATCH`](#ai-llm-providers-optional) | `true` | server |  |
 | [`OLLAMA_LIBRARY_MATCH`](#ai-llm-providers-optional) | `true` | server |  |
 | [`STORY_RECAP_ENABLED`](#ai-llm-providers-optional) | `false` | server |  |
+| [`STORY_RECAP_ALL_BOOKS`](#ai-llm-providers-optional) | `true` | server |  |
 | [`STORY_RECAP_MODEL`](#ai-llm-providers-optional) | empty | server |  |
 
 ### Diagnostics { #every-setting-diagnostics }

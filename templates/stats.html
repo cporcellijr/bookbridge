@@ -34,6 +34,8 @@
     .status-pill.available .status-dot { background: var(--success); box-shadow: 0 0 16px rgba(54,211,153,.4); }
     .status-pill.unavailable .status-dot { background: var(--warning); box-shadow: 0 0 16px rgba(255,209,102,.32); }
     .dashboard-shell, .recent-list, .heatmap-shell { display: grid; gap: 18px; }
+    .dashboard-shell { grid-template-columns: minmax(0, 1fr); }
+    .recent-list { grid-template-columns: minmax(0, 1fr); } /* a long title must not widen the cards past the panel */
     .dashboard-header, .panel { padding: 22px 24px; }
     .dashboard-header h2 { font-size: 30px; margin-bottom: 8px; }
     .dashboard-note, .panel-head span, .summary-card-sub, .recent-time, .heatmap-days, .heatmap-legend, .heatmap-month-track { color: var(--muted-soft); font-size: 12px; }
@@ -43,6 +45,7 @@
     .stat-card-value { font-size: clamp(1.7rem, 3vw, 2.4rem); font-weight: 800; line-height: 1.05; }
     .stat-card-hint { margin-top: 10px; color: var(--muted-soft); font-size: 13px; }
     .insights-grid { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr); gap: 18px; }
+    .insights-grid > :only-child { grid-column: 1 / -1; } /* a panel alone in its row takes the row */
     .panel-head { justify-content: space-between; margin-bottom: 18px; }
     .panel-head h3 { font-size: 20px; font-weight: 700; }
     .chart-wrap { position: relative; min-height: 320px; }
@@ -50,7 +53,7 @@
     .summary-card, .recent-item { padding: 18px 20px; background: var(--panel-soft); }
     .summary-card-label { color: var(--muted); font-size: 13px; margin-bottom: 8px; font-weight: 600; }
     .summary-card-value { font-size: 22px; font-weight: 800; }
-    .recent-main { display: flex; gap: 14px; align-items: center; min-width: 0; }
+    .recent-main { display: flex; gap: 14px; align-items: center; min-width: 0; flex: 1 1 0; } /* title truncates; time stays right */
     .recent-badge {
         width: 44px; height: 44px; border-radius: 14px; display: flex; align-items: center; justify-content: center;
         font-size: 20px; font-weight: 700; flex-shrink: 0; background: rgba(255,255,255,.08); border: 1px solid rgba(255,255,255,.08);
@@ -72,16 +75,25 @@
     .heatmap-days { padding-top: 32px; } /* month track (14px) + canvas gap (18px) */
     .heatmap-days span { height: 12px; line-height: 12px; } /* matches .heatmap-cell */
     .heatmap-grid { display: flex; gap: 4px; }
-    .heatmap-cell { width: 12px; height: 12px; border-radius: 4px; background: rgba(255,255,255,.06); border: 1px solid rgba(255,255,255,.05); }
+    .heatmap-cell { width: 12px; height: 12px; border-radius: 4px; background: var(--border); border: 1px solid transparent; }
     button.heatmap-cell { padding: 0; appearance: none; cursor: default; }
-    .heatmap-cell.level-1 { background: rgba(102,126,234,.28); }
-    .heatmap-cell.level-2 { background: rgba(102,126,234,.5); }
-    .heatmap-cell.level-3 { background: rgba(118,75,162,.68); }
-    .heatmap-cell.level-4 { background: rgba(155,124,255,.88); box-shadow: 0 0 12px rgba(155,124,255,.28); }
+    /* A day's colour runs from reading blue to listening purple by its listening share (--mix);
+       its level sets how strong. The panel's --mix colours the Less/More legend. */
+    .heatmap-cell[class*="level-"] { --cell: color-mix(in srgb, var(--listening) var(--mix, 0%), var(--reading));
+        background: color-mix(in srgb, var(--cell) var(--strength), transparent); }
+    .heatmap-cell.level-1 { --strength: 35%; }
+    .heatmap-cell.level-2 { --strength: 55%; }
+    .heatmap-cell.level-3 { --strength: 78%; }
+    .heatmap-cell.level-4 { --strength: 100%; box-shadow: 0 0 12px color-mix(in srgb, var(--cell) 30%, transparent); }
+    @supports not (color: color-mix(in srgb, red, blue)) {
+        .heatmap-cell[class*="level-"] { background: var(--reading); opacity: var(--strength); }
+        [data-activity="listening"] .heatmap-cell[class*="level-"] { background: var(--listening); }
+    }
     .heatmap-cell.is-clickable { cursor: pointer; transition: transform .15s ease, border-color .15s ease, box-shadow .15s ease; }
     .heatmap-cell.is-clickable:hover,
-    .heatmap-cell.is-clickable:focus-visible { transform: translateY(-1px) scale(1.08); border-color: rgba(255,255,255,.35); outline: none; }
-    .heatmap-legend { display: flex; justify-content: flex-end; align-items: center; gap: 8px; }
+    .heatmap-cell.is-clickable:focus-visible { transform: translateY(-1px) scale(1.08); border-color: var(--muted-soft); outline: none; }
+    .heatmap-legend { display: flex; justify-content: flex-end; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .heatmap-legend .activity-key { margin: 0 auto 0 0; }
     .legend-swatches { display: inline-flex; gap: 4px; }
     .empty-state { padding: 38px 28px; text-align: center; }
     .empty-state h3 { font-size: 24px; margin-bottom: 10px; }
@@ -159,12 +171,12 @@
     .calendar-span-text { overflow: hidden; text-overflow: ellipsis; }
     .calendar-lane-spacer { visibility: hidden; min-height: 24px; }
     @keyframes spin { to { transform: rotate(360deg); } }
-    @media (max-width: 1100px) { .insights-grid { grid-template-columns: 1fr; } }
+    @media (max-width: 1100px) { .insights-grid { grid-template-columns: minmax(0, 1fr); } }
     @media (max-width: 768px) {
         .stats-wrap { padding: 20px 12px 40px; }
         .hero, .dashboard-header, .panel, .stat-card, .summary-card, .recent-item, .empty-state { border-radius: 18px; }
         .hero { padding: 24px 20px; } .dashboard-header, .panel { padding: 20px 18px; }
-        .recent-item { flex-direction: column; align-items: flex-start; } .recent-side { text-align: left; } .chart-wrap { min-height: 280px; }
+        .recent-item { flex-direction: column; flex-wrap: nowrap; align-items: stretch; } .recent-main { flex: none; } .recent-side { text-align: left; } .chart-wrap { min-height: 280px; }
         .day-detail-modal { border-radius: 18px; }
         .day-book-item { flex-direction: column; align-items: flex-start; }
         .day-book-stats { text-align: left; }
@@ -176,13 +188,25 @@
 
     /* Time-of-day histogram + yearly recap bars */
     .bar-row { display: flex; align-items: flex-end; gap: 4px; height: 160px; padding-top: 8px; }
-    .bar-col { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 6px; min-width: 0; }
-    .bar-fill { width: 100%; max-width: 26px; border-radius: 6px 6px 2px 2px;
-        background: linear-gradient(180deg, var(--reading) 0%, rgba(79,195,247,.35) 100%); min-height: 2px; transition: opacity .2s; }
-    .bar-fill.listening { background: linear-gradient(180deg, var(--listening) 0%, rgba(155,124,255,.35) 100%); }
-    .bar-fill.muted { background: rgba(255,255,255,.08); }
+    .bar-col { flex: 1; align-self: stretch; display: flex; flex-direction: column; align-items: center; gap: 6px; min-width: 0; }
+    /* The bar's percentage height needs a parent of known height: the track fills the column above the label. */
+    .bar-track { flex: 1; min-height: 0; width: 100%; display: flex; align-items: flex-end; justify-content: center; }
+    .bar-fill { width: 100%; max-width: 26px; border-radius: 6px 6px 2px 2px; min-height: 2px; transition: opacity .2s;
+        display: flex; flex-direction: column; overflow: hidden; }
+    /* Stacked like Weekly activity: reading on top, listening below, each its share of the bar. */
+    .bar-seg { flex-basis: 0; min-height: 0; }
+    .bar-seg.reading { background: var(--reading); }
+    .bar-seg.listening { background: var(--listening); }
+    .bar-fill.muted { background: var(--border); }
     .bar-col:hover .bar-fill { opacity: .82; }
-    .bar-label { font-size: 10px; color: var(--muted-soft); white-space: nowrap; }
+    /* Fixed height: an empty label (Time of day labels every third hour) must not lower the bar's base. */
+    .bar-label { flex-shrink: 0; height: 14px; line-height: 14px; font-size: 10px; color: var(--muted-soft); white-space: nowrap; }
+    .activity-key { display: flex; justify-content: flex-end; gap: 14px; margin-top: 10px; font-size: 12px; color: var(--muted-soft); }
+    .activity-key span { display: inline-flex; align-items: center; gap: 6px; }
+    .key-swatch { display: inline-block; width: 10px; height: 10px; border-radius: 3px; }
+    .key-swatch.reading { background: var(--reading); }
+    .key-swatch.listening { background: var(--listening); }
+    .key-swatch.both { background: var(--reading); background: color-mix(in srgb, var(--listening) 50%, var(--reading)); }
     .recap-toolbar { display: flex; align-items: center; gap: 10px; }
     .recap-year-btn { background: rgba(255,255,255,.06); border: 1px solid var(--border); color: var(--text);
         border-radius: 8px; width: 30px; height: 30px; cursor: pointer; font-size: 16px; line-height: 1; }
@@ -204,6 +228,9 @@
        never ends partway down the panel or stretches the panel beside it. */
     .books-panel { display: flex; flex-direction: column; }
     .books-panel .scroll-list { flex: 1 1 0; min-height: 360px; max-height: none; }
+    /* Recent sessions likewise: as tall as the panel beside it (at least 300px), scrolling inside. */
+    .recent-panel { display: flex; flex-direction: column; }
+    .recent-panel .recent-list { flex: 1 1 0; min-height: 300px; overflow-y: auto; align-content: start; padding-right: 4px; }
     /* The heatmap keeps its own height beside the taller recent sessions list. */
     #heatmap-panel { align-self: start; }
     .finished-row { display: flex; justify-content: space-between; gap: 12px; padding: 9px 0; border-bottom: 1px solid rgba(255,255,255,.05); }

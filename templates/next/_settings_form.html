@@ -434,7 +434,7 @@
                         <div class="help-text">
                             {% trans trimmed settings_url=url_for('settings') %}BridgeSync-managed KOReader collections are configured per reader in
                             <a href="{{ settings_url }}#users" style="color:#aab4f5;">Settings -> Users -> (user) -> Integrations</a>
-                            under <b>KOReader Collections</b>. Choose Grimmory shelves or Hardcover lists there.{% endtrans %}
+                            under <b>KOReader Collections</b>. Choose Grimmory shelves, Hardcover lists or Calibre custom columns there.{% endtrans %}
                         </div>
                     </div>
 {% if settings_next %}
@@ -1115,6 +1115,11 @@
                             {% if get_bool('HARDCOVER_ANNOTATION_SYNC') %}checked{% endif %}>
                         <label for="hardcover_ann_sync">{{ _('Also post my highlights to Hardcover') }}</label>
                         <div class="help-text">{{ _('Posts KOReader highlights made in the yellow style to your Hardcover highlights.') }}</div>
+                    </div>
+                    <div class="form-group full-width">
+                        <label>{{ _('Highlights export folder') }}</label>
+                        <input type="text" name="HIGHLIGHTS_EXPORT_DIR" value="{{ merged_values.HIGHLIGHTS_EXPORT_DIR }}" placeholder="/data/highlights">
+                        <div class="help-text">{{ _('Readers who turn on Highlights export in My Integrations get a Markdown file per book in their own folder inside this one. Blank uses the highlights folder in your data folder. To export into an Obsidian vault, mount the vault into the container and enter its path here. Files are updated on the Sync highlights every schedule above.') }}</div>
                     </div>
                 </div>
             </div>
@@ -1933,7 +1938,7 @@
                 <div id="ollama_body" class="section-body {% if not ollama_enabled %}collapsed{% endif %}">
                     <div class="full-width">
                         <p class="help-text">
-                            {{ _('Use Ollama, OpenAI, or an OpenAI-compatible local endpoint such as llama-server or llama-swap to improve book-match suggestions and rescue failed audio/text alignments. All features below fall back to existing behavior if the provider is unreachable.') }}
+                            {{ _('Use Ollama, OpenAI, or an OpenAI-compatible local endpoint such as llama-server or llama-swap to improve book-match suggestions, rescue failed audio/text alignments and write Story so far recaps. All features below fall back to existing behavior if the provider is unreachable.') }}
                         </p>
                     </div>
                     <div class="form-group full-width">
@@ -2078,24 +2083,22 @@
                         <label for="ollama_library">{{ _('Use AI to find Grimmory and BookOrbit books that file names and titles miss') }}</label>
                         <div class="help-text">{{ _("When a book can't be found by file name or title, the AI picks it from a shortlist of your library. Not used during regular syncs, so it doesn't slow them down.") }}</div>
                     </div>
-                </div>
-            </div>
-
-            <div class="settings-section">
-                <div class="section-header">
-                    <h3>{{ _('Story so far') }}</h3>
-                </div>
-                <div class="section-body">
                     <div class="checkbox-wrapper full-width">
                         <input type="checkbox" id="story_recap" name="STORY_RECAP_ENABLED" {% if
                             get_bool('STORY_RECAP_ENABLED') %}checked{% endif %}>
                         <label for="story_recap">{{ _('Show a "Story so far" recap and character list on each book page') }}</label>
-                        <div class="help-text">{{ _('Your Ollama server prepares the current part for the furthest reader. Each reader sees only completed parts, using their own ebook or aligned audiobook position. Recaps work independently of the other AI features.') }}</div>
+                        <div class="help-text">{{ _('The AI prepares the current part for the furthest reader. Each reader sees only completed parts, using their own ebook or aligned audiobook position.') }}</div>
+                    </div>
+                    <div class="checkbox-wrapper full-width">
+                        <input type="checkbox" id="story_recap_all_books" name="STORY_RECAP_ALL_BOOKS" {% if
+                            get_bool('STORY_RECAP_ALL_BOOKS') %}checked{% endif %}>
+                        <label for="story_recap_all_books">{{ _('Turn Story so far on for every book') }}</label>
+                        <div class="help-text">{{ _('Each book page has its own Story so far switch. This sets it for books where nobody has used the switch yet. Turn it off to have recaps only for the books you choose, which keeps a paid provider from reading every book you open.') }}</div>
                     </div>
                     <div class="form-group">
                         <label>{{ _('Model for recaps') }}</label>
-                        <input type="text" name="STORY_RECAP_MODEL" value="{{ get_val('STORY_RECAP_MODEL') }}" placeholder="{{ get_val('OLLAMA_CHAT_MODEL') }}">
-                        <small>{% trans trimmed %}Enter an Ollama model name as it appears in <code>ollama list</code>. An empty field uses the chat model above. Configure the model for at least 12,288 context tokens. Long books may need a larger context for the recap.{% endtrans %}</small>
+                        <input type="text" name="STORY_RECAP_MODEL" value="{{ get_val('STORY_RECAP_MODEL') }}" placeholder="{{ get_val('LLM_CHAT_MODEL') or get_val('OLLAMA_CHAT_MODEL') }}">
+                        <small>{{ _('Empty uses the chat model above. Give the model at least 12,288 context tokens; long books may need more. Recaps send most of each book to the model, so on a paid provider they cost more than the other AI features.') }}</small>
                     </div>
                 </div>
             </div>

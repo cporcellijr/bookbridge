@@ -256,6 +256,22 @@ class TestStorygraphClient(unittest.TestCase):
         self.assertEqual(payload["read_status[progress_type]"], "percentage")
         self.assertEqual(payload["read_status[progress_number]"], "42")
 
+    @patch("src.api.storygraph_client.requests.get")
+    @patch("src.api.storygraph_client.requests.post")
+    def test_update_progress_uses_percentage_for_a_placeholder_page_count(self, mock_post, mock_get):
+        # #645: 6.6% of a "1 page" edition posted in pages rounds to page 0.
+        html = """
+        <meta name="csrf-token" content="csrf123" />
+        <input class="read-status-book-num-of-pages" value="1" />
+        """
+        mock_get.return_value = Mock(status_code=200, text=html, headers={})
+        mock_post.return_value = Mock(status_code=200, headers={})
+
+        self.assertTrue(self.client.update_progress("book-1", 0.066))
+        payload = mock_post.call_args.kwargs["data"]
+        self.assertEqual(payload["read_status[progress_type]"], "percentage")
+        self.assertEqual(payload["read_status[progress_number]"], "7")
+
     def test_extract_book_id_from_input_url(self):
         # Direct URL
         self.assertEqual(self.client._extract_book_id_from_input("https://app.thestorygraph.com/books/abc-123-def"), "abc-123-def")

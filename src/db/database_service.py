@@ -47,6 +47,7 @@ from .repositories.kosync_progress import KoSyncProgressMixin
 from .repositories.koreader_stats import KOReaderStatsMixin
 from .repositories.reading_sessions import ReadingSessionsMixin
 from .repositories.annotations import AnnotationsMixin
+from .repositories.audio_bookmarks import AudioBookmarksMixin
 from .repositories.advanced_queries import AdvancedQueriesMixin
 from .repositories.acquisition import AcquisitionMixin
 from .repositories.state import StateMixin
@@ -73,6 +74,7 @@ class DatabaseService(
     KOReaderStatsMixin,
     ReadingSessionsMixin,
     AnnotationsMixin,
+    AudioBookmarksMixin,
     AdvancedQueriesMixin,
     AcquisitionMixin,
     StateMixin,
@@ -599,12 +601,15 @@ class DatabaseService(
 
 
     @staticmethod
-    def compute_annotation_key(datetime_str: str, pos0: str) -> str:
+    def compute_annotation_key(datetime_str: str, pos0: str, point: bool = False) -> str:
         """Stable identity key: md5('<datetime>|<normalized-pos0>'). Both the
         device and the bridge normalize identically so the key survives
-        crengine's xpointer re-serialization."""
+        crengine's xpointer re-serialization. A page bookmark (dog-ear) adds
+        '|dogear', so it never shares an identity with a highlight at the same spot."""
         import hashlib
         raw = f"{datetime_str or ''}|{DatabaseService._normalize_xpointer_for_key(pos0)}"
+        if point:
+            raw += "|dogear"
         return hashlib.md5(raw.encode("utf-8"), usedforsecurity=False).hexdigest()
 
     def migrate_book_data(self, old_abs_id: str, new_abs_id: str):
@@ -631,7 +636,14 @@ class DatabaseService(
                         session.delete(link)
                     else:
                         link.abs_id = new_abs_id
-                
+
+                # A reader's Story so far choice follows the book unless the new mapping has its own.
+                choice = session.query(Book.story_recap).filter(Book.abs_id == old_abs_id).scalar()
+                if choice is not None:
+                    session.query(Book).filter(
+                        Book.abs_id == new_abs_id, Book.story_recap.is_(None)
+                    ).update({Book.story_recap: choice}, synchronize_session=False)
+
                 # Cleanup non-migratable data (Alignment/Hardcover/StoryGraph)
                 from .models import BookAlignment # Import here to avoid circulars if any, though likely safe at top
                 try:

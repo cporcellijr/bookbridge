@@ -23,6 +23,8 @@ from ..models import (
     TranscriptionPreflight,
     BookSyncMarker,
     UserBookFusionLink,
+    UserBookOrbitLink,
+    KosyncUserProgress,
 )
 from src.services.map_quality import ALIGNMENT_QUALITY_REALIGN_THRESHOLD, quality_detail_json, score_map
 from src.utils.time_utils import utcnow
@@ -658,6 +660,81 @@ class BooksMixin:
             self._notify_catalog_change()
         return saved
 
+    def create_book_with_kosync_claim(self, book: Book, user_id: Optional[int],
+                                     *, bookorbit_audio_id: Optional[str] = None) -> Optional[Book]:
+        """Create a hash-selected BookOrbit mapping and its ownership in one transaction.
+
+        The initial insert acquires SQLite's write lock. A competing provider
+        mapping, primary hash, document owner or progress owner vetoes the insert before callbacks
+        or external work. No existing mapping or progress is rewritten.
+        """
+        from sqlalchemy import and_, func, or_
+        from sqlalchemy.exc import IntegrityError
+        from src.utils.config_loader import env_truthy
+
+        if not book.kosync_doc_id or not book.ebook_source_id:
+            return None
+        with self.get_session() as session:
+            book.user_id = user_id
+            session.add(book)
+            try:
+                session.flush()
+            except IntegrityError as exc:
+                session.rollback()
+                if "UNIQUE constraint failed: books.abs_id" not in str(exc.orig):
+                    raise
+                return None
+
+            scoped = session.query(Book.abs_id).filter(Book.abs_id != book.abs_id)
+            shared_match = and_(
+                func.lower(Book.ebook_source) == "bookorbit",
+                Book.ebook_source_id == book.ebook_source_id,
+            )
+            same_ebook = shared_match
+            if user_id is not None:
+                scoped = scoped.join(UserBook, UserBook.abs_id == Book.abs_id).filter(
+                    UserBook.user_id == user_id,
+                ).outerjoin(UserBookOrbitLink, and_(
+                    UserBookOrbitLink.abs_id == Book.abs_id,
+                    UserBookOrbitLink.user_id == user_id,
+                ))
+                same_ebook = or_(
+                    UserBookOrbitLink.ebook_id == book.ebook_source_id,
+                    and_(UserBookOrbitLink.ebook_id.is_(None), shared_match),
+                )
+            if scoped.filter(same_ebook).first() is not None:
+                logger.info("KOSync: BookOrbit ebook %s already mapped for reader %s; new mapping rolled back",
+                            book.ebook_source_id, user_id)
+                session.rollback()
+                return None
+
+            foreign_progress = session.query(KosyncUserProgress.document_hash).filter(
+                KosyncUserProgress.document_hash == book.kosync_doc_id,
+                KosyncUserProgress.user_id != user_id,
+            ).first() if user_id is not None else None
+            if foreign_progress or not self._adopt_kosync_document_in_session(
+                session, book.kosync_doc_id, book.abs_id, owner_user_id=user_id,
+            ):
+                logger.info("KOSync: hash %s claim rejected; new mapping rolled back", book.kosync_doc_id)
+                session.rollback()
+                return None
+
+            members = {user_id} if user_id is not None else set()
+            if env_truthy("SHARE_ALL_BOOKS_WITH_ALL_USERS"):
+                members.update(row[0] for row in session.query(User.id).filter(User.active == 1).all())
+            for uid in members:
+                session.add(UserBook(user_id=uid, abs_id=book.abs_id))
+            if user_id is not None:
+                session.add(UserBookOrbitLink(
+                    user_id=user_id, abs_id=book.abs_id, ebook_id=book.ebook_source_id,
+                    audio_id=bookorbit_audio_id, title=book.abs_title,
+                ))
+            session.flush()
+            session.refresh(book)
+            session.expunge(book)
+        self._notify_catalog_change()
+        return book
+
     def update_book_if_exists(self, book: Book) -> Optional[Book]:
         """Update a book without ever inserting a missing/deleted mapping."""
         with self.get_session() as session:
@@ -702,6 +779,20 @@ class BooksMixin:
         with self.get_session() as session:
             updated = session.query(Book).filter(Book.abs_id == abs_id).update(
                 {"readalong_epub_requested": bool(requested)},
+                synchronize_session=False,
+            )
+            return updated > 0
+
+    def set_story_recap(self, abs_id: str, enabled: Optional[bool]) -> bool:
+        """Turn Story so far on or off for one book; None follows STORY_RECAP_ALL_BOOKS.
+
+        A single-column UPDATE kept out of ``save_book``'s whitelist, like the
+        read-along intent, so no other save can change the reader's choice.
+        Returns True if the book was found.
+        """
+        with self.get_session() as session:
+            updated = session.query(Book).filter(Book.abs_id == abs_id).update(
+                {"story_recap": None if enabled is None else bool(enabled)},
                 synchronize_session=False,
             )
             return updated > 0
@@ -869,7 +960,12 @@ class BooksMixin:
             session.query(BookSyncMarker).filter(
                 BookSyncMarker.abs_id == abs_id
             ).delete(synchronize_session=False)
-            
+            # No ORM relationship cascades this one: deleted books left their
+            # backup maps behind (283 MB of orphans on one install).
+            session.query(BookAlignmentBackup).filter(
+                BookAlignmentBackup.abs_id == abs_id
+            ).delete(synchronize_session=False)
+
             book = session.query(Book).filter(Book.abs_id == abs_id).first()
             if book:
                 session.delete(book)  # Cascade handles states and jobs; reading sessions are kept as history

@@ -18,8 +18,11 @@ def _ebook_is_provider(ebook):
     return bool(getattr(ebook, "source", None) and getattr(ebook, "source", None) != "Local File")
 
 
-def _search_ebooks_with_fallback(term):
+def _search_ebooks_with_fallback(term, fuzzy=False):
     """Search ebooks across the raw + relaxed terms and merge.
+
+    ``fuzzy`` is for searches a person types: providers that support it also
+    return word, typo and ISBN matches. Automatic pairing leaves it off.
 
     The library providers (BookOrbit/Grimmory) use strict title search, so a
     filename-stem term ("Title - Author (2026)") only matches the local file. The
@@ -33,7 +36,7 @@ def _search_ebooks_with_fallback(term):
     fragment = web._punctuation_search_fragment(term)
     query_key = web._punctuation_search_key(term)
     for variant in web._audiobook_search_variants(term):
-        for ebook in get_searchable_ebooks(variant):
+        for ebook in get_searchable_ebooks(variant, fuzzy=fuzzy):
             if (fragment and variant == fragment and variant != term
                     and query_key not in web._punctuation_search_key(
                         getattr(ebook, 'title', None) or ebook.name)):
@@ -177,7 +180,7 @@ def _build_local_ebook_title_index(scan_metadata=None):
 
 def get_searchable_ebooks(
     search_term, inventory_candidates=None, source_states=None,
-    full_refresh=False, local_metadata=None, abs_catalog=None,
+    full_refresh=False, local_metadata=None, abs_catalog=None, fuzzy=False,
 ):
     """Get ebook candidates, optionally collecting undeduped scan inventory."""
     web = _web_server()
@@ -325,7 +328,7 @@ def get_searchable_ebooks(
     if bookorbit_configured:
         try:
             if search_term:
-                bo_books = bookorbit_client.search_ebooks(search_term, include_files=True)
+                bo_books = bookorbit_client.search_ebooks(search_term, include_files=True, fuzzy=fuzzy)
                 local_index = None
             else:
                 if discovery and full_refresh and "audio" not in source_states.get("BookOrbit", {}).get("roles", {}):

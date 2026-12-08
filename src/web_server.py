@@ -443,10 +443,10 @@ def setup_dependencies(app, test_container=None):
     # finished book to the same read-along dispatcher the Forge path uses.
     manager.readalong_intent_dispatcher = forge.generate_readalong_if_requested
     # Story recaps stay one part ahead of each book's furthest reader.
-    from src.api.ollama_client import OllamaClient
+    from src.api.llm_client import create_llm_client
     from src.services.story_recap import StoryRecapPrefetcher
     manager.register_post_cycle_callback(
-        StoryRecapPrefetcher(database_service, lambda: container.ebook_parser(), OllamaClient,
+        StoryRecapPrefetcher(database_service, lambda: container.ebook_parser(), create_llm_client,
                              getattr(manager, "alignment_service", None))
     )
 
@@ -2103,6 +2103,7 @@ def _resolve_web_secret_key() -> str:
 
 
 from src.web.routes.diagnostics import api_diagnostics_send_now, api_diagnostics_opt_in, my_reports, api_diagnostics_submissions
+from src.web.session_cookie import SESSION_COOKIE_NAME, BookBridgeSessionInterface
 
 
 
@@ -2132,11 +2133,15 @@ def create_app(test_container=None):
     TEMPLATE_DIR = os.environ.get('TEMPLATE_DIR', '/app/templates')
     app = Flask(__name__, static_folder=STATIC_DIR, static_url_path='/static', template_folder=TEMPLATE_DIR)
     # Harden the session cookie (it signs the auth identity). SECURE is opt-in so
-    # plain-HTTP LAN deployments still work; enable behind TLS via env.
+    # plain-HTTP LAN deployments still work; enable behind TLS via env. The cookie
+    # has its own name: browsers share cookies across ports, and Flask's default
+    # 'session' is also what Calibre-Web on the same host uses.
     app.config.update(
+        SESSION_COOKIE_NAME=SESSION_COOKIE_NAME,
         SESSION_COOKIE_HTTPONLY=True,
         SESSION_COOKIE_SAMESITE="Lax",
     )
+    app.session_interface = BookBridgeSessionInterface()
     if str(os.environ.get("SESSION_COOKIE_SECURE", "")).strip().lower() in ("true", "1", "yes", "on"):
         app.config["SESSION_COOKIE_SECURE"] = True
 
@@ -2438,10 +2443,22 @@ if __name__ == '__main__':
                 pass
             return min(intervals) if intervals else 0
 
+        def _highlight_export_display_metadata(book):
+            # Name exported highlight files the way the Library names the book.
+            return _resolve_dashboard_display_metadata(
+                book,
+                getattr(book, "audio_title", None) or book.abs_title,
+                "",
+                "",
+                storyteller_meta=_get_cached_storyteller_display_metadata(book),
+            )
+
         annotation_sync_service = AnnotationSyncService(
             database_service,
             ebook_parser=container.ebook_parser(),
             epub_cache_dir=container.epub_cache_dir(),
+            alignment_service=container.alignment_service(),
+            display_metadata=_highlight_export_display_metadata,
         )
         threading.Thread(
             target=run_annotation_sync_daemon,

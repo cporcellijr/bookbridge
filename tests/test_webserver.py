@@ -264,9 +264,13 @@ class CleanFlaskIntegrationTest(unittest.TestCase):
         return discover_template_source(template_name)
 
     def test_story_recap_prefetch_runs_after_each_sync_cycle(self):
-        registered = [type(c.args[0]).__name__ for c in
-                      self.mock_container.mock_sync_manager.register_post_cycle_callback.call_args_list if c.args]
-        self.assertIn("StoryRecapPrefetcher", registered)
+        from src.api.llm_client import create_llm_client
+        prefetchers = [c.args[0] for c in
+                       self.mock_container.mock_sync_manager.register_post_cycle_callback.call_args_list
+                       if c.args and type(c.args[0]).__name__ == "StoryRecapPrefetcher"]
+        self.assertEqual(len(prefetchers), 1)
+        self.assertIs(prefetchers[0].llm_factory, create_llm_client,
+                      "the prefetch builds its client from the configured AI provider")
 
     def test_manifest_rebuild_is_wired_to_catalog_changes_not_sync_cycles(self):
         """The device-sync manifest must be invalidated by catalog changes only.
@@ -2033,10 +2037,10 @@ class CleanFlaskIntegrationTest(unittest.TestCase):
                            source="BookOrbit", source_id="6139"),
         ]
 
-        def audio_search(query):
+        def audio_search(query, fuzzy=False):
             return [audio] if query.lower() in plain.lower() else []
 
-        def ebook_search(query):
+        def ebook_search(query, fuzzy=False):
             return [book for book in ebooks if query.lower() in book.title.lower()]
 
         with patch("src.web.suggestions_audio_catalog.get_searchable_audiobooks", side_effect=audio_search), \
@@ -3379,7 +3383,7 @@ class TestEbookSearchProviderPreference(unittest.TestCase):
         from types import SimpleNamespace
         fname = "Transmutation - Robin T. Hale (2026).epub"
 
-        def fake_search(term):
+        def fake_search(term, fuzzy=False):
             # Only the bare title matches BookOrbit; the filename-stem term hits only the local file.
             if term == "sublimation":
                 return [SimpleNamespace(name=fname, source="BookOrbit", source_id="42")]
@@ -3395,7 +3399,7 @@ class TestEbookSearchProviderPreference(unittest.TestCase):
         import src.web_server as ws
         from types import SimpleNamespace
 
-        def fake_search(term):
+        def fake_search(term, fuzzy=False):
             return [SimpleNamespace(name="OnlyLocal.epub", source="Local File", source_id=None)]
 
         with patch("src.web.suggestions_ebook_catalog.get_searchable_ebooks", side_effect=fake_search):
@@ -3408,7 +3412,7 @@ class TestEbookSearchProviderPreference(unittest.TestCase):
         import src.web_server as ws
         from types import SimpleNamespace
 
-        def fake_search(term):
+        def fake_search(term, fuzzy=False):
             if term == "first time caller":
                 return [SimpleNamespace(name="First Time Caller.epub", source="BookOrbit", source_id="42")]
             return []
@@ -3423,7 +3427,7 @@ class TestEbookSearchProviderPreference(unittest.TestCase):
         import src.web_server as ws
         from types import SimpleNamespace
 
-        def fake_search(term):
+        def fake_search(term, fuzzy=False):
             if term == "First Time Caller":
                 return [SimpleNamespace(name="First Time Caller.epub", source="BookOrbit", source_id="42")]
             return []

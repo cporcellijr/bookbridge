@@ -2403,6 +2403,22 @@ class TestKosyncEndpoints(unittest.TestCase):
         for response in (found, theirs, unknown):
             self.assertEqual(response.headers.get("Cache-Control"), "private, no-store")
 
+    def test_device_book_recap_follows_the_books_switch(self):
+        """A book turned off on its page offers no Story so far on the device and builds nothing."""
+        from src import web_server
+        from src.services.story_recap import StoryRecapService
+        svc = web_server.database_service
+        self._save_claimed_book("abs-recap-off", title="Off Book", ebook_filename="o.epub")
+        svc.save_kosync_document(KosyncDocument(document_hash="9" * 32, linked_abs_id="abs-recap-off"))
+        svc.set_story_recap("abs-recap-off", False)
+        with patch.dict(os.environ, {"OLLAMA_ENABLED": "true", "STORY_RECAP_ENABLED": "true"}), \
+             patch.object(StoryRecapService, "ensure_built", side_effect=AssertionError("built")):
+            sheet = self.client.get(f'/koreader/device-sync/books/by-hash?hash={"9" * 32}',
+                                    headers=self.auth_headers).get_json()
+            off = self.client.get('/koreader/device-sync/books/abs-recap-off/recap', headers=self.auth_headers)
+        self.assertFalse(sheet["recap"])
+        self.assertEqual((off.status_code, off.get_json()), (404, {"state": "off"}))
+
     def test_device_book_recap_gives_story_and_characters_without_parts(self):
         """The plugin's Story so far: the web recap flow, parts left out, off with the web switch."""
         from src import web_server
@@ -2421,6 +2437,8 @@ class TestKosyncEndpoints(unittest.TestCase):
                 "characters": [{"name": "Ann", "role": "protagonist", "description": "Leads.",
                                 "connections": ["Bo's sister"], "aliases": ["A"], "first": 1, "appearances": 3}]}
         previous = os.environ.get("STORY_RECAP_ENABLED")
+        ai = patch.dict(os.environ, {"OLLAMA_ENABLED": "true"})
+        ai.start()
         try:
             os.environ["STORY_RECAP_ENABLED"] = "false"
             sheet_off = self.client.get(f'/koreader/device-sync/books/by-hash?hash={"e" * 32}',
@@ -2430,8 +2448,9 @@ class TestKosyncEndpoints(unittest.TestCase):
             sheet_on = self.client.get(f'/koreader/device-sync/books/by-hash?hash={"e" * 32}',
                                        headers=self.auth_headers).get_json()
             with patch.object(StoryRecapService, "view", return_value=dict(view)) as seen, \
-                 patch.object(StoryRecapService, "ensure_built", return_value=False) as build:
-                found = self.client.get('/koreader/device-sync/books/abs-recap/recap', headers=self.auth_headers)
+                 patch.object(StoryRecapService, "ensure_built", return_value=False) as build, \
+                 patch("src.api.kosync_server.create_llm_client", return_value=MagicMock()) as llm_factory:
+                found =self.client.get('/koreader/device-sync/books/abs-recap/recap', headers=self.auth_headers)
                 theirs = self.client.get('/koreader/device-sync/books/abs-recap-theirs/recap',
                                          headers=self.auth_headers)
             with patch.object(StoryRecapService, "view", side_effect=RuntimeError("ollama down")):
@@ -2445,6 +2464,7 @@ class TestKosyncEndpoints(unittest.TestCase):
             sheet_pdf = self.client.get(f'/koreader/device-sync/books/by-hash?hash={"f" * 32}',
                                         headers=self.auth_headers).get_json()
         finally:
+            ai.stop()
             if previous is None:
                 os.environ.pop("STORY_RECAP_ENABLED", None)
             else:
@@ -2462,6 +2482,7 @@ class TestKosyncEndpoints(unittest.TestCase):
         self.assertAlmostEqual(seen.call_args.args[1], 0.5, msg="the recap follows the reader's furthest position")
         build.assert_called_once()
         self.assertEqual(build.call_args.kwargs, {"ahead": 1}, "the device keeps the web's one-part-ahead build")
+        self.assertTrue(llm_factory.called, "the device recap uses the configured AI provider")
         self.assertEqual(theirs.status_code, 404)
         self.assertEqual((broken.status_code, broken.get_json()), (200, {"state": "unavailable"}))
         self.assertEqual((setup_broken.status_code, setup_broken.get_json()), (200, {"state": "unavailable"}))
@@ -3720,6 +3741,169 @@ class TestKosyncEndpoints(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         start_mock.assert_called()  # prebuilder starts lazily on real use
 
+    def _calibre_manifest(self, *abs_ids):
+        return {
+            "generated_at": 1, "revision": "abc", "delete_mode": "mirror",
+            "books": [
+                {"abs_id": abs_id, "title": abs_id, "filename": f"{abs_id}.epub",
+                 "content_hash": "h1", "download_path": "/x", "size": 1}
+                for abs_id in abs_ids
+            ],
+        }
+
+    def _calibre_library(self):
+        import tempfile
+        from src.services import calibre_columns
+        from tests.test_calibre_columns import build_library
+        library = Path(tempfile.mkdtemp(prefix="calibre_manifest_"))
+        self.addCleanup(shutil.rmtree, library, ignore_errors=True)
+        calibre_columns._cache.clear()
+        self.addCleanup(calibre_columns._cache.clear)
+        return library, build_library(library)
+
+    def _calibre_env(self, library, **extra):
+        env = {
+            "DEVICE_SYNC_COLLECTION_SOURCE": "calibre",
+            "DEVICE_SYNC_CALIBRE_COLUMNS": "#readinglist, #mood",
+            "DEVICE_SYNC_CALIBRE_COLLECTION_PREFIX": "",
+            "CALIBRE_LIBRARY_PATH": str(library),
+        }
+        env.update(extra)
+        return patch.dict(os.environ, env, clear=False)
+
+    def test_device_sync_manifest_calibre_columns_name_collections(self):
+        """Calibre source: CWA and local books get their column values, unvalued
+        linked books Unsorted, unlinked books no shelves, and the prefix applies."""
+        from src.api import kosync_server
+        from src import web_server
+
+        library, _ = self._calibre_library()
+        svc = web_server.database_service
+        admin_id = svc._default_user_id()
+        svc.save_book(Book(abs_id="cal-cwa", abs_title="CWA", ebook_filename="cwa.epub",
+                           ebook_source="CWA", ebook_source_id="1",
+                           status="active", user_id=admin_id))
+        svc.save_book(Book(abs_id="cal-local", abs_title="Local", ebook_filename="local.epub",
+                           status="active", user_id=admin_id))
+        svc.remember_calibre_book_id("local.epub", "2")
+        svc.save_book(Book(abs_id="cal-none", abs_title="None", ebook_filename="none.epub",
+                           status="active", user_id=admin_id))
+        svc.remember_calibre_book_id("none.epub", "3")
+        svc.save_book(Book(abs_id="cal-foreign", abs_title="Foreign", ebook_filename="foreign.epub",
+                           status="active", user_id=admin_id))
+        manifest = self._calibre_manifest("cal-cwa", "cal-local", "cal-none", "cal-foreign")
+        manifest["books"][3]["shelves"] = ["stale"]
+
+        with self._calibre_env(library):
+            scoped = kosync_server._scope_manifest_to_user(manifest, admin_id)
+        by_id = {item["abs_id"]: item for item in scoped["books"]}
+        self.assertEqual(by_id["cal-cwa"]["shelves"], ["Favourites", "Next"])
+        self.assertEqual(by_id["cal-local"]["shelves"], ["Next", "Cozy"])
+        self.assertEqual(by_id["cal-none"]["shelves"], ["Unsorted"])
+        self.assertNotIn("shelves", by_id["cal-foreign"])
+
+        with self._calibre_env(library, DEVICE_SYNC_CALIBRE_COLLECTION_PREFIX="Cal: "):
+            scoped = kosync_server._scope_manifest_to_user(manifest, admin_id)
+        by_id = {item["abs_id"]: item for item in scoped["books"]}
+        self.assertEqual(by_id["cal-local"]["shelves"], ["Cal: Next", "Cal: Cozy"])
+        self.assertEqual(by_id["cal-none"]["shelves"], ["Cal: Unsorted"])
+
+    def test_device_sync_manifest_calibre_empty_columns_leaves_items_untouched(self):
+        from src.api import kosync_server
+        from src import web_server
+
+        library, _ = self._calibre_library()
+        svc = web_server.database_service
+        admin_id = svc._default_user_id()
+        svc.save_book(Book(abs_id="cal-cwa", abs_title="CWA", ebook_filename="cwa.epub",
+                           ebook_source="CWA", ebook_source_id="1",
+                           status="active", user_id=admin_id))
+        with self._calibre_env(library, DEVICE_SYNC_CALIBRE_COLUMNS=""):
+            scoped = kosync_server._scope_manifest_to_user(self._calibre_manifest("cal-cwa"), admin_id)
+        self.assertNotIn("shelves", scoped["books"][0])
+
+    def test_device_sync_manifest_calibre_isolated_for_regular_user(self):
+        """A regular user without their own Calibre settings must not inherit the admin's."""
+        from src.api import kosync_server
+        from src import web_server
+
+        library, _ = self._calibre_library()
+        svc = web_server.database_service
+        member = svc.create_user(f"cal_reader_{time.time_ns()}", "pw", role="user")
+        svc.save_book(Book(abs_id="cal-reader", abs_title="Reader", ebook_filename="r.epub",
+                           ebook_source="CWA", ebook_source_id="1",
+                           status="active", user_id=member.id))
+        with self._calibre_env(library):
+            scoped = kosync_server._scope_manifest_to_user(self._calibre_manifest("cal-reader"), member.id)
+        self.assertNotIn("shelves", scoped["books"][0])
+
+    def test_device_sync_manifest_revision_changes_when_calibre_value_changes(self):
+        import sqlite3
+        from contextlib import closing
+        from src.api import kosync_server
+        from src import web_server
+
+        library, db = self._calibre_library()
+        svc = web_server.database_service
+        admin_id = svc._default_user_id()
+        svc.save_book(Book(abs_id="cal-cwa", abs_title="CWA", ebook_filename="cwa.epub",
+                           ebook_source="CWA", ebook_source_id="3",
+                           status="active", user_id=admin_id))
+        manifest = self._calibre_manifest("cal-cwa")
+        with self._calibre_env(library):
+            before = kosync_server._scope_manifest_to_user(manifest, admin_id)
+            self.assertEqual(before["books"][0]["shelves"], ["Unsorted"])
+            with closing(sqlite3.connect(db)) as conn:
+                conn.execute("INSERT INTO books_custom_column_1_link (book, value) VALUES (3, 1)")
+                conn.commit()
+            stat = db.stat()
+            os.utime(db, ns=(stat.st_atime_ns, stat.st_mtime_ns + 5_000_000_000))
+            after = kosync_server._scope_manifest_to_user(manifest, admin_id)
+        self.assertEqual(after["books"][0]["shelves"], ["Next"])
+        self.assertNotEqual(before["revision"], after["revision"])
+
+    def test_device_sync_manifest_calibre_uses_original_ebook_filename(self):
+        """Device sync delivers the original EPUB, so its Calibre id names the collections."""
+        from src.api import kosync_server
+        from src import web_server
+
+        library, _ = self._calibre_library()
+        svc = web_server.database_service
+        admin_id = svc._default_user_id()
+        svc.save_book(Book(abs_id="cal-orig", abs_title="Orig", ebook_filename="storyteller_orig.epub",
+                           original_ebook_filename="orig.epub", status="active", user_id=admin_id))
+        svc.remember_calibre_book_id("orig.epub", "2")
+        with self._calibre_env(library):
+            scoped = kosync_server._scope_manifest_to_user(self._calibre_manifest("cal-orig"), admin_id)
+        self.assertEqual(scoped["books"][0]["shelves"], ["Next", "Cozy"])
+
+    def test_device_sync_manifest_calibre_outage_keeps_collections(self):
+        """A Calibre or bridge DB outage must not change the manifest, or the device
+        would delete the reader's collections until the outage ends."""
+        from src.api import kosync_server
+        from src import web_server
+
+        library, db = self._calibre_library()
+        svc = web_server.database_service
+        admin_id = svc._default_user_id()
+        svc.save_book(Book(abs_id="cal-cwa", abs_title="CWA", ebook_filename="cwa.epub",
+                           ebook_source="CWA", ebook_source_id="1",
+                           status="active", user_id=admin_id))
+        manifest = self._calibre_manifest("cal-cwa")
+        with self._calibre_env(library):
+            before = kosync_server._scope_manifest_to_user(manifest, admin_id)
+            db.unlink()
+            missing = kosync_server._scope_manifest_to_user(manifest, admin_id)
+            # A bridge DB error leaves items as they came instead of failing the request.
+            with patch.object(svc, "get_calibre_book_id", side_effect=RuntimeError("db down")):
+                broken = kosync_server._scope_manifest_to_user(
+                    {**manifest, "books": [dict(manifest["books"][0], shelves=["Favourites", "Next"])]},
+                    admin_id,
+                )
+        self.assertEqual(before["books"][0]["shelves"], ["Favourites", "Next"])
+        self.assertEqual(missing["books"][0]["shelves"], ["Favourites", "Next"])
+        self.assertEqual(missing["revision"], before["revision"])
+        self.assertEqual(broken["books"][0]["shelves"], ["Favourites", "Next"])
 
 class TestKosyncAuthStubs(unittest.TestCase):
     """Security regression: the KOReader login/create stubs must not disclose
@@ -4216,6 +4400,46 @@ class TestAnnotationExchangeEndpoints(unittest.TestCase):
             json={"device": "A", "device_id": "A1", "books": [{"hash": "h" * 32, "keys": [], "keysComplete": True, "changes": []}]},
         )
         self.assertEqual(response.status_code, 401)
+
+    def test_exchange_negotiates_page_bookmarks(self):
+        from src import web_server
+        from src.api import kosync_server
+        from src.db.models import KoreaderAnnotation
+        url = '/koreader/device-sync/annotations/exchange'
+        dogear = {"datetime": "2026-07-01 11:00:00", "posFormat": "xpointer",
+                  "pos0": "/body/DocFragment[7]/p[4]/text().0", "text": "in Chapter 7"}
+        body = {"device": "KoboA", "device_id": "kobo-a",
+                "books": [{"hash": "f" * 32, "keys": [], "keysComplete": False, "changes": [dogear]}]}
+
+        def stored():
+            with web_server.database_service.get_session() as session:
+                return session.query(KoreaderAnnotation).count()
+
+        with patch.object(kosync_server, "_native_bookmark_sync_enabled", return_value=False):
+            off = self.client.post(url, headers=self.auth_headers, json={**body, "capabilities": ["points"]})
+        self.assertFalse(off.get_json()["points"])
+        self.assertEqual(stored(), 0)
+        with patch.object(kosync_server, "_native_bookmark_sync_enabled", return_value=True):
+            undeclared = self.client.post(url, headers=self.auth_headers, json=body)
+            self.assertTrue(undeclared.get_json()["points"])
+            self.assertEqual(stored(), 0)
+            self.client.post(url, headers=self.auth_headers, json={**body, "capabilities": ["points"]})
+        self.assertEqual(stored(), 1)
+
+    def test_device_ids_reserved_by_the_annotation_hub_are_rejected(self):
+        # "@bookorbit"-style keys hold spoke acks; a device using one would borrow them.
+        for device_id in ("@bookorbit", "@readest"):
+            for url, book in (('/koreader/device-sync/annotations/exchange',
+                               {"hash": "e" * 32, "keys": [], "keysComplete": True, "changes": []}),
+                              ('/koreader/device-sync/annotations/exchange-ack',
+                               {"hash": "e" * 32, "applied": [], "deleted": []})):
+                response = self.client.post(url, headers=self.auth_headers,
+                                            json={"device_id": device_id, "books": [book]})
+                self.assertEqual(response.status_code, 400, (device_id, url))
+        ok = self.client.post('/koreader/device-sync/annotations/exchange', headers=self.auth_headers,
+                              json={"device_id": "kindle@" + "f" * 32, "books": [
+                                  {"hash": "e" * 32, "keys": [], "keysComplete": False, "changes": []}]})
+        self.assertEqual(ok.status_code, 200)
 
     def test_exchange_roundtrip_between_two_devices(self):
         doc = "e" * 32

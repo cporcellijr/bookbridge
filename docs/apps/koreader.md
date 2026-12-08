@@ -45,7 +45,7 @@ Open **Account → Connect a KOReader device** and follow [Connect a KOReader de
 ![My Integrations, KOReader Collections](../assets/guide/app-koreader-collections-account.webp){ .bb-shot loading=lazy }
 
 <div class="bb-callouts" markdown>
-1. **Collection source:** turn your Grimmory shelves or your Hardcover lists into KOReader collections. Needs the Bridge Sync plugin.
+1. **Collection source:** turn your Grimmory shelves, your Hardcover lists or your Calibre custom columns into KOReader collections. Needs the Bridge Sync plugin. For **Calibre Columns**, list the columns to use (for example `#readinglist, #vls`); each value becomes a collection and books with no value go to `Unsorted`.
 </div>
 
 ??? info "Other options"

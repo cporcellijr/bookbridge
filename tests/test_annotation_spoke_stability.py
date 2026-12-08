@@ -25,7 +25,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
@@ -392,6 +392,214 @@ class TestReadestPushLoop(SpokeStabilityBase):
             user_id=None, device_key="kindle", books=[_device_book(self.db)],
         )
         self.assertEqual(len(result["books"][0]["toApply"]["add"]), 1)
+
+class TestUnsentHubEditsSurviveTheSpoke(SpokeStabilityBase):
+    """A hub edit the spoke hasn't taken yet is neither acked as sent nor undone by its pull."""
+
+    def _edit_on_device(self, note):
+        self.db.exchange_koreader_annotations(
+            user_id=None, device_key="kindle",
+            books=[_device_book(self.db, changes=[_device_entry(note=note, datetimeUpdated="2026-07-11 20:00:00")])],
+        )
+
+    def _pending_notes(self, spoke_key, **fields):
+        state = self.db.get_annotation_spoke_state(None, DOC, spoke_key, **fields)
+        return [c.get("note") for c in state["changes"]]
+
+    def _book(self):
+        return SimpleNamespace(abs_id="abs-1", kosync_doc_id=DOC, ebook_filename="book.epub",
+                               original_ebook_filename="book.epub")
+
+    def _bf(self):
+        sync = self._bookfusion_sync()
+        sync._offsets.xpointer_to_offsets.return_value = {
+            "chapter_index": 20, "start_offset": 1691, "end_offset": 1826}
+        return sync
+
+    def test_bookfusion_pull_keeps_a_hub_edit_whose_push_failed(self):
+        row = self._seed_device_row()
+        self._set_bookfusion_id(row.id, 101)
+        self._edit_on_device("hub edit")
+        sync, client = self._bf(), MagicMock()
+        client.update_highlight.return_value = False
+        client.pull_highlights.return_value = ([_bf_item(101)], 1)
+
+        sync._push_for_book(None, client, self._book(), "bf", DOC, "book.epub")
+        sync._pull_for_book(None, client, "bf", DOC, "book.epub")
+
+        self.assertEqual(self.db.get_user_annotations_for_book(None, DOC)[0].note, "hub edit")
+        client.update_highlight.return_value = True
+        sync._push_for_book(None, client, self._book(), "bf", DOC, "book.epub")
+        self.assertEqual(client.update_highlight.call_args[0][1]["note"], "hub edit")
+
+    def test_bookfusion_edit_during_an_update_is_sent_next(self):
+        row = self._seed_device_row()
+        self._set_bookfusion_id(row.id, 101)
+        self._edit_on_device("first")
+        sync, client = self._bf(), MagicMock()
+
+        def update(remote_id, patch):
+            self._edit_on_device("second")
+            return True
+        client.update_highlight.side_effect = update
+        client.pull_highlights.return_value = ([_bf_item(101, note="first")], 1)
+
+        sync._push_for_book(None, client, self._book(), "bf", DOC, "book.epub")
+        sync._pull_for_book(None, client, "bf", DOC, "book.epub")
+
+        self.assertEqual(self.db.get_user_annotations_for_book(None, DOC)[0].note, "second")
+        self.assertEqual(self._pending_notes("@bookfusion", server_id_field="bookfusion_highlight_id",
+                                             version_field="bookfusion_version"), ["second"])
+
+    def test_two_bookfusion_highlights_on_one_quote_keep_their_own_rows(self):
+        self._seed_device_row()
+        sync, client = self._bf(), MagicMock()
+        client.pull_highlights.return_value = (
+            [_bf_item(101, note="one"), _bf_item(102, added_at="2026-07-11T23:47:00Z", note="two")], 2)
+        sync._pull_for_book(None, client, "bf", DOC, "book.epub")
+        sync._pull_for_book(None, client, "bf", DOC, "book.epub")
+        before = {r.bookfusion_highlight_id: (r.note, r.version) for r in self.db.get_user_annotations_for_book(None, DOC)}
+        sync._pull_for_book(None, client, "bf", DOC, "book.epub")
+        after = {r.bookfusion_highlight_id: (r.note, r.version) for r in self.db.get_user_annotations_for_book(None, DOC)}
+        self.assertEqual({k: v[0] for k, v in after.items()}, {101: "one", 102: "two"})
+        self.assertEqual(after, before, "a quiet pull changes nothing")
+
+    def test_bookfusion_pull_keeps_a_koreader_underline(self):
+        self.db.exchange_koreader_annotations(
+            user_id=None, device_key="kindle",
+            books=[_device_book(self.db, changes=[_device_entry(drawer="underscore")])])
+        row = self.db.get_user_annotations_for_book(None, DOC)[0]
+        self._set_bookfusion_id(row.id, 101)
+        client = MagicMock()
+        client.pull_highlights.return_value = ([_bf_item(101)], 1)
+        self._bf()._pull_for_book(None, client, "bf", DOC, "book.epub")
+        row = self.db.get_user_annotations_for_book(None, DOC)[0]
+        self.assertEqual((row.drawer, row.version), ("underscore", 1), "BookFusion has no style to send")
+
+    def test_bookfusion_copy_of_an_audiobook_highlight_reattaches_after_a_lost_reply(self):
+        from src.db.models import KoreaderAnnotation
+        row = self._seed_device_row()
+        with self.db.get_session() as session:
+            generated = session.get(KoreaderAnnotation, row.id)
+            generated.source_device, generated.note = "bookorbit-audio", "\U0001F3A7 Bookmark @ 0:01:00"
+            session.commit()
+        client = MagicMock()
+        client.pull_highlights.return_value = ([_bf_item(101, note="\U0001F3A7 Bookmark @ 0:01:00")], 1)
+        self._bf()._pull_for_book(None, client, "bf", DOC, "book.epub")
+        rows = self.db.get_user_annotations_for_book(None, DOC)
+        self.assertEqual([(r.id, r.bookfusion_highlight_id, r.source_device) for r in rows],
+                         [(row.id, 101, "bookorbit-audio")])
+
+    def test_grimmory_note_pull_keeps_a_koreader_underline(self):
+        self.db.exchange_koreader_annotations(
+            user_id=None, device_key="kindle",
+            books=[_device_book(self.db, changes=[_device_entry(drawer="underscore", note="from web")])])
+        row = self.db.get_user_annotations_for_book(None, DOC)[0]
+        self.db.mark_spoke_annotations_uploaded(
+            None, "@booklore-notes", [row.id], server_id_field="booklore_note_id",
+            version_field="booklore_version", synced_at_field="booklore_synced_at",
+            server_ids_by_annotation_id={row.id: 7})
+        service, resolver = self._grimmory()
+        client = MagicMock()
+        client.get_book_notes.return_value = [{
+            "id": 7, "createdAt": "2026-07-11T18:36:42", "updatedAt": "2026-07-11T18:36:42", "cfi": "cfi",
+            "selectedText": HIGHLIGHT_TEXT, "noteContent": "from web", "chapterTitle": None, "color": "#FFC107"}]
+        service.sync_booklore_notes(None, client, DOC, "22", resolver)
+        row = self.db.get_user_annotations_for_book(None, DOC)[0]
+        self.assertEqual((row.drawer, row.version), ("underscore", 1), "Grimmory notes carry no style")
+
+    def test_grimmory_failed_replacement_keeps_the_highlight(self):
+        row = self._seed_device_row()
+        self.db.mark_spoke_annotations_uploaded(
+            None, "@booklore", [row.id], server_id_field="booklore_server_id",
+            version_field="booklore_version", synced_at_field="booklore_synced_at",
+            server_ids_by_annotation_id={row.id: 101})
+        self._edit_on_device("moved")
+        service, resolver = self._grimmory()
+        client = MagicMock()
+        old = {"id": 101, "createdAt": "2026-07-11T18:36:42Z", "updatedAt": "2026-07-11T18:36:42Z",
+               "cfi": "old-cfi", "text": HIGHLIGHT_TEXT, "note": None, "chapterTitle": None,
+               "color": "#FFC107", "style": "highlight"}
+        client.get_annotations.side_effect = [[old], []]
+        client.delete_annotation.return_value = True
+        client.create_annotation.return_value = None
+        client.get_book_notes.return_value = []
+        with patch("src.services.annotation_sync_service.GrimmoryCFIResolver", return_value=resolver):
+            service.sync_booklore_book(None, client, {"doc_md5": DOC, "book_id": "22", "filename": "book.epub",
+                                                      "title": "Book"})
+        rows = self.db.get_user_annotations_for_book(None, DOC)
+        self.assertEqual([(r.deleted, r.booklore_server_id, r.note) for r in rows], [(False, None, "moved")])
+
+    def test_bookorbit_edit_during_the_exchange_is_sent_next(self):
+        from src.services.annotation_sync_service import AnnotationSyncService
+        self._seed_device_row()
+        client = MagicMock()
+
+        def exchange(user, key, books):
+            self._edit_on_device("second")
+            return {"results": [{"hash": DOC, "toApply": {}, "more": False}], "unmatched": []}
+        client.koreader_exchange_annotations.side_effect = exchange
+
+        AnnotationSyncService(self.db)._exchange_chunk(None, client, "reader", "key", [DOC])
+
+        self.assertEqual(self._pending_notes("@bookorbit"), ["second"])
+
+    def _grimmory(self):
+        from src.services.annotation_sync_service import AnnotationSyncService
+        service = AnnotationSyncService(self.db, ebook_parser=MagicMock(), epub_cache_dir=Path(self.temp_dir))
+        service._resolve_booklore_epub_path = MagicMock(return_value=Path("book.epub"))
+        resolver = MagicMock()
+        resolver.xpointer_range_to_cfi.return_value = "cfi"
+        resolver.cfi_range_to_xpointers.return_value = (DEVICE_POS0, DEVICE_POS1)
+        return service, resolver
+
+    def test_grimmory_edit_during_a_create_is_sent_next_and_not_undone(self):
+        self._seed_device_row()
+        self._edit_on_device("first")
+        service, resolver = self._grimmory()
+        client = MagicMock()
+        remote = {"id": 101, "createdAt": "2026-07-11T18:36:42Z", "updatedAt": "2026-07-11T18:36:42Z", "cfi": "cfi",
+                  "text": HIGHLIGHT_TEXT, "note": "first", "chapterTitle": None, "color": "#FFC107", "style": "highlight"}
+        client.get_annotations.side_effect = [[], [remote]]
+        client.get_book_notes.return_value = []
+
+        def create(*args):
+            self._edit_on_device("second")
+            return {"id": 101}
+        client.create_annotation.side_effect = create
+
+        with patch("src.services.annotation_sync_service.GrimmoryCFIResolver", return_value=resolver):
+            service.sync_booklore_book(None, client, {"doc_md5": DOC, "book_id": "22", "filename": "book.epub",
+                                                      "title": "Book"})
+
+        self.assertEqual(self.db.get_user_annotations_for_book(None, DOC)[0].note, "second")
+        self.assertEqual(self._pending_notes("@booklore", server_id_field="booklore_server_id",
+                                             version_field="booklore_version"), ["second"])
+
+    def test_grimmory_note_edit_during_a_write_back_is_sent_next_and_not_undone(self):
+        row = self._seed_device_row()
+        self.db.mark_spoke_annotations_uploaded(
+            None, "@booklore-notes", [row.id], server_id_field="booklore_note_id",
+            version_field="booklore_version", synced_at_field="booklore_synced_at",
+            server_ids_by_annotation_id={row.id: 7})
+        self._edit_on_device("first")
+        service, resolver = self._grimmory()
+        client = MagicMock()
+        note = {"id": 7, "createdAt": "2026-07-11T18:36:42", "updatedAt": "2026-07-11T18:36:42", "cfi": "cfi",
+                "selectedText": HIGHLIGHT_TEXT, "noteContent": "first", "chapterTitle": None, "color": "#FFC107"}
+        client.get_book_notes.side_effect = [[dict(note, noteContent=None)], [note]]
+
+        def update(note_id, note_content, color):
+            self._edit_on_device("second")
+            return True
+        client.update_book_note.side_effect = update
+
+        service.sync_booklore_notes(None, client, DOC, "22", resolver)
+
+        self.assertEqual(self.db.get_user_annotations_for_book(None, DOC)[0].note, "second")
+        self.assertEqual(self._pending_notes("@booklore-notes", server_id_field="booklore_note_id",
+                                             version_field="booklore_version"), ["second"])
+
 
 
 if __name__ == "__main__":

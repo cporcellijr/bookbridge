@@ -1,3 +1,4 @@
+import base64
 import os
 import requests
 import logging
@@ -297,9 +298,17 @@ class ABSClient:
                 data = r.json() or {}
                 if strict and not isinstance(data, dict):
                     raise RuntimeError("ABS audio search returned an invalid response")
-                items = data.get('book', []) or data.get('libraryItem', []) or data.get('results', []) or []
+                items = list(data.get('book', []) or data.get('libraryItem', []) or data.get('results', []) or [])
                 if strict and len(items) >= 20:
                     raise RuntimeError("ABS audio search may have reached its result limit")
+                if not strict:
+                    # ABS matches books on title/subtitle/ASIN/ISBN only; author and series hits come back separately.
+                    # Their books are re-read through the library filter: series hits embed books with empty authors/series.
+                    series_ids = [((hit or {}).get('series') or {}).get('id') for hit in data.get('series') or []]
+                    author_ids = [(hit or {}).get('id') for hit in data.get('authors') or []]
+                    for group, entity_ids in (('series', series_ids), ('authors', author_ids)):
+                        for entity_id in entity_ids:
+                            items.extend(self._get_filtered_library_items(lib['id'], group, entity_id))
                 hit_count = 0
                 for item in items:
                     lib_item = item.get('libraryItem', item) if isinstance(item, dict) else {}
@@ -327,6 +336,28 @@ class ABSClient:
             if strict:
                 raise
             logger.error(f"ABS: Error searching audiobooks: {e}", exc_info=True)
+            return []
+
+    def _get_filtered_library_items(self, library_id: str, group: str, entity_id: str | None) -> list[dict]:
+        """Minified library items in one ABS filter group (``series``/``authors``), or [] when unavailable."""
+        if not entity_id:
+            return []
+        try:
+            r = self.session.get(
+                f"{self.base_url}/api/libraries/{library_id}/items",
+                params={
+                    'filter': f"{group}.{base64.b64encode(str(entity_id).encode()).decode()}",
+                    'minified': 1,
+                    'limit': 0,
+                },
+                timeout=self.timeout,
+            )
+            if r.status_code != 200:
+                logger.warning(f"ABS Audio Search: Failed to get {group} items (status {r.status_code})")
+                return []
+            return (r.json() or {}).get('results') or []
+        except Exception as e:
+            logger.warning(f"ABS Audio Search: Error getting {group} items: {e}", exc_info=True)
             return []
 
     def get_audio_files(self, item_id):
@@ -996,6 +1027,55 @@ class ABSClient:
         except Exception as e:
             logger.error(f"❌ Failed to sync ABS session progress: {e}", exc_info=True)
             return {"success": False, "code": None, "reason": str(e)}
+
+    def get_bookmarks(self) -> Optional[list[dict]]:
+        """Every bookmark of this user (``[{libraryItemId, title, time, createdAt}]``), None when unreadable.
+
+        Older servers lack ``GET /api/me/bookmarks``; their ``GET /api/me`` carries the same list.
+        """
+        self._update_session_headers()
+        for path, key in (("/api/me/bookmarks", "bookmarks"), ("/api/me", "bookmarks")):
+            try:
+                r = self.session.get(f"{self.base_url}{path}", timeout=self.timeout)
+                if r.status_code != 200:
+                    continue
+                data = r.json()
+                data = data.get(key) if isinstance(data, dict) else data
+                if isinstance(data, list):
+                    # Callers read a missing bookmark as a deletion, so a partly unreadable list is no list.
+                    if all(isinstance(bm, dict) and bm.get("libraryItemId")
+                           and isinstance(bm.get("time"), (int, float)) and not isinstance(bm.get("time"), bool)
+                           for bm in data):
+                        return data
+                    logger.warning("⚠️ ABS bookmark list has unreadable entries; skipping this read")
+                    return None
+            except Exception as e:
+                logger.error(f"❌ Error fetching ABS bookmarks: {e}", exc_info=True)
+        return None
+
+    def _bookmark_request(self, method: str, item_id: str, body: Optional[dict] = None,
+                          time_s: Optional[float] = None) -> bool:
+        self._update_session_headers()
+        suffix = "" if time_s is None else f"/{time_s}"
+        try:
+            r = self.session.request(method, f"{self.base_url}/api/me/item/{item_id}/bookmark{suffix}",
+                                     json=body, timeout=self.timeout)
+            return r.status_code == 200
+        except Exception as e:
+            logger.error(f"❌ ABS bookmark {method} failed: {e}", exc_info=True)
+            return False
+
+    def create_bookmark(self, item_id: str, time_s: int, title: str) -> bool:
+        """Create a bookmark. ABS overwrites the title of one already at that time, so check first."""
+        return self._bookmark_request("POST", item_id, {"time": time_s, "title": title})
+
+    def update_bookmark(self, item_id: str, time_s: float, title: str) -> bool:
+        """Change the title of the bookmark at ``time_s``."""
+        return self._bookmark_request("PATCH", item_id, {"time": time_s, "title": title})
+
+    def delete_bookmark(self, item_id: str, time_s: float) -> bool:
+        """Delete the bookmark at ``time_s``."""
+        return self._bookmark_request("DELETE", item_id, time_s=time_s)
 
     def get_all_progress_raw(self) -> Optional[ABSBulkProgress]:
         """Fetch all user progress in one API call (`mediaProgress` from GET /api/me).

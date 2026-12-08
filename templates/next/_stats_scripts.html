@@ -37,6 +37,8 @@
     const SESSIONS = {% call(n) plural_forms() %}{{ ngettext('{count} session', '{count} sessions', n) }}{% endcall %};
     const UNKNOWN_ERROR = {{ _('Unknown error')|tojson }};
     const UNKNOWN_BOOK = {{ _('Unknown book')|tojson }};
+    const READING_LABEL = {{ _('Reading')|tojson }};
+    const LISTENING_LABEL = {{ _('Listening')|tojson }};
     const UNLINKED = {{ _('Unlinked')|tojson }};
     const NO_ACTIVITY = {{ _('No activity')|tojson }};
     const REQUEST_FAILED = {{ _('Request failed with status {status}')|tojson }};
@@ -84,6 +86,18 @@
             ]
         }
     };
+
+    // Update the colours while keeping the reader's selection in the legend.
+    new MutationObserver(() => {
+        if (!state.chart) return;
+        const colors = chartColors();
+        const { plugins, scales } = state.chart.options;
+        plugins.legend.labels.color = colors.text;
+        scales.x.ticks.color = colors.text;
+        scales.y.ticks.color = colors.text;
+        scales.y.grid.color = colors.grid;
+        state.chart.update("none");
+    }).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
 
     function destroyChart() {
         if (state.chart) {
@@ -290,7 +304,7 @@
 
     function calendarPanelSkeleton() {
         return `
-            <section class="panel">
+            <section class="panel" data-calendar-panel>
                 <div class="panel-head"><h3>${escapeHtml({{ _('Reading calendar')|tojson }})}</h3><span>${escapeHtml({{ _('KOReader books by day')|tojson }})}</span></div>
                 <div class="loading"><span class="spinner" aria-hidden="true"></span><span>${escapeHtml({{ _('Loading monthly reading calendar…')|tojson }})}</span></div>
             </section>
@@ -471,7 +485,7 @@
             return `<section class="panel"><div class="panel-head"><h3>${escapeHtml({{ _('Recent sessions')|tojson }})}</h3><span>${escapeHtml({{ _('No recent activity')|tojson }})}</span></div><div class="empty-state"><h3>${escapeHtml({{ _('Nothing recent yet')|tojson }})}</h3><p>${escapeHtml({{ _('Recent reading or listening sessions will show up here as the bridge receives activity.')|tojson }})}</p></div></section>`;
         }
         return `
-            <section class="panel">
+            <section class="panel recent-panel">
                 <div class="panel-head"><h3>${escapeHtml({{ _('Recent sessions')|tojson }})}</h3><span>${escapeHtml({{ _('Newest activity first')|tojson }})}</span></div>
                 <div class="recent-list">
                     ${sessions.map(session => {
@@ -500,6 +514,47 @@
         }
         now.setHours(0, 0, 0, 0);
         return now;
+    }
+
+    // Reading and listening seconds of a day, month or hour. The single tabs are all one
+    // kind; Combined carries the split (an entry without one counts as reading).
+    function activitySplit(entry) {
+        const total = Number(entry?.seconds || 0);
+        if (state.activeTab === "reading") return { reading: total, listening: 0 };
+        if (state.activeTab === "listening") return { reading: 0, listening: total };
+        const reading = Number(entry?.readingSeconds || 0);
+        const listening = Number(entry?.listeningSeconds || 0);
+        return reading + listening ? { reading, listening } : { reading: total, listening: 0 };
+    }
+
+    // Listening share as a percentage, for the heatmap's blue-to-purple blend.
+    function listeningMix(entry) {
+        const { reading, listening } = activitySplit(entry);
+        return reading + listening ? Math.round((listening / (reading + listening)) * 100) : 0;
+    }
+
+    // " · Reading 2h · Listening 1h" on Combined, nothing on the single tabs.
+    function splitTitle(entry) {
+        if (state.activeTab !== "combined") return "";
+        const { reading, listening } = activitySplit(entry);
+        if (!reading && !listening) return "";
+        return ` · ${READING_LABEL} ${formatDurationLong(reading)} · ${LISTENING_LABEL} ${formatDurationLong(listening)}`;
+    }
+
+    // A bar stacked like Weekly activity: listening at the bottom, reading on top.
+    function activityBar(entry, max) {
+        const secs = Number(entry?.seconds || 0);
+        if (!secs) return `<div class="bar-track"><div class="bar-fill muted" style="height:2%"></div></div>`;
+        const pct = max ? Math.round((secs / max) * 100) : 0;
+        const { reading, listening } = activitySplit(entry);
+        const seg = (kind, value) => (value ? `<span class="bar-seg ${kind}" style="flex-grow:${value}"></span>` : "");
+        return `<div class="bar-track"><div class="bar-fill" style="height:${Math.max(pct, 2)}%">${seg("reading", reading)}${seg("listening", listening)}</div></div>`;
+    }
+
+    function activityKey(withBoth = false) {
+        if (state.activeTab !== "combined") return "";
+        const item = (kind, label) => `<span><i class="key-swatch ${kind}"></i>${escapeHtml(label)}</span>`;
+        return `<div class="activity-key">${item("reading", READING_LABEL)}${withBoth ? item("both", {{ _('Both')|tojson }}) : ""}${item("listening", LISTENING_LABEL)}</div>`;
     }
 
     function heatLevel(seconds, maxSeconds) {
@@ -541,7 +596,7 @@
             title = String(year);
             range = bbFormat(MONTH_RANGE, { start: monthYear(firstDay), end: monthYear(yearEnd) });
         }
-        const map = new Map(entries.map(entry => [entry.date, Number(entry.seconds || 0)]));
+        const map = new Map(entries.map(entry => [entry.date, entry]));
         const maxSeconds = entries.reduce((max, entry) => Math.max(max, Number(entry.seconds || 0)), 0);
         const weeks = [];
         const labels = [];
@@ -558,8 +613,9 @@
                 // Local date: toISOString() would shift it a day east of UTC.
                 const iso = `${current.getFullYear()}-${String(current.getMonth() + 1).padStart(2, "0")}-${String(current.getDate()).padStart(2, "0")}`;
                 const inRange = current >= firstDay && current <= lastDay;
-                const seconds = inRange ? (map.get(iso) || 0) : 0;
-                cells.push({ iso, inRange, seconds, level: inRange ? heatLevel(seconds, maxSeconds) : 0 });
+                const entry = inRange ? map.get(iso) : null;
+                const seconds = Number(entry?.seconds || 0);
+                cells.push({ iso, inRange, seconds, entry, mix: listeningMix(entry), level: inRange ? heatLevel(seconds, maxSeconds) : 0 });
             }
             if (weekStart.getDate() <= 7) {
                 labels.push({ label: weekStart.toLocaleString(undefined, { month: "short" }), index: weeks.length });
@@ -569,7 +625,7 @@
         }
 
         return `
-            <section class="panel" id="heatmap-panel">
+            <section class="panel" id="heatmap-panel" data-activity="${state.activeTab}" style="--mix:${state.activeTab === "listening" ? 100 : state.activeTab === "combined" ? 50 : 0}%">
                 <div class="panel-head"><h3>${escapeHtml(title)}</h3><span>${escapeHtml(readingInteractive ? bbFormat({{ _('{range} · Click a day to see books')|tojson }}, { range }) : range)}</span></div>
                 <div class="heatmap-shell">
                     <div class="heatmap-main">
@@ -578,12 +634,12 @@
                             <div class="heatmap-canvas">
                                 <div class="heatmap-month-track">${labels.map(label => `<span class="heatmap-month-label" style="left:${label.index * 16}px">${escapeHtml(label.label)}</span>`).join("")}</div>
                                 <div class="heatmap-grid">
-                                    ${weeks.map((week, index) => `<div class="heatmap-week"${index === currentWeek ? " data-current-week" : ""}>${week.map(cell => `<button type="button" class="heatmap-cell ${cell.level ? `level-${cell.level}` : ""} ${readingInteractive && cell.inRange ? "is-clickable" : ""}" ${readingInteractive && cell.inRange ? `data-reading-date="${cell.iso}"` : ""} title="${cell.inRange ? `${cell.iso}: ${formatDurationLong(cell.seconds)}` : ""}" ${readingInteractive && cell.inRange ? `aria-label="${escapeHtml(bbFormat({{ _('Show reading books for {date}')|tojson }}, { date: cell.iso }))}"` : 'tabindex="-1" aria-hidden="true"'}></button>`).join("")}</div>`).join("")}
+                                    ${weeks.map((week, index) => `<div class="heatmap-week"${index === currentWeek ? " data-current-week" : ""}>${week.map(cell => `<button type="button" class="heatmap-cell ${cell.level ? `level-${cell.level}` : ""} ${readingInteractive && cell.inRange ? "is-clickable" : ""}" ${cell.level ? `style="--mix:${cell.mix}%"` : ""} ${readingInteractive && cell.inRange ? `data-reading-date="${cell.iso}"` : ""} title="${cell.inRange ? escapeHtml(`${cell.iso}: ${formatDurationLong(cell.seconds)}${splitTitle(cell.entry)}`) : ""}" ${readingInteractive && cell.inRange ? `aria-label="${escapeHtml(bbFormat({{ _('Show reading books for {date}')|tojson }}, { date: cell.iso }))}"` : 'tabindex="-1" aria-hidden="true"'}></button>`).join("")}</div>`).join("")}
                                 </div>
                             </div>
                         </div>
                     </div>
-                    <div class="heatmap-legend"><span>${escapeHtml({{ _('Less')|tojson }})}</span><span class="legend-swatches"><span class="heatmap-cell"></span><span class="heatmap-cell level-1"></span><span class="heatmap-cell level-2"></span><span class="heatmap-cell level-3"></span><span class="heatmap-cell level-4"></span></span><span>${escapeHtml({{ _('More')|tojson }})}</span></div>
+                    <div class="heatmap-legend">${activityKey(true)}<span>${escapeHtml({{ _('Less')|tojson }})}</span><span class="legend-swatches"><span class="heatmap-cell"></span><span class="heatmap-cell level-1"></span><span class="heatmap-cell level-2"></span><span class="heatmap-cell level-3"></span><span class="heatmap-cell level-4"></span></span><span>${escapeHtml({{ _('More')|tojson }})}</span></div>
                 </div>
             </section>
         `;
@@ -598,9 +654,17 @@
         scroller.scrollLeft = weekRight - scroller.clientWidth;
     }
 
+    // Axis and legend colours come from the theme, so they show on the day theme as well as the night one.
+    function chartColors() {
+        const css = getComputedStyle(document.documentElement);
+        const read = (name, fallback) => css.getPropertyValue(name).trim() || fallback;
+        return { text: read("--text-2", "#A9AEBA"), grid: read("--line", "#232936") };
+    }
+
     function renderChart(dataset) {
         const canvas = document.getElementById("activity-chart");
         if (!canvas) return;
+        const colors = chartColors();
 
         const rows = Array.isArray(dataset.daily) ? dataset.daily : [];
         const labels = rows.map(row => formatDateLabel(row.date));
@@ -632,15 +696,15 @@
                 maintainAspectRatio: false,
                 interaction: { mode: "index", intersect: false },
                 plugins: {
-                    legend: { labels: { color: "rgba(255,255,255,.78)" } },
+                    legend: { labels: { color: colors.text } },
                     tooltip: { callbacks: { label(context) { return `${context.dataset.label}: ${formatDurationLong(context.parsed.y || 0)}`; } } }
                 },
                 scales: {
-                    x: { ticks: { color: "rgba(255,255,255,.62)" }, grid: { display: false } },
+                    x: { ticks: { color: colors.text }, grid: { display: false } },
                     y: {
                         beginAtZero: true,
-                        ticks: { color: "rgba(255,255,255,.62)", callback(value) { return formatDurationLong(value); } },
-                        grid: { color: "rgba(255,255,255,.08)" }
+                        ticks: { color: colors.text, callback(value) { return formatDurationLong(value); } },
+                        grid: { color: colors.grid }
                     }
                 }
             }
@@ -673,10 +737,9 @@
             : n => String(n);
         const bars = hours.map(h => {
             const secs = Number(h.seconds || 0);
-            const pct = max ? Math.round((secs / max) * 100) : 0;
-            return `<div class="bar-col" title="${h.hour}:00 · ${escapeHtml(formatDurationLong(secs))}"><div class="bar-fill ${secs ? "" : "muted"}" style="height:${Math.max(pct, 2)}%"></div><div class="bar-label">${h.hour % 3 === 0 ? hr(h.hour) : ""}</div></div>`;
+            return `<div class="bar-col" title="${h.hour}:00 · ${escapeHtml(formatDurationLong(secs) + splitTitle(h))}">${activityBar(h, max)}<div class="bar-label">${h.hour % 3 === 0 ? hr(h.hour) : ""}</div></div>`;
         }).join("");
-        return `<section class="panel"><div class="panel-head"><h3>${escapeHtml({{ _('Time of day')|tojson }})}</h3><span>${escapeHtml(bbFormat({{ _('Peak around {hour}')|tojson }}, { hour: hr(peak.hour) }))}</span></div><div class="bar-row">${bars}</div></section>`;
+        return `<section class="panel"><div class="panel-head"><h3>${escapeHtml({{ _('Time of day')|tojson }})}</h3><span>${escapeHtml(bbFormat({{ _('Peak around {hour}')|tojson }}, { hour: hr(peak.hour) }))}</span></div><div class="bar-row">${bars}</div>${activityKey()}</section>`;
     }
 
     function booksListPanel(dataset) {
@@ -701,9 +764,8 @@
         const labels = Array.from({ length: 12 }, (_, i) => monthNarrow(i));
         const bars = months.map((mo, i) => {
             const secs = Number(mo.seconds || 0);
-            const pct = max ? Math.round((secs / max) * 100) : 0;
             const fin = mo.finished ? " · " + bbFormat({{ _('{count} finished')|tojson }}, { count: mo.finished }) : "";
-            return `<div class="bar-col" title="${escapeHtml(monthFull(i))}: ${escapeHtml(formatDurationLong(secs))}${escapeHtml(fin)}"><div class="bar-fill ${secs ? "" : "muted"}" style="height:${Math.max(pct, 2)}%"></div><div class="bar-label">${labels[i]}</div></div>`;
+            return `<div class="bar-col" title="${escapeHtml(monthFull(i))}: ${escapeHtml(formatDurationLong(secs) + splitTitle(mo))}${escapeHtml(fin)}">${activityBar(mo, max)}<div class="bar-label">${labels[i]}</div></div>`;
         }).join("");
         const years = Array.isArray(recap.availableYears) ? recap.availableYears : [];
         const minYear = years.length ? years[0] : recap.year;
@@ -730,6 +792,7 @@
                 <article class="summary-card"><div class="summary-card-label">${escapeHtml({{ _('Finished')|tojson }})}</div><div class="summary-card-value">${recap.booksFinished || 0}</div><div class="summary-card-sub">${escapeHtml({{ _('Books completed')|tojson }})}</div></article>
             </div>
             <div class="bar-row">${bars}</div>
+            ${activityKey()}
             ${finishedBlock}
         `;
     }
@@ -781,7 +844,8 @@
 
         const booksPanel = booksListPanel(dataset);
         const recapPanel = yearlyRecapPanel(dataset);
-        const hourPanel = state.activeTab !== "listening" ? hourHistogramPanel(dataset) : "";
+        const hourPanel = hourHistogramPanel(dataset);
+        // Every tab ends with the year heatmap in a row of its own, so its 53 weeks fit without scrolling.
 
         dashboardRoot.innerHTML = `
             <section class="dashboard-shell">
@@ -792,17 +856,17 @@
                     ${summaryCards(dataset)}
                 </div>
                 ${(booksPanel || recapPanel) ? `<div class="insights-grid">${booksPanel}${recapPanel}</div>` : ""}
-                ${hourPanel ? `<div class="insights-grid">${hourPanel}</div>` : ""}
-                <div class="insights-grid">
-                    ${recentSessions(dataset)}
-                    ${state.activeTab === "reading" ? calendarPanelSkeleton() : heatmap(dataset)}
-                </div>
+                ${state.activeTab === "reading"
+                    ? `${hourPanel ? `<div class="insights-grid">${hourPanel}</div>` : ""}
+                       <div class="insights-grid">${recentSessions(dataset)}${calendarPanelSkeleton()}</div>`
+                    : `<div class="insights-grid">${hourPanel}${recentSessions(dataset)}</div>`}
+                <div class="insights-grid">${heatmap(dataset)}</div>
             </section>
         `;
         renderChart(dataset);
         scrollHeatmapToCurrentWeek();
         if (state.activeTab === "reading") {
-            const container = dashboardRoot.querySelector(".insights-grid:last-child .panel:last-child");
+            const container = dashboardRoot.querySelector("[data-calendar-panel]");
             loadReadingCalendarMonth(state.readingCalendarMonth)
                 .then(payload => {
                     if (!container || state.activeTab !== "reading") return;

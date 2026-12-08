@@ -27,7 +27,7 @@ import threading
 import uuid
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 from difflib import SequenceMatcher
 from urllib.parse import quote, urlencode
 
@@ -48,6 +48,11 @@ logger = logging.getLogger(__name__)
 _CACHE_TTL = 3600
 _REFRESH_COOLDOWN = 300
 _DETAIL_TTL = 3600
+_MANIFEST_VERSION_CHECK_SECONDS = 600
+_MANIFEST_PAGE_SIZE = 200
+_MANIFEST_MAX_PAGES = 10000
+_manifest_refused_logins: set[tuple] = set()
+_manifest_refused_lock = threading.Lock()
 # Login is throttled to 5/min; the JWT lives 15 min. Cache it for 14 min so a
 # normal poll cadence never re-logs-in, and refresh just ahead of expiry.
 _TOKEN_MAX_AGE = 840
@@ -129,6 +134,10 @@ class _MultipartFileBody:
         return b""
 
 
+class BookOrbitHashUnresolved(RuntimeError):
+    """Reachable BookOrbit evidence is ambiguous or insufficient to link a hash."""
+
+
 class BookOrbitClient:
     def __init__(self, ollama_client=None, credentials: dict = None):
         self.ollama_client = ollama_client
@@ -141,6 +150,14 @@ class BookOrbitClient:
 
         self._book_cache: dict = {}        # id -> light book info
         self._filename_index: dict = {}    # filename.lower() -> id (lazily filled)
+        self._hash_index: dict = {}        # current hash -> set of (book id, file id)
+        self._hash_files: dict = {}        # book id -> file metadata
+        self._manifest_lock = threading.Lock()
+        self._manifest_identity: Optional[tuple] = None
+        self._manifest_index: Optional[dict] = None
+        self._manifest_version: Optional[str] = None
+        self._manifest_checked_at: float = 0
+        self._manifest_valid = False
         # Memoized LLM rescue verdicts (query -> book id or None); never feeds
         # _filename_index, which is reserved for filename-confirmed matches.
         self._llm_match_cache: dict = {}
@@ -427,8 +444,10 @@ class BookOrbitClient:
         return {
             "id": book_id,
             "title": (book.get("title") or "").strip(),
+            "subtitle": (book.get("subtitle") or "").strip(),
             "authors": self._format_authors(book.get("authors")),
             "language": str(book.get("language") or "").strip(),
+            "isbn13": book.get("isbn13"),
             "seriesName": book.get("seriesName"),
             "seriesIndex": book.get("seriesIndex"),
             "seriesId": book.get("seriesId"),
@@ -575,6 +594,8 @@ class BookOrbitClient:
         with self._cache_lock:
             self._book_cache = {}
             self._filename_index = {}
+            self._hash_index.clear()
+            self._hash_files.clear()
             self._detail_cache = {}
             self._audiobook_manifests = {}
             self._audiobook_playback_states = {}
@@ -618,7 +639,8 @@ class BookOrbitClient:
     # BookOrbit's GET /books/search rejects limit > 20 with HTTP 400.
     _SEARCH_MAX_LIMIT = 20
 
-    def _search_raw(self, query: str, limit: int = 20, *, strict: bool = False) -> list:
+    def _search_raw(self, query: str, limit: int = 20, *, strict: bool = False,
+                    allow_full: bool = False) -> list:
         """BookOrbit metadata search. Uses GET /books/search?q=. POST /books/query
         supports a `q` field; the old `search` field is a no-op. Returns hit dicts
         shaped ``{id, title, authors, libraryName, formats:[...]}`` (no filename)."""
@@ -633,9 +655,36 @@ class BookOrbitClient:
         data = self._parse_json(resp)
         if strict and not isinstance(data, list):
             raise RuntimeError("BookOrbit catalog search returned an invalid response")
-        if strict and len(data) >= limit:
-            raise RuntimeError("BookOrbit catalog search may have reached its result limit")
+        if strict and not allow_full and len(data) >= limit:
+            raise BookOrbitHashUnresolved("BookOrbit catalog search may have reached its result limit")
         return data if isinstance(data, list) else []
+
+    def _with_catalog_hits(self, hits: list, query: str, kind: str, limit: int) -> list:
+        """``hits`` plus cached-listing books of ``kind`` a typed search matches, best first.
+
+        BookOrbit's own search wants the words as one phrase from one field, so
+        "author title number" finds nothing; the cached listing fills that gap.
+        Typo matches count only when no book has every word as typed, so
+        "trailer" does not also list every "A Thriller".
+        """
+        from src.utils.string_utils import catalog_search_score
+
+        seen = {str(hit.get("id")) for hit in hits if isinstance(hit, dict)}
+        books = [info for info in self.get_all_books() if self._info_offers_kind(info, kind)]
+
+        def score(info: dict, typos: bool) -> float:
+            return catalog_search_score(
+                query, info.get("title"), info.get("subtitle"), info.get("authors"),
+                info.get("seriesName"), info.get("seriesIndex"), isbn=info.get("isbn13"), typos=typos,
+            )
+
+        scored = [(s, info) for info in books if (s := score(info, False))]
+        if not hits and not scored:
+            scored = [(s, info) for info in books if (s := score(info, True))]
+        scored = [(s, info) for s, info in scored if str(info.get("id")) not in seen]
+        scored.sort(key=lambda pair: (-pair[0], pair[1].get("title") or ""))
+        fmt_key = "ebookFormat" if kind == "ebook" else "audioFormat"
+        return hits + [dict(info, formats=[info.get(fmt_key)]) for _score, info in scored[:limit]]
 
     @staticmethod
     def _hit_is_ebook(hit: dict) -> bool:
@@ -651,15 +700,20 @@ class BookOrbitClient:
         Returns raw hit dicts ``{id, title, authors, formats:[...]}``."""
         return self._search_raw(search_term, limit)
 
-    def search_ebooks(self, search_term: str, limit: int = 20, *, strict: bool = False, include_files: bool = False) -> list:
+    def search_ebooks(self, search_term: str, limit: int = 20, *, strict: bool = False,
+                      include_files: bool = False, fuzzy: bool = False) -> list:
         """Targeted server-side ebook search for the manual-match picker.
 
         Mirrors BookloreClient.search_books: query BookOrbit's metadata search,
         keep ebook-format hits, and enrich just those few with their filename.
         Returns normalized metadata including language when BookOrbit supplies it.
+        ``fuzzy`` (searches a person types only) adds word, typo and ISBN matches
+        from the cached listing; it is ignored with ``strict``.
         """
         out = []
         hits = self._search_raw(search_term, limit, strict=True) if strict else self._search_raw(search_term, limit)
+        if fuzzy and not strict:
+            hits = self._with_catalog_hits(hits, search_term, "ebook", limit)
         for hit in hits:
             if not isinstance(hit, dict) or not self._hit_is_ebook(hit):
                 continue
@@ -684,14 +738,16 @@ class BookOrbitClient:
                 raise RuntimeError("BookOrbit ebook search result could not be verified")
         return out
 
-    def search_audiobooks(self, search_term: str, limit: int = 20, *, strict: bool = False) -> list:
+    def search_audiobooks(self, search_term: str, limit: int = 20, *, strict: bool = False,
+                          fuzzy: bool = False) -> list:
         """Audiobook picker search: ``{id, title, authors, duration_seconds, num_files}``.
 
         With a query, runs the server-side metadata search, keeps audio-format
         hits, and enriches just those few with duration/track-count from the
         per-book detail. An empty query lists every cached audiobook WITHOUT
         detail enrichment (a detail call per book would hit the request
-        throttle on a large library — mirrors get_all_ebooks).
+        throttle on a large library — mirrors get_all_ebooks). ``fuzzy`` works
+        as in ``search_ebooks``.
         Returns dicts with keys: id, title, authors, duration_seconds, num_files,
         total_size_bytes, subtitle, language, seriesName, seriesIndex.
         """
@@ -714,6 +770,8 @@ class BookOrbitClient:
 
         out = []
         hits = self._search_raw(safe_term, limit, strict=True) if strict else self._search_raw(safe_term, limit)
+        if fuzzy and not strict:
+            hits = self._with_catalog_hits(hits, safe_term, "audiobook", limit)
         for hit in hits:
             if not isinstance(hit, dict) or not self._hit_is_audiobook(hit):
                 continue
@@ -797,6 +855,12 @@ class BookOrbitClient:
         if strict and (resp is None or resp.status_code not in (200, 404)):
             raise RuntimeError("BookOrbit book detail could not be read")
         if resp is None or resp.status_code != 200:
+            if resp is not None and resp.status_code == 404:
+                with self._cache_lock:
+                    self._replace_ebook_hashes(book_id, [])
+                    for key in list(self._detail_cache):
+                        if str(key) == str(book_id):
+                            self._detail_cache.pop(key, None)
             return None if strict else fallback
         detail = self._parse_json(resp)
         if not isinstance(detail, dict):
@@ -805,11 +869,110 @@ class BookOrbitClient:
             return fallback
         with self._cache_lock:
             self._detail_cache[book_id] = (time.time(), detail)
+            if detail.get("id") is None or str(detail["id"]) == str(book_id):
+                self._replace_ebook_hashes(book_id, self.ebook_hash_files(detail))
+            else:
+                self._replace_ebook_hashes(book_id, [])
             # Opportunistically index filenames we now know about.
             for f in detail.get("files") or []:
                 if isinstance(f, dict) and f.get("filename"):
                     self._filename_index[f["filename"].lower()] = book_id
         return detail
+
+    @staticmethod
+    def ebook_hash_files(detail: dict) -> list[dict]:
+        """Return safe ebook file identities and their current content hashes."""
+        files = (detail.get("files") or []) if isinstance(detail, dict) else []
+        result = []
+        for f in files:
+            if not isinstance(f, dict) or str(f.get("format") or "").lower() not in _EBOOK_FORMATS:
+                continue
+            file_id, name = f.get("id"), f.get("filename")
+            if (not isinstance(file_id, (str, int)) or isinstance(file_id, bool)
+                    or not str(file_id).isdigit() or not isinstance(name, str)
+                    or not name or Path(name).name != name or chr(92) in name or name in (".", "..")):
+                continue
+            value = f.get("fileHash")
+            identity = {"fileId": int(file_id), "filename": name,
+                        "fileHash": value.lower() if isinstance(value, str) and value else None}
+            version = f.get("contentVersion")
+            if isinstance(version, str) and version:
+                identity["contentVersion"] = version
+            result.append(identity)
+        return result
+
+    def _replace_ebook_hashes(self, book_id, files: list[dict]) -> None:
+        """Replace a book's hash entries while holding the cache lock."""
+        book_id = str(book_id)
+        for f in self._hash_files.pop(book_id, []):
+            h = f["fileHash"]
+            if h and h in self._hash_index:
+                self._hash_index[h].discard((book_id, f["fileId"]))
+                if not self._hash_index[h]:
+                    del self._hash_index[h]
+        if files:
+            self._hash_files[book_id] = files
+        for f in files:
+            if f["fileHash"]:
+                self._hash_index.setdefault(f["fileHash"], set()).add((book_id, f["fileId"]))
+
+    def is_ebook_hash_ambiguous(self, doc_hash: str) -> bool:
+        """Whether fetched details associate this hash with multiple books."""
+        with self._cache_lock:
+            h = doc_hash.lower()
+            books = {str(bid) for bid, _ in self._hash_index.get(h, set())}
+            books.update(str(bid) for bid, _ in (self._manifest_index or {}).get(h, set()))
+            return len(books) > 1
+
+    @staticmethod
+    def _choose_hash_file(files: list[dict], filename: Optional[str] = None) -> Optional[dict]:
+        if not files:
+            return None
+        name = Path(filename).name.lower() if filename else None
+        return min(files, key=lambda f: (f["filename"].lower() != name, f["fileId"]))
+
+    def find_ebook_by_hash(self, doc_hash: str, *, filename: Optional[str] = None) -> Optional[dict]:
+        """Find a current content hash in this reader's already fetched details."""
+        if not doc_hash:
+            return None
+        h = doc_hash.lower()
+        with self._cache_lock:
+            entries = self._hash_index.get(h, set())
+            books = {bid for bid, _ in entries}
+            if self.is_ebook_hash_ambiguous(h):
+                logger.info("BookOrbit: content hash %s is ambiguous across books; not linking", h)
+                return None
+            if not books:
+                return None
+            bid = next(iter(books))
+            selected = self._choose_hash_file(
+                [f for f in self._hash_files[bid] if f["fileHash"] == h], filename,
+            )
+            return {"id": int(bid) if bid.isdigit() else bid,
+                    "fileId": selected["fileId"], "filename": selected["filename"]} if selected else None
+
+    def confirm_ebook_hash_match(self, match: dict, doc_hash: str, *,
+                                 verify_missing_hash: Optional[Callable[[dict], bool]] = None) -> Optional[dict]:
+        """Revalidate a candidate's exact file and visibility before persisting it."""
+        if not match or match.get("id") is None or match.get("fileId") is None:
+            return None
+        if self.is_ebook_hash_ambiguous(doc_hash):
+            return None
+        bid = match["id"]
+        detail = self.get_book_detail(bid, force=True, strict=True)
+        if not detail or (detail.get("id") is not None and str(detail["id"]) != str(bid)):
+            return None
+        for f in self.ebook_hash_files(detail):
+            if str(f["fileId"]) != str(match["fileId"]):
+                continue
+            if f["fileHash"] == doc_hash.lower():
+                if not self.is_ebook_hash_ambiguous(doc_hash):
+                    return {"id": bid, **f}
+            elif not f["fileHash"] and "fileHash" in match and match["fileHash"] is None:
+                candidate = {"id": bid, **f}
+                if verify_missing_hash is not None and verify_missing_hash(candidate):
+                    return candidate
+        return None
 
     @staticmethod
     def _primary_file(detail: dict, kind: Optional[str] = None) -> Optional[dict]:
@@ -1302,6 +1465,23 @@ class BookOrbitClient:
     # Resolution
     # ------------------------------------------------------------------
 
+    def get_recently_read(self, limit: int = 20) -> Optional[list]:
+        """This account's most recently read or listened books, newest first.
+
+        One ``POST /books/query`` sorted by BookOrbit's own last-read time (ebook
+        progress, audio progress and reading sessions). Rows carry no timestamp, only
+        the merged ``readingProgress`` and ``readStatus``. None when the request fails.
+        """
+        resp = self._make_request("POST", "/api/v1/books/query", {
+            "pagination": {"page": 0, "size": limit},  # pages count from 0 (offset = page*size)
+            "sort": [{"field": "lastReadAt", "dir": "desc"}],
+        })
+        if resp is None or resp.status_code not in (200, 201):
+            return None
+        data = self._parse_json(resp)
+        items = data.get("items") if isinstance(data, dict) else None
+        return items if isinstance(items, list) else None
+
     def get_book_by_id(self, book_id, allow_refresh: bool = True) -> Optional[dict]:
         if book_id is None:
             return None
@@ -1315,8 +1495,14 @@ class BookOrbitClient:
                 return self._book_cache.get(book_id)
         return None
 
-    def find_book_by_filename(self, ebook_filename: str, allow_refresh: bool = True) -> Optional[dict]:
+    def find_book_by_filename(self, ebook_filename: str, allow_refresh: bool = True,
+                              *, content_hash: Optional[str] = None,
+                              verify_missing_hash: Optional[Callable[[dict], bool]] = None,
+                              extra_candidates: tuple[dict, ...] = ()) -> Optional[dict]:
         """Best-effort filename → book resolution.
+
+        In content mode a current hash takes precedence over the name; a file
+        with a different known hash cannot match, including through LLM rescue.
 
         Search hits omit filenames, so we run the metadata search (GET
         /books/search?q=) on the filename stem and confirm against each
@@ -1327,6 +1513,7 @@ class BookOrbitClient:
         - the portion before the first " - " (often the title)
         - stem with leading volume/series prefix AND trailing year both stripped
         - the portion before the first " - " of the above
+        - the title before an underscore-space subtitle separator in that stem
         - stem with leading volume/series prefix stripped
         - the portion before the first " - " of the above
         - stem with trailing parenthesised year stripped
@@ -1337,7 +1524,14 @@ class BookOrbitClient:
         target_name = Path(ebook_filename).name.lower()
         with self._cache_lock:
             indexed = self._filename_index.get(target_name)
-        if indexed is not None:
+            named_ids = [bid for bid, files in self._hash_files.items()
+                         if any(f["filename"].lower() == target_name for f in files)] if content_hash else []
+        if content_hash:
+            content_hash = content_hash.lower()
+            if self.is_ebook_hash_ambiguous(content_hash):
+                return None
+            cached = self.find_ebook_by_hash(content_hash, filename=ebook_filename)
+        elif indexed is not None:
             return self.get_book_by_id(indexed) or {"id": indexed}
 
         if not allow_refresh:
@@ -1346,6 +1540,18 @@ class BookOrbitClient:
         stem = Path(ebook_filename).stem
         target_stem_norm = self._normalize_string(stem)
         seen_ids = set()
+        search_capped = False
+        hash_matches = []
+        legacy_matches = []
+        extra_file_ids = {(str(f["id"]), str(f["fileId"])) for f in extra_candidates}
+        seeds = []
+        if content_hash:
+            seeds = [{"id": f["id"]} for f in extra_candidates]
+            seeds.extend({"id": int(bid) if bid.isdigit() else bid} for bid in named_ids)
+            if cached:
+                seeds.append({"id": cached["id"]})
+            if indexed is not None:
+                seeds.append({"id": indexed})
 
         def _add_query(qs: list[str], q: str) -> None:
             q = q.strip()
@@ -1371,6 +1577,9 @@ class BookOrbitClient:
         if " - " in stem_no_both:
             _add_query(queries, stem_no_both.split(" - ", 1)[0].strip())
 
+        if "_ " in stem_no_both:
+            _add_query(queries, stem_no_both.split("_ ", 1)[0])
+
         stem_no_series = _strip_leading_series(stem)
         _add_query(queries, stem_no_series)
         if " - " in stem_no_series:
@@ -1389,19 +1598,92 @@ class BookOrbitClient:
         # the first " - " (usually the title), plus the derived variants above,
         # confirming by the real filename.
         for q in queries:
-            for hit in self._search_raw(q, limit=20):
-                if not isinstance(hit, dict) or hit.get("id") in seen_ids:
+            try:
+                hits = (self._search_raw(q, limit=20, strict=True, allow_full=True) if content_hash
+                        else self._search_raw(q, limit=20))
+            except BookOrbitHashUnresolved:
+                raise
+            except Exception as exc:
+                if content_hash and (seeds or seen_ids):
+                    raise BookOrbitHashUnresolved("candidate search failed") from exc
+                raise
+            if content_hash:
+                if not isinstance(hits, list):
+                    raise BookOrbitHashUnresolved("candidate search incomplete")
+                search_capped = search_capped or len(hits) >= 20
+                if not seen_ids:
+                    hits = [*seeds, *hits]
+            for hit in hits:
+                if not isinstance(hit, dict) or hit.get("id") is None:
+                    if content_hash:
+                        raise BookOrbitHashUnresolved("candidate search returned invalid book")
                     continue
-                seen_ids.add(hit.get("id"))
-                detail = self.get_book_detail(hit.get("id"))
-                if not detail:
+                bid = hit["id"]
+                key = str(bid) if content_hash else bid
+                if key in seen_ids:
+                    continue
+                seen_ids.add(key)
+                try:
+                    detail = (self.get_book_detail(bid, force=True, strict=True) if content_hash
+                              else self.get_book_detail(bid))
+                except Exception as exc:
+                    if content_hash:
+                        raise BookOrbitHashUnresolved("candidate detail failed") from exc
+                    raise
+                if detail is None or (not content_hash and not detail):
+                    continue
+                if content_hash:
+                    if (detail.get("id") is not None and str(detail["id"]) != str(bid)
+                            or not isinstance(detail.get("files"), list)):
+                        raise BookOrbitHashUnresolved("candidate detail incomplete")
+                    for f in self.ebook_hash_files(detail):
+                        candidate = {"id": hit["id"], "title": hit.get("title"), **f}
+                        if f["fileHash"] == content_hash:
+                            hash_matches.append(candidate)
+                        elif not f["fileHash"] and (
+                            f["filename"].lower() == target_name
+                            or self._normalize_string(Path(f["filename"]).stem) == target_stem_norm
+                            or (str(bid), str(f["fileId"])) in extra_file_ids
+                        ):
+                            legacy_matches.append(candidate)
                     continue
                 for f in detail.get("files") or []:
                     fname = (f.get("filename") or "") if isinstance(f, dict) else ""
                     if not fname:
                         continue
                     if fname.lower() == target_name or self._normalize_string(Path(fname).stem) == target_stem_norm:
-                        return {"id": hit.get("id"), "title": hit.get("title")}
+                        return {"id": hit.get("id"), "title": hit.get("title"), "fileId": f.get("id")}
+
+        if content_hash:
+            if self.is_ebook_hash_ambiguous(content_hash) or len({str(f["id"]) for f in hash_matches}) > 1:
+                logger.info("BookOrbit: content hash %s is ambiguous across books; not linking", content_hash)
+                return None
+            # A partial index is not proof of uniqueness. All reachable search
+            # candidates have now been inspected, including the cached hit. An
+            # exact hash in a capped result page is still exact (callers sweep
+            # for rivals); an absent match there is unknown, not empty.
+            if search_capped and not hash_matches:
+                raise BookOrbitHashUnresolved("candidate search incomplete")
+            if legacy_matches and verify_missing_hash is None:
+                return None
+            verified = []
+            for candidate in [*hash_matches, *legacy_matches]:
+                try:
+                    match = self.confirm_ebook_hash_match(
+                        candidate, content_hash, verify_missing_hash=verify_missing_hash,
+                    )
+                except Exception as exc:
+                    raise BookOrbitHashUnresolved("exact file verification incomplete") from exc
+                if match:
+                    verified.append(match)
+                elif candidate["fileHash"] == content_hash:
+                    # A formerly matching candidate changed or disappeared.
+                    raise BookOrbitHashUnresolved("matching file changed during verification")
+            if len({str(f["id"]) for f in verified}) > 1:
+                logger.info("BookOrbit: content hash %s is ambiguous across books; not linking", content_hash)
+                raise BookOrbitHashUnresolved("verified hash belongs to multiple books")
+            # Never rescue a known hash mismatch with a title/LLM guess.
+            return self._choose_hash_file(verified, ebook_filename)
 
         # LLM rescue over the cached catalog (last resort; linking paths only).
         humanized = re.sub(r"[_\.\-]+", " ", stem).strip()
@@ -1800,6 +2082,39 @@ class BookOrbitClient:
     _AUDIO_UNSTARTED = {"pct": 0.0, "position_seconds": 0.0, "current_file_id": None,
                         "updated_at": None}
 
+    def get_audiobook_bookmarks(self, book_id: str | int) -> list[dict] | None:
+        """The reader's audiobook bookmarks, or None when the list could not be read."""
+        resp = self._make_request("GET", f"/api/v1/audiobooks/{book_id}/bookmarks")
+        if resp is None or resp.status_code != 200:
+            return None
+        data = self._parse_json(resp)
+        return data if isinstance(data, list) else None
+
+    def create_audiobook_bookmark(self, book_id: str | int, client_id: str, position_ms: int,
+                                  title: str, note: Optional[str] = None) -> str:
+        """Create a bookmark. Returns "created", "conflict" (position/id already taken or rejected) or "failed"."""
+        body = {"clientId": client_id, "positionMs": int(position_ms), "title": title}
+        if note:
+            body["note"] = note
+        resp = self._make_request("POST", f"/api/v1/audiobooks/{book_id}/bookmarks", json_data=body)
+        if resp is None:
+            return "failed"
+        if resp.status_code in (200, 201):
+            return "created"
+        return "conflict" if resp.status_code in (400, 409) else "failed"
+
+    def update_audiobook_bookmark(self, book_id: str | int, client_id: str, title: str,
+                                  note: Optional[str]) -> bool:
+        """Rewrite a bookmark's title and note (a cleared note is sent as null)."""
+        resp = self._make_request("PATCH", f"/api/v1/audiobooks/{book_id}/bookmarks/{client_id}",
+                                  json_data={"title": title, "note": note})
+        return resp is not None and resp.status_code in (200, 204)
+
+    def delete_audiobook_bookmark(self, book_id: str | int, client_id: str) -> bool:
+        """Delete a bookmark; an already-missing one counts as deleted."""
+        resp = self._make_request("DELETE", f"/api/v1/audiobooks/{book_id}/bookmarks/{client_id}")
+        return resp is not None and resp.status_code in (200, 204, 404)
+
     def get_audiobook_progress(self, book_id) -> Optional[dict]:
         """Return normalized audiobook progress across old and current APIs.
 
@@ -2000,8 +2315,20 @@ class BookOrbitClient:
 
     def _read_book_file(self, file_id, consume):
         token = self._get_fresh_token()
+        conditions = get_persistent_condition_logger()
+        # Per account: one reader's successful download must not announce another's recovery.
+        no_token_key = f"bookorbit_download_no_token:{self._get_base_url()}:{self._get_username()}"
         if not token:
+            # Every other failure below logs its cause; without this the caller's error had none.
+            conditions.warn(
+                logger, no_token_key,
+                "BookOrbit file download skipped: not signed in (no API key or login, or login retry "
+                "cooling down after a failed login): file_id=%s", file_id,
+            )
             return False
+        conditions.resolve(
+            logger, no_token_key, "BookOrbit file downloads signed in again",
+        )
         url = f"{self._get_base_url()}/api/v1/books/files/{file_id}/download"
         headers = {"Authorization": f"Bearer {token}", "Accept-Encoding": "identity"}
         for attempt in range(1, _DOWNLOAD_ATTEMPTS + 1):
@@ -2074,7 +2401,8 @@ class BookOrbitClient:
         return hashlib.md5(value.encode("utf-8")).hexdigest()  # nosec B324
 
     def _koreader_plugin_request(self, kosync_user: str, kosync_key: str,
-                                 path: str, payload: dict) -> Optional[dict]:
+                                 path: str, payload: dict,
+                                 fallback_payload: Optional[dict] = None) -> Optional[dict]:
         """POST to a BookOrbit /koreader/plugin endpoint with x-auth headers."""
         if not kosync_user or not kosync_key:
             return None
@@ -2090,12 +2418,168 @@ class BookOrbitClient:
             logger.error("BookOrbit koreader request failed (%s): %s", path, exc, exc_info=True)
             return None
         if resp.status_code not in (200, 201):
+            response_text = (resp.text or "")
+            if (fallback_payload is not None and resp.status_code == 400
+                    and "sidecarstate" in response_text.lower()
+                    and any(word in response_text.lower()
+                            for word in ("unknown", "unrecognized", "not allowed", "extra",
+                                         "should not exist"))):
+                try:
+                    resp = self.session.post(url, headers=headers, json=fallback_payload, timeout=30)
+                except Exception as exc:
+                    logger.error("BookOrbit koreader compatibility retry failed (%s): %s", path, exc,
+                                 exc_info=True)
+                    return None
+                if resp.status_code in (200, 201):
+                    return self._parse_json(resp) or {}
+                response_text = resp.text or ""
             logger.warning(
                 "BookOrbit koreader request %s returned %s: %s",
-                path, resp.status_code, (resp.text or "")[:200],
+                path, resp.status_code, response_text[:200],
             )
             return None
         return self._parse_json(resp) or {}
+
+    def _manifest_page(self, login: tuple, size: int, cursor: Optional[str] = None) -> dict:
+        """Read one original-variant manifest page using only KOReader auth."""
+        base, _, user, key = login
+        params = {"variant": "original", "size": size}
+        if cursor is not None:
+            params["cursor"] = cursor
+        resp = self.session.get(
+            f"{base}/api/v1/koreader/plugin/catalog/manifest",
+            headers={"x-auth-user": user, "x-auth-key": key},
+            params=params, timeout=30, allow_redirects=False,
+        )
+        if resp.status_code == 401:
+            with _manifest_refused_lock:
+                _manifest_refused_logins.add(login)
+        if resp.status_code != 200:
+            raise RuntimeError(f"manifest HTTP {resp.status_code}")
+        page = resp.json()
+        if (not isinstance(page, dict)
+                or not isinstance(page.get("manifestVersion"), str)
+                or not page["manifestVersion"]
+                or type(page.get("restartRequired")) is not bool
+                or type(page.get("hasNext")) is not bool
+                or not isinstance(page.get("items"), list)):
+            raise ValueError("invalid manifest page contract")
+        if page["hasNext"]:
+            if not isinstance(page.get("nextCursor"), str) or not page["nextCursor"]:
+                raise ValueError("missing manifest cursor")
+        elif page.get("nextCursor") is not None:
+            raise ValueError("unexpected final manifest cursor")
+        return page
+
+    @staticmethod
+    def _add_manifest_page(index: dict, page: dict, seen_books: set) -> None:
+        """Validate and accumulate file identities, retaining every collision."""
+        for book in page["items"]:
+            if (not isinstance(book, dict) or type(book.get("id")) is not int
+                    or book["id"] <= 0 or not isinstance(book.get("files"), list)):
+                raise ValueError("invalid manifest book")
+            bid = book["id"]
+            if bid in seen_books:
+                raise ValueError("duplicate manifest book")
+            seen_books.add(bid)
+            for f in book["files"]:
+                if (not isinstance(f, dict) or type(f.get("id")) is not int or f["id"] <= 0
+                        or not isinstance(f.get("format"), str)):
+                    raise ValueError("invalid manifest file")
+                if f["format"].lower() not in _EBOOK_FORMATS:
+                    continue
+                if f.get("downloadVariant") != "original" or "fileHash" not in f:
+                    raise ValueError("manifest did not return original file hashes")
+                h = f["fileHash"]
+                if h is None:
+                    continue
+                if not isinstance(h, str) or not re.fullmatch(r"[0-9a-fA-F]{32}", h):
+                    raise ValueError("invalid manifest file hash")
+                index.setdefault(h.lower(), set()).add((bid, f["id"]))
+
+    def clear_koreader_hash_index(self) -> None:
+        """Discard a snapshot when its reader no longer has eligible credentials."""
+        with self._manifest_lock, self._cache_lock:
+            self._manifest_identity = None
+            self._manifest_index = None
+            self._manifest_valid = False
+
+    def koreader_hash_index(self, kosync_user: str, kosync_key: str, *,
+                            user_id: Optional[int] = None) -> Optional[dict]:
+        """Build/check a complete reader-scoped manifest in a background worker.
+
+        Never holds the detail-cache lock during network I/O. Unavailable and
+        incomplete manifests are not misses; retain earlier collision evidence
+        for the same login, but do not use stale snapshots to select a hit.
+        """
+        if not kosync_user or not kosync_key:
+            return None
+        login = (self._get_base_url(), user_id, kosync_user, kosync_key)
+        warning = f"bookorbit_manifest_index:{user_id}"
+        conditions = get_persistent_condition_logger()
+        with self._manifest_lock:
+            with self._cache_lock:
+                if self._manifest_identity != login:
+                    self._manifest_identity = login
+                    self._manifest_index = None
+                    self._manifest_valid = False
+                    self._manifest_version = None
+                snapshot = self._manifest_index if self._manifest_valid else None
+            with _manifest_refused_lock:
+                refused = login in _manifest_refused_logins
+            if refused:
+                return None
+            now = time.monotonic()
+            if snapshot is not None and now - self._manifest_checked_at < _MANIFEST_VERSION_CHECK_SECONDS:
+                return snapshot
+            try:
+                if snapshot is not None:
+                    check = self._manifest_page(login, 1)
+                    if not check["restartRequired"]:
+                        self._add_manifest_page({}, check, set())
+                    if (not check["restartRequired"]
+                            and check["manifestVersion"] == self._manifest_version):
+                        self._manifest_checked_at = time.monotonic()
+                        conditions.resolve(logger, warning, "BookOrbit manifest index recovered for reader %s", user_id)
+                        return snapshot
+                # Version changes can occur without restartRequired.
+                for attempt in range(2):
+                    index, seen_books, cursors = {}, set(), set()
+                    cursor, version = None, None
+                    for _ in range(_MANIFEST_MAX_PAGES):
+                        page = self._manifest_page(login, _MANIFEST_PAGE_SIZE, cursor)
+                        current = page["manifestVersion"]
+                        if page["restartRequired"] or (version is not None and current != version):
+                            break
+                        version = current
+                        self._add_manifest_page(index, page, seen_books)
+                        if not page["hasNext"]:
+                            with self._cache_lock:
+                                self._manifest_index = index
+                                self._manifest_version = version
+                                self._manifest_valid = True
+                                self._manifest_checked_at = time.monotonic()
+                            conditions.resolve(logger, warning, "BookOrbit manifest index recovered for reader %s", user_id)
+                            return index
+                        cursor = page["nextCursor"]
+                        if cursor in cursors or not page["items"]:
+                            raise ValueError("manifest cursor did not advance")
+                        cursors.add(cursor)
+                    else:
+                        raise ValueError("manifest page limit exceeded")
+                raise ValueError("manifest changed twice during enumeration")
+            except Exception as exc:
+                with self._cache_lock:
+                    self._manifest_valid = False
+                reason = str(exc) if type(exc) in (ValueError, RuntimeError) else type(exc).__name__
+                conditions.warn(logger, warning, "BookOrbit manifest index unavailable for reader %s: %s",
+                                user_id, reason)
+                return None
+
+    def cached_manifest_hash_entries(self, doc_hash: str) -> set:
+        """Read only in-memory evidence, never refresh the manifest on a request."""
+        with self._cache_lock:
+            return set((self._manifest_index or {}).get(doc_hash.lower(), set()))
 
     def koreader_upload_page_stats(self, kosync_user: str, kosync_key: str, device_id: str,
                                    device_model: str, books: list) -> Optional[dict]:
@@ -2123,8 +2607,16 @@ class BookOrbitClient:
         Returns ``{results: [{hash, toApply: {add, edit, delete}, more, ...}],
         unmatched: [hash...]}`` or None on failure."""
         payload = dict(self._koreader_device_fields(), books=books)
+        fallback = None
+        if any("sidecarState" in book for book in books):
+            fallback = dict(
+                payload,
+                books=[{key: value for key, value in book.items() if key != "sidecarState"}
+                       for book in books],
+            )
         return self._koreader_plugin_request(
-            kosync_user, kosync_key, "/api/v1/koreader/plugin/annotations/exchange", payload
+            kosync_user, kosync_key, "/api/v1/koreader/plugin/annotations/exchange", payload,
+            fallback_payload=fallback,
         )
 
     def koreader_exchange_annotations_ack(self, kosync_user: str, kosync_key: str,
@@ -2506,8 +2998,8 @@ class BookOrbitClient:
         """Add a known BookOrbit book id to a collection (no filename lookup)."""
         if book_id is None:
             return False
-        shelf_name = shelf_name or resolve_setting(self._creds, "BOOKORBIT_SHELF_NAME", "Kobo")
-        cid = self.ensure_shelf_exists(shelf_name)
+        shelf_name = shelf_name or resolve_setting(self._creds, "BOOKORBIT_SHELF_NAME", "")
+        cid = self.ensure_shelf_exists(shelf_name.strip() or "Kobo")
         if cid is None:
             return False
         resp = self._make_request(

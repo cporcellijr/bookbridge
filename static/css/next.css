@@ -162,6 +162,12 @@ summary::-webkit-details-marker { display: none; }
 .book-section h2 { font-size: 1.1rem; margin: 0 0 16px; }
 .book-about-text { margin: 0; white-space: pre-line; }
 .book-about-text.is-clamped { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 5; line-clamp: 5; overflow: hidden; }
+.book-recap-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.book-recap-head h2 { margin-bottom: 0; }
+.book-recap-switch { display: inline-flex; align-items: center; gap: 8px; font-size: .9em; cursor: pointer; }
+.book-recap-switch span { opacity: .75; }
+.book-recap-note { margin: 8px 0 0; opacity: .7; font-size: .9em; }
+.book-recap-head + .book-recap-note, [data-recap-body] { margin-top: 10px; }
 .book-recap-meta { margin: 0 0 8px; opacity: .7; font-size: .9em; }
 .book-recap-text p { margin: 0 0 10px; }
 .book-recap-more { margin-top: 10px; }
@@ -171,6 +177,15 @@ summary::-webkit-details-marker { display: none; }
 .book-recap-role { margin-left: 6px; opacity: .7; font-size: .85em; }
 .book-recap-ties { display: block; opacity: .7; font-size: .85em; }
 .book-about-toggle { margin-top: 8px; padding: 0; border: 0; background: none; color: inherit; text-decoration: underline; font: inherit; cursor: pointer; }
+.book-highlights-meta { margin: 0 0 12px; color: var(--text-2); }
+.book-highlights-meta a { color: inherit; }
+.book-highlights summary { cursor: pointer; margin-bottom: 8px; }
+.book-highlights details[open] summary { margin-bottom: 16px; }
+.book-highlights h3 { font-size: .95rem; margin: 20px 0 10px; color: var(--text-2); }
+.book-highlight { margin: 0 0 18px; }
+.book-highlight blockquote { margin: 0; padding: 2px 0 2px 14px; border-left: 3px solid var(--ribbon); font-family: var(--font-book); white-space: pre-line; }
+.book-highlight-note { margin: 8px 0 0 17px; white-space: pre-line; }
+.book-highlight figcaption { margin: 6px 0 0 17px; color: var(--text-3); font-size: .8rem; }
 .book-alert { margin-top: 14px; padding: 12px 14px; border: 1px solid var(--warn); border-radius: 10px; }
 .book-alert h3 { margin: 0 0 6px; font-size: .95rem; color: var(--warn); }
 .book-alert p { margin: 0; overflow-wrap: anywhere; }

@@ -124,7 +124,7 @@ def forge_search_audio():
         _bo_client = getattr(clients, "bookorbit_client", None)
         if _bo_client and _bo_client.is_configured():
             try:
-                for book in _bo_client.search_audiobooks(query) or []:
+                for book in _bo_client.search_audiobooks(query, fuzzy=True) or []:
                     book_id = str(book.get("id") or "").strip()
                     if not book_id:
                         continue
@@ -227,7 +227,7 @@ def forge_search_text():
     try:
         bookorbit_client = clients.bookorbit_client
         if bookorbit_client and bookorbit_client.is_configured():
-            bo_books = bookorbit_client.search_ebooks(query)
+            bo_books = bookorbit_client.search_ebooks(query, fuzzy=True)
             if bo_books:
                 for b in bo_books:
                     fname = b.get('fileName') or ''

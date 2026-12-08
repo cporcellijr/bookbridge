@@ -179,6 +179,7 @@ import bisect
 import copy
 import html
 import json
+import itertools
 import logging
 import mimetypes
 import os
@@ -1611,23 +1612,43 @@ def _resolve_spine_injection_target(
             key = (node_path(nodes[run.node_index], body), run.text)
             original_by_key.setdefault(key, []).append(run)
 
+        if any(
+            (canonical_run.node_index, canonical_run.text) != (ref_run.node_index, ref_run.text)
+            for canonical_run, ref_run in zip(canonical_runs, ref_entry.runs)
+        ):
+            return None
         mapped_runs = []
         previous_node_index = -1
         consumed_by_key: Dict[Tuple[Tuple[Tuple[str, int], ...], str], int] = {}
         for canonical_run, ref_run in zip(canonical_runs, ref_entry.runs):
-            if (canonical_run.node_index, canonical_run.text) != (ref_run.node_index, ref_run.text):
-                return None
             key = (node_path(canonical_nodes[canonical_run.node_index], canonical_body), canonical_run.text)
             candidates = original_by_key.get(key, [])
             next_index = consumed_by_key.get(key, 0)
-            if next_index >= len(candidates):
-                return None
+            if next_index >= len(candidates) or candidates[next_index].node_index <= previous_node_index:
+                mapped_runs = None
+                break
             candidate = candidates[next_index]
-            if candidate.node_index <= previous_node_index:
-                return None
             consumed_by_key[key] = next_index + 1
             mapped_runs.append((ref_run, candidate))
             previous_node_index = candidate.node_index
+
+        if mapped_runs is None:
+            # The HTML parser behind the canonical content closes a <p> before a
+            # nested block (div, list, table, heading...), so element paths differ
+            # although the text is the same. Accept the item only when the
+            # original's runs equal the canonical runs one for one in order:
+            # all of them, or all but the text before body's first element
+            # (older ebooklib drops it; 0.21 keeps it).
+            leading = set(map(id, itertools.takewhile(lambda child: getattr(child, "name", None) is None, body.children)))
+            without_leading = [run for run in local_runs if id(nodes[run.node_index]) not in leading]
+            canonical_texts = [run.text for run in canonical_runs]
+            in_order = next(
+                (runs for runs in (local_runs, without_leading) if [run.text for run in runs] == canonical_texts),
+                None,
+            )
+            if in_order is None:
+                return None
+            mapped_runs = list(zip(ref_entry.runs, in_order))
 
     # `ref_run.start`/`ref_run.end` are already GLOBAL offsets: `ref_entry.runs`
     # comes from `build_dom_anchor_map`, which stores `start=spine_start + local_run.start`

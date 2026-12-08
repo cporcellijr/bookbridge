@@ -98,6 +98,27 @@ class TestFollowerWriteRetry(BaseSyncCycleTestCase):
             root.setLevel(level)
         self.assertIn(f"🔁 '{ABS_ID}' 'Stale Mapping Test Book' Retrying after a failed write", stream.getvalue())
 
+    def test_exhausted_retries_name_the_failing_follower(self):
+        """Fleet finding 10421: the give-up warning named neither client nor reason."""
+        manager, _ = self._build_manager(item_exists=True)
+        self._cycle(manager, SyncResult(None, False, error_code='HTTP_500'))
+        self._settle_states()
+        for _ in range(_MAX_WRITE_RETRIES):
+            self._cycle(manager, SyncResult(None, False, error_code='HTTP_500'))
+        stream = StringIO()
+        handler = logging.StreamHandler(stream)
+        root = logging.getLogger()
+        level = root.level
+        root.setLevel(logging.DEBUG)  # repeats of a persistent warning drop to DEBUG
+        root.addHandler(handler)
+        try:
+            self._cycle(manager, SyncResult(None, False, error_code='HTTP_500'))
+        finally:
+            root.removeHandler(handler)
+            root.setLevel(level)
+        self.assertIn("Follower write still failing after 5 retries; waiting for a new read event instead; "
+                      "failing: ABS (HTTP_500)", stream.getvalue())
+
     def test_retry_records_the_leader_whose_write_failed(self):
         manager, _ = self._build_manager(item_exists=True)
         self._cycle(manager, SyncResult(None, False))

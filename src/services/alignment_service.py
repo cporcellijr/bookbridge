@@ -1042,9 +1042,13 @@ class AlignmentService:
             return None
         return self.get_time_for_char(abs_id, char_offset_hint)
 
-    def get_time_for_char(self, abs_id: str, char_offset: int) -> Optional[float]:
+    def get_time_for_char(self, abs_id: str, char_offset: int, *, strict: bool = False) -> Optional[float]:
         """Interpolate the audio timestamp for a character offset in `abs_id`'s
         stored alignment map.
+
+        ``strict=True`` rejects fallback linear maps, offsets outside the map's
+        anchored range and offsets in a gap between segments (None instead of
+        edge-clamping). Existing callers keep the clamping behavior.
 
         Segment-aware (issue #426): the underlying map may be a segmented map
         (out-of-order narration), so this never interpolates across a segment
@@ -1071,6 +1075,14 @@ class AlignmentService:
         first_char = self._point_char(map_points[0])
         last_char = self._point_char(map_points[-1])
 
+        if strict:
+            if self.database_service.get_alignment_method(abs_id) in {"linear", "storyteller_linear"}:
+                return None
+            if target_offset < first_char or target_offset > last_char:
+                return None
+            if segments and _segment_for_char(segments, target_offset) is None:
+                return None
+
         if target_offset < first_char:
             return map_points[0]['ts']
         if target_offset > last_char:
@@ -1087,6 +1099,8 @@ class AlignmentService:
                 right = mid - 1
 
         p1 = map_points[floor_idx]
+        if strict and self._point_char(p1) == target_offset:
+            return p1['ts']
 
         # Ceiling is next point
         if floor_idx + 1 < len(map_points):
@@ -1103,6 +1117,8 @@ class AlignmentService:
             p1_segment = _segment_for_char(segments, self._point_char(p1))
             p2_segment = _segment_for_char(segments, self._point_char(p2))
             if p1_segment is None or p1_segment is not p2_segment:
+                if strict:
+                    return None
                 return _nearest_segment_edge_ts(target_offset, segments)
 
         # Linear Interpolation
@@ -1118,14 +1134,32 @@ class AlignmentService:
 
         return float(estimated_time)
 
-    def get_char_for_time(self, abs_id: str, timestamp: float) -> Optional[int]:
+    def get_char_for_time(self, abs_id: str, timestamp: float, *, strict: bool = False) -> Optional[int]:
         """
-        Reverse lookup: Find character offset for a given timestamp.
+        Reverse lookup a character offset for a timestamp.
+
+        ``strict=True`` rejects fallback linear maps, timestamps outside real
+        map anchors, and gaps between mapped segments. Existing callers retain
+        the historical edge-clamping behavior.
         """
         alignment = self._get_alignment(abs_id)
         if not alignment:
             return None
         segments = self._get_segments(abs_id)
+        if strict:
+            if self.database_service.get_alignment_method(abs_id) in {"linear", "storyteller_linear"}:
+                return None
+            if segments:
+                segment = _segment_for_ts(segments, timestamp)
+                if segment is None:
+                    return None
+                points = [point for point in alignment
+                          if segment['char_start'] <= self._point_char(point) < segment['char_end']]
+                if not points or timestamp < points[0]['ts'] or timestamp > points[-1]['ts']:
+                    return None
+                return self._interpolate_within(points, timestamp)
+            if timestamp < alignment[0]['ts'] or timestamp > alignment[-1]['ts']:
+                return None
         return self._interpolate_char_for_time(alignment, timestamp, segments)
 
     @classmethod

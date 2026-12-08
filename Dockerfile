@@ -64,7 +64,9 @@ EXPOSE 5757
 
 # Worker mode serves no HTTP port: it is healthy while its loop and heartbeats keep
 # touching /tmp/bookbridge-worker.alive (at most WORKER_LEASE_SECONDS/3 apart, <= 20 min).
-HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
+# A first start after an update can spend minutes in migrations (compressing maps,
+# VACUUM); a restart mid-way would start them over, so the start period is long.
+HEALTHCHECK --interval=30s --timeout=10s --start-period=30m --retries=3 \
     CMD if [ "$BOOKBRIDGE_MODE" = "worker" ]; then \
           [ -n "$(find /tmp/bookbridge-worker.alive -mmin -30 2>/dev/null)" ]; \
         else curl -f http://localhost:5757/; fi || exit 1

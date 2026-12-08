@@ -47,7 +47,9 @@ removes the link without touching the book or its alignment. On Discover, **Link
 same for a suggested audiobook.
 
 With **Story so far** on (**Settings → AI**), the book page also shows a recap of what you have read and a
-character list, up to your own furthest position. See [Configuration](../configuration.md#ai-llm-providers-optional).
+character list, up to your own furthest position. Each book page has its own **Story so far** switch; **Turn Story
+so far on for every book** (Settings → AI) decides whether books start on or off, so with it off only the books you
+pick are sent to the AI. See [Configuration](../configuration.md#ai-llm-providers-optional).
 
 ![Tools, in the book drawer](../assets/guide/use-drawer-tools.webp){ .bb-shot loading=lazy }
 

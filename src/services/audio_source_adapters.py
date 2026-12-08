@@ -80,7 +80,7 @@ def _series_label(series_name: str | None, series_index: str | int | float | Non
 class AudioSourceAdapter:
     source_name = ""
 
-    def search(self, query: str, *, strict: bool = False) -> list[AudioResult]:
+    def search(self, query: str, *, strict: bool = False, fuzzy: bool = False) -> list[AudioResult]:
         raise NotImplementedError
 
     def get_metadata(self, source_id: str) -> Optional[dict]:
@@ -207,7 +207,7 @@ class ABSAudioSourceAdapter(AudioSourceAdapter):
                 return text
         return ""
 
-    def search(self, query: str, *, strict: bool = False) -> list[AudioResult]:
+    def search(self, query: str, *, strict: bool = False, fuzzy: bool = False) -> list[AudioResult]:
         library_scope = self._parse_library_scope()
         query_mode = bool(query)
         if self.catalog_items is not None or not query_mode:
@@ -424,7 +424,7 @@ class BookLoreAudioSourceAdapter(AudioSourceAdapter):
                 return text
         return ""
 
-    def search(self, query: str, *, strict: bool = False) -> list[AudioResult]:
+    def search(self, query: str, *, strict: bool = False, fuzzy: bool = False) -> list[AudioResult]:
         results: list[AudioResult] = []
         include_info = bool(query and query.strip())
         if self.catalog_items is not None:
@@ -822,10 +822,10 @@ class BookOrbitAudioSourceAdapter(AudioSourceAdapter):
         self.bookorbit_client = bookorbit_client
         self.data_dir = Path(data_dir)
 
-    def search(self, query: str, *, strict: bool = False) -> list[AudioResult]:
+    def search(self, query: str, *, strict: bool = False, fuzzy: bool = False) -> list[AudioResult]:
         results: list[AudioResult] = []
         books = (self.bookorbit_client.search_audiobooks(query, strict=True) if strict
-                 else self.bookorbit_client.search_audiobooks(query))
+                 else self.bookorbit_client.search_audiobooks(query, fuzzy=fuzzy))
         for book in books:
             book_id = book.get("id")
             if book_id is None:
@@ -892,25 +892,42 @@ class BookOrbitAudioSourceAdapter(AudioSourceAdapter):
             if not root_path.is_absolute() or not candidate.is_absolute() or ".." in candidate.parts:
                 return None
             root = root_path.resolve(strict=True)
-            resolved = candidate.resolve(strict=True)
-            resolved.relative_to(root)  # disallow paths outside the approved mount
-            if candidate.name != filename or not resolved.is_file():
-                return None
-            # A symlink inside the mount can be retargeted after validation;
-            # fall back to the downloader rather than trusting it.
-            current = candidate
-            while current != root_path and current != current.parent:
-                if _is_link_or_reparse_point(current):
-                    return None
-                current = current.parent
-            if resolved.stat().st_size != expected_size:
-                return None
-            with resolved.open("rb") as handle:
-                if not handle.read(1):
-                    return None
-            return resolved
         except (OSError, ValueError, RuntimeError, TypeError):
             return None
+
+        def verified(path: Path) -> Path | None:
+            try:
+                resolved = path.resolve(strict=True)
+                resolved.relative_to(root)  # disallow paths outside the approved mount
+                if path.name != filename or not resolved.is_file():
+                    return None
+                # A symlink inside the mount can be retargeted after validation;
+                # fall back to the downloader rather than trusting it.
+                current = path
+                while current != root_path and current != current.parent:
+                    if _is_link_or_reparse_point(current):
+                        return None
+                    current = current.parent
+                if resolved.stat().st_size != expected_size:
+                    return None
+                with resolved.open("rb") as handle:
+                    if not handle.read(1):
+                        return None
+                return resolved
+            except (OSError, ValueError, RuntimeError, TypeError):
+                return None
+
+        if candidate.is_file():
+            return verified(candidate)
+        # BookOrbit often mounts the audiobooks folder deeper than we do
+        # (/books/<folder>/<book>/x.m4b here, /audiobooks/<book>/x.m4b): try the
+        # path's trailing parts under our root, longest first, each fully checked.
+        # Keep at least <book folder>/<file>: a bare name could be another book's track.
+        for start in range(1, len(candidate.parts) - 1):
+            found = verified(root_path.joinpath(*candidate.parts[start:]))
+            if found is not None:
+                return found
+        return None
 
     def get_audio_files(self, source_id: str, bridge_key: str | None = None) -> list[dict]:
         info = self.bookorbit_client.get_audiobook_info(source_id) or {}

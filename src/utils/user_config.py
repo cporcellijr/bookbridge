@@ -27,12 +27,12 @@ PER_USER_CREDENTIAL_KEYS = frozenset({
     # + collection are per-user). ABS_ENABLED is deliberately NOT in
     # ENGINE_MIRROR_KEYS: the primary admin switching their own ABS off must not
     # take the global singletons down for everyone else.
-    "ABS_ENABLED", "ABS_KEY", "ABS_LIBRARY_ID", "ABS_COLLECTION_NAME",
+    "ABS_ENABLED", "ABS_KEY", "ABS_LIBRARY_ID", "ABS_COLLECTION_NAME", "ABS_AUDIO_BOOKMARK_TO_EBOOK",
     # KOReader / KoSync (server URL global; account is per-user)
     "KOSYNC_USER", "KOSYNC_KEY", "KOSYNC_ENABLED", "KOSYNC_AUTH_METHOD",
     "DEVICE_SYNC_COLLECTION_SOURCE", "DEVICE_SYNC_COLLECTIONS",
     "DEVICE_SYNC_EXCLUDED_SHELVES", "DEVICE_SYNC_SHELF_FILTER", "DEVICE_SYNC_HARDCOVER_LISTS",
-    "DEVICE_SYNC_HARDCOVER_LIST_NAMES",
+    "DEVICE_SYNC_HARDCOVER_LIST_NAMES", "DEVICE_SYNC_CALIBRE_COLUMNS", "DEVICE_SYNC_CALIBRE_COLLECTION_PREFIX",
     # Storyteller
     "STORYTELLER_USER", "STORYTELLER_PASSWORD", "STORYTELLER_ENABLED", "STORYTELLER_AUTO_LINK",
     # Calibre-Web (Automated)
@@ -40,15 +40,17 @@ PER_USER_CREDENTIAL_KEYS = frozenset({
     "CWA_SYNC_TOKEN", "CWA_SYNC_ENABLED",
     # BookOrbit (account + the user's own destination collection)
     "BOOKORBIT_USER", "BOOKORBIT_PASSWORD", "BOOKORBIT_API_KEY", "BOOKORBIT_ENABLED",
-    "BOOKORBIT_SHELF_NAME", "BOOKORBIT_ADOPT_REQUESTS", "BOOKORBIT_PAIR_ABS_COPY",
+    "BOOKORBIT_SHELF_NAME", "BOOKORBIT_ADOPT_REQUESTS", "BOOKORBIT_PAIR_ABS_COPY", "BOOKORBIT_AUDIO_BOOKMARK_TO_EBOOK",
+    "EBOOK_HIGHLIGHT_TO_AUDIO_BOOKMARK", "KOREADER_NATIVE_BOOKMARK_SYNC",
     "BOOKORBIT_REQUEST_LIBRARY_EBOOK", "BOOKORBIT_REQUEST_LIBRARY_AUDIOBOOK",
     # BookOrbit KOReader-sync account (annotation hub spoke; kosync-style creds)
     "BOOKORBIT_KOSYNC_USER", "BOOKORBIT_KOSYNC_KEY", "BOOKORBIT_KOSYNC_OWNER",
     # Kavita (auth key identifies the Kavita user; collection/library are user choices)
     "KAVITA_ENABLED", "KAVITA_API_KEY", "KAVITA_LIBRARY_ID", "KAVITA_COLLECTION_NAME",
+    "KAVITA_ANNOTATION_SYNC",
     # Grimmory / BookLore (account + the user's own shelf/library)
     "BOOKLORE_USER", "BOOKLORE_PASSWORD", "BOOKLORE_ENABLED",
-    "BOOKLORE_SHELF_NAME", "BOOKLORE_LIBRARY_ID", "BOOKLORE_ANNOTATION_SYNC",
+    "BOOKLORE_SHELF_NAME", "BOOKLORE_LIBRARY_ID", "BOOKLORE_ANNOTATION_SYNC", "BOOKLORE_AUDIO_BOOKMARK_TO_EBOOK",
     # Readest (Supabase cloud sync; the account is per-user and the rotating
     # access/refresh tokens are cached per-user — the user never pastes a JWT)
     "READEST_ENABLED", "READEST_ANNOTATION_SYNC", "READEST_EMAIL", "READEST_PASSWORD",
@@ -68,6 +70,8 @@ PER_USER_CREDENTIAL_KEYS = frozenset({
     "FABLE_ENABLED", "FABLE_EMAIL", "FABLE_PASSWORD",
     # Shelfmark (the server URL stays global; each reader signs in as themselves)
     "SHELFMARK_USER", "SHELFMARK_PASSWORD", "SHELFMARK_AUDIOBOOK_LIBRARY_ID",
+    # Highlights export (the export root, HIGHLIGHTS_EXPORT_DIR, stays global)
+    "HIGHLIGHTS_EXPORT_ENABLED", "HIGHLIGHTS_EXPORT_FOLDER",
 })
 
 
@@ -133,11 +137,17 @@ PER_USER_FIELD_GROUPS = [
         ("ABS_READING_CHECKPOINTS", N_("Save my ebook reading as entries in my Audiobookshelf listening history"), "pref"),
         ("STORYTELLER_LISTENING_SESSIONS", N_("Count reading along in Storyteller as Audiobookshelf listening time"), "pref"),
     ]),
+    # Not under one service: it writes to whichever audiobook service (BookOrbit or Audiobookshelf) the book uses.
+    (N_("Audiobook bookmarks"), [
+        ("EBOOK_HIGHLIGHT_TO_AUDIO_BOOKMARK", N_("Turn my ebook highlights into audiobook bookmarks"), "bool"),
+        ("KOREADER_NATIVE_BOOKMARK_SYNC", N_("Sync my KOReader page bookmarks (dog-ears) between my devices"), "bool"),
+    ]),
     (N_("Audiobookshelf"), [
         ("ABS_ENABLED", N_("Enabled"), "bool"),
         ("ABS_KEY", N_("API token"), "secret"),
         ("ABS_LIBRARY_ID", N_("Library ID (optional, for a separate library)"), "text"),
         ("ABS_COLLECTION_NAME", N_("Collection name (synced books moved here)"), "text"),
+        ("ABS_AUDIO_BOOKMARK_TO_EBOOK", N_("Copy audiobook bookmarks into my ebooks as highlights"), "bool"),
     ]),
     (N_("KOReader / KoSync"), [
         ("KOSYNC_ENABLED", N_("Enabled"), "bool"),
@@ -165,6 +175,7 @@ PER_USER_FIELD_GROUPS = [
                 ("off", N_("Off / Disabled")),
                 ("grimmory", N_("Grimmory Shelves")),
                 ("hardcover", N_("Hardcover Lists")),
+                ("calibre", N_("Calibre Columns")),
             ),
         ),
         (
@@ -187,6 +198,12 @@ PER_USER_FIELD_GROUPS = [
             ),
         ),
         ("DEVICE_SYNC_HARDCOVER_LIST_NAMES", N_("Hardcover list names"), "text"),
+        ("DEVICE_SYNC_CALIBRE_COLUMNS", N_("Calibre columns to use as collections (comma-separated, e.g. #readinglist)"), "text"),
+        ("DEVICE_SYNC_CALIBRE_COLLECTION_PREFIX", N_("Prefix for Calibre collection names (optional)"), "text"),
+    ]),
+    (N_("Highlights export"), [
+        ("HIGHLIGHTS_EXPORT_ENABLED", N_("Write my highlights and notes to a Markdown file for each book"), "bool"),
+        ("HIGHLIGHTS_EXPORT_FOLDER", N_("Subfolder inside your private highlights export folder (optional)"), "text"),
     ]),
     (N_("Storyteller"), [
         ("STORYTELLER_ENABLED", N_("Enabled"), "bool"),
@@ -201,6 +218,7 @@ PER_USER_FIELD_GROUPS = [
         ("BOOKLORE_SHELF_NAME", N_("Shelf name (synced books moved here)"), "text"),
         ("BOOKLORE_LIBRARY_ID", N_("Library ID (optional; blank uses all libraries)"), "text"),
         ("BOOKLORE_ANNOTATION_SYNC", N_("Highlight sync"), "bool"),
+        ("BOOKLORE_AUDIO_BOOKMARK_TO_EBOOK", N_("Copy audiobook bookmarks into my ebooks as highlights"), "bool"),
     ]),
     (N_("BookFusion"), [
         ("BOOKFUSION_ENABLED", N_("Enabled"), "bool"),
@@ -216,6 +234,7 @@ PER_USER_FIELD_GROUPS = [
         ("BOOKORBIT_SHELF_NAME", N_("Collection name (synced books moved here)"), "text"),
         ("BOOKORBIT_ADOPT_REQUESTS", N_("Follow audiobook requests I make in BookOrbit and pair them with my ebook"), "bool"),
         ("BOOKORBIT_PAIR_ABS_COPY", N_("Pair requested audiobooks with my Audiobookshelf copy of the same files"), "bool"),
+        ("BOOKORBIT_AUDIO_BOOKMARK_TO_EBOOK", N_("Copy audiobook bookmarks into my ebooks as highlights"), "bool"),
         ("BOOKORBIT_REQUEST_LIBRARY_EBOOK", N_("Library ID for ebooks I request (blank uses BookOrbit's default)"), "text"),
         ("BOOKORBIT_REQUEST_LIBRARY_AUDIOBOOK", N_("Library ID for audiobooks I request (blank uses BookOrbit's default)"), "text"),
         ("BOOKORBIT_KOSYNC_USER", N_("KOReader sync username (highlight sync)"), "text"),
@@ -227,6 +246,7 @@ PER_USER_FIELD_GROUPS = [
         ("KAVITA_API_KEY", N_("Authentication key"), "secret"),
         ("KAVITA_LIBRARY_ID", N_("Library ID (optional; blank uses all libraries)"), "text"),
         ("KAVITA_COLLECTION_NAME", N_("Collection name (synced books moved here)"), "text"),
+        ("KAVITA_ANNOTATION_SYNC", N_("Highlight sync"), "bool"),
     ]),
     (N_("Readest"), [
         ("READEST_ENABLED", N_("Enabled"), "bool"),

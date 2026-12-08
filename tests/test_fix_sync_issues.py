@@ -92,8 +92,8 @@ class TestFixSyncIssues(unittest.TestCase):
             "abs-1", 500.0, 300.0, listening_gap_seconds=effective_session_gap_seconds()
         )
 
-    def test_update_progress_credit_listening_uses_audio_delta(self):
-        """update_progress(credit_listening=True) credits ts_for_text - current ABS ts."""
+    def test_update_progress_credits_the_measured_listening(self):
+        """update_progress credits the cycle's listening_seconds within the ABS forward move."""
         from src.sync_clients.sync_client_interface import LocatorResult, UpdateProgressRequest
 
         book = Book(abs_id="abs-1", ebook_filename="test.epub")
@@ -107,16 +107,15 @@ class TestFixSyncIssues(unittest.TestCase):
         request = UpdateProgressRequest(
             LocatorResult(percentage=0.2, match_index=500),
             txt="anchor text",
-            credit_listening=True,
+            listening_seconds=100.0,
         )
         self.client.update_progress(book, request)
 
-        # delta = 200.0 (new) - 100.0 (current ABS) = 100.0 listening seconds
         self.mock_abs_client.update_progress.assert_called_once_with(
             "abs-1", 200.0, 100.0, listening_gap_seconds=effective_session_gap_seconds()
         )
 
-    def test_update_progress_without_credit_listening_sends_zero(self):
+    def test_update_progress_without_listening_sends_zero(self):
         """Default (reading-driven) push still sends zero listening time."""
         from src.sync_clients.sync_client_interface import LocatorResult, UpdateProgressRequest
 
@@ -131,7 +130,6 @@ class TestFixSyncIssues(unittest.TestCase):
         request = UpdateProgressRequest(
             LocatorResult(percentage=0.2, match_index=500),
             txt="anchor text",
-            credit_listening=False,
         )
         self.client.update_progress(book, request)
 

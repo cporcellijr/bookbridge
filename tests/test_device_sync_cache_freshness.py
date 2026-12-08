@@ -314,6 +314,61 @@ class TestDeviceSyncCacheFreshness(unittest.TestCase):
         self.assertTrue(cache_path.exists(), "cached copy must survive a failed refresh")
         self.assertEqual(cache_path.read_bytes(), b"GOOD")
 
+    def test_unchanged_revalidation_keeps_the_cached_file_untouched(self):
+        """Identical bytes must not rewrite the copy: its mtime keys the parse and cover caches.
+
+        Live, a 193 MB book was swapped in unchanged every 6 hours and then re-parsed
+        for ~12 s by the next sync cycle.
+        """
+        os.environ["DEVICE_SYNC_EBOOK_CACHE_TTL_MINUTES"] = "60"
+        source_filename = "test-book.epub"
+        cache_path = self._write_cache_file(source_filename, content=b"EPUBBYTES")
+        self._backdate_mtime(cache_path, 7200)
+        before = cache_path.stat()
+
+        result = self.service._resolve_source_path(self.book, source_filename, allow_revalidation=True)
+
+        self.assertEqual(result, cache_path)
+        after = cache_path.stat()
+        self.assertEqual((after.st_mtime_ns, after.st_ino), (before.st_mtime_ns, before.st_ino))
+        self.assertFalse(self.service._hosted_cache_expired(cache_path))
+        self.assertEqual([p.name for p in self.cache_dir.iterdir() if p.name.endswith(".refresh")], [])
+
+    def test_failed_revalidation_does_not_touch_the_cached_file(self):
+        os.environ["DEVICE_SYNC_EBOOK_CACHE_TTL_MINUTES"] = "60"
+        source_filename = "test-book.epub"
+        cache_path = self._write_cache_file(source_filename)
+        self._backdate_mtime(cache_path, 7200)
+        before = cache_path.stat().st_mtime_ns
+        self.bookorbit_client.download_book.return_value = None
+
+        self.service._resolve_source_path(self.book, source_filename, allow_revalidation=True)
+
+        self.assertEqual(cache_path.stat().st_mtime_ns, before)
+        self.assertFalse(self.service._hosted_cache_expired(cache_path))
+
+    def test_recorded_check_survives_a_restart(self):
+        """The check is on disk, so a restart does not re-download every cached book."""
+        os.environ["DEVICE_SYNC_EBOOK_CACHE_TTL_MINUTES"] = "60"
+        source_filename = "test-book.epub"
+        cache_path = self._write_cache_file(source_filename, content=b"EPUBBYTES")
+        self._backdate_mtime(cache_path, 7200)
+        before = cache_path.stat().st_mtime_ns
+        self.service._resolve_source_path(self.book, source_filename, allow_revalidation=True)
+        # The marker, not the ebook's own mtime, carries the check across the restart.
+        self.assertEqual(cache_path.stat().st_mtime_ns, before)
+        self.assertTrue(self.service._checked_marker(cache_path).is_file())
+
+        restarted = KOReaderDeviceSyncService(
+            database_service=self.database_service, ebook_parser=self.ebook_parser,
+            abs_client=self.abs_client, booklore_client=self.booklore_client,
+            cwa_client=self.cwa_client, kavita_client=self.kavita_client,
+            epub_cache_dir=self.cache_dir, bookorbit_client=self.bookorbit_client,
+        )
+        self.bookorbit_client.download_book.reset_mock()
+        restarted._resolve_source_path(self.book, source_filename, allow_revalidation=True)
+        self.bookorbit_client.download_book.assert_not_called()
+
     def test_successful_revalidation_swaps_in_new_bytes(self):
         """A successful refresh replaces the cached copy atomically and leaves no temp."""
         os.environ["DEVICE_SYNC_EBOOK_CACHE_TTL_MINUTES"] = "60"

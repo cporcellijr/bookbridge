@@ -412,6 +412,15 @@ class ReadingSessionsMixin:
             days[self._local_date_from_epoch(start_time, tz_name)] += int(max(duration or 0, 0))
         return dict(days)
 
+    def get_listening_intervals(self) -> list[tuple[int, int]]:
+        """(start epoch, seconds listened) of each of the ambient user's AUDIOBOOK sessions."""
+        uid = self._resolve_uid(None)
+        with self.get_session() as session:
+            rows = session.query(ReadingSession.start_time, ReadingSession.duration_seconds).filter(
+                ReadingSession.session_type == 'AUDIOBOOK', ReadingSession.user_id == uid,
+            ).all()
+        return [(int(start_time or 0), int(max(duration or 0, 0))) for start_time, duration in rows]
+
     def get_listening_finished_books(self, tz_name: str) -> list[dict]:
         """Audiobooks the ambient user's own sessions reached the end of, newest first,
         each at its first finish, in the stats-page finished-book shape."""

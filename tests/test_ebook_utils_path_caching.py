@@ -139,6 +139,27 @@ def test_fallback_to_cache_dir_for_ordinary_filenames():
         assert result == cache_file
 
 
+def test_default_capacity_survives_a_catalogue_sweep_over_100_books():
+    """A manifest/reconcile pass resolves every book in a fixed order; with the old
+    default of 100 a 164-book library evicted each path before reuse and rescanned
+    the whole library for every book on every pass."""
+    env = {k: v for k, v in os.environ.items() if k != "EBOOK_PATH_CACHE_SIZE"}
+    with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, env, clear=True):
+        parser = _parser_with_dirs(Path(tmp))
+        books = Path(tmp) / "books"
+        names = [f"book{i:03d}.epub" for i in range(164)]
+        for name in names:
+            (books / name).write_bytes(name.encode())
+
+        for name in names:
+            parser.resolve_book_path(name)
+
+        with patch.object(Path, "glob", side_effect=AssertionError("rescanned")), \
+                patch.object(Path, "rglob", side_effect=AssertionError("rescanned")):
+            for name in names:
+                assert parser.resolve_book_path(name) == books / name
+
+
 def test_path_cache_enforces_configured_capacity():
     """The parser evicts least-recently-used paths at its configured bound."""
     with tempfile.TemporaryDirectory() as tmp, patch.dict(

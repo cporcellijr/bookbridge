@@ -4,6 +4,8 @@ from typing import Optional
 
 from lxml import html
 
+from src.utils.bookfusion_offsets import codeunit_to_py_index, utf16_len
+
 
 class GrimmoryCFIResolver:
     """Small EPUB CFI/xpointer bridge modeled on grimmory.koplugin.
@@ -103,7 +105,12 @@ class GrimmoryCFIResolver:
                 if parent not in children:
                     raise ValueError(f"Unsupported tail node: {xpointer!r}")
                 text_step = 2 * children.index(parent) + 3
-        local_steps.append(f"{text_step}:{max(0, int(offset or 0))}")
+        if text_index is not None:
+            py_offset = max(0, min(int(offset or 0), len(str(node))))
+            cfi_offset = utf16_len(str(node)[:py_offset])
+        else:
+            cfi_offset = max(0, int(offset or 0))
+        local_steps.append(f"{text_step}:{cfi_offset}")
         spine_step = fragment_index * 2
         return f"epubcfi(/6/{spine_step}!/{'/'.join(local_steps)})"
 
@@ -157,6 +164,7 @@ class GrimmoryCFIResolver:
         tree = html.fromstring(item["content"])
         current = tree
         offset = 0
+        offset_malformed = False
         text_step = None
 
         for part in parts:
@@ -166,6 +174,7 @@ class GrimmoryCFIResolver:
                     offset = int(offset_text or 0)
                 except ValueError:
                     offset = 0
+                    offset_malformed = True
             else:
                 step = part
             try:
@@ -199,6 +208,9 @@ class GrimmoryCFIResolver:
         if text_step is None:
             text_step = 1
         children = self._element_children(current)
+        if text_step == 1 and offset == 0 and not offset_malformed and not children and not current.xpath("text()"):
+            # An image (or other empty element) anchor: KOReader names the element itself.
+            return f"/body/DocFragment[{fragment_index}]/{xpath}"
         if text_step == 1:
             expected_parent = current
             expected_tail = False
@@ -214,7 +226,8 @@ class GrimmoryCFIResolver:
         if len(matches) != 1:
             raise ValueError(f"CFI text node does not resolve: {cfi!r}")
         suffix = "/text()" if matches[0] == 1 else f"/text()[{matches[0]}]"
-        return f"/body/DocFragment[{fragment_index}]/{xpath}{suffix}.{max(0, offset)}"
+        py_offset = codeunit_to_py_index(str(nodes[matches[0] - 1]), max(0, offset))
+        return f"/body/DocFragment[{fragment_index}]/{xpath}{suffix}.{py_offset}"
 
     def cfi_range_to_xpointers(self, cfi: str):
         cfi_start, cfi_end = self.split_cfi_range(cfi)

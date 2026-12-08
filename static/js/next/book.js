@@ -34,7 +34,12 @@
     const about = document.querySelector('[data-book-about]');
     if (about) initBookAbout(about);
     // Story so far: shown once anything is ready; polls while the server is still reading the book.
+    // The switch turns it on or off for this book; off, nothing is fetched or built.
     function initBookRecap(section) {
+        const body = section.querySelector('[data-recap-body]');
+        const toggle = section.querySelector('[data-recap-switch]');
+        const offNote = section.querySelector('[data-recap-off-note]');
+        const emptyNote = section.querySelector('[data-recap-empty-note]');
         const meta = section.querySelector('[data-recap-meta]');
         const text = section.querySelector('[data-recap-text]');
         const characters = section.querySelector('[data-recap-characters]');
@@ -43,10 +48,12 @@
         function render(data) {
             const building = data.state === 'building';
             if (!data.recap && !(data.parts || []).length && !(building && data.building)) {
-                section.hidden = true;
+                body.hidden = true;
+                emptyNote.hidden = !toggle.checked;
                 return false;
             }
-            section.hidden = false;
+            emptyNote.hidden = true;
+            body.hidden = false;
             const notes = [];
             if (data.done) notes.push(bbT('Up to {pct}% of the book', { pct: Math.floor((data.through || 0) * 100) }));
             if (building && data.building) notes.push(bbT('Reading the book for your recap: part {done} of {total}…', { done: data.done, total: data.total }));
@@ -90,14 +97,46 @@
             parts.parentElement.hidden = !parts.children.length;
             return building && data.building;
         }
+        let generation = 0;
         function load() {
+            const mine = generation;
             fetch(section.dataset.recapUrl, { credentials: 'same-origin' }).then(function (response) {
                 return response.ok ? response.json() : null;
             }).then(function (data) {
-                if (data && render(data) && polls++ < 120) setTimeout(load, 20000);
+                if (mine !== generation || !toggle.checked) return;
+                if (data && render(data) && polls++ < 120) setTimeout(function () { if (mine === generation) load(); }, 20000);
             }).catch(function () {});
         }
-        load();
+        function show(on) {
+            generation++;
+            toggle.checked = on;
+            toggle.setAttribute('aria-checked', String(on));
+            offNote.hidden = on;
+            body.hidden = true;
+            emptyNote.hidden = true;
+            if (on) { polls = 0; load(); }
+        }
+        toggle.addEventListener('change', async function () {
+            const on = toggle.checked;
+            toggle.disabled = true;
+            try {
+                const response = await fetch(section.dataset.recapSwitchUrl, {
+                    method: 'POST',
+                    credentials: 'same-origin',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ enabled: on }),
+                });
+                if (!response.ok) throw new Error(String(response.status));
+                const data = await response.json();
+                show(Boolean(data.enabled));
+            } catch (error) {
+                toggle.checked = !on;
+                alert(bbT('Could not save. Try again.'));
+            } finally {
+                toggle.disabled = false;
+            }
+        });
+        if (toggle.checked) load();
     }
     const recap = document.querySelector('[data-book-recap]');
     if (recap) initBookRecap(recap);

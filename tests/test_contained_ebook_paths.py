@@ -63,7 +63,8 @@ def test_a_missing_folder_name_never_picks_a_same_named_book_elsewhere(library):
 def test_names_outside_the_library_are_refused(library, caplog):
     outside = str(library.parent / "outside" / "Secret.epub")
     for name in (TRAVERSAL, outside):
-        with caplog.at_level(logging.WARNING), pytest.raises(FileNotFoundError):
+        # DEBUG too: a repeat of a persistent warning (an earlier test, same name) logs at DEBUG.
+        with caplog.at_level(logging.DEBUG), pytest.raises(FileNotFoundError):
             _parser(library).resolve_book_path(name)
     assert f"Refused book path lookup for a non-basename filename: {TRAVERSAL}" in caplog.text
 

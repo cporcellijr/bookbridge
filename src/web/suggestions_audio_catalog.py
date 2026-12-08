@@ -81,7 +81,7 @@ def _record_suggestions_source_state(source_states, source, role, configured, su
     }
 
 
-def get_searchable_audiobooks(search_term, source_states=None, abs_catalog=None, full_refresh=False):
+def get_searchable_audiobooks(search_term, source_states=None, abs_catalog=None, full_refresh=False, fuzzy=False):
     """Get audiobook results from configured providers, optionally tracking scan health."""
     web = _web_server()
     discovery = source_states is not None
@@ -129,7 +129,7 @@ def get_searchable_audiobooks(search_term, source_states=None, abs_catalog=None,
 
     for source_name, adapter in adapters.items():
         try:
-            provider_results = adapter.search(search_term)
+            provider_results = adapter.search(search_term, fuzzy=True) if fuzzy else adapter.search(search_term)
         except Exception as e:
             web.logger.warning(
                 "⚠️ Audiobook search failed for %s (%s)", source_name, type(e).__name__,
@@ -282,15 +282,15 @@ def _audiobook_search_variants(term):
     return variants
 
 
-def _search_audiobooks_with_fallback(term):
-    """Merge audiobook hits across title spellings and source catalogs."""
+def _search_audiobooks_with_fallback(term, fuzzy=False):
+    """Merge audiobook hits across title spellings and source catalogs (``fuzzy`` as for ebooks)."""
     web = _web_server()
     results = []
     seen = set()
     fragment = _punctuation_search_fragment(term)
     query_key = _punctuation_search_key(term)
     for index, variant in enumerate(_audiobook_search_variants(term)):
-        for result in get_searchable_audiobooks(variant):
+        for result in get_searchable_audiobooks(variant, fuzzy=fuzzy):
             if (fragment and variant == fragment and variant != term
                     and query_key not in _punctuation_search_key(result.title)):
                 continue

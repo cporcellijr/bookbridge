@@ -58,6 +58,49 @@ def test_mounted_multiple_tracks_keep_provider_order_and_require_no_cache(tmp_pa
     assert [first.read_bytes(), second.read_bytes()] == originals
 
 
+@pytest.mark.parametrize("wrong_size", [False, True])
+def test_track_mounted_at_a_different_depth_is_used_without_downloading(tmp_path, monkeypatch, wrong_size):
+    # Live layout: BookOrbit reports /books/Booklore Audiobooks/<book>/<file>, the
+    # bridge mounts that folder at /audiobooks, so every book was downloaded (31 GB).
+    root = tmp_path / "audiobooks"
+    (root / "Some Book").mkdir(parents=True)
+    local = root / "Some Book" / "Some Book.m4b"
+    local.write_bytes(b"audio bytes")
+    monkeypatch.setenv("AUDIOBOOKS_DIR", str(root))
+    remote = tmp_path / "books" / "Booklore Audiobooks" / "Some Book" / "Some Book.m4b"
+    metadata = _track(local, 15605, absolute_path=str(remote))
+    if wrong_size:
+        metadata["size_bytes"] += 1
+    assert BookOrbitAudioSourceAdapter._verified_mounted_track(metadata) == (
+        None if wrong_size else local.resolve())
+
+
+def test_a_bare_filename_match_is_never_another_books_track(tmp_path, monkeypatch):
+    # Same name and size at the mount root, but not in the book's folder.
+    root = tmp_path / "audiobooks"
+    root.mkdir()
+    stranger = root / "01.m4b"
+    stranger.write_bytes(b"other book bytes")
+    monkeypatch.setenv("AUDIOBOOKS_DIR", str(root))
+    remote = tmp_path / "books" / "Audio" / "Missing Book" / "01.m4b"
+    metadata = _track(stranger, 3, absolute_path=str(remote))
+    assert BookOrbitAudioSourceAdapter._verified_mounted_track(metadata) is None
+
+
+def test_a_longer_match_that_fails_the_checks_does_not_hide_the_right_track(tmp_path, monkeypatch):
+    root = tmp_path / "audiobooks"
+    (root / "Audio" / "Book").mkdir(parents=True)
+    (root / "Book").mkdir()
+    wrong = root / "Audio" / "Book" / "01.m4b"
+    wrong.write_bytes(b"a different, longer file")
+    right = root / "Book" / "01.m4b"
+    right.write_bytes(b"right bytes")
+    monkeypatch.setenv("AUDIOBOOKS_DIR", str(root))
+    remote = tmp_path / "books" / "Audio" / "Book" / "01.m4b"
+    metadata = _track(right, 4, absolute_path=str(remote))
+    assert BookOrbitAudioSourceAdapter._verified_mounted_track(metadata) == right.resolve()
+
+
 @pytest.mark.parametrize("bad", [
     "missing_id", "missing_size", "wrong_size", "renamed", "relative_path",
     "traversal", "outside_mount", "missing_path", "missing_root",

@@ -315,6 +315,32 @@ local identity = annotations.newIdentityIndex(identity_entries)
 assert(identity:find({ datetime = "same", pos0 = "/body/p[2]", text = "two" }) == 2,
     "ambiguous datetimes must fall back to indexed position and text")
 
+local GEN = "\240\159\142\167 "
+local reader_and_copy = annotations.newIdentityIndex({
+    { datetime = "2026-12-01 10:00:00", pos0 = "/body/p[3]/text().0", text = "Same words.", note = "mine", drawer = "lighten" },
+})
+assert(reader_and_copy:find({ datetime = "2026-12-02 09:00:00", pos0 = "/body/p[3]/text().0",
+        text = "Same words.", note = GEN .. "Bookmark @ 1:00:00" }) == nil,
+    "an audiobook-bookmark copy never replaces the reader's own highlight on the same sentence")
+local copy_then_reader = annotations.newIdentityIndex({
+    { datetime = "2026-12-02 09:00:00", pos0 = "/body/p[3]/text().0", text = "Same words.", note = GEN .. "Bookmark", drawer = "lighten" },
+})
+assert(copy_then_reader:find({ datetime = "2026-12-03 08:00:00", pos0 = "/body/p[3]/text().0",
+        text = "Same words.", note = "later" }) == nil,
+    "the reader's own highlight never replaces an audiobook-bookmark copy on the same sentence")
+assert(copy_then_reader:find({ datetime = "2026-12-04 08:00:00", pos0 = "/body/p[3]/text()",
+        text = "Same words.", note = GEN .. "Bookmark" }) == 1,
+    "a copy still finds its own earlier copy by position and text")
+local same_second = annotations.newIdentityIndex({
+    { datetime = "2026-12-01 10:00:00", pos0 = "/body/p[1]/text().0", text = "First place.", drawer = "lighten" },
+})
+assert(same_second:find({ datetime = "2026-12-01 10:00:00", pos0 = "/body/p[9]/text().4", text = "Elsewhere." }) == nil,
+    "a timestamp shared with a highlight at another place and text is not the same highlight")
+assert(same_second:find({ datetime = "2026-12-01 10:00:00", pos0 = "/body/div/p[1]/text().0", text = "First place." }) == 1,
+    "a re-serialized anchor with the same timestamp and text is still the same highlight")
+assert(same_second:find({ datetime = "2026-12-01 10:00:00" }) == 1,
+    "a tombstone carries only its timestamp and still finds its highlight")
+
 local bounded_calls = 0
 local bounded_sizes = {}
 bridge.api.max_json_body_bytes = 1500
@@ -753,5 +779,153 @@ for input, expected in pairs({
     assert(got == expected, "normalizeServerUrl(" .. input .. ") = " .. got)
 end
 assert(APIClient.normalizeServerUrl(nil) == "", "nil server URL must stay empty")
+
+-- Page bookmarks (dog-ears): KOReader's own shape is { page = <xpointer>, no pos0/pos1/drawer }.
+-- The bridge labels its point entries kind = "point"; a highlight tombstone is only { serverId, datetime }.
+do
+    local dogear = { datetime = "2026-12-01 09:00:00", page = "/body/DocFragment[3]/body/p[5]/text().0",
+                     text = "in Chapter 1", chapter = "Chapter 1" }
+    assert(annotations.normalizeEntry(dogear) == nil, "dog-ears stay local until the bridge negotiates points")
+    local wire = assert(annotations.normalizeEntry(dogear, true), "negotiated dog-ears must upload")
+    assert(wire.kind == "point" and wire.pos0 == dogear.page and wire.pos1 == nil and wire.drawer == nil,
+        "a dog-ear travels as a labelled page xpointer without a fake range or drawer")
+    assert(annotations.normalizeEntry({ datetime = "x", page = 12 }, true) == nil,
+        "PDF page-number bookmarks never sync")
+
+    -- Key preimages must match the bridge's compute_annotation_key (md5 is stubbed out above).
+    local saved_sha2, saved_preload = package.loaded["ffi/sha2"], package.preload["ffi/sha2"]
+    package.loaded["ffi/sha2"], package.loaded["bridge_annotations"] = nil, nil
+    package.preload["ffi/sha2"] = function() return { md5 = function(value) return value end } end
+    local raw_keys = require("bridge_annotations")
+    package.loaded["ffi/sha2"], package.preload["ffi/sha2"] = saved_sha2, saved_preload
+    package.loaded["bridge_annotations"] = annotations
+    assert(raw_keys.buildKey(dogear.datetime, dogear.page, true)
+        == "2026-12-01 09:00:00|/body/DocFragment[3]/body/p[5]/text()|dogear", "dog-ear key preimage")
+    assert(raw_keys.buildKey(dogear.datetime, dogear.page)
+        == "2026-12-01 09:00:00|/body/DocFragment[3]/body/p[5]/text()", "highlight key preimage unchanged")
+
+    local null = function() end  -- KOReader's json null sentinel
+    local highlight = { datetime = "2026-11-01 08:00:00", drawer = "lighten", text = "",
+                        pos0 = dogear.page, pos1 = "/body/DocFragment[3]/body/p[5]/text().9" }
+    -- This device's own dog-ear on the same page, made at another time, with its own note.
+    local mine = { datetime = "2026-12-02 10:00:00", page = dogear.page, text = "in Chapter 1", note = "mine" }
+    local sidecar = { highlight, mine }
+    local original_open = fake_docsettings.open
+    fake_docsettings.open = function()
+        return {
+            readSetting = function(_, key) if key == "annotations" then return sidecar end end,
+            saveSetting = function(_, key, value) if key == "annotations" then sidecar = value end end,
+            makeTrue = function() end,
+            flush = function() end,
+        }
+    end
+    local _, deleted = annotations.applyToSidecar({ file = "book.epub" },
+        { delete = { { serverId = 9, datetime = mine.datetime } } })
+    assert(#deleted == 1 and #sidecar == 2 and sidecar[2] == mine,
+        "a highlight tombstone never deletes a dog-ear sharing its timestamp")
+    local server_entry = { serverId = 7, version = 1, kind = "point", datetime = dogear.datetime,
+                           posFormat = "xpointer", pos0 = dogear.page, pos1 = null, drawer = null, color = null,
+                           text = "in Chapter 1", note = "theirs", chapter = "Chapter 1" }
+    local applied = annotations.applyToSidecar({ file = "book.epub" }, { add = { server_entry } })
+    assert(#applied == 1 and #sidecar == 3, "another device's dog-ear on the same page is added, not merged")
+    assert(sidecar[2] == mine and mine.note == "mine", "the local dog-ear keeps its own note")
+    local added = sidecar[3]
+    assert(added.page == dogear.page and added.note == "theirs" and added.pos0 == nil and added.pos1 == nil
+        and added.drawer == nil, "an applied dog-ear keeps KOReader's native shape")
+    _, deleted = annotations.applyToSidecar({ file = "book.epub" },
+        { delete = { { serverId = 7, kind = "point", datetime = dogear.datetime, pos0 = dogear.page } } })
+    assert(#deleted == 1 and #sidecar == 2 and sidecar[1] == highlight and sidecar[2] == mine,
+        "a dog-ear tombstone removes only that dog-ear")
+
+    -- A sidecar without an annotation list is an empty stand-in, not a complete one.
+    local original_attributes, original_has = fake_lfs.attributes, fake_docsettings.hasSidecarFile
+    fake_lfs.attributes = function() return "file" end
+    fake_docsettings.hasSidecarFile = function() return true end
+    local sidecar_annotations
+    fake_docsettings.open = function()
+        return { readSetting = function(_, key)
+            if key == "annotations" then return sidecar_annotations end
+            if key == "partial_md5_checksum" then return string.rep("e", 32) end
+        end }
+    end
+    local bare = annotations.collectBookByFile("book.epub")
+    assert(bare.annotations_known == false and #bare.annotations == 0, "a missing list is not known")
+    sidecar_annotations = {}
+    assert(annotations.collectBookByFile("book.epub").annotations_known == true, "an empty list is known")
+    fake_lfs.attributes, fake_docsettings.hasSidecarFile = original_attributes, original_has
+    fake_docsettings.open = original_open
+
+    local state = { annotation_points = true }
+    local sent, response_points = nil, false
+    local points_bridge = {
+        state = {
+            readSetting = function(_, key) return state[key] end,
+            saveSetting = function(_, key, value) state[key] = value end,
+            flush = function() end,
+        },
+        api = {
+            exchangeAnnotations = function(_, payload)
+                sent = payload
+                return true, { enabled = true, points = response_points, books = { { hash = payload.books[1].hash,
+                    toApply = { add = {}, edit = {}, delete = {} }, more = false } } }
+            end,
+            ackAnnotations = function() return true end,
+        },
+        _currentDeviceIdentity = function() return "Test", "device-2" end,
+        logInfo = function() end,
+        logWarn = function() end,
+    }
+    local book = { hash = string.rep("c", 32), annotations = { dogear }, annotations_known = true, live = false }
+    local points_result = annotations.exchangeBooks(points_bridge, { book })
+    assert(points_result and points_result.uploaded == 1, "a negotiated dog-ear uploads")
+    assert(sent.capabilities and sent.capabilities[1] == "points", "the request declares points")
+    assert(#sent.books[1].keys == 1 and sent.books[1].keysComplete == true and sent.books[1].pointsComplete == true,
+        "a points request's complete key list covers dog-ears")
+    assert(state.annotation_points == false, "the bridge's answer decides the next exchange")
+    assert(state.annotation_point_watermarks == nil, "dog-ears the bridge turned away are not marked sent")
+    annotations.exchangeBooks(points_bridge, { book })
+    assert(sent.capabilities == nil and #sent.books[1].changes == 0 and sent.books[1].pointsComplete == nil,
+        "without points the request neither declares nor carries dog-ears")
+    state.annotation_points, response_points = true, true
+    annotations.exchangeBooks(points_bridge, { book })
+    assert(#sent.books[1].changes == 1, "turning dog-ears back on resends the one the bridge turned away")
+    assert(state.annotation_point_watermarks[book.hash] == dogear.datetime, "an accepted dog-ear is marked sent")
+    annotations.exchangeBooks(points_bridge, { book })
+    assert(#sent.books[1].changes == 0, "an accepted dog-ear is not resent")
+    annotations.exchangeBooks(points_bridge, { { hash = string.rep("d", 32), annotations = {}, live = false } })
+    assert(sent.books[1].keysComplete == true and sent.books[1].pointsComplete == nil,
+        "a book whose list was not read never claims its dog-ears are complete")
+
+    -- The open book: dog-ears go through KOReader's own annotation module.
+    local live = { { datetime = mine.datetime, page = dogear.page, text = "in Chapter 1", note = "mine" } }
+    local ui = {
+        rolling = true,
+        annotation = { annotations = live,
+                       addItem = function(_, item) live[#live + 1] = item; return #live end },
+        document = { isXPointerInDocument = function(_, xp) return xp == dogear.page end },
+        bookmark = { removeItemByIndex = function(_, index) table.remove(live, index) end,
+                     setDogearVisibility = function() end, getCurrentPageNumber = function() return 1 end },
+        handleEvent = function() end,
+    }
+    package.loaded["apps/reader/readerui"] = { instance = ui }
+    package.preload["ui/event"] = function() return { new = function(_, ...) return { ... } end } end
+    local live_applied, live_deleted = annotations.applyLive({
+        add = { server_entry },
+        delete = { { serverId = 9, datetime = mine.datetime } },
+    })
+    assert(#live_applied == 1 and #live_deleted == 1 and #live == 2 and live[1].note == "mine",
+        "live: another device's dog-ear is added and a highlight tombstone leaves ours alone")
+    local lost = { serverId = 8, version = 2, kind = "point", datetime = "2026-12-01 07:00:00",
+                   posFormat = "xpointer", pos0 = dogear.page, note = "back" }
+    local elsewhere = { serverId = 6, version = 2, kind = "point", datetime = "2026-12-01 06:00:00",
+                        posFormat = "xpointer", pos0 = "/body/DocFragment[99]/body/p[1]/text().0" }
+    live_applied = annotations.applyLive({ edit = { lost, elsewhere } })
+    assert(#live_applied == 1 and live_applied[1].serverId == 8 and #live == 3 and live[3].note == "back",
+        "live: an edited dog-ear this copy lost is put back; one that cannot land is not acked")
+    _, live_deleted = annotations.applyLive({
+        delete = { { serverId = 8, kind = "point", datetime = lost.datetime, pos0 = lost.pos0 } } })
+    assert(#live_deleted == 1 and #live == 2 and live[1].note == "mine", "live: a dog-ear tombstone removes only it")
+    package.loaded["apps/reader/readerui"], package.preload["ui/event"] = nil, nil
+end
 
 print("BridgeSync Lua core tests passed")

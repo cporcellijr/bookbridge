@@ -113,6 +113,7 @@ class TestLlmMatchingHelpers(_EnvGuard):
 
 class TestHardcoverLlmMatch(_EnvGuard):
     def _client(self, ollama, hc):
+        hc.get_or_add_user_book.return_value = {"id": 1, "status_id": 1}
         return HardcoverSyncClient(
             hardcover_client=hc,
             ebook_parser=_empty_parser(),
@@ -143,7 +144,7 @@ class TestHardcoverLlmMatch(_EnvGuard):
         self.assertEqual(saved.matched_by, "title_author_llm")
         saved = svc.database_service.save_hardcover_details.call_args[0][0]
         self.assertEqual(saved.matched_by, "title_author_llm")
-        hc.update_status.assert_called_once()
+        hc.get_or_add_user_book.assert_called_once_with(1, 10)
 
     def test_fuzzy_title_does_not_preempt_judge(self):
         # Even when the fuzzy title search WOULD return a (possibly wrong) book, the
@@ -188,6 +189,7 @@ class TestHardcoverLlmMatch(_EnvGuard):
         os.environ["OLLAMA_TRACKER_MATCH"] = "true"
         hc = MagicMock()
         hc.is_configured.return_value = True
+        hc.get_or_add_user_book.return_value = {"id": 1, "status_id": 2}
         hc.search_by_isbn.return_value = {"book_id": 5, "slug": "s", "edition_id": 9, "pages": 200, "title": "T"}
         ollama = _StubOllama(judge={"choice": 0, "confidence": 99})
         svc = HardcoverSyncClient(
@@ -304,6 +306,7 @@ class TestEbookOnlyMetadataFallback(_EnvGuard):
     def test_hardcover_uses_epub_metadata_when_no_abs_item(self):
         hc = MagicMock()
         hc.is_configured.return_value = True
+        hc.get_or_add_user_book.return_value = {"id": 1, "status_id": 2}
         hc.search_by_isbn.return_value = {"book_id": 42, "slug": "appalachian-siren", "edition_id": 7, "pages": 280, "title": "Mountain Song"}
         parser = MagicMock()
         parser.get_book_metadata.return_value = {
@@ -386,6 +389,7 @@ class TestAbsLinkedEpubIsbnSupplement(unittest.TestCase):
         os.environ.pop("OLLAMA_TRACKER_MATCH", None)
         hc = MagicMock()
         hc.is_configured.return_value = True
+        hc.get_or_add_user_book.return_value = {"id": 1, "status_id": 2}
         hc.search_by_isbn.return_value = {
             "book_id": 77, "slug": "stuck", "edition_id": 5, "pages": 180, "title": "Stuck On You"
         }

@@ -85,6 +85,44 @@ def test_is_configured_requires_all_fields(client):
         assert client.is_configured() is False
 
 
+def test_a_track_download_without_a_token_says_why(client, caplog, tmp_path):
+    """Fleet finding 10986: 'BookOrbit track download failed for book_id=...' carried no
+    cause when the login was cooling down, the one path in _read_book_file that logged nothing."""
+    from src.utils.logging_utils import get_persistent_condition_logger
+
+    get_persistent_condition_logger().reset()
+    with patch.object(client.session, "post", return_value=_Resp(status_code=400)), \
+            caplog.at_level(logging.WARNING, logger="src.api.bookorbit_client"):
+        assert client.download_file_to_path(4158, tmp_path / "track.mp3") is False
+        assert client.download_file_to_path(4159, tmp_path / "track.mp3") is False
+    get_persistent_condition_logger().reset()
+
+    skipped = [r.getMessage() for r in caplog.records if "file download skipped" in r.getMessage()]
+    assert skipped == ["BookOrbit file download skipped: not signed in (no API key or login, or login retry "
+                       "cooling down after a failed login): file_id=4158"]
+
+
+def test_another_accounts_download_does_not_resolve_a_missing_sign_in(caplog, tmp_path):
+    from src.utils.logging_utils import get_persistent_condition_logger
+
+    get_persistent_condition_logger().reset()
+    clients = {}
+    for user in ("alice", "bob"):
+        with patch.dict(os.environ, {"BOOKORBIT_SERVER": "http://mock", "BOOKORBIT_USER": user,
+                                     "BOOKORBIT_PASSWORD": "p"}):
+            clients[user] = BookOrbitClient()
+    with patch.dict(os.environ, {"BOOKORBIT_SERVER": "http://mock", "BOOKORBIT_USER": "alice",
+                                 "BOOKORBIT_PASSWORD": "p"}),             patch.object(clients["alice"], "_get_fresh_token", return_value=None),             patch.object(clients["bob"], "_get_fresh_token", return_value="tok"),             patch.object(clients["bob"], "_get_username", return_value="bob"),             patch.object(clients["bob"].session, "get", side_effect=OSError("offline")),             patch("src.api.bookorbit_client.time.sleep"),             caplog.at_level(logging.INFO, logger="src.api.bookorbit_client"):
+        for _ in range(2):
+            clients["alice"].download_file_to_path(4158, tmp_path / "a.mp3")
+            clients["bob"].download_file_to_path(4159, tmp_path / "b.mp3")
+    get_persistent_condition_logger().reset()
+
+    messages = [r.getMessage() for r in caplog.records]
+    assert sum("file download skipped" in m for m in messages if "4158" in m) == 1
+    assert not any("signed in again" in m for m in messages)
+
+
 def test_login_failure_cooldown_prevents_per_request_retries(client):
     failed = _Resp(status_code=400)
     with patch.object(client.session, "post", return_value=failed) as login:
@@ -1134,3 +1172,93 @@ def test_cached_only_read_aloud_sync_never_makes_a_request(client):
     with patch.object(client, "_make_request", side_effect=AssertionError("HTTP on a dashboard poll")):
         assert client.get_read_aloud_sync(12, cached_only=True)["state"] == "enabled"
         assert client.get_read_aloud_sync(99, cached_only=True) is None
+
+
+def _hash_detail(book_id, *files):
+    return {"id": book_id, "files": [
+        {"id": file_id, "filename": filename, "format": "epub", "fileHash": doc_hash}
+        for file_id, filename, doc_hash in files
+    ]}
+
+
+def test_hash_shared_by_two_books_is_ambiguous(client):
+    doc_hash = "8b964999163e50867c18febd9e2499f6"
+    with patch.object(client, "_make_request", side_effect=[
+        _Resp(_hash_detail(6560, (100, "a.epub", doc_hash))),
+        _Resp(_hash_detail(6562, (101, "b.epub", doc_hash))),
+    ]):
+        client.get_book_detail(6560)
+        client.get_book_detail(6562)
+    assert client.is_ebook_hash_ambiguous(doc_hash)
+    assert client.find_ebook_by_hash(doc_hash) is None
+    assert client.find_book_by_filename("a.epub", content_hash=doc_hash) is None
+
+
+def test_same_book_duplicate_files_prefer_named_file(client):
+    doc_hash = "a" * 32
+    with patch.object(client, "_make_request", return_value=_Resp(
+        _hash_detail(6532, (20, "b.epub", doc_hash), (10, "a.epub", doc_hash))
+    )):
+        client.get_book_detail(6532)
+    assert client.find_ebook_by_hash(doc_hash) == {"id": 6532, "fileId": 10, "filename": "a.epub"}
+    assert client.find_ebook_by_hash(doc_hash, filename="b.epub") == {
+        "id": 6532, "fileId": 20, "filename": "b.epub"
+    }
+    with patch.object(client, "_search_raw", return_value=[]), patch.object(
+        client, "_make_request", return_value=_Resp(
+            _hash_detail(6532, (20, "b.epub", doc_hash), (10, "a.epub", doc_hash))
+        ),
+    ):
+        assert client.find_book_by_filename("b.epub", content_hash=doc_hash)["fileId"] == 20
+
+
+@pytest.mark.parametrize("changed", [None, "b" * 32])
+def test_stale_index_rechecked_before_mapping(client, changed):
+    doc_hash = "a" * 32
+    original = _hash_detail(6532, (16874, "a.epub", doc_hash))
+    replacement = _hash_detail(6532, (16874, "a.epub", changed))
+    with patch.object(client, "_make_request", side_effect=[_Resp(original), _Resp(replacement)]) as request:
+        client.get_book_detail("6532")
+        candidate = client.find_ebook_by_hash(doc_hash)
+        assert candidate == {"id": 6532, "fileId": 16874, "filename": "a.epub"}
+        assert client.confirm_ebook_hash_match(candidate, doc_hash) is None
+        assert request.call_count == 2
+    assert client.find_ebook_by_hash(doc_hash) is None
+
+
+def test_hash_index_evicts_inaccessible_book(client):
+    doc_hash = "a" * 32
+    with patch.object(client, "_make_request", side_effect=[
+        _Resp(_hash_detail(6532, (16874, "a.epub", doc_hash))), _Resp(status_code=404)
+    ]):
+        client.get_book_detail(6532)
+        match = client.find_ebook_by_hash(doc_hash)
+        assert match is not None
+        assert client.confirm_ebook_hash_match(match, doc_hash) is None
+    assert client.find_ebook_by_hash(doc_hash) is None
+
+
+def _capped_search_requests(match_hash):
+    """20 search hits for a short title (the cap); book 7 holds the device file."""
+    def request(method, path, **kwargs):
+        if "/books/search" in path:
+            return _Resp([{"id": bid, "title": f"Air {bid}"} for bid in range(1, 21)])
+        bid = int(path.rsplit("/", 1)[-1])
+        file_hash = match_hash if bid == 7 else f"{bid:032x}"
+        return _Resp(_hash_detail(bid, (bid * 10, f"Air {bid}.epub", file_hash)))
+    return request
+
+
+def test_capped_search_still_finds_exact_hash_match(client):
+    doc_hash = "a" * 32
+    with patch.object(client, "_make_request", side_effect=_capped_search_requests(doc_hash)):
+        match = client.find_book_by_filename("Air (2025).epub", content_hash=doc_hash)
+    assert (match["id"], match["fileId"]) == (7, 70)
+
+
+def test_capped_search_without_exact_match_is_unresolved(client):
+    from src.api.bookorbit_client import BookOrbitHashUnresolved
+
+    with patch.object(client, "_make_request", side_effect=_capped_search_requests("b" * 32)):
+        with pytest.raises(BookOrbitHashUnresolved):
+            client.find_book_by_filename("Air (2025).epub", content_hash="a" * 32)

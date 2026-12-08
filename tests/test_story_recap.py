@@ -14,11 +14,13 @@ import pytest
 
 from src.db.database_service import DatabaseService
 from src.api.ollama_client import OllamaClient
+from src.api.openai_compatible_client import OpenAICompatibleClient
 from src.db.models import Book, BookAlignment, State
 from src.services.story_recap import (
     StoryRecapPrefetcher,
     StoryRecapService,
     furthest_fraction,
+    recap_enabled,
     has_recap_text,
     merge_characters,
     plan_sections,
@@ -51,6 +53,8 @@ class _Parser:
 
 
 class _Llm:
+    chat_model = "provider-chat"
+
     def __init__(self, book_type="fiction"):
         self.prompts = []
         self.book_type = book_type
@@ -107,10 +111,87 @@ def test_a_part_stays_hidden_until_its_exact_boundary():
     assert sections_read([(0, 100), (100, 300)], 300, 99.5 / 300) == 0
 
 
-def test_recap_model_falls_back_to_the_ollama_chat_model():
-    with patch.dict(os.environ, {"STORY_RECAP_MODEL": "", "OLLAMA_CHAT_MODEL": "local:14b",
-                                 "LLM_CHAT_MODEL": "model-for-another-provider"}):
-        assert recap_model() == "local:14b"
+def test_recap_model_falls_back_to_the_providers_chat_model():
+    with patch.dict(os.environ, {"STORY_RECAP_MODEL": ""}):
+        assert recap_model(_Llm()) == "provider-chat"
+    with patch.dict(os.environ, {"STORY_RECAP_MODEL": "recap:14b"}):
+        assert recap_model(_Llm()) == "recap:14b"
+
+
+def test_recaps_need_the_ai_switch_too():
+    with patch.dict(os.environ, {"STORY_RECAP_ENABLED": "true", "OLLAMA_ENABLED": "false"}):
+        assert not recap_enabled()
+    with patch.dict(os.environ, {"STORY_RECAP_ENABLED": "on", "OLLAMA_ENABLED": "on"}):
+        assert recap_enabled()
+
+
+def _openai_response(content, finish_reason="stop", status=200):
+    response = Mock(status_code=status)
+    response.json.return_value = {"choices": [{"finish_reason": finish_reason, "message": {"content": content}}]}
+    return response
+
+
+def test_openai_compatible_recap_sends_a_long_json_request():
+    with patch.dict(os.environ, {"LLM_BASE_URL": "http://llm:8080/v1", "LLM_EMBED_MODEL": "",
+                                 "OLLAMA_ENABLED": "false"}):
+        client = OpenAICompatibleClient(provider="openai_compatible")
+        with patch.object(client, "_request", return_value=_openai_response('{"summary": "Ada left."}')) as post:
+            assert client.recap_json("One part of the book.", "recap:14b") == {"summary": "Ada left."}
+    payload = post.call_args.kwargs["json"]
+    assert post.call_args.args[1] == "http://llm:8080/v1/chat/completions"
+    assert post.call_args.kwargs["timeout"] == 900
+    assert (payload["model"], payload["max_tokens"], payload["response_format"]) == (
+        "recap:14b", 2000, {"type": "json_object"})
+
+
+def test_openai_compatible_recap_rejects_a_truncated_answer_and_retries_without_json_mode():
+    with patch.dict(os.environ, {"LLM_BASE_URL": "http://llm:8080/v1"}):
+        client = OpenAICompatibleClient(provider="openai_compatible")
+        with patch.object(client, "_request", return_value=_openai_response('{"summary":"Part', "length")):
+            assert client.recap_json("One part of the book.", "recap:14b") is None
+        replies = [_openai_response("", status=400), _openai_response('{"recap": "So far."}')]
+        with patch.object(client, "_request", side_effect=replies) as post:
+            assert client.recap_json("Below are summaries", "recap:14b") == {"recap": "So far."}
+    assert "response_format" not in post.call_args.kwargs["json"]
+
+
+def _openai_error(param, message):
+    response = Mock(status_code=400)
+    response.json.return_value = {"error": {"message": message, "type": "invalid_request_error",
+                                            "param": param, "code": "unsupported_parameter"}}
+    return response
+
+
+def test_openai_reasoning_model_recap_adapts_to_rejected_parameters(caplog):
+    """#639: a reasoning model 400s on max_tokens, then on temperature; JSON mode is not the cause."""
+    replies = [
+        _openai_error("max_tokens", "Unsupported parameter: 'max_tokens' is not supported with this model. "
+                                    "Use 'max_completion_tokens' instead."),
+        _openai_error("temperature", "Unsupported value: 'temperature' does not support 0.2 with this model. "
+                                     "Only the default (1) value is supported."),
+        _openai_response('{"summary": "Ada left."}'),
+    ]
+    with patch.dict(os.environ, {"OPENAI_BASE_URL": "https://api.openai.com/v1"}):
+        client = OpenAICompatibleClient(provider="openai")
+        with caplog.at_level("INFO"), patch.object(client, "_request", side_effect=replies) as post:
+            assert client.recap_json("One part of the book.", "gpt-6-luna") == {"summary": "Ada left."}
+        payload = post.call_args.kwargs["json"]
+        assert "max_tokens" not in payload and "temperature" not in payload
+        assert payload["max_completion_tokens"] >= 2000
+        assert payload["response_format"] == {"type": "json_object"}
+        assert "rejected JSON object mode" not in caplog.text
+        assert "returned 400" not in caplog.text
+        other = client._chat_payload("Same book?", None, True, model="gpt-4o-mini")
+        assert (other["max_tokens"], other["temperature"]) == (200, 0), "other models keep their parameters"
+
+
+def test_openai_compatible_400_logs_the_servers_reason(caplog):
+    with patch.dict(os.environ, {"LLM_BASE_URL": "http://llm:8080/v1"}):
+        client = OpenAICompatibleClient(provider="openai_compatible")
+        with caplog.at_level("INFO"), patch.object(
+                client, "_request", return_value=_openai_error("model", "The model 'nope' does not exist")):
+            assert client.recap_json("One part of the book.", "nope") is None
+    assert "OpenAI-compatible recap /chat/completions returned 400: The model 'nope' does not exist" in caplog.text
 
 
 def test_ollama_recap_rejects_a_truncated_answer_without_overriding_model_context():
@@ -363,11 +444,10 @@ class TestRecapRoute(unittest.TestCase):
         self.service.set_user_credential(self.reader.id, "UI_MODE", "new")
         self._login("ui-reader")
 
-    def _with_setting(self, value):
-        prior = os.environ.get("STORY_RECAP_ENABLED")
-        os.environ["STORY_RECAP_ENABLED"] = value
-        self.addCleanup(lambda: os.environ.pop("STORY_RECAP_ENABLED", None) if prior is None
-                        else os.environ.__setitem__("STORY_RECAP_ENABLED", prior))
+    def _with_setting(self, value, ai="true"):
+        env = patch.dict(os.environ, {"STORY_RECAP_ENABLED": value, "OLLAMA_ENABLED": ai})
+        env.start()
+        self.addCleanup(env.stop)
 
     def test_off_by_default_and_hidden_on_the_page(self):
         self._ready()
@@ -384,6 +464,26 @@ class TestRecapRoute(unittest.TestCase):
                     response = self.client.get("/api/book/rc-owned/recap")
                 self.assertEqual((response.status_code, response.json), (200, {"state": "not_started"}))
                 self.assertIn("data-book-recap", self.client.get("/book/rc-owned").get_data(as_text=True))
+
+    def test_off_with_the_ai_switch_off(self):
+        self._ready()
+        self._with_setting("true", ai="false")
+        self.assertEqual(self.client.get("/api/book/rc-owned/recap").status_code, 404)
+        self.assertNotIn("data-book-recap", self.client.get("/book/rc-owned").get_data(as_text=True))
+
+    def test_uses_the_configured_provider(self):
+        self._ready()
+        self._with_setting("true")
+        clients = []
+
+        def view(service, *args, **kwargs):
+            clients.append(service.llm)
+            return {"state": "not_started"}
+
+        provider = OpenAICompatibleClient(provider="openai_compatible")
+        with patch("src.web.routes.book.create_llm_client", return_value=provider),              patch.object(StoryRecapService, "view", autospec=True, side_effect=view):
+            self.assertEqual(self.client.get("/api/book/rc-owned/recap").status_code, 200)
+        self.assertIs(clients[0], provider)
 
     def test_a_pdf_book_shows_no_recap_on_the_page(self):
         self._ready()
@@ -611,7 +711,7 @@ def test_after_a_sync_the_furthest_reader_sets_the_build_and_each_reader_sees_th
                               user_id=behind_reader.id))
     database.save_state(State(abs_id="b7", client_name="bookorbit", percentage=ahead, last_updated=1.0,
                               user_id=ahead_reader.id))
-    with patch.dict(os.environ, {"STORY_RECAP_ENABLED": "true"}):
+    with patch.dict(os.environ, {"STORY_RECAP_ENABLED": "true", "OLLAMA_ENABLED": "true"}):
         prefetcher()
         _join_builds()
 
@@ -621,7 +721,7 @@ def test_after_a_sync_the_furthest_reader_sets_the_build_and_each_reader_sees_th
     assert service.view(book, behind)["done"] == 1
     assert service.view(book, ahead)["done"] == 3
     calls = len(llm.prompts)
-    with patch.dict(os.environ, {"STORY_RECAP_ENABLED": "true"}):
+    with patch.dict(os.environ, {"STORY_RECAP_ENABLED": "true", "OLLAMA_ENABLED": "true"}):
         prefetcher()
         _join_builds()
     assert len(llm.prompts) == calls, "nothing moved since, so nothing is looked at"

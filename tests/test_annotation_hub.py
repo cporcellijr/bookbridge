@@ -3,6 +3,7 @@ Annotation hub tests: DB exchange semantics (two devices + tombstones),
 the BookOrbit spoke service, and key/normalization helpers.
 """
 
+import logging
 import os
 import sys
 import tempfile
@@ -99,6 +100,32 @@ class TestDeviceExchange(AnnotationHubBase):
             user_id=None, device_key="kindle", books=[_book()],
         )
         self.assertEqual(again["books"][0]["toApply"], {"add": [], "edit": [], "delete": []})
+
+    def test_ack_counts_only_for_the_hash_the_row_was_offered_under(self):
+        change = _entry()
+        self.db.exchange_koreader_annotations(
+            user_id=None, device_key="kobo",
+            books=[_book(changes=[change], keys=_keys_for(self.db, [change]))],
+        )
+        server_id = self.db.get_user_annotations_for_book(None, DOC)[0].id
+        for book in ({"hash": "f" * 32, "applied": [{"serverId": server_id, "version": 1}]},
+                     {"applied": [{"serverId": server_id, "version": 1}],
+                      "deleted": [{"serverId": server_id}]}):
+            self.assertEqual(self.db.ack_koreader_annotations(None, "kindle", [book])["acked"], 0)
+        # A hash-less ack must not match a malformed row stored under an empty hash either.
+        from src.db.models import KoreaderAnnotation
+        with self.db.get_session() as session:
+            blank = KoreaderAnnotation(md5="", user_id=None, ann_key="b" * 32,
+                                       datetime="2026-07-01 10:00:00", pos0="/body/p[1]")
+            session.add(blank)
+            session.flush()
+            blank_id = blank.id
+        self.assertEqual(self.db.ack_koreader_annotations(
+            None, "kindle", [{"applied": [{"serverId": blank_id, "version": 1}]}])["acked"], 0)
+
+        # The Kindle was never credited with it, so its complete empty list deletes nothing.
+        self.db.exchange_koreader_annotations(user_id=None, device_key="kindle", books=[_book()])
+        self.assertFalse(self.db.get_user_annotations_for_book(None, DOC, include_deleted=True)[0].deleted)
 
     def test_edit_bumps_version_and_flows_as_edit(self):
         change = _entry()
@@ -457,7 +484,7 @@ class TestAnnotationSyncService(unittest.TestCase):
         }
 
         service = self._service_with_db(db)
-        service._candidate_md5s = lambda user_id: [DOC]
+        service._candidate_hashes = lambda user_id: {DOC: None}
         service.sync_user(1, client, "carl", "deadbeef" * 4)
 
         sent_books = client.koreader_exchange_annotations.call_args[0][2]
@@ -471,6 +498,48 @@ class TestAnnotationSyncService(unittest.TestCase):
         db.apply_spoke_annotations.assert_called_once()
         db.mark_spoke_annotations_uploaded.assert_called_once()
         client.koreader_exchange_annotations_ack.assert_called_once()
+
+    def test_audio_bookmark_tombstone_marks_known_sidecar_and_hides_private_marker(self):
+        db = MagicMock()
+        change = dict(_entry(), _id=5, _audio_bookmark=True)
+        db.get_annotation_spoke_state.return_value = {
+            "keys": [], "changes": [change], "pending_delete_acks": [6],
+            "pending_deletes": [{"_id": 6, "serverId": 77}],
+            "_audio_bookmark_server_ids": [77],
+            "has_pending_audio_bookmark_deletes": True,
+        }
+        client = MagicMock()
+        client.koreader_exchange_annotations.return_value = {"results": [], "unmatched": []}
+        service = self._service_with_db(db)
+
+        service._exchange_chunk(1, client, "carl", "deadbeef" * 4, [DOC])
+
+        sent = client.koreader_exchange_annotations.call_args.args[2][0]
+        self.assertEqual(sent["sidecarState"], "known")
+        self.assertNotIn("_audio_bookmark", sent["changes"][0])
+
+    def test_old_bookorbit_api_retries_without_sidecar_state_after_dto_rejection(self):
+        from src.api.bookorbit_client import BookOrbitClient
+
+        client = BookOrbitClient()
+        client._get_base_url = lambda: "https://bookorbit.test"
+        client._koreader_device_fields = lambda: {"deviceId": "bridge"}
+        client._parse_json = lambda _response: {"results": []}
+        rejected = SimpleNamespace(status_code=400, text="property sidecarState should not exist")
+        accepted = SimpleNamespace(status_code=200, text="{}")
+        client.session.post = MagicMock(side_effect=[rejected, accepted])
+
+        result = client.koreader_exchange_annotations("reader", "key", [{
+            "hash": DOC, "keys": [], "keysComplete": True, "changes": [],
+            "sidecarState": "known",
+        }])
+
+        self.assertEqual(result, {"results": []})
+        self.assertEqual(client.session.post.call_count, 2)
+        first_payload = client.session.post.call_args_list[0].kwargs["json"]
+        retry_payload = client.session.post.call_args_list[1].kwargs["json"]
+        self.assertEqual(first_payload["books"][0]["sidecarState"], "known")
+        self.assertNotIn("sidecarState", retry_payload["books"][0])
 
     def test_run_cycle_skips_mismatched_bookorbit_owner(self):
         db = MagicMock()
@@ -531,7 +600,7 @@ class TestAnnotationSyncService(unittest.TestCase):
         client.koreader_exchange_annotations.return_value = {"results": [], "unmatched": [DOC]}
 
         service = self._service_with_db(db)
-        service._candidate_md5s = lambda user_id: [DOC]
+        service._candidate_hashes = lambda user_id: {DOC: None}
         service.sync_user(1, client, "carl", "deadbeef" * 4)
         self.assertIn((1, DOC), service._unmatched)
         client.koreader_exchange_annotations.reset_mock()
@@ -548,7 +617,7 @@ class TestAnnotationSyncService(unittest.TestCase):
         client.koreader_exchange_annotations.return_value = {"results": [], "unmatched": [DOC]}
 
         service = self._service_with_db(db)
-        service._candidate_md5s = lambda user_id: [DOC]
+        service._candidate_hashes = lambda user_id: {DOC: None}
         service.sync_user(1, client, "carl", "deadbeef" * 4)
         # Age the entry past the recheck TTL.
         service._unmatched[(1, DOC)] = _time.time() - mod._UNMATCHED_RECHECK_SECONDS - 1
@@ -566,6 +635,138 @@ class TestAnnotationSyncService(unittest.TestCase):
             hashlib.md5(b"hunter2").hexdigest(),
         )
         self.assertEqual(BookOrbitClient.normalize_kosync_key(""), "")
+
+
+class TestBookOrbitSiblingDiscovery(unittest.TestCase):
+    """A BookOrbit rewrite leaves the book's primary on an old hash; the current
+    hash is a linked sibling that must be probed safely."""
+
+    OLD, CUR, FOREIGN = "1" * 32, "2" * 32, "3" * 32
+
+    def setUp(self):
+        from src.db.database_service import DatabaseService
+        from src.db.models import Book, KosyncDocument
+        self.temp_dir = tempfile.mkdtemp()
+        self.db = DatabaseService(str(Path(self.temp_dir) / "test.db"))
+        self.reader = self.db.create_user("reader", "pw", role="user")
+        other = self.db.create_user("other", "pw", role="user")
+        book = Book(abs_id="bookorbit:5817", abs_title="Book", ebook_filename="Book.epub",
+                    original_ebook_filename="Book.epub", ebook_source="BookOrbit",
+                    ebook_source_id="3546", kosync_doc_id=self.OLD, status="active",
+                    sync_mode="ebook_only")
+        self.db.save_book(book)
+        self.db.link_user_book(self.reader.id, book.abs_id)
+        self.db.link_user_book(other.id, book.abs_id)
+        for doc_hash, owner in ((self.OLD, self.reader.id), (self.CUR, self.reader.id),
+                                (self.FOREIGN, other.id)):
+            self.db.save_kosync_document(KosyncDocument(doc_hash, linked_abs_id=book.abs_id, user_id=owner))
+        self.web_highlight = dict(_entry(datetime="2026-12-03 23:44:04"), serverId=58, version=1)
+        self.sent = []
+        self.client = MagicMock()
+        self.client.koreader_exchange_annotations.side_effect = self._exchange
+        self.offers = {self.CUR: ("3546", [self.web_highlight])}
+        self.position_incompatible = [self.OLD]
+
+    def tearDown(self):
+        import shutil
+        if hasattr(self.db, "db_manager"):
+            self.db.db_manager.close()
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+    def _exchange(self, _user, _key, books):
+        self.sent.append({b["hash"]: b for b in books})
+        results = [
+            {"hash": h, "bookId": int(self.offers[h][0]),
+             "toApply": {"add": [dict(e) for e in self.offers[h][1]], "edit": [], "delete": []}, "more": False}
+            for h in self.sent[-1] if h in self.offers
+        ]
+        return {"results": results, "unmatched": [],
+                "positionIncompatible": [h for h in self.sent[-1] if h in self.position_incompatible]}
+
+    def _sync(self):
+        from src.services.annotation_sync_service import AnnotationSyncService
+        service = AnnotationSyncService(self.db)
+        service.sync_user(self.reader.id, self.client, "reader", "deadbeef" * 4)
+        return service
+
+    def _rows(self):
+        return self.db.get_user_annotations_for_md5s(
+            self.reader.id, [self.OLD, self.CUR, self.FOREIGN], include_deleted=True)
+
+    def _acked(self):
+        return [(b["hash"], [a["serverId"] for a in b["applied"]])
+                for call in self.client.koreader_exchange_annotations_ack.call_args_list
+                for b in call.args[2]]
+
+    def test_first_web_highlight_on_current_hash_is_pulled(self):
+        service = self._sync()
+
+        self.assertEqual(set(self.sent[0]), {self.OLD, self.CUR})
+        self.assertEqual(self.sent[0][self.CUR]["keys"], [])
+        self.assertFalse(self.sent[0][self.CUR]["keysComplete"])
+        self.assertEqual([(r.md5, r.bookorbit_server_id) for r in self._rows()], [(self.CUR, 58)])
+        self.assertEqual(self._acked(), [(self.CUR, [58])])
+        # The rewrite-history hash is cached like an unmatched one.
+        self.assertTrue(service._is_unmatched(self.reader.id, self.OLD))
+
+        # BookOrbit re-offers it: the current hash now lists it completely, still one row.
+        self._sync()
+        self.assertEqual(len(self.sent[-1][self.CUR]["keys"]), 1)
+        self.assertTrue(self.sent[-1][self.CUR]["keysComplete"])
+        self.assertEqual(len(self._rows()), 1)
+
+    def test_highlight_already_under_another_hash_is_not_moved_or_acked(self):
+        self.db.apply_spoke_annotations(self.reader.id, self.OLD, "@bookorbit",
+                                        adds=[dict(self.web_highlight)], edits=[], deletes=[])
+        self.offers[self.CUR] = ("3546", [dict(self.web_highlight, pos0="/body/DocFragment[9]/p[1]/text().0")])
+
+        self._sync()
+
+        rows = self._rows()
+        self.assertEqual([(r.md5, r.bookorbit_server_id, r.pos0, r.deleted) for r in rows],
+                         [(self.OLD, 58, self.web_highlight["pos0"], False)])
+        self.assertNotIn((self.CUR, [58]), self._acked())
+
+    def test_sibling_resolving_to_another_bookorbit_book_is_ignored(self):
+        self.offers[self.CUR] = ("9999", [self.web_highlight])
+
+        service = self._sync()
+
+        self.assertEqual(self._rows(), [])
+        self.assertEqual(self._acked(), [])
+        self.assertTrue(service._is_unmatched(self.reader.id, self.CUR))
+
+    def test_sibling_without_reader_bookorbit_mapping_is_not_probed(self):
+        self.db.set_user_bookorbit_link(self.reader.id, "bookorbit:5817", ebook_id=None, audio_id="1")
+        self.db.set_user_bookorbit_link(self.reader.id + 1, "bookorbit:5817", ebook_id="3546")
+
+        self._sync()
+
+        self.assertNotIn(self.CUR, self.sent[0])
+
+    def test_malformed_sibling_hash_is_not_sent(self):
+        from src.db.models import KosyncDocument
+        self.db.save_kosync_document(KosyncDocument("z" * 32, linked_abs_id="bookorbit:5817",
+                                                    user_id=self.reader.id))
+
+        self._sync()
+
+        self.assertEqual(set(self.sent[0]), {self.OLD, self.CUR})
+
+    def test_changes_are_capped_per_request_not_only_per_book(self):
+        from src.services.annotation_sync_service import AnnotationSyncService
+        db = MagicMock()
+        db.get_annotation_spoke_state.side_effect = lambda _u, md5, _s: {
+            "keys": [], "pending_delete_acks": [],
+            "changes": [dict(_entry(datetime=f"2026-07-01 10:{i:02d}:00"), _id=i) for i in range(30)],
+        }
+        client = MagicMock()
+        client.koreader_exchange_annotations.return_value = {"results": [], "unmatched": []}
+
+        AnnotationSyncService(db)._exchange_chunk(1, client, "reader", "key", ["a" * 32, "b" * 32])
+
+        books = client.koreader_exchange_annotations.call_args.args[2]
+        self.assertEqual([len(b["changes"]) for b in books], [30, 20])
 
 
 class TestGrimmoryAnnotationSyncService(unittest.TestCase):
@@ -628,6 +829,145 @@ class TestGrimmoryAnnotationSyncService(unittest.TestCase):
         self.assertEqual(applied[0]["serverId"], 101)
         self.assertEqual(applied[0]["pos0"], "xp0")
         self.assertEqual(applied[0]["drawer"], "lighten")
+
+    def test_generated_bookmark_does_not_adopt_reader_annotation_after_409(self):
+        db = MagicMock()
+        change = dict(_entry(), _id=5, _spoke_server_id=None, _spoke_version=None,
+                      _audio_bookmark=True, color="yellow")
+        db.get_annotation_spoke_state.return_value = {
+            "keys": [], "changes": [change], "pending_delete_acks": [], "pending_deletes": [],
+        }
+        db.get_spoke_server_ids_for_book.return_value = []
+        client = MagicMock()
+        reader_annotation = {
+            "id": 77, "cfi": "local-cfi", "text": "highlighted words",
+            "chapterTitle": None, "createdAt": "2026-07-01T10:00:00Z",
+            "updatedAt": None, "color": "#FFC107", "style": "highlight",
+        }
+        client.get_annotations.side_effect = [[], [reader_annotation], [reader_annotation]]
+        client.create_annotation.return_value = None
+        client.get_book_notes.return_value = []
+        resolver = MagicMock()
+        resolver.xpointer_range_to_cfi.return_value = "local-cfi"
+        resolver.cfi_range_to_xpointers.return_value = ("xp0", "xp1")
+
+        service = self._service_with_db(db)
+        service._resolve_booklore_epub_path = MagicMock(return_value=Path("book.epub"))
+        with patch("src.services.annotation_sync_service.GrimmoryCFIResolver", return_value=resolver):
+            service.sync_booklore_book(
+                7, client, {"doc_md5": DOC, "book_id": "22", "filename": "book.epub", "title": "Book"},
+            )
+
+        client.create_annotation.assert_called_once()
+        client.update_annotation.assert_not_called()
+        db.mark_spoke_annotations_uploaded.assert_not_called()
+
+    def test_cfi_taken_by_a_different_remote_warns_once_and_changes_nothing(self):
+        """Fleet finding 11052: Grimmory answers 409 for a second annotation at one CFI
+        (existsByCfiAndBookIdAndUserId). A copy there with other text was never adopted,
+        so every cycle logged 'annotation create failed ... status=409'."""
+        from src.api.booklore_client import BookloreClient
+        from src.utils.logging_utils import get_persistent_condition_logger
+
+        get_persistent_condition_logger().reset()
+        self.addCleanup(get_persistent_condition_logger().reset)
+        db = MagicMock()
+        db.get_annotation_spoke_state.return_value = {
+            "keys": [], "pending_delete_acks": [], "pending_deletes": [],
+            "changes": [dict(_entry(), _id=5, _spoke_server_id=None, _spoke_version=None, color="yellow")],
+        }
+        db.get_spoke_server_ids_for_book.return_value = []
+        taken = {"id": 77, "cfi": "local-cfi", "text": "other capture of the words", "chapterTitle": None,
+                 "createdAt": "2026-07-01T10:00:00Z", "updatedAt": None, "color": "#FFC107", "style": "highlight"}
+        client = MagicMock()
+        client.get_annotations.return_value = [taken]
+        client.get_book_notes.return_value = []
+        conflict = MagicMock(status_code=409)
+        client.create_annotation.side_effect = (
+            lambda *a: BookloreClient.create_annotation(SimpleNamespace(
+                _make_request=lambda *_: conflict), *a))
+        resolver = MagicMock()
+        resolver.xpointer_range_to_cfi.return_value = "local-cfi"
+        resolver.cfi_range_to_xpointers.return_value = ("xp0", "xp1")
+        service = self._service_with_db(db)
+        service._resolve_booklore_epub_path = MagicMock(return_value=Path("book.epub"))
+
+        with self.assertLogs("src", level="DEBUG") as captured, \
+                patch("src.services.annotation_sync_service.GrimmoryCFIResolver", return_value=resolver):
+            for _ in range(2):
+                service.sync_booklore_book(
+                    7, client, {"doc_md5": DOC, "book_id": "22", "filename": "book.epub", "title": "Book"},
+                )
+
+        warnings = [r.getMessage() for r in captured.records if r.levelno >= logging.WARNING]
+        self.assertEqual(warnings, ["Grimmory already has a different highlight at the same spot in book 22; "
+                                    "local highlight 5 is not synced (its text or chapter differs)"])
+        client.update_annotation.assert_not_called()
+        client.delete_annotation.assert_not_called()
+        self.assertEqual(client.create_annotation.call_count, 0,
+                         "a CFI Grimmory already holds must not be POSTed (409) again")
+
+    def test_a_taken_cfi_uses_no_push_slot(self):
+        from src.services import annotation_sync_service as module
+
+        db = MagicMock()
+        db.get_annotation_spoke_state.return_value = {
+            "keys": [], "pending_delete_acks": [], "pending_deletes": [],
+            "changes": [
+                dict(_entry(), _id=5, _spoke_server_id=None, _spoke_version=None, color="yellow"),
+                dict(_entry(), _id=6, _spoke_server_id=None, _spoke_version=None, color="yellow"),
+            ],
+        }
+        db.get_spoke_server_ids_for_book.return_value = []
+        taken = {"id": 77, "cfi": "taken-cfi", "text": "other capture of the words", "chapterTitle": None,
+                 "createdAt": "2026-07-01T10:00:00Z", "updatedAt": None, "color": "#FFC107", "style": "highlight"}
+        client = MagicMock()
+        client.get_annotations.return_value = [taken]
+        client.get_book_notes.return_value = []
+        client.create_annotation.return_value = {"id": 90}
+        resolver = MagicMock()
+        resolver.xpointer_range_to_cfi.side_effect = ["taken-cfi", "free-cfi"]
+        resolver.cfi_range_to_xpointers.return_value = ("xp0", "xp1")
+        service = self._service_with_db(db)
+        service._resolve_booklore_epub_path = MagicMock(return_value=Path("book.epub"))
+
+        with patch.object(module, "_MAX_CHANGES_PER_BOOK", 1),                 patch("src.services.annotation_sync_service.GrimmoryCFIResolver", return_value=resolver):
+            service.sync_booklore_book(
+                7, client, {"doc_md5": DOC, "book_id": "22", "filename": "book.epub", "title": "Book"},
+            )
+
+        self.assertEqual([c.args[1] for c in client.create_annotation.call_args_list], ["free-cfi"])
+
+    def test_unbound_reader_annotation_does_not_adopt_generated_id_created_earlier(self):
+        db = MagicMock()
+        generated = dict(_entry(), _id=5, _spoke_server_id=None, _spoke_version=None,
+                         _audio_bookmark=True, color="yellow")
+        ordinary = dict(_entry(datetime="2026-07-01 10:01:00"), _id=6,
+                        _spoke_server_id=None, _spoke_version=None, color="yellow")
+        db.get_annotation_spoke_state.return_value = {
+            "keys": [], "changes": [generated, ordinary], "pending_delete_acks": [],
+            "pending_deletes": [], "_audio_bookmark_server_ids": [],
+        }
+        db.get_spoke_server_ids_for_book.return_value = []
+        client = MagicMock()
+        client.get_annotations.side_effect = [[], [], []]
+        client.create_annotation.side_effect = [{"id": 77}, {"id": 88}]
+        client.get_book_notes.return_value = []
+        resolver = MagicMock()
+        resolver.xpointer_range_to_cfi.return_value = "local-cfi"
+        resolver.cfi_range_to_xpointers.return_value = ("xp0", "xp1")
+
+        service = self._service_with_db(db)
+        service._resolve_booklore_epub_path = MagicMock(return_value=Path("book.epub"))
+        with patch("src.services.annotation_sync_service.GrimmoryCFIResolver", return_value=resolver):
+            service.sync_booklore_book(
+                7, client, {"doc_md5": DOC, "book_id": "22", "filename": "book.epub", "title": "Book"},
+            )
+
+        self.assertEqual(client.create_annotation.call_count, 2)
+        client.update_annotation.assert_not_called()
+        mapping = db.mark_spoke_annotations_uploaded.call_args.kwargs["server_ids_by_annotation_id"]
+        self.assertEqual(mapping, {"5": 77, "6": 88})
 
     def test_booklore_remote_missing_id_tombstones_local(self):
         db = MagicMock()
@@ -751,6 +1091,18 @@ class TestGrimmoryNotesSubSpoke(unittest.TestCase):
         self.assertEqual(marked["annotation_ids"], [9])
         self.assertEqual(marked["server_id_field"], "booklore_note_id")
         self.assertEqual(client.get_book_notes.call_count, 2)
+
+    def test_note_behind_fifty_plain_highlights_is_still_written_back(self):
+        db = MagicMock()
+        plain = [dict(_entry(), _id=100 + i, _spoke_server_id=None, _spoke_version=None) for i in range(60)]
+        linked = dict(_entry(note="edited on device", color="yellow"), _id=9, _spoke_server_id=7, _spoke_version=None)
+        db.get_annotation_spoke_state.return_value = self._state(changes=plain + [linked])
+        db.get_spoke_server_ids_for_book.return_value = [7]
+        client = MagicMock()
+        client.get_book_notes.side_effect = [[self._note()], [self._note(noteContent="edited on device")]]
+        client.update_book_note.return_value = True
+        self._run(db, client)
+        client.update_book_note.assert_called_once_with(7, note_content="edited on device", color="#FFC107")
 
     def test_rows_not_owned_by_notes_are_never_pushed(self):
         # A device-authored change without a note id belongs to the
@@ -937,6 +1289,18 @@ class TestGrimmoryCFIRealParser(unittest.TestCase):
                          "epubcfi(/6/16!/4/2/1:1)")
         self.assertEqual(resolver._cfi_point_to_xpointer("epubcfi(/6/16!/4/2/5:3)"),
                          root + "/text()[3].3")
+
+    def test_image_anchor_round_trips_as_the_bare_element(self):
+        """#535 follow-up: an image-anchored device highlight converted to '.../1:0' and
+        could not convert back, logging 'Grimmory annotation CFI conversion failed' every cycle."""
+        resolver = self.resolver("<html><head><title>Fixture</title></head><body><div>"
+                                 "<p>text</p><img src='a.png'/></div></body></html>")
+        xp = "/body/DocFragment[8]/body/div/img"
+        cfi = resolver.xpointer_to_cfi(xp)
+        self.assertEqual(cfi, "epubcfi(/6/16!/4/2/4/1:0)")
+        self.assertEqual(resolver._cfi_point_to_xpointer(cfi), xp)
+        with self.assertRaises(ValueError):
+            resolver._cfi_point_to_xpointer("epubcfi(/6/16!/4/2/4/1:garbage)")
 
     def test_unresolved_text_node_fails_closed(self):
         resolver = self.resolver("<html><head><title>Fixture</title></head><body><p>one<br/>two</p></body></html>")

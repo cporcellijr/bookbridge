@@ -166,14 +166,33 @@ class TestKosyncGetOpenRefresh(unittest.TestCase):
             if ready_to_publish.wait(3):
                 finish_refresh(**kwargs)
 
+        class _Inflight(dict):
+            """Signals once the second open has looked for the running refresh."""
+            def __init__(self):
+                super().__init__()
+                self.lookups = 0
+                self.second_lookup = threading.Event()
+
+            def get(self, *args):
+                self.lookups += 1
+                if self.lookups == 2:
+                    self.second_lookup.set()
+                return super().get(*args)
+
+        inflight = _Inflight()
         manager.sync_cycle = sync_cycle
         kosync_server._manager = manager
-        with ThreadPoolExecutor(max_workers=1) as pool:
+        with patch.object(kosync_server, "_device_sync_now_inflight", inflight), \
+                ThreadPoolExecutor(max_workers=1) as pool:
             first = pool.submit(self._get)
             try:
                 self.assertTrue(entered.wait(2))
-                timer = threading.Timer(0.3, ready_to_publish.set)
-                timer.start()
+                # Publish only after the second open joined the running refresh; a fixed
+                # timer raced the second request under a loaded suite run.
+                threading.Thread(
+                    target=lambda: inflight.second_lookup.wait(3) and ready_to_publish.set(),
+                    daemon=True,
+                ).start()
                 second = self.app.test_client().get('/syncs/progress/' + DOC, headers=self.headers)
                 second_pct = second.get_json()['percentage']
                 self.assertAlmostEqual(first.result(2).get_json()['percentage'], 0.55)

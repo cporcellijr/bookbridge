@@ -9,9 +9,7 @@ edition, missing from the account) never recorded a post, so once its idle
 cooldown settled every sync cycle re-ran the whole automatch search. Failed posts
 now back off exponentially; new progress still gets a fresh attempt.
 
-Also covers two Hardcover bugs found alongside it: the re-read candidate was
-dropped by the cooldown post (so a re-read could never be confirmed), and the
-"no valid edition" sentinel was checked only after spending a get_user_book call.
+Also covers re-read candidates across cooldown posts and links without a usable local edition.
 """
 
 import json
@@ -284,7 +282,7 @@ class TestHardcoverRereadSurvivesCooldownPost(_EnvMixin, unittest.TestCase):
         self.api = Mock()
         self.api.is_configured.return_value = True
         self.api.update_progress.return_value = True
-        self.api.get_user_book.return_value = {'id': 'user-book-1', 'status_id': 3}
+        self.api.get_or_add_user_book.return_value = {'id': 'user-book-1', 'status_id': 3}
         self.api.get_latest_read.return_value = {
             'id': 'completed-read-1', 'started_at': '2026-07-01', 'finished_at': '2026-07-05',
         }
@@ -316,12 +314,12 @@ class TestHardcoverRereadSurvivesCooldownPost(_EnvMixin, unittest.TestCase):
 
 
 class TestHardcoverNoEditionSentinel(unittest.TestCase):
-    """A book already verified to have no usable edition costs no API call."""
+    """An unusable local edition can recover when the user chooses one on Hardcover."""
 
     def _client(self, pages, audio_seconds=None):
         api = Mock()
         api.is_configured.return_value = True
-        api.get_user_book.return_value = {'id': 'ub-1', 'status_id': 2}
+        api.get_or_add_user_book.return_value = {'id': 'ub-1', 'status_id': 2}
         api.get_latest_read.return_value = {'id': 'read-1', 'finished_at': None}
         api.update_progress.return_value = True
         db = Mock()
@@ -335,17 +333,27 @@ class TestHardcoverNoEditionSentinel(unittest.TestCase):
     def _request(self, pct=0.5):
         return UpdateProgressRequest(locator_result=LocatorResult(percentage=pct))
 
-    def test_no_edition_sentinel_skips_get_user_book(self):
+    def test_no_edition_sentinel_does_not_add_an_untracked_book(self):
         client, api, book = self._client(pages=-1)
+        api.get_user_book.return_value = {}
         result = client.update_progress(book, self._request())
         self.assertFalse(result.success)
-        api.get_user_book.assert_not_called()
+        api.get_or_add_user_book.assert_not_called()
+        api.update_progress.assert_not_called()
+
+    def test_shelved_edition_rescues_a_link_without_length(self):
+        client, api, book = self._client(pages=-1)
+        api.get_user_book.return_value = {'id': 'ub-1', 'status_id': 2, 'edition_id': 45, 'edition': {'pages': 400}}
+        result = client.update_progress(book, self._request())
+        self.assertTrue(result.success)
+        self.assertEqual(api.update_progress.call_args.args, ('ub-1', 200))
+        api.get_or_add_user_book.assert_not_called()
 
     def test_audiobook_edition_with_page_sentinel_still_syncs(self):
         client, api, book = self._client(pages=-1, audio_seconds=36000)
         result = client.update_progress(book, self._request())
         self.assertTrue(result.success)
-        api.get_user_book.assert_called_once()
+        api.get_or_add_user_book.assert_called_once()
 
 
 if __name__ == '__main__':

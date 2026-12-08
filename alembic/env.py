@@ -1,3 +1,4 @@
+import logging
 from logging.config import fileConfig
 
 from sqlalchemy import engine_from_config
@@ -41,11 +42,10 @@ if url and url.startswith("sqlite:////data/") and os.name == 'nt':
     new_url = url.replace("sqlite:////data/", "sqlite:///data/")
     config.set_main_option("sqlalchemy.url", new_url)
 
-# Interpret the config file for Python logging.
-# This line sets up loggers basically.
-# DISABLED: Commenting out to prevent Alembic from overriding application logging
-# if config.config_file_name is not None:
-#     fileConfig(config.config_file_name)
+# The start.sh CLI run has no logging set up, so migration warnings would vanish;
+# inside the app (root already has handlers) leave its logging alone.
+if config.config_file_name is not None and not logging.getLogger().handlers:
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 # add your model's MetaData object here
 # for 'autogenerate' support

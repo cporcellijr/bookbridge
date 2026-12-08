@@ -4,10 +4,12 @@ SQLAlchemy ORM models for abs-kosync-bridge database.
 
 import logging
 import os
+import zlib
 
-from sqlalchemy import create_engine, event, Column, Integer, String, Float, Text, DateTime, ForeignKey, Numeric, Index, Boolean, UniqueConstraint, JSON
+from sqlalchemy import create_engine, event, Column, Integer, BigInteger, String, Float, Text, DateTime, ForeignKey, Numeric, Index, Boolean, UniqueConstraint, JSON
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker, relationship
+from sqlalchemy.types import TypeDecorator
 from datetime import datetime
 from typing import Optional
 
@@ -16,6 +18,26 @@ from src.utils.time_utils import utcnow
 logger = logging.getLogger(__name__)
 
 Base = declarative_base()
+
+
+class CompressedText(TypeDecorator):
+    """Text stored zlib-compressed as a BLOB; reads return str either way.
+
+    Alignment maps are JSON lists that compress ~5x. Rows written before
+    compression (plain TEXT) still read back unchanged.
+    """
+    impl = Text
+    cache_ok = True
+
+    def process_bind_param(self, value, dialect):
+        if isinstance(value, str):
+            return zlib.compress(value.encode("utf-8"), 6)
+        return value
+
+    def process_result_value(self, value, dialect):
+        if isinstance(value, (bytes, bytearray, memoryview)):
+            return zlib.decompress(bytes(value)).decode("utf-8")
+        return value
 
 
 class KosyncDocument(Base):
@@ -231,6 +253,9 @@ class Book(Base):
     # -- deliberately NOT part of save_book's update whitelist, so an unrelated
     # field save elsewhere can never silently clear or set it as a side effect.
     readalong_epub_requested = Column(Boolean, nullable=False, default=False)
+    # Story so far for this book: True on, False off, NULL follows STORY_RECAP_ALL_BOOKS.
+    # Set only through DatabaseService.set_story_recap, never by save_book.
+    story_recap = Column(Boolean, nullable=True)
     # Multi-user: the user who created this match. The catalog row is shared at
     # the schema level, but visibility/serving is scoped to the owner. NULL = the
     # default (admin) user (backfilled at migration time).
@@ -828,7 +853,7 @@ class BookAlignment(Base):
     __tablename__ = 'book_alignments'
 
     abs_id = Column(String(255), ForeignKey('books.abs_id', ondelete='CASCADE'), primary_key=True)
-    alignment_map_json = Column(Text, nullable=False)  # JSON-encoded list of dicts or optimized structure
+    alignment_map_json = Column(CompressedText, nullable=False)  # JSON-encoded list of dicts or optimized structure
     last_updated = Column(DateTime, default=utcnow, onupdate=utcnow)
     # How the map was built: 'lexical', 'llm_anchor', 'linear', 'storyteller',
     # 'storyteller_linear'. NULL = pre-provenance (built before LLM alignment shipped).
@@ -882,7 +907,7 @@ class BookAlignmentBackup(Base):
     __tablename__ = 'book_alignment_backups'
 
     abs_id = Column(String(255), ForeignKey('books.abs_id', ondelete='CASCADE'), primary_key=True)
-    alignment_map_json = Column(Text, nullable=False)
+    alignment_map_json = Column(CompressedText, nullable=False)
     align_method = Column(String(32), nullable=True)
     total_chars = Column(Integer, nullable=True)
     # JSON-encoded segment placement index, mirroring `BookAlignment.segments_json`
@@ -1246,6 +1271,12 @@ class KoreaderAnnotation(Base):
     bookfusion_version = Column(Integer, nullable=True)
     bookfusion_synced_at = Column(DateTime, nullable=True)
     bookfusion_deleted_at = Column(DateTime, nullable=True)
+    # Kavita spoke bookkeeping (annotation id in Kavita's own store)
+    kavita_annotation_id = Column(Integer, nullable=True, index=True)
+    kavita_version = Column(BigInteger, nullable=True)
+    kavita_synced_at = Column(DateTime, nullable=True)
+    kavita_binding = Column(String, nullable=True)
+    kavita_pending = Column(String, nullable=True)  # 'create'/'update' sent, reply not yet recorded
     created_at = Column(DateTime, default=utcnow)
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow, index=True)
 
@@ -1298,14 +1329,17 @@ class KoreaderAnnotationDeviceState(Base):
     device_key = Column(String(128), nullable=False, index=True)
     acked_version = Column(Integer, nullable=False, default=0)
     ack_deleted = Column(Boolean, nullable=False, default=False)
+    key_observed = Column(Boolean, nullable=False, default=False)
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
 
     def __init__(self, annotation_id: int, device_key: str,
-                 acked_version: int = 0, ack_deleted: bool = False):
+                 acked_version: int = 0, ack_deleted: bool = False,
+                 key_observed: bool = False):
         self.annotation_id = annotation_id
         self.device_key = device_key
         self.acked_version = acked_version
         self.ack_deleted = ack_deleted
+        self.key_observed = key_observed
         self.updated_at = utcnow()
 
 
@@ -1501,6 +1535,36 @@ class UserCompanionAudio(Base):
     primary_provider = Column(String(32), nullable=False)
     primary_item_id = Column(String(255), nullable=False)
     __table_args__ = (Index('ix_user_companion_audio_item', 'user_id', 'provider', 'item_id', unique=True),)
+
+
+class AudioBookmarkLink(Base):
+    """Tracks which hub highlight mirrors one remote audio bookmark.
+
+    One row per (user, provider, direction, remote bookmark). ``state`` is
+    'active', 'retired' (the remote bookmark was deleted) or 'dismissed' (the
+    reader deleted the highlight; never recreated).
+    """
+    __tablename__ = 'audio_bookmark_links'
+    __table_args__ = (
+        UniqueConstraint('user_id', 'provider', 'direction', 'remote_bookmark_id',
+                         name='uq_audio_bookmark_link_identity'),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(Integer, ForeignKey('users.id', ondelete='CASCADE'), nullable=False, index=True)
+    provider = Column(String(32), nullable=False)
+    direction = Column(String(32), nullable=False)
+    remote_book_id = Column(String(255), nullable=False, index=True)
+    remote_bookmark_id = Column(String(255), nullable=False)
+    abs_id = Column(String(255), nullable=True)
+    doc_md5 = Column(String(32), nullable=True)
+    ann_key = Column(String(32), nullable=True)
+    position_ms = Column(Integer, nullable=True)
+    title = Column(String(500), nullable=True)
+    note = Column(Text, nullable=True)
+    state = Column(String(16), nullable=False, default='active')
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
 
 
 class UserBookOrbitLink(Base):

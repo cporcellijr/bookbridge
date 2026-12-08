@@ -83,6 +83,7 @@ from src.services.reading_session_aggregator import (
     IDLE_CLOSE_PATIENCE,
     MAX_SESSION_SECONDS,
     effective_session_gap_seconds,
+    movement_seconds,
     uncovered_fraction,
 )
 
@@ -1835,7 +1836,10 @@ class SyncManager:
                 if not client.is_configured():
                     logger.debug("Startup check skipped: '%s' is not configured", client_name)
                     continue
-                client.check_connection()
+                # Most clients report failure (e.g. a 401) by returning False, not raising.
+                if client.check_connection() is False:
+                    logger.warning(f"⚠️ '{client_name}' connection failed: the connection check returned False")
+                    continue
                 logger.info(f"✅ '{client_name}' connection verified")
             except Exception as e:
                 logger.warning(f"⚠️ '{client_name}' connection failed: {e}", exc_info=True)
@@ -6253,8 +6257,9 @@ class SyncManager:
                     else:
                         get_persistent_condition_logger().warn(
                             logger, f"write-retry:{retry_key[0]}:{abs_id}",
-                            "⚠️ '%s' '%s' Follower write still failing after %d retries; waiting for a new read event instead",
+                            "⚠️ '%s' '%s' Follower write still failing after %d retries; waiting for a new read event instead; failing: %s",
                             abs_id, title_snip, _MAX_WRITE_RETRIES,
+                            self._write_retry_state()[retry_key].get("failed") or "unknown",
                         )
                 if (significant_diff and not any_significant_delta and not char_delta_triggered and not page_delta_triggered
                         and not new_client_in_config and not is_instant_target and not force_write_retry):
@@ -6482,12 +6487,16 @@ class SyncManager:
 
                 # Update all other clients and store results.
                 # When an audiobook companion (Storyteller) is the leader, its forward
-                # advance is treated as listening, so the ABS push credits the audio
-                # delta as listening time instead of zero (STORYTELLER_LISTENING_SESSIONS).
+                # advance is treated as listening, so the ABS push credits it as
+                # listening time instead of zero (STORYTELLER_LISTENING_SESSIONS).
                 primary_audio_client = self._get_primary_audio_client_name(book)
-                credit_listening_leader = (
-                    leader == "Storyteller"
+                listening_seconds = (
+                    self._companion_listening_seconds(
+                        book, leader_state, prev_states_by_client.get(leader.lower()), time.time(),
+                    )
+                    if leader == "Storyteller"
                     and user_preference_enabled("STORYTELLER_LISTENING_SESSIONS", "true")
+                    else 0.0
                 )
                 # The leader's position already resolved onto the audio timeline by
                 # _normalize_for_cross_format_comparison (the same number leader
@@ -6613,7 +6622,9 @@ class SyncManager:
                             target_locator,
                             txt,
                             previous_location=client_state.previous_pct if client_state else None,
-                            credit_listening=(credit_listening_leader and client_name == primary_audio_client),
+                            listening_seconds=(
+                                listening_seconds if client_name == primary_audio_client else 0.0
+                            ),
                             # This cycle already read this client; handing the read back
                             # lets it skip re-fetching state it just had.
                             current_state=client_state,
@@ -6698,6 +6709,10 @@ class SyncManager:
                     entry = self._write_retry_state().setdefault(retry_key, {"spent": 0})
                     entry["leader"] = leader
                     entry["completion"] = bool(propagating_completion)
+                    entry["failed"] = ", ".join(sorted(
+                        f"{name} ({result.error_code})" if result.error_code else name
+                        for name, result in results.items() if not result.success
+                    ))
                 elif results and self._write_retry_state().pop(retry_key, None) is not None:
                     get_persistent_condition_logger().resolve(
                         logger, f"write-retry:{retry_key[0]}:{abs_id}",
@@ -6807,6 +6822,28 @@ class SyncManager:
                 logger.info(summary)
         logger.debug("End of sync cycle for active books")
 
+    @staticmethod
+    def _leader_movement_seconds(book, leader_state, previous, audio: bool) -> float:
+        """How far the leader moved since its saved State, in audio seconds."""
+        current = leader_state.current
+        previous_ts = getattr(previous, "timestamp", None)
+        if audio and current.get("ts") is not None and previous_ts is not None:
+            return current["ts"] - previous_ts
+        duration = getattr(book, "duration", None) or getattr(book, "audio_duration", None) or 36000
+        return ((current.get("pct") or 0.0) - (leader_state.previous_pct or 0.0)) * duration
+
+    def _companion_listening_seconds(self, book, leader_state, previous, now: float) -> float:
+        """Listening time an audiobook companion's advance may credit to ABS.
+
+        Measured like local history. With no earlier State, nothing shows when the
+        listening happened, and ABS dates any credit today.
+        """
+        previous_at = getattr(previous, "last_updated", None)
+        if previous_at is None:
+            return 0.0
+        movement = self._leader_movement_seconds(book, leader_state, previous, audio=False)
+        return movement_seconds(movement, now, previous_at, effective_session_gap_seconds())
+
     def _record_reading_movement(
         self, book, leader: str, leader_state, prev_states_by_client: dict, current_time: float,
     ) -> None:
@@ -6828,12 +6865,7 @@ class SyncManager:
             extension = Path(getattr(book, "ebook_filename", "") or "").suffix.lower()
             session_type = {".epub": "EPUB", ".pdf": "PDF"}.get(extension, "EBOOK")
 
-        previous_ts = getattr(previous, "timestamp", None)
-        if audio and current.get("ts") is not None and previous_ts is not None:
-            delta = current["ts"] - previous_ts
-        else:
-            duration = getattr(book, "duration", None) or getattr(book, "audio_duration", None) or 36000
-            delta = (current_pct - previous_pct) * duration
+        delta = self._leader_movement_seconds(book, leader_state, previous, audio)
 
         grimmory_id = None
         client = self.active_booklore_client

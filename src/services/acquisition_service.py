@@ -1915,6 +1915,18 @@ class AcquisitionService:
         )
         if not saved:
             return None, "The pairing could not be saved."
+        # Only a newly saved pair belongs on the reader's destination shelf.
+        # The reader's BookOrbit client resolves its own shelf setting (default Kobo).
+        if str(ebook_source or "").lower() == "bookorbit":
+            try:
+                if (client is not None and client.is_configured()
+                        and client.add_book_id_to_shelf(str(ebook_id))):
+                    logger.info("📥 Acquisition: user %s added BookOrbit ebook %s to shelf", user_id, ebook_id)
+                else:
+                    logger.warning("📥 Acquisition: user %s could not add BookOrbit ebook %s to shelf", user_id, ebook_id)
+            except Exception:
+                logger.warning("📥 Acquisition: user %s could not add BookOrbit ebook %s to shelf", user_id, ebook_id,
+                               exc_info=True)
         if audio_source == "BookOrbit" and self.shelf_watch_service is not None:
             self.shelf_watch_service._request_readalong_for_audio_match(saved)
         return saved.abs_id, ""

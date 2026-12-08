@@ -113,6 +113,24 @@ class TestStatsUserScoping(unittest.TestCase):
         self.assertEqual(payload['recentSessions'][0]['title'], "T")
         self.user_abs.get_listening_stats.assert_not_called()
 
+    def test_listening_time_of_day_without_abs_uses_local_sessions(self):
+        self._local_listening_setup()
+        self.mock_database_service.get_listening_intervals.return_value = [(1775570400, 600)]
+        with self.app.test_request_context('/api/stats'), \
+                patch.object(self.ws, 'current_user', return_value=_user(1)):
+            payload = self.ws._build_listening_stats_payload(self.ws._get_stats_timezone())
+        self.assertEqual(sum(row['seconds'] for row in payload['hourHistogram']), 600)
+        self.user_abs.get_listening_sessions.assert_not_called()
+
+    def test_listening_time_of_day_with_abs_uses_abs_sessions(self):
+        self.user_abs.is_configured.return_value = True
+        self.user_abs.get_listening_sessions.return_value = [{"startedAt": 1775570400000, "timeListening": 300}]
+        with self.app.test_request_context('/api/stats'), \
+                patch.object(self.ws, 'current_user', return_value=_user(1)):
+            payload = self.ws._build_listening_stats_payload(self.ws._get_stats_timezone())
+        self.assertEqual(sum(row['seconds'] for row in payload['hourHistogram']), 300)
+        self.mock_database_service.get_listening_intervals.assert_not_called()
+
     def test_listening_stats_without_abs_or_local_rows_unavailable(self):
         self._local_listening_setup()
         self.mock_database_service.get_listening_days.return_value = {}
@@ -143,6 +161,26 @@ class TestStatsUserScoping(unittest.TestCase):
         self.assertEqual(payload["books"][0]["lastReadAt"], 1775570400)
         self.mock_database_service.get_all_reading_stats.assert_not_called()
         self.user_abs.get_all_progress_raw.assert_called_once()
+
+    def test_abs_stats_share_one_session_page_and_skip_malformed_rows(self):
+        self.user_abs.is_configured.return_value = True
+        self.user_abs.get_listening_stats.return_value = {
+            "days": {"2026-04-07": 900}, "totalTime": 900, "recentSessions": [],
+            "items": {"a": {"timeListening": 900, "mediaMetadata": {"title": "A"}}},
+        }
+        self.user_abs.get_all_progress_raw.return_value = {}
+        self.user_abs.get_listening_sessions.return_value = [
+            {"libraryItemId": "a", "updatedAt": "bad", "startedAt": "bad", "timeListening": "bad"},
+            {"libraryItemId": "a", "updatedAt": 1775570400000,
+             "startedAt": 1775570100000, "timeListening": 300, "mediaMetadata": {"title": "A"}},
+        ]
+        with self.app.test_request_context('/api/stats'), \
+                patch.object(self.ws, 'current_user', return_value=_user(1)):
+            payload = self.ws._build_listening_stats_payload(self.ws._get_stats_timezone())
+        self.user_abs.get_listening_sessions.assert_called_once_with(limit=100, page=0)
+        self.assertEqual(payload['books'][0]['lastReadAt'], 1775570400)
+        self.assertEqual(sum(row['seconds'] for row in payload['hourHistogram']), 300)
+        self.assertEqual([row['absId'] for row in payload['recentSessions']], ['a'])
 
     def test_listening_books_without_abs_come_from_local_sessions(self):
         self._local_listening_setup()

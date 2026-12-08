@@ -411,7 +411,7 @@ class TestKOReaderDeviceSyncService(unittest.TestCase):
                 abs_id="abs-1",
                 abs_title="Jackknife",
                 original_ebook_filename="Jackknife.epub",
-                kosync_doc_id="stale-hash",
+                kosync_doc_id="hash-Jackknife",
                 ebook_source="BookOrbit",
                 ebook_source_id="42",
                 status="active",
@@ -424,6 +424,19 @@ class TestKOReaderDeviceSyncService(unittest.TestCase):
         self.assertEqual(manifest["books"][0]["content_hash"], "hash-Jackknife")
         self.assertEqual((self.cache_dir / "Jackknife.epub").read_bytes(), b"bookorbit-epub")
         self.service.bookorbit_client.download_book.assert_called_once_with("42")
+
+    def test_bookorbit_changed_hash_not_prelinked_by_reconcile_or_manifest(self):
+        self._write_book_file("drifted.epub")
+        self.db.save_book(Book(abs_id="abs-1", abs_title="Book",
+                               original_ebook_filename="drifted.epub",
+                               kosync_doc_id="old-hash", ebook_source="BookOrbit",
+                               ebook_source_id="42", status="active"))
+        self.db.ensure_linked_kosync_document("old-hash", "abs-1")
+        self.assertEqual(self.service.reconcile_hashes()["linked"], 0)
+        self.assertEqual(self.service.build_manifest()["books"], [])
+        self.assertIsNone(self.db.get_kosync_document("hash-drifted"))
+        self.assertEqual(self.db.get_kosync_document("old-hash").linked_abs_id, "abs-1")
+        self.assertEqual(self.db.get_book("abs-1").kosync_doc_id, "old-hash")
 
     def test_manifest_downloads_kavita_source_by_mapped_chapter_id(self):
         """Natural Kavita filenames still resolve through ebook_source_id."""
@@ -637,6 +650,40 @@ class TestKOReaderDeviceSyncService(unittest.TestCase):
             for doc in self.db.get_kosync_documents_for_book("abs-1")
         }
         self.assertEqual(linked_hashes, {"pinned-hash", "hash-kavita_187"})
+
+    def test_kept_primary_is_logged_only_when_the_sibling_link_is_new(self):
+        """Every manifest pass revisits a drifted primary; only the first link logs.
+
+        Reported: the debug log repeated "keeping primary kosync_doc_id for ..."
+        for ~40 books on every pass although nothing was relinked.
+        """
+        from src.services import koreader_device_sync_service as module
+
+        self._write_book_file("kavita_187.epub")
+        self.db.save_book(
+            Book(
+                abs_id="abs-1",
+                abs_title="Pinned",
+                original_ebook_filename="kavita_187.epub",
+                kosync_doc_id="pinned-hash",
+                status="active",
+            )
+        )
+
+        def kept_primary_lines(mock_debug):
+            return [
+                c for c in mock_debug.call_args_list
+                if str(c.args[0]).startswith("KOReader device-sync: keeping primary kosync_doc_id")
+            ]
+
+        with patch.object(module.logger, "debug") as first:
+            self.service.build_manifest()
+        self.assertEqual(len(kept_primary_lines(first)), 1)
+
+        with patch.object(module.logger, "debug") as second:
+            self.service.build_manifest()
+        self.assertEqual(kept_primary_lines(second), [])
+        self.assertEqual(self.db.get_kosync_document("pinned-hash").linked_abs_id, "abs-1")
 
     def test_bare_primary_hash_is_linked_during_manifest_build(self):
         self._write_book_file("kavita_187.epub")
