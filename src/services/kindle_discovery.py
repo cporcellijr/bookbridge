@@ -247,6 +247,12 @@ def _title_candidates(ebook_parser, doc: dict, books: list, titles: dict, author
     return candidates
 
 
+def cached_document(user_id: int, device_serial: str, doc_id: str) -> Optional[Path]:
+    """The newest downloaded copy of a document for this reader's device, if any."""
+    files = _cached_file(kindle_cache_dir(user_id, device_serial), doc_id)
+    return max(files, key=lambda f: f.stat().st_mtime_ns) if files else None
+
+
 def _cached_file(folder: Path, doc_id: str) -> list:
     return [f for f in folder.glob("*.mobi") if f.name.rsplit("-", 1)[0] == doc_id] if folder.is_dir() else []
 

@@ -221,6 +221,9 @@ def _local_tag(element) -> str:
 
 
 def _int_or_none(raw) -> Optional[int]:
+    """Whole numbers only (an int or digit string); booleans and fractions are not positions."""
+    if isinstance(raw, bool) or (isinstance(raw, float) and not raw.is_integer()):
+        return None
     try:
         return int(raw)
     except (TypeError, ValueError):
@@ -257,6 +260,8 @@ class KindleClient:
             raise KindleRateLimited(_int_or_none(r.headers.get("Retry-After")) or MIN_LISTING_INTERVAL)
         if r.status_code == 429:
             raise KindleRateLimited(MIN_LISTING_INTERVAL)
+        if r.status_code in (401, 403):
+            raise KindleAuthError(f"Amazon refused the Kindle device sign-in (HTTP {r.status_code})")
         if not 200 <= r.status_code < 300:
             raise KindleError(f"Amazon returned HTTP {r.status_code}")
         return r
@@ -343,12 +348,20 @@ class KindleClient:
                          doc_id=doc_id)
         if not r.content.strip():
             return None
-        payload = r.json().get("payload") or {}
-        records = {rec.get("type"): rec for rec in payload.get("records") or [] if isinstance(rec, dict)}
+        try:
+            body = r.json()
+        except ValueError:
+            raise KindleError(f"Kindle position of {doc_id} is not JSON") from None
+        payload = body.get("payload") if isinstance(body, dict) else None
+        records = payload.get("records") if isinstance(payload, dict) else None
+        if not isinstance(payload, dict) or not isinstance(records or [], list):
+            raise KindleError(f"Kindle position of {doc_id} has an unexpected shape")
+        records = {rec.get("type"): rec for rec in records or [] if isinstance(rec, dict)}
         most_recent = records.get("kindle.most_recent_read") or {}
         furthest = records.get("kindle.lpr") or {}
+        guid = payload.get("guid")
         return {
-            "guid": payload.get("guid") or None,
+            "guid": guid if isinstance(guid, str) and guid else None,
             "most_recent": _int_or_none(most_recent.get("location")),
             "furthest": _int_or_none(furthest.get("location")),
         }
@@ -391,7 +404,7 @@ class KindleClient:
                      last_read_body(doc_id, guid, pos), content_type="application/xml")
         try:
             after = self.get_position(doc_id) or {}
-        except KindleError:
+        except (KindleError, ValueError):
             logger.warning("⚠️ Kindle write not confirmed for %s: read-back failed", doc_id, exc_info=True)
             return False
         if after.get("most_recent") != pos:

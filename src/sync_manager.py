@@ -124,6 +124,8 @@ _COMPLETION_PROPAGATION_EXCLUDED_CLIENTS: frozenset[str] = frozenset({
     "Goodreads",
     "Fable",
     "ABSEbook",
+    # A Kindle position is a passage in the document; there is no verified "end" to write.
+    "Kindle",
 })
 
 # A write-only tracker post that fails (no match, no usable edition, book missing

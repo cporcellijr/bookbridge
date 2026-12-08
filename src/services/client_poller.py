@@ -34,6 +34,7 @@ class ClientPoller:
         ('BookOrbitAudio', 'BOOKORBIT_AUDIO'),
         ('Kavita', 'KAVITA'),
         ('CWA', 'CWA_SYNC'),
+        ('Kindle', 'KINDLE'),
     ]
 
     def __init__(self, database_service, sync_manager, sync_clients_dict: dict,
@@ -85,6 +86,8 @@ class ClientPoller:
         "position",
         "match_index",
         "cfi",
+        "kindle_offset",
+        "kindle_doc",
     )
 
     @classmethod
@@ -176,9 +179,11 @@ class ClientPoller:
 
     def _get_interval(self, env_prefix: str, default: int = 300) -> int:
         try:
-            return int(os.environ.get(f'{env_prefix}_POLL_SECONDS', str(default)))
+            interval = int(os.environ.get(f'{env_prefix}_POLL_SECONDS', str(default)))
         except ValueError:
             return default
+        # Amazon's sidecar endpoint: never more than once a minute per linked book.
+        return max(interval, 60) if env_prefix == 'KINDLE' else interval
 
     def _is_settle_wait_enabled(self, client_name: str) -> bool:
         env_prefix = dict(self._POLLABLE).get(client_name)

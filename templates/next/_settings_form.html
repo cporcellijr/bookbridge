@@ -1118,6 +1118,16 @@
                         <div class="help-text">{{ _('Hold the sync while your position is still moving between checks, and run it once it stops.') }}</div>
                     </div>
                     <div class="help-text full-width">{{ _('Covers Storyteller, Grimmory, BookOrbit (ebooks and audiobooks), Kavita, Calibre-Web Automated and BookFusion: whichever of them you use.') }}</div>
+                    <div class="form-group">
+                        <label>{{ _('Check the Kindle every (seconds)') }}</label>
+                        <input type="number" name="KINDLE_POLL_SECONDS" min="60" value="{{ get_val('KINDLE_POLL_SECONDS', '300') }}">
+                        <div class="help-text">{{ _('The stock Kindle has its own timer: one check per book linked to a Kindle document. Default 300.') }}</div>
+                    </div>
+                    <div class="checkbox-wrapper full-width">
+                        <input type="checkbox" id="kindle_poll_settle" name="KINDLE_POLL_WAIT_FOR_SETTLE"
+                            {% if get_bool('KINDLE_POLL_WAIT_FOR_SETTLE') %}checked{% endif %}>
+                        <label for="kindle_poll_settle">{{ _('Wait until you stop reading on the Kindle') }}</label>
+                    </div>
                 </div>
             </div>
 

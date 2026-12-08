@@ -276,6 +276,25 @@ class KindlePositionTest(_KeyMixin, unittest.TestCase):
         with self.assertRaisesRegex(KindleError, "HTTP 302"):
             client.get_position(DOC)
 
+    def test_malformed_sidecars_are_kindle_errors(self):
+        for label, body in (("not JSON", b"<html>"), ("a list", b"[]"), ("payload not an object", b'{"payload": 3}'),
+                            ("records not a list", b'{"payload": {"records": {"type": "kindle.lpr"}}}')):
+            client, _ = self._client([_Resp(200, body)])
+            with self.subTest(label), self.assertRaises(KindleError):
+                client.get_position(DOC)
+
+    def test_only_whole_numbers_are_positions(self):
+        body = json.dumps({"payload": {"guid": GUID, "records": [
+            {"type": "kindle.most_recent_read", "location": True}, {"type": "kindle.lpr", "location": 12.5}]}}).encode()
+        client, _ = self._client([_Resp(200, body)])
+        self.assertEqual(client.get_position(DOC), {"guid": GUID, "most_recent": None, "furthest": None})
+
+    def test_a_refused_sign_in_is_an_auth_error(self):
+        for status in (401, 403):
+            client, _ = self._client([_Resp(status, b"")])
+            with self.subTest(status), self.assertRaises(KindleAuthError):
+                client.get_position(DOC)
+
 
 class KindleWriteTest(_KeyMixin, unittest.TestCase):
     def test_write_body_is_exact(self):
@@ -311,6 +330,11 @@ class KindleWriteTest(_KeyMixin, unittest.TestCase):
 
     def test_failed_read_back_after_accepted_post_is_unconfirmed_not_raised(self):
         client, _ = self._client([_Resp(200, b""), _Resp(500, b"")])
+        with self.assertLogs("src.api.kindle_client", level="WARNING"):
+            self.assertFalse(client.set_position(DOC, GUID, 93792))
+
+    def test_malformed_read_back_after_accepted_post_is_unconfirmed_not_raised(self):
+        client, _ = self._client([_Resp(200, b""), _Resp(200, b"<html>not json</html>")])
         with self.assertLogs("src.api.kindle_client", level="WARNING"):
             self.assertFalse(client.set_position(DOC, GUID, 93792))
 

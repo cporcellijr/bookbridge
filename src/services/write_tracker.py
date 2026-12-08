@@ -13,7 +13,7 @@ answers "is this our echo?" by identity rather than by percentage value,
 which a same-magnitude user move can spoof. Clients with no marker keep the
 existing percentage match unchanged.
 
-Supported client_name values: 'ABS', 'Storyteller', 'BookLore', 'BookOrbit', 'Kavita', 'KoSync'
+Supported client_name values: 'ABS', 'Storyteller', 'BookLore', 'BookOrbit', 'Kavita', 'KoSync', 'Kindle'
 """
 
 import threading

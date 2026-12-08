@@ -1,0 +1,350 @@
+"""Reading-position sync with the stock Kindle reader, for linked Send-to-Kindle documents.
+
+Positions are byte offsets into the document's decoded MOBI markup (the Kindle's
+``most_recent_read``). Reads map the offset onto the markup's plain text; the
+reported percentage is measured on that plain text, so it lines up with the EPUB.
+Writes find the leader's text in the same plain text, snap to the start of the
+enclosing block and write that offset. A document must be opened once on the
+Kindle before it can be written: Amazon has no position record (and no guid) until then.
+
+Every observation carries ``kindle_doc`` (device serial and document id): the first
+reading of a document on a device is recorded as its starting point, never as movement.
+"""
+
+import json
+import logging
+import os
+import re
+import time
+from functools import lru_cache
+from pathlib import Path
+from typing import Optional
+
+import rapidfuzz
+
+from src.api.kindle_client import (
+    KindleAuthError,
+    KindleClient,
+    KindleDocumentNotFound,
+    KindleError,
+    KindleRateLimited,
+)
+from src.db.models import Book, State
+from src.services import kindle_discovery
+from src.sync_clients.sync_client_interface import ServiceState, SyncClient, SyncResult, UpdateProgressRequest
+from src.utils.logging_utils import get_persistent_condition_logger
+from src.utils.mobi_text import char_index_at, mobi_html, plain_text_map
+from src.utils.progress_metadata import state_metadata_kwargs
+
+logger = logging.getLogger(__name__)
+
+# Characters of plain text handed to the sync cycle from the Kindle's position onwards.
+TEXT_WINDOW = 800
+_ANCHOR_WORDS = 10
+_BLOCK_TAGS = frozenset(b"p div h1 h2 h3 h4 h5 h6 blockquote li dd dt pre table tr td".split())
+# Real markup only: comments, then tags whose quoted attribute values may hold '<' or '>'.
+_MARKUP_TAG = re.compile(rb"""<!--.*?-->|<(?:[^>"']|"[^"]*"|'[^']*')*>""", re.DOTALL)
+_TAG_NAME = re.compile(rb"<\s*(/?)\s*([A-Za-z][A-Za-z0-9]*)")
+
+# Amazon's throttling, per reader: no Kindle call before this monotonic time.
+_throttled_until: dict = {}
+
+
+@lru_cache(maxsize=4)
+def _document_map(path: str, _size: int, _mtime_ns: int) -> tuple:
+    """``(markup, plain text, char -> markup byte offsets)`` of a downloaded document."""
+    markup = mobi_html(Path(path).read_bytes())
+    text, offsets = plain_text_map(markup)
+    return markup, text, offsets
+
+
+def _map_file(path: Path) -> tuple:
+    stat = path.stat()
+    return _document_map(str(path), stat.st_size, stat.st_mtime_ns)
+
+
+def locate_text(text: str, phrase: str, hint: Optional[float], fuzzy_cutoff: int = 80) -> Optional[int]:
+    """Character index in ``text`` where ``phrase`` starts; None when it cannot be placed with confidence.
+
+    The whole phrase first (repeats resolve to the occurrence nearest ``hint``, 0-1);
+    then its first 10-word run found exactly once, moved back by the words before it;
+    then, for phrases of at least 10 words, a fuzzy match within 10% of ``hint``.
+    """
+    words = (phrase or "").split()
+    if not words or not text:
+        return None
+    clean = " ".join(words)
+    hits, at = [], text.find(clean)
+    while at != -1:
+        hits.append(at)
+        at = text.find(clean, at + 1)
+    if hits:
+        target = (hint if hint is not None else 0.0) * len(text)
+        return min(hits, key=lambda h: abs(h - target))
+    for i in range(len(words) - _ANCHOR_WORDS + 1):
+        anchor = " ".join(words[i:i + _ANCHOR_WORDS])
+        if text.count(anchor) == 1:
+            return max(0, text.find(anchor) - len(" ".join(words[:i])) - (1 if i else 0))
+    if hint is None or len(words) < _ANCHOR_WORDS:
+        return None
+    start = int(max(0.0, hint - 0.10) * len(text))
+    window = text[start:int(min(1.0, hint + 0.10) * len(text))]
+    found = rapidfuzz.fuzz.partial_ratio_alignment(clean, window, score_cutoff=fuzzy_cutoff)
+    return start + found.dest_start if found else None
+
+
+def block_start(markup: bytes, offset: int) -> int:
+    """Byte offset of the opening tag of the innermost block still open at ``offset`` (``offset`` if none).
+
+    Comments and quoted attribute values are not tags; a self-closing tag opens nothing.
+    """
+    stack: list = []
+    for m in _MARKUP_TAG.finditer(markup, 0, offset):
+        tag = _TAG_NAME.match(m.group())
+        if not tag or tag.group(2).lower() not in _BLOCK_TAGS:
+            continue
+        name = tag.group(2).lower()
+        if tag.group(1):
+            for i in range(len(stack) - 1, -1, -1):
+                if stack[i][0] == name:
+                    del stack[i:]
+                    break
+        elif not m.group().endswith(b"/>"):
+            stack.append((name, m.start()))
+    return stack[-1][1] if stack else offset
+
+
+def _pct_at(document: tuple, offset) -> Optional[float]:
+    """Plain-text fraction at a sidecar byte offset; None when the offset is not inside the document.
+
+    An offset in the markup after the last character is the end of the book (1.0).
+    """
+    markup, text, offsets = document
+    if not text or not isinstance(offset, int) or isinstance(offset, bool) or not 0 <= offset < len(markup):
+        return None
+    return min(char_index_at(offsets, offset), len(text)) / len(text)
+
+
+def _binding_of(state: Optional[State]) -> Optional[str]:
+    try:
+        metadata = json.loads(getattr(state, "locator_json", None) or "{}")
+    except (TypeError, ValueError):
+        return None
+    return metadata.get("kindle_doc") if isinstance(metadata, dict) else None
+
+
+class KindleSyncClient(SyncClient):
+    """Progress sync client for a reader's linked Send-to-Kindle documents."""
+
+    def __init__(self, ebook_parser, database_service=None, user_id: Optional[int] = None) -> None:
+        super().__init__(ebook_parser)
+        self._db = database_service
+        self._user_id = user_id
+
+    def _device(self) -> Optional[dict]:
+        if self._db is None or self._user_id is None:
+            return None
+        return kindle_discovery.connected_device(self._db, self._user_id)
+
+    def _link(self, book: Book, device: Optional[dict]) -> Optional[dict]:
+        if device is None or book is None:
+            return None
+        return self._db.get_linked_kindle_doc(self._user_id, book.abs_id, device["device_serial"])
+
+    def is_configured(self) -> bool:
+        return self._device() is not None
+
+    def supports_book(self, book: Book) -> bool:
+        return self._link(book, self._device()) is not None
+
+    @staticmethod
+    def _delta_threshold() -> float:
+        return float(os.getenv("SYNC_DELTA_KOSYNC_PERCENT", 1)) / 100.0
+
+    def _warn(self, key: str, message: str, *args, **kwargs) -> None:
+        get_persistent_condition_logger().warn(logger, f"kindle:{self._user_id}:{key}", message, *args, **kwargs)
+
+    def _resolve(self, key: str, message: str, *args) -> None:
+        get_persistent_condition_logger().resolve(logger, f"kindle:{self._user_id}:{key}", message, *args)
+
+    def _throttled(self) -> bool:
+        return time.monotonic() < _throttled_until.get(self._user_id, 0.0)
+
+    def _amazon_error(self, e: KindleError, doc_id: str, action: str) -> None:
+        """Log a failed Kindle call once per condition; Amazon's throttling pauses this reader's calls."""
+        if isinstance(e, KindleRateLimited):
+            _throttled_until[self._user_id] = time.monotonic() + e.retry_after
+            self._warn("throttled", "📱 Amazon is throttling Kindle calls for user %s; next try in %ds",
+                       self._user_id, int(e.retry_after), exc_info=True)
+        elif isinstance(e, KindleDocumentNotFound):
+            self._warn(f"gone:{doc_id}", "📱 Kindle document %s is no longer in user %s's Kindle library",
+                       doc_id, self._user_id, exc_info=True)
+        elif isinstance(e, KindleAuthError):
+            self._warn("auth", "📱 Kindle sign-in for user %s no longer works; reconnect the Kindle: %s",
+                       self._user_id, e, exc_info=True)
+        else:
+            self._warn(f"{action}:{doc_id}", "📱 Kindle %s of %s failed for user %s: %s",
+                       action, doc_id, self._user_id, e, exc_info=True)
+
+    def _document(self, device: dict, doc_id: str, client: Optional[KindleClient] = None) -> Optional[tuple]:
+        """The linked document's map, downloading it when it is not cached or unreadable; None when unavailable."""
+        try:
+            path = kindle_discovery.cached_document(self._user_id, device["device_serial"], doc_id)
+            if path is not None:
+                try:
+                    return _map_file(path)
+                except ValueError:
+                    logger.warning("📱 Cached Kindle document %s is unreadable; downloading it again", doc_id,
+                                   exc_info=True)
+                    path.unlink(missing_ok=True)
+            folder = kindle_discovery.kindle_cache_dir(self._user_id, device["device_serial"])
+            folder.mkdir(parents=True, exist_ok=True)
+            client = client or KindleClient(device)
+            return _map_file(Path(client.download(doc_id, str(folder / f"{doc_id}-unknown.mobi"))))
+        except (KindleError, ValueError, OSError) as e:
+            self._warn(f"doc:{doc_id}", "📱 Kindle document %s could not be read for user %s: %s",
+                       doc_id, self._user_id, e, exc_info=True)
+            return None
+
+    def get_service_state(self, book: Book, prev_state: Optional[State], title_snip: str = "",
+                          bulk_context: dict = None) -> Optional[ServiceState]:
+        device = self._device()
+        link = self._link(book, device)
+        if link is None or self._throttled():
+            return None
+        doc_id = link["doc_id"]
+        binding = f"{device['device_serial']}:{doc_id}"
+        try:
+            client = KindleClient(device)
+            position = client.get_position(doc_id)
+        except KindleError as e:
+            self._amazon_error(e, doc_id, "read")
+            return None
+        self._resolve("auth", "📱 Kindle sign-in for user %s works again", self._user_id)
+        offset = (position or {}).get("most_recent")
+        if offset is None:
+            self._warn(f"unopened:{doc_id}", "📱 '%s' has no Kindle position yet; open document %s once on the Kindle",
+                       book.abs_id, doc_id, level=logging.INFO)
+            return None
+        document = self._document(device, doc_id, client)
+        if document is None:
+            return None
+        pct = _pct_at(document, offset)
+        if pct is None:
+            self._warn(f"range:{doc_id}", "📱 Kindle position %s is outside document %s (%d bytes); progress left alone",
+                       offset, doc_id, len(document[0]))
+            return None
+        for key in ("gone", "read", "unopened", "range", "doc"):
+            self._resolve(f"{key}:{doc_id}", "📱 Kindle document %s readable again for user %s", doc_id, self._user_id)
+        if self._link(book, self._device()) != link:
+            logger.info("📱 '%s' Kindle reading dropped: the Kindle link changed during the read", book.abs_id)
+            return None
+        current = {"pct": pct, "kindle_offset": offset, "kindle_doc": binding,
+                   "_position_marker": f"{binding}:{offset}"}
+        stored = prev_state if prev_state is not None else self._db.get_state(book.abs_id, "kindle", user_id=self._user_id)
+        if _binding_of(stored) != binding:
+            # A newly linked (or relinked) document: where it stands is its starting point, not movement.
+            self._db.save_state(State(abs_id=book.abs_id, client_name="kindle", last_updated=time.time(),
+                                      percentage=pct, user_id=self._user_id, **state_metadata_kwargs(current)))
+            logger.info("📱 '%s' Kindle document %s starts at %.2f%%; recorded as its starting point",
+                        book.abs_id, doc_id, pct * 100)
+            prev_pct = pct
+        else:
+            prev_pct = stored.percentage if stored.percentage is not None else 0.0
+        return ServiceState(
+            current=current,
+            previous_pct=prev_pct,
+            delta=abs(pct - prev_pct),
+            threshold=self._delta_threshold(),
+            is_configured=True,
+            display=("Kindle", "{prev:.4%} -> {curr:.4%}"),
+            value_formatter=lambda v: f"{v * 100:.4f}%",
+        )
+
+    def get_text_from_current_state(self, book: Book, state: ServiceState) -> Optional[str]:
+        offset = state.current.get("kindle_offset")
+        device = self._device()
+        link = self._link(book, device)
+        if offset is None or link is None or state.current.get("kindle_doc") != f"{device['device_serial']}:{link['doc_id']}":
+            return None
+        document = self._document(device, link["doc_id"])
+        if document is None or _pct_at(document, offset) is None:
+            return None
+        _markup, text, offsets = document
+        start = char_index_at(offsets, offset)
+        if start >= len(text):
+            start = max(0, len(text) - TEXT_WINDOW)
+        return text[start:start + TEXT_WINDOW]
+
+    def update_progress(self, book: Book, request: UpdateProgressRequest) -> SyncResult:
+        device = self._device()
+        link = self._link(book, device)
+        if link is None or self._throttled():
+            return SyncResult(None, False)
+        doc_id = link["doc_id"]
+        binding = f"{device['device_serial']}:{doc_id}"
+        try:
+            client = KindleClient(device)
+        except KindleError as e:
+            self._amazon_error(e, doc_id, "write")
+            return SyncResult(None, False)
+        document = self._document(device, doc_id, client)
+        if document is None or not document[1]:
+            return SyncResult(None, False)
+        markup, text, offsets = document
+        hint = request.locator_result.percentage if request.locator_result else None
+        hint = None if hint is None else max(0.0, min(1.0, float(hint)))
+        try:
+            # Fresh guid (Amazon may replace it) and the current position, right before the write.
+            current = client.get_position(doc_id) or {}
+        except KindleError as e:
+            self._amazon_error(e, doc_id, "write")
+            return SyncResult(None, False)
+        if not current.get("guid"):
+            self._warn(f"unopened:{doc_id}", "📱 '%s' has no Kindle position yet; open document %s once on the Kindle",
+                       book.abs_id, doc_id, level=logging.INFO)
+            return SyncResult(None, False)
+        if (request.txt or "").strip():
+            index = locate_text(text, request.txt, hint, getattr(self.ebook_parser, "fuzzy_threshold", 80))
+            if index is None:
+                seen = _pct_at(document, current.get("most_recent"))
+                self._warn(f"notfound:{doc_id}", "📱 '%s' passage not found in Kindle document %s; the Kindle was left where it is",
+                           book.abs_id, doc_id, level=logging.INFO)
+                if seen is None:
+                    return SyncResult(None, False)
+                return SyncResult(seen, True, {"pct": seen, "kindle_offset": current["most_recent"], "kindle_doc": binding},
+                                  skipped=True)
+            self._resolve(f"notfound:{doc_id}", "📱 Kindle document %s passages found again", doc_id)
+        elif hint is not None:
+            # No text (a reset, or an audio-only position): place by percentage.
+            index = min(int(hint * len(text)), len(text) - 1)
+            logger.info("📱 '%s' Kindle position in document %s placed by percentage (%.2f%%)",
+                        book.abs_id, doc_id, hint * 100)
+        else:
+            return SyncResult(None, False)
+        target = block_start(markup, offsets[index])
+        pct = char_index_at(offsets, target) / len(text)
+        if self._link(book, self._device()) != link:
+            logger.info("📱 '%s' Kindle write dropped: the Kindle link changed during the sync", book.abs_id)
+            return SyncResult(None, False)
+        try:
+            confirmed = client.set_position(doc_id, current["guid"], target)
+        except KindleError as e:
+            self._amazon_error(e, doc_id, "write")
+            return SyncResult(None, False)
+        self._resolve(f"write:{doc_id}", "📱 Kindle writes to %s work again", doc_id)
+        # Accepted, confirmed or not: a write that lands late must not look like Kindle movement.
+        from src.services.write_tracker import record_write
+        marker = f"{binding}:{target}"
+        record_write("Kindle", book.abs_id, pct, user_id=self._user_id, marker=marker)
+        before = current.get("most_recent")
+        if before is not None and target < before:
+            logger.info("📱 '%s' Kindle moved back to %.2f%%; the Kindle does not prompt for a backward move",
+                        book.abs_id, pct * 100)
+        if not confirmed:
+            # Not saved as the Kindle's position: until it shows up, the Kindle still reads as before.
+            logger.info("📱 '%s' Kindle write to %s was accepted but not yet visible; retried next cycle",
+                        book.abs_id, doc_id)
+            return SyncResult(None, False)
+        return SyncResult(pct, True, {"pct": pct, "kindle_offset": target, "kindle_doc": binding,
+                                      "_position_marker": marker})
