@@ -146,7 +146,10 @@ def _discover(database_service, ebook_parser, user_id: int) -> dict:
 
     known = {link["doc_id"] for link in database_service.get_kindle_links(user_id, serial)}
     books = [b for b in database_service.get_all_books(user_id=user_id) if b.ebook_filename]
-    titles = {book.abs_id: [(t, _title_key(t)) for t in (book.abs_title, book.audio_title) if t] for book in books}
+    # The EPUB's file name too: ebook-only titles often carry " - Author", and Send to Kindle names the document after the file.
+    titles = {book.abs_id: [(t, _title_key(t)) for t in (book.abs_title, book.audio_title,
+                                                         os.path.splitext(os.path.basename(book.ebook_filename))[0]) if t]
+              for book in books}
     authors: dict = {}
     counts = {"linked": 0, "suggested": 0, "unmatched": 0, "skipped": 0}
     downloads = 0

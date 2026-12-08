@@ -167,6 +167,15 @@ class KindleDiscoveryTest(_Base):
         self.assertIn(f"📱 Kindle document {DOC} linked to 'harbor' for user {self.reader.id}", "\n".join(logs.output))
         self.assertEqual(kindle_discovery.discovery_state(self.reader.id), {"running": False, "result": result})
 
+    def test_the_epub_file_name_counts_as_a_title(self):
+        self._book("girls", "Night Garden - Ann Writer", "Night Garden (2023).epub")
+        self.parser.texts["Night Garden (2023).epub"] = OTHER_TEXT
+        self.parser.authors["Night Garden (2023).epub"] = "Ann Writer"
+        result = self._discover(_Client({"documents": [_doc(title="Night Garden (2023)")], "complete": True},
+                                        {DOC: OTHER_TEXT}))
+        self.assertEqual(result["linked"], 1)
+        self.assertEqual(self._links(), {DOC: ("girls", "linked")})
+
     def test_title_match_whose_text_differs_is_only_suggested(self):
         result = self._discover(_Client({"documents": [_doc()], "complete": True}, {DOC: OTHER_TEXT}))
         self.assertEqual((result["linked"], result["suggested"]), (0, 1))
