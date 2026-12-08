@@ -1636,11 +1636,17 @@ def _resolve_spine_injection_target(
             # The HTML parser behind the canonical content closes a <p> before a
             # nested block (div, list, table, heading...), so element paths differ
             # although the text is the same. Accept the item only when the
-            # original's runs, minus the text before body's first element (the
-            # only text ebooklib drops), equal the canonical runs one for one in order.
+            # original's runs equal the canonical runs one for one in order:
+            # all of them, or all but the text before body's first element
+            # (older ebooklib drops it; 0.21 keeps it).
             leading = set(map(id, itertools.takewhile(lambda child: getattr(child, "name", None) is None, body.children)))
-            in_order = [run for run in local_runs if id(nodes[run.node_index]) not in leading]
-            if [run.text for run in in_order] != [run.text for run in canonical_runs]:
+            without_leading = [run for run in local_runs if id(nodes[run.node_index]) not in leading]
+            canonical_texts = [run.text for run in canonical_runs]
+            in_order = next(
+                (runs for runs in (local_runs, without_leading) if [run.text for run in runs] == canonical_texts),
+                None,
+            )
+            if in_order is None:
                 return None
             mapped_runs = list(zip(ref_entry.runs, in_order))
 

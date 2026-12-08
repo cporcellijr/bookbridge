@@ -196,13 +196,38 @@ def test_block_inside_a_paragraph_still_builds():
 
     assert resolved is not None
     dom_entry, soup, nodes = resolved
-    assert [run.text for run in dom_entry.runs] == ["One", "two.", "three", "Intro", "item", "tail"]
-    three = dom_entry.runs[2]
+    # "Loose" (text before body's first element) is in the canonical runs only on ebooklib 0.21+.
+    assert [run.text for run in dom_entry.runs] == [run.text for run in runs]
+    assert [run.text for run in dom_entry.runs][-6:] == ["One", "two.", "three", "Intro", "item", "tail"]
+    three = next(run for run in dom_entry.runs if run.text == "three")
     modified = _inject_markers_into_original(
         soup, nodes, [(three.node_index, three.node_offset_start, three.node_index, three.node_offset_end, "c1-s2")]
     )
     assert b'<span id="c1-s2">three</span></p>' in modified
     assert b'class="tx"' in modified
+
+
+def test_block_inside_a_paragraph_builds_when_ebooklib_keeps_the_leading_body_text():
+    """ebooklib 0.21 (the shipped image) keeps the text before body's first
+    element; 0.20 drops it. The fallback refused every such chapter on 0.21."""
+    original = (
+        b'<?xml version="1.0" encoding="utf-8"?><html xmlns="http://www.w3.org/1999/xhtml">'
+        b'<head><title>t</title></head><body>Loose<p class="tx">One <div>two.</div> three</p></body></html>'
+    )
+    canonical = (  # ebooklib 0.21's get_content() for the original above
+        b'<?xml version=\'1.0\' encoding=\'utf-8\'?>\n<!DOCTYPE html>\n'
+        b'<html xmlns="http://www.w3.org/1999/xhtml" lang="en" xml:lang="en">\n  <head/>\n'
+        b'  <body>Loose<p class="tx">One </p><div>two.</div> three</body>\n</html>\n'
+    )
+    canonical_nodes = content_string_nodes(BeautifulSoup(canonical, "html.parser"))
+    runs = runs_from_nodes(canonical_nodes)
+    expected = joined_text(canonical_nodes, runs)
+    ref = SpineDomMap(1, "OEBPS/ch1.xhtml", 0, len(expected), runs, len(canonical_nodes))
+
+    resolved = _resolve_spine_injection_target(original, ref, expected, canonical)
+
+    assert resolved is not None
+    assert [run.text for run in resolved[0].runs] == ["Loose", "One", "two.", "three"]
 
 
 def test_original_mapping_resolves_duplicate_text_runs_under_same_parent():
