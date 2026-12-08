@@ -142,7 +142,7 @@ def _prefill_admin_integrations_from_global(database_service, admin) -> int:
     except Exception:
         return 0
 
-    from src.utils.user_config import PER_USER_CREDENTIAL_KEYS
+    from src.utils.user_config import CONNECT_MANAGED_KEYS, PER_USER_CREDENTIAL_KEYS
 
     raw = settings.get("admin_integrations_prefilled_keys") or ""
     already = {k for k in raw.split(",") if k}
@@ -160,7 +160,7 @@ def _prefill_admin_integrations_from_global(database_service, admin) -> int:
 
     copied = 0
     for key in PER_USER_CREDENTIAL_KEYS:
-        if key.startswith("__") or key in already:
+        if key.startswith("__") or key in already or key in CONNECT_MANAGED_KEYS:
             continue
         gval = (settings.get(key) or "").strip()
         if gval:

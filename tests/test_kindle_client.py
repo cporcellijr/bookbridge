@@ -218,12 +218,35 @@ class KindleLoginTest(unittest.TestCase):
         state = {"serial": "s", "verifier": "v", "client_id": "c"}
         with self.assertRaises(KindleAuthError):
             register("https://www.amazon.com/ap/maplanding?openid.mode=cancel", state, session=_Session([]))
-        refused = {"response": {"error": {"code": "InvalidValue", "message": "bad code"}}}
+        landing = "https://www.amazon.com/ap/maplanding?openid.oa2.authorization_code=C"
+        # Amazon's reply never reaches the message: it is logged and shown in the browser.
+        refused = {"response": {"error": {"code": "ANsecretcodeSENTINEL", "message": "ANsecretcodeSENTINEL"}}}
         session = _Session([_Resp(400, json.dumps(refused).encode())])
-        with self.assertRaisesRegex(KindleAuthError, "InvalidValue"):
-            register("https://x/ap/maplanding?openid.oa2.authorization_code=C", state, session=session)
+        with self.assertRaisesRegex(KindleAuthError, r"^Amazon refused the device registration \(HTTP 400\)$"):
+            register(landing, state, session=session)
         with self.assertRaisesRegex(KindleAuthError, "HTTP 307"):
-            register("https://x/ap/maplanding?openid.oa2.authorization_code=C", state, session=_Session([_Resp(307, b"")]))
+            register(landing, state, session=_Session([_Resp(307, b"")]))
+        for label, body in (("list", b"[1]"), ("token not text", json.dumps({"response": {"success": {"tokens": {
+                "mac_dms": {"adp_token": 7, "device_private_key": "k"}}}}}).encode())):
+            with self.subTest(label), self.assertRaisesRegex(KindleAuthError, "HTTP 200"):
+                register(landing, state, session=_Session([_Resp(200, body)]))
+
+    def test_register_accepts_only_amazons_landing_address(self):
+        state = {"serial": "s", "verifier": "v", "client_id": "c"}
+        code = "openid.oa2.authorization_code=C"
+        for label, pasted in (
+            ("other host", f"https://evil.example/ap/maplanding?{code}"),
+            ("lookalike host", f"https://www.amazon.com.evil.example/ap/maplanding?{code}"),
+            ("plain http", f"http://www.amazon.com/ap/maplanding?{code}"),
+            ("other path", f"https://www.amazon.com/ap/signin?{code}"),
+            ("bad IPv6 host", f"https://[::1/ap/maplanding?{code}"),
+            ("two codes", f"https://www.amazon.com/ap/maplanding?{code}&{code}"),
+            ("too long", f"https://www.amazon.com/ap/maplanding?{code}&x={'a' * 9000}"),
+            ("not text", ["https://www.amazon.com/ap/maplanding"]),
+        ):
+            with self.subTest(label), self.assertRaises(KindleAuthError) as ctx:
+                register(pasted, state, session=_Session([]))
+            self.assertNotIn("C&", str(ctx.exception))
 
 
 class KindlePositionTest(_KeyMixin, unittest.TestCase):
@@ -340,6 +363,23 @@ class KindleLibraryTest(_KeyMixin, unittest.TestCase):
         with self.assertRaises(KindleRateLimited) as ctx:
             client.list_documents()
         self.assertGreater(ctx.exception.retry_after, 890)
+
+    def test_unreadable_listing_is_a_kindle_error(self):
+        for label, body in (("malformed", b"<html>Service unavailable"),
+                            ("well-formed, not a listing", b"<html><body>Service unavailable</body></html>")):
+            kindle_client._next_listing_at.clear()
+            client, _ = self._client([_Resp(200, body)])
+            with self.subTest(label), self.assertRaisesRegex(KindleError, "could not be read"):
+                client.list_documents()
+
+    def test_listing_is_complete_only_when_amazon_says_so(self):
+        empty = b"<response><has_more>false</has_more><add_update_list /></response>"
+        silent = b"<response><add_update_list /></response>"
+        for label, body, complete in (("empty library", empty, True), ("no has_more", silent, False)):
+            kindle_client._next_listing_at.clear()
+            client, _ = self._client([_Resp(200, body)])
+            with self.subTest(label):
+                self.assertEqual(client.list_documents(), {"documents": [], "complete": complete})
 
     def test_amazon_throttle_retry_after_is_honoured(self):
         client, session = self._client([_Resp(429, b"", {"Retry-After": "900"})])

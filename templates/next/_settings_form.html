@@ -515,6 +515,50 @@
             </div>
 
 
+            <!-- Kindle (Optional) -->
+{% if settings_next %}
+            <div class="settings-section" data-svc="kindle" data-service-page="kindle">
+{% else %}
+            <div class="settings-section" data-svc="kindle">
+{% endif %}
+                {% set kindle_enabled = get_bool('KINDLE_ENABLED') %}
+                <div class="section-header">
+                    <div class="svc-left">
+{% if not settings_next %}
+                        <span class="svc-chev">▶</span>
+{% endif %}
+                        <div class="svc-chip">KI</div>
+                        <div class="svc-title">
+                            <h3>Kindle</h3>
+                            <div class="svc-desc">{{ _('Stock Kindle reader, Send to Kindle books') }}</div>
+                        </div>
+                    </div>
+                    <div class="header-tail">
+                        <span class="pill off">{{ _('Per-user accounts') }}</span>
+                        <div class="toggle-switch-wrapper">
+                            <span class="toggle-label">{{ _('Enable') }}</span>
+                            <label class="toggle-switch">
+                                <input type="checkbox" id="toggle_kindle" name="KINDLE_ENABLED"
+                                    onchange="toggleSection('kindle_body', this.checked)" {% if kindle_enabled
+                                    %}checked{% endif %}>
+                                <span class="slider"></span>
+                            </label>
+                        </div>
+                    </div>
+                </div>
+                <div id="kindle_body" class="section-body {% if not kindle_enabled %}collapsed{% endif %}">
+                    <div class="form-group full-width">
+                        <div class="help-text" style="background:rgba(102,126,234,.08);border:1px solid rgba(102,126,234,.25);border-radius:8px;padding:10px 12px;">
+                            {% trans trimmed account_integrations_url=url_for('account_integrations') %}🔒 <strong>Per-user account.</strong> Each reader connects their own Amazon account under
+                            <a href="{{ account_integrations_url }}" style="color:#aab4f5;">Account → My Integrations</a>.
+                            Only books sent to Kindle by email or Send to Kindle sync; store purchases and USB copies do not.
+                            BookBridge uses Amazon's unofficial Kindle app interface, which Amazon may change.{% endtrans %}
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+
             <!-- BookOrbit (Optional) -->
 {% if settings_next %}
             <div class="settings-section" data-svc="bookorbit" data-service-page="bookorbit">

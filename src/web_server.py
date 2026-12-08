@@ -962,6 +962,7 @@ _USER_TEST_SERVICES = {
     "Storyteller": "storyteller",
     "Grimmory": "booklore",
     "BookFusion": "bookfusion",
+    "Kindle": "kindle",
     "BookOrbit": "bookorbit",
     "Kavita": "kavita",
     "Readest": "readest",
@@ -2275,6 +2276,8 @@ def create_app(test_container=None):
     integration_lookups_routes.register(app, sys.modules[__name__])
     from src.web.routes import bookfusion as bookfusion_routes
     bookfusion_routes.register(app, sys.modules[__name__])
+    from src.web.routes import kindle as kindle_routes
+    kindle_routes.register(app, sys.modules[__name__])
     from src.web.routes import diagnostics as diagnostics_routes
     diagnostics_routes.register(app, sys.modules[__name__])
 

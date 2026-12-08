@@ -88,6 +88,7 @@ def settings():
             'STORYTELLER_ENABLED',
             'BOOKLORE_ENABLED',
             'BOOKFUSION_ENABLED',
+            'KINDLE_ENABLED',
             'GRIMMORY_READING_SESSIONS',
             'CWA_ENABLED',
             'CWA_SYNC_ENABLED',

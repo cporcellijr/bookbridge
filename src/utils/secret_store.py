@@ -59,6 +59,9 @@ def _extra_secret_keys() -> frozenset:
         # Rotating Readest session tokens, cached by the client, never typed.
         "READEST_ACCESS_TOKEN",
         "READEST_REFRESH_TOKEN",
+        # Amazon Kindle device credentials, written by the connect flow, never typed.
+        "KINDLE_ADP_TOKEN",
+        "KINDLE_DEVICE_KEY",
     })
 
 

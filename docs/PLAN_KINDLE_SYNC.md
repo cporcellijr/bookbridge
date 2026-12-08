@@ -1,6 +1,6 @@
 # Plan: stock Kindle sync (Send-to-Kindle documents)
 
-Status: **Phase 1 built 2026-12-08** (`src/api/kindle_client.py`, `src/utils/mobi_text.py`, `tests/test_kindle_client.py`; branch `feature/kindle-sync`, worktree `bb-wt-kindle-sync`, not committed). Live read + download through the new client match the spike. Phases 2–5 not started; Phase 2 waits for the owner's go-ahead.
+Status: **Phase 1 committed 2026-12-08** (`b01ffa4b`; `src/api/kindle_client.py`, `src/utils/mobi_text.py`, `tests/test_kindle_client.py`; branch `feature/kindle-sync`, worktree `bb-wt-kindle-sync`, not pushed). Live read + download through the new client match the spike. **Phase 2 built 2026-12-08** (connect flow, not committed, not live-verified). Phases 3–5 not started.
 
 ## Goal
 
@@ -98,6 +98,13 @@ Tests, with no network:
 - Disconnect deletes the stored credentials and tells the user to remove the device on Amazon. A deregister call is unverified, so we don't promise one.
 - Live check: connect the owner's account from the UI, then confirm the device appears on Amazon.
 
+**As built (2026-12-08):**
+- Settings: per-user `KINDLE_ENABLED` (bool, service gate, default false), plus `KINDLE_ADP_TOKEN` / `KINDLE_DEVICE_KEY` (encrypted via `secret_store`) and `KINDLE_DEVICE_SERIAL` / `KINDLE_DEVICE_NAME`, written only by the connect flow, never typed. `KINDLE_POLL_MODE` / `KINDLE_POLL_SECONDS` moved to Phase 4, where the poller that reads them is built.
+- Connect lives on Account > Integrations (Classic + New), not the admin Settings form: each reader signs in to their own Amazon account. The Settings form only carries the Kindle section with the global enable and the warning. No admin "connect on behalf of" route.
+- `POST /api/kindle/connect/start` keeps the PKCE verifier + serial server-side per signed-in user for 10 minutes; `/finish` uses it once (expired / missing / another user's → 400 "Start again"); `/disconnect` blanks the four credentials.
+- Test button: one listing call (counts against the 300 s floor; throttled → "deferred, next check in N s", unusable key → "connect the Kindle again").
+- After the Codex review: the four device keys are connect-managed (`CONNECT_MANAGED_KEYS`): not global settings, not pre-filled for the admin, never resolved from `os.environ`. Connect refuses to store them if encryption would fall back to plaintext. A disconnect or newer Connect during registration cancels it. Disconnect sits in the group header so it stays reachable when Kindle is switched off.
+
 ### Phase 3: Link documents to books
 
 - A new table `user_kindle_links` (user_id, abs_id, doc_id, guid, title, author, created/updated), shaped like `user_bookfusion_links`. Queries go in a `src/db/repositories/` mixin. The migration is additive only.
@@ -157,6 +164,7 @@ Phases 1, 2 and 4: restart. Phase 3: migration + restart (start.sh runs `alembic
 
 - **Phase 2:** bind the pending PKCE state to the signed-in BookBridge user, keep the verifier server-side, expire it and use it once. The client already refuses a malformed token or an unusable key; show that as "reconnect". Token expiry and renewal remain unverified.
 - **Phase 3:** keep "listing incomplete" (`complete: False`), "listing throttled" (`KindleRateLimited`, a deferred outcome, not an error or an empty library) and "confirmed absent" apart; never unlink because a document is missing from an incomplete listing. Scope the MOBI cache per account. `content_size` is an invalidation hint, not proof the text is unchanged. Concurrent downloads to one path are safe (unique temp file + atomic replace, last valid copy wins).
+- **Phase 3 (from the Phase 2 review):** resolve credentials per user with no global fallback, and run discovery only when the reader's Kindle is enabled AND connected. Bind links and the MOBI cache to the connected device (serial), so reconnecting to another Amazon account never reuses the old links or cache blindly. Share the listing cooldown with the Test button (it is already per token in `kindle_client._next_listing_at`) and reuse a recent successful listing instead of a second call. Throttled = deferred, not failed and not empty. Disconnect must cancel in-flight discovery, and discovery must re-check that the same device is still connected before saving results.
 - **Phase 4:** read the guid fresh from the sidecar before each write rather than trusting the one saved at link time. Reject negative or past-the-end offsets before computing pct. Snap to the real enclosing block, not just the nearest preceding `<p`. `set_position` returning False means the POST was accepted but not confirmed: still `record_write`, so a late-landing write is not mistaken for Kindle movement. Detect movement by comparing successive positions; never use `creationTime`.
 
 ## Decisions (owner, 2026-12-08)

@@ -19,6 +19,7 @@ CANONICAL_SERVICES = [
     "Storyteller",
     "Grimmory",
     "BookFusion",
+    "Kindle",
     "BookOrbit",
     "Kavita",
     "Readest",

@@ -106,11 +106,11 @@ def build_login() -> tuple[str, dict]:
 
 def register(pasted_url: str, login_state: dict, device_name: str = DEFAULT_DEVICE_NAME,
              session: Optional[requests.Session] = None) -> dict:
-    """Register a device from the pasted ``/ap/maplanding`` address; return its credentials."""
-    query = urllib.parse.parse_qs(urllib.parse.urlsplit((pasted_url or "").strip()).query)
-    code = (query.get("openid.oa2.authorization_code") or [""])[0]
-    if not code:
-        raise KindleAuthError("The pasted address has no authorization code")
+    """Register a device from the pasted ``/ap/maplanding`` address; return its credentials.
+
+    Error messages are fixed text: nothing from the pasted address or Amazon's reply.
+    """
+    code = _authorization_code(pasted_url)
     body = {
         "requested_token_type": ["bearer", "mac_dms", "website_cookies", "store_authentication_cookie"],
         "cookies": {"website_cookies": [], "domain": "." + DOMAIN},
@@ -136,22 +136,44 @@ def register(pasted_url: str, login_state: dict, device_name: str = DEFAULT_DEVI
     except requests.RequestException as exc:
         raise KindleAuthError(f"Kindle registration request failed ({type(exc).__name__})") from None
     try:
-        resp = r.json().get("response") or {}
+        resp = _dict(_dict(r.json()).get("response"))
     except ValueError:
         resp = {}
-    success = resp.get("success") or {}
-    mac_dms = (success.get("tokens") or {}).get("mac_dms") or {}
-    if r.status_code != 200 or not mac_dms.get("adp_token") or not mac_dms.get("device_private_key"):
-        error = resp.get("error") or {}
-        raise KindleAuthError(f"Amazon refused the device registration (HTTP {r.status_code}, {error.get('code') or 'no code'})")
-    info = (success.get("extensions") or {}).get("device_info") or {}
+    success = _dict(resp.get("success"))
+    mac_dms = _dict(_dict(success.get("tokens")).get("mac_dms"))
+    token, key = mac_dms.get("adp_token"), mac_dms.get("device_private_key")
+    if r.status_code != 200 or not (isinstance(token, str) and token) or not (isinstance(key, str) and key):
+        raise KindleAuthError(f"Amazon refused the device registration (HTTP {r.status_code})")
+    name = _dict(_dict(success.get("extensions")).get("device_info")).get("device_name")
     return {
-        "adp_token": mac_dms["adp_token"],
-        "device_private_key": mac_dms["device_private_key"],
+        "adp_token": token,
+        "device_private_key": key,
         "device_serial": login_state["serial"],
         "device_type": DEVICE_TYPE,
-        "device_name": info.get("device_name") or device_name,
+        "device_name": name.strip()[:100] if isinstance(name, str) and name.strip() else device_name,
     }
+
+
+def _dict(value) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _authorization_code(pasted_url) -> str:
+    """The one authorization code in an ``https://www.amazon.com/ap/maplanding`` address."""
+    refusal = "Paste the full address Amazon showed after you signed in (it starts with https://www.amazon.com/ap/maplanding)"
+    if not isinstance(pasted_url, str) or len(pasted_url) > 8192:
+        raise KindleAuthError(refusal)
+    try:
+        parts = urllib.parse.urlsplit(pasted_url.strip())
+        host = parts.hostname
+    except ValueError:
+        raise KindleAuthError(refusal) from None
+    if parts.scheme != "https" or host != f"www.{DOMAIN}" or parts.path != "/ap/maplanding":
+        raise KindleAuthError(refusal)
+    codes = urllib.parse.parse_qs(parts.query).get("openid.oa2.authorization_code") or []
+    if len(codes) != 1 or not codes[0]:
+        raise KindleAuthError("The pasted address has no authorization code")
+    return codes[0]
 
 
 def _load_private_key(raw: str) -> rsa.RSAPrivateKey:
@@ -242,8 +264,9 @@ class KindleClient:
         """Send-to-Kindle documents: ``{"documents": [...], "complete": bool}``.
 
         Each document has ``doc_id``, ``title``, ``authors``, ``content_size``.
-        ``complete`` is False when Amazon reports more pages (paging is not known),
-        so callers must not treat a missing document as deleted. Amazon allows one
+        ``complete`` is False when Amazon reports more pages (paging is not known)
+        or does not say, so callers must not treat a missing document as deleted.
+        A reply that is not a ``<response>`` listing raises ``KindleError``. Amazon allows one
         listing per ``min_sync_metadata_request_interval`` (300 s); an earlier call,
         or Amazon's own throttling, raises ``KindleRateLimited``.
         """
@@ -259,14 +282,19 @@ class KindleClient:
             with _listing_lock:
                 _next_listing_at[key] = time.monotonic() + max(exc.retry_after, MIN_LISTING_INTERVAL)
             raise
-        root = ElementTree.fromstring(r.content)
-        docs, interval, has_more = [], None, False
+        try:
+            root = ElementTree.fromstring(r.content)
+        except ElementTree.ParseError:
+            raise KindleError("Amazon's Kindle library listing could not be read") from None
+        if _local_tag(root) != "response":
+            raise KindleError("Amazon's Kindle library listing could not be read")
+        docs, interval, has_more = [], None, None
         for el in root.iter():
             tag = _local_tag(el)
             if tag == "min_sync_metadata_request_interval":
                 interval = _int_or_none(el.text)
             elif tag == "has_more":
-                has_more = (el.text or "").strip().lower() == "true"
+                has_more = {"true": True, "false": False}.get((el.text or "").strip().lower())
             elif tag == "meta_data":
                 fields = {_local_tag(child): child for child in el}
                 if (fields.get("cde_contenttype") is None or fields["cde_contenttype"].text != "PDOC"
@@ -282,9 +310,9 @@ class KindleClient:
         if interval and interval > MIN_LISTING_INTERVAL:
             with _listing_lock:
                 _next_listing_at[key] = time.monotonic() + interval
-        if has_more:
+        if has_more is not False:
             logger.info("📚 Kindle library listing reports more pages; only the first page was read (%d documents)", len(docs))
-        return {"documents": docs, "complete": not has_more}
+        return {"documents": docs, "complete": has_more is False}
 
     def get_position(self, doc_id: str) -> Optional[dict]:
         """Positions of one document: ``guid``, ``most_recent``, ``furthest`` (MOBI byte offsets).

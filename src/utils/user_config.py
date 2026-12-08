@@ -19,6 +19,10 @@ logger = logging.getLogger(__name__)
 
 _ALLOW_GLOBAL_FALLBACK_KEY = "__allow_global_fallback__"
 
+# Per-user credentials written only by a connect flow. Never global settings, never
+# pre-filled from them, and never resolved from os.environ, not even for the admin.
+CONNECT_MANAGED_KEYS = frozenset({"KINDLE_ADP_TOKEN", "KINDLE_DEVICE_KEY", "KINDLE_DEVICE_SERIAL", "KINDLE_DEVICE_NAME"})
+
 # Keys stored per-user (credentials/accounts + per-service enable toggles).
 # Server URLs, library IDs, and engine/catalog settings stay global.
 PER_USER_CREDENTIAL_KEYS = frozenset({
@@ -60,6 +64,8 @@ PER_USER_CREDENTIAL_KEYS = frozenset({
     # BookFusion
     "BOOKFUSION_ENABLED", "BOOKFUSION_ACCESS_TOKEN", "BOOKFUSION_API_KEY",
     "BOOKFUSION_ANNOTATION_SYNC",
+    # Stock Kindle (Amazon device credentials come from the connect flow, never typed)
+    "KINDLE_ENABLED", "KINDLE_ADP_TOKEN", "KINDLE_DEVICE_KEY", "KINDLE_DEVICE_SERIAL", "KINDLE_DEVICE_NAME",
     # Trackers (write targets are per-user accounts)
     "HARDCOVER_TOKEN", "HARDCOVER_ENABLED",
     "HARDCOVER_GRIMMORY_LIST_SYNC", "HARDCOVER_GRIMMORY_LIST_PREFIX",
@@ -226,6 +232,9 @@ PER_USER_FIELD_GROUPS = [
         ("BOOKFUSION_API_KEY", N_("Calibre API key (for uploads)"), "secret"),
         ("BOOKFUSION_ANNOTATION_SYNC", N_("Highlight sync"), "bool"),
     ]),
+    (N_("Kindle"), [
+        ("KINDLE_ENABLED", N_("Enabled"), "bool"),
+    ]),
     (N_("BookOrbit"), [
         ("BOOKORBIT_ENABLED", N_("Enabled"), "bool"),
         ("BOOKORBIT_USER", N_("Username"), "text"),
@@ -327,6 +336,7 @@ SERVICE_ENABLE_KEYS = frozenset({
     "BOOKORBIT_ENABLED",
     "KAVITA_ENABLED",
     "BOOKFUSION_ENABLED",
+    "KINDLE_ENABLED",
     "CWA_ENABLED",
     "HARDCOVER_ENABLED",
     "STORYGRAPH_ENABLED",
@@ -395,6 +405,8 @@ def resolve_setting(credentials, key, default=None, *, enforce_global_gate: bool
             return val
         if key in PER_USER_CREDENTIAL_KEYS and credentials.get(_ALLOW_GLOBAL_FALLBACK_KEY) is False:
             return default
+    if key in CONNECT_MANAGED_KEYS:
+        return default
     return os.environ.get(key, default)
 
 

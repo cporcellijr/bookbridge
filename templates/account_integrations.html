@@ -77,6 +77,7 @@
                 'Storyteller': 'STORYTELLER_ENABLED',
                 'Grimmory': 'BOOKLORE_ENABLED',
                 'BookFusion': 'BOOKFUSION_ENABLED',
+                'Kindle': 'KINDLE_ENABLED',
                 'BookOrbit': 'BOOKORBIT_ENABLED',
                 'Kavita': 'KAVITA_ENABLED',
                 'Readest': 'READEST_ENABLED',
@@ -128,6 +129,11 @@
                 <div class="group-head">
                     <h2>
                         {{ _(group) }}
+                        {% if group == 'Kindle' %}
+                        <span id="kindle_link_pill" class="status-pill {% if creds.get('KINDLE_ADP_TOKEN') %}linked{% else %}unlinked{% endif %}">
+                            {% if creds.get('KINDLE_ADP_TOKEN') %}{{ _('Connected') }}{% else %}{{ _('Not connected') }}{% endif %}
+                        </span>
+                        {% endif %}
                         {% if group == 'BookFusion' %}
                         <span id="bookfusion_link_pill" class="status-pill {% if creds.get('BOOKFUSION_ACCESS_TOKEN') %}linked{% else %}unlinked{% endif %}">
                             {% if creds.get('BOOKFUSION_ACCESS_TOKEN') %}{{ _('Linked') }}{% else %}{{ _('Not linked') }}{% endif %}
@@ -135,6 +141,10 @@
                         {% endif %}
                     </h2>
                     <div class="group-head-actions">
+                        {% if group == 'Kindle' %}
+                        {# In the header, outside the collapsible body: a reader can always forget their Amazon device, even with Kindle switched off. #}
+                        <button type="button" id="kindle_disconnect" class="btn btn-secondary" onclick="disconnectKindle()" {% if not creds.get('KINDLE_ADP_TOKEN') %}hidden{% endif %}>{{ _('Disconnect Kindle') }}</button>
+                        {% endif %}
                         {% if gate_key or source_gate %}
                         <div class="toggle-switch-wrapper">
                             <span class="toggle-label">{% if gate_globally_off %}{{ _('Off server-wide') }}{% else %}{{ _('Enable') }}{% endif %}</span>
@@ -183,6 +193,24 @@
                         <button type="button" class="btn btn-secondary" onclick="startBookFusionLink()">{{ _('Link BookFusion') }}</button>
                     </div>
                     <div id="bookfusion_link_status" class="inline-status"></div>
+                    {% endif %}
+                    {% if group == 'Kindle' %}
+                    <div class="note">{% trans trimmed %}Syncs books you sent to your Kindle by email or with Send to Kindle. Store purchases and books copied over USB are not included. BookBridge joins your Amazon account as one more Kindle app, through Amazon's unofficial app interface, which Amazon may change. It is listed under <strong>Manage Your Content and Devices</strong>; removing it there disconnects BookBridge.{% endtrans %}</div>
+                    <div id="kindle_connected" class="note" {% if not creds.get('KINDLE_ADP_TOKEN') %}hidden{% endif %}>{{ _('Connected as') }} <strong id="kindle_device_name">{{ creds.get('KINDLE_DEVICE_NAME', '') }}</strong></div>
+                    <div id="kindle_connect" {% if creds.get('KINDLE_ADP_TOKEN') %}hidden{% endif %}>
+                        <div class="link-actions">
+                            <button type="button" class="btn btn-secondary" onclick="startKindleConnect()">{{ _('Connect Kindle') }}</button>
+                        </div>
+                        <div id="kindle_paste" hidden>
+                            <label for="kindle_landing_url">{{ _("After you sign in, Amazon shows a page that may be blank or say it cannot be found. Copy that page's full address from the address bar and paste it here.") }}</label>
+                            <input type="text" id="kindle_landing_url" autocomplete="off" spellcheck="false">
+                            <div class="link-actions">
+                                <a id="kindle_signin_link" class="btn btn-secondary" href="#" target="_blank" rel="noopener">{{ _('Open Amazon sign-in') }}</a>
+                                <button type="button" class="btn btn-secondary" onclick="finishKindleConnect()">{{ _('Finish connecting') }}</button>
+                            </div>
+                        </div>
+                    </div>
+                    <div id="kindle_link_status" class="inline-status"></div>
                     {% endif %}
                     {% if user_test_services.get(group) %}
                     <button type="button" class="test-btn" data-service="{{ user_test_services.get(group) }}"

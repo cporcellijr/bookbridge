@@ -1,5 +1,6 @@
 """Standalone provider connection checks used by Settings test actions."""
 
+import math
 import os
 import requests
 
@@ -486,6 +487,26 @@ def _test_bookfusion(enabled: bool, api_url: str, access_token: str) -> dict:
     if client.check_connection():
         return {"ok": True, "message": "Connected to BookFusion"}
     return {"ok": False, "message": "BookFusion API rejected the token"}
+
+
+def _test_kindle(enabled: bool, adp_token: str, device_key: str) -> dict:
+    """Check the connected Kindle device still authenticates: one library listing."""
+    if not enabled:
+        return {"ok": False, "message": "Kindle is disabled"}
+    if not adp_token or not device_key:
+        return {"ok": False, "message": "Connect a Kindle first"}
+    from src.api import kindle_client
+    try:
+        listing = kindle_client.KindleClient({"adp_token": adp_token, "device_private_key": device_key}).list_documents()
+    except kindle_client.KindleRateLimited as e:
+        return {"ok": False, "message": f"Kindle check deferred, not failed: Amazon allows the next library check in {math.ceil(e.retry_after)} s"}
+    except kindle_client.KindleAuthError:
+        return {"ok": False, "message": "The stored Kindle device is unusable; connect the Kindle again"}
+    except kindle_client.KindleError as e:
+        return {"ok": False, "message": f"Amazon did not accept the Kindle device ({e})"}
+    count = len(listing["documents"])
+    more = "" if listing["complete"] else " (first page)"
+    return {"ok": True, "message": f"Connected to Amazon Kindle: {count} Send to Kindle document(s){more}"}
 
 
 def _test_shelfmark(user: str, pwd: str) -> dict:

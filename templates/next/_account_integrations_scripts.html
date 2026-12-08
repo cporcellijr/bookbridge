@@ -154,6 +154,96 @@
             pill.textContent = linked ? {{ _('Linked')|tojson }} : {{ _('Not linked')|tojson }};
         }
 
+        function setKindleStatus(text) {
+            const status = document.getElementById('kindle_link_status');
+            if (status) status.textContent = text || '';
+        }
+
+        function setKindleConnected(deviceName) {
+            const connected = Boolean(deviceName);
+            const pill = document.getElementById('kindle_link_pill');
+            if (pill) {
+                pill.classList.toggle('linked', connected);
+                pill.classList.toggle('unlinked', !connected);
+                pill.textContent = connected ? {{ _('Connected')|tojson }} : {{ _('Not connected')|tojson }};
+            }
+            document.getElementById('kindle_device_name').textContent = deviceName || '';
+            document.getElementById('kindle_connected').hidden = !connected;
+            document.getElementById('kindle_disconnect').hidden = !connected;
+            document.getElementById('kindle_connect').hidden = connected;
+            document.getElementById('kindle_paste').hidden = true;
+            document.getElementById('kindle_landing_url').value = '';
+        }
+
+        function kindleRequest(url, body) {
+            return fetch(url, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(body || {})
+            }).then(function (r) { return r.json().then(function (d) { return { ok: r.ok, data: d || {} }; }); });
+        }
+
+        function startKindleConnect() {
+            setKindleStatus({{ _('Starting Amazon sign-in...')|tojson }});
+            kindleRequest('/api/kindle/connect/start')
+                .then(function (result) {
+                    if (!result.ok || !result.data.ok) {
+                        setKindleStatus(result.data.message || {{ _('Could not start the Kindle connection.')|tojson }});
+                        return;
+                    }
+                    document.getElementById('kindle_signin_link').href = result.data.url;
+                    document.getElementById('kindle_paste').hidden = false;
+                    window.open(result.data.url, '_blank', 'noopener');
+                    setKindleStatus({{ _('Sign in to Amazon in the new tab (or use Open Amazon sign-in), then paste the address below. The sign-in expires after 10 minutes.')|tojson }});
+                })
+                .catch(function (err) {
+                    setKindleStatus(bbFormat({{ _('Kindle connection failed: {error}')|tojson }}, { error: err }));
+                });
+        }
+
+        function finishKindleConnect() {
+            const pasted = document.getElementById('kindle_landing_url').value.trim();
+            if (!pasted) {
+                setKindleStatus({{ _('Paste the address Amazon showed after you signed in.')|tojson }});
+                return;
+            }
+            setKindleStatus({{ _('Connecting your Kindle...')|tojson }});
+            kindleRequest('/api/kindle/connect/finish', { url: pasted })
+                .then(function (result) {
+                    if (!result.ok || !result.data.ok) {
+                        setKindleStatus(result.data.message || {{ _('Could not connect the Kindle.')|tojson }});
+                        return;
+                    }
+                    const enabled = document.querySelector('input[name="KINDLE_ENABLED"]');
+                    if (enabled) {
+                        enabled.checked = true;
+                        toggleIntegrationGroup(enabled);
+                        // Connecting saved KINDLE_ENABLED=true server-side.
+                        enabled.dispatchEvent(new Event('integrations-saved', { bubbles: true }));
+                    }
+                    setKindleConnected(result.data.device_name);
+                    setKindleStatus({{ _('Kindle connected.')|tojson }});
+                })
+                .catch(function (err) {
+                    setKindleStatus(bbFormat({{ _('Kindle connection failed: {error}')|tojson }}, { error: err }));
+                });
+        }
+
+        function disconnectKindle() {
+            kindleRequest('/api/kindle/disconnect')
+                .then(function (result) {
+                    if (!result.ok || !result.data.ok) {
+                        setKindleStatus(result.data.message || {{ _('Could not disconnect the Kindle.')|tojson }});
+                        return;
+                    }
+                    setKindleConnected('');
+                    setKindleStatus({{ _('Disconnected. Also remove the BookBridge device under Manage Your Content and Devices on Amazon.')|tojson }});
+                })
+                .catch(function (err) {
+                    setKindleStatus(bbFormat({{ _('Kindle disconnect failed: {error}')|tojson }}, { error: err }));
+                });
+        }
+
         function startBookFusionLink() {
             setBookFusionStatus({{ _('Starting BookFusion link...')|tojson }});
             fetch('/api/bookfusion/device/start', { method: 'POST' })
