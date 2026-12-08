@@ -129,21 +129,11 @@ function displayBookWithEditions(data) {
     var hasEditions = data.editions && data.editions.length > 0;
 
     if (hasEditions) {
-        // Determine which edition to pre-select (linked edition or first)
         var linkedId = data.linked_edition_id ? String(data.linked_edition_id) : null;
-        var preSelectId = linkedId || String(data.editions[0].id);
+        var linkedEdition = data.editions.find(ed => String(ed.id) === linkedId);
+        var preSelectId = String((linkedEdition || data.editions[0]).id);
 
-        // Sort editions so linked edition appears first
-        var sortedEditions = data.editions.slice();
-        if (linkedId) {
-            sortedEditions.sort(function(a, b) {
-                if (String(a.id) === linkedId) return -1;
-                if (String(b.id) === linkedId) return 1;
-                return 0;
-            });
-        }
-
-        sortedEditions.forEach(function(ed) {
+        data.editions.forEach(function(ed) {
             var edId = String(ed.id);
             var isSelected = (edId === preSelectId);
             var isLinked = (edId === linkedId);
@@ -166,7 +156,7 @@ function displayBookWithEditions(data) {
 
             var formatSpan = document.createElement('span');
             formatSpan.className = 'hc-edition-format';
-            formatSpan.textContent = ed.format || bbT('Unknown');
+            formatSpan.textContent = ed.title || ed.format || bbT('Unknown');
 
             // Add "Currently linked" badge if this is the linked edition
             if (isLinked) {
@@ -178,6 +168,13 @@ function displayBookWithEditions(data) {
 
             var detailsDiv = document.createElement('div');
             detailsDiv.className = 'hc-edition-details';
+
+            [ed.title && ed.format, ed.language, ed.publisher].filter(Boolean).forEach(function(value) {
+                var detail = document.createElement('span');
+                detail.className = 'hc-edition-detail';
+                detail.textContent = value;
+                detailsDiv.appendChild(detail);
+            });
 
             // Add duration or pages
             if (ed.audio_seconds && ed.audio_seconds > 0) {

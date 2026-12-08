@@ -659,11 +659,17 @@ class HardcoverClient:
         return None
 
     def get_book_editions(self, book_id: int) -> list:
-        """Fetch all editions for a book with format, pages, duration, and year."""
+        """Fetch edition picker metadata, most-tracked editions first."""
         query = """
         query ($bookId: Int!) {
-            editions(where: { book_id: { _eq: $bookId } }) {
+            editions(
+                where: { book_id: { _eq: $bookId } }
+                order_by: [{users_count: desc_nulls_last}, {id: asc}]
+            ) {
                 id
+                title
+                language { language }
+                publisher { name }
                 pages
                 audio_seconds
                 edition_format
@@ -704,6 +710,9 @@ class HardcoverClient:
                 editions.append(
                     {
                         "id": ed.get("id"),
+                        "title": ed.get("title"),
+                        "language": (ed.get("language") or {}).get("language"),
+                        "publisher": (ed.get("publisher") or {}).get("name"),
                         "format": format_label,
                         "pages": ed.get("pages"),
                         "audio_seconds": ed.get("audio_seconds"),
