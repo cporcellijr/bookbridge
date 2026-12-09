@@ -22,8 +22,8 @@ _JUDGE_MAX_TOKENS = 200
 _REASONING_TOKEN_FLOOR = 25000
 # Thinking is turned off for BookBridge's calls, as the Ollama client does with "think": false.
 _REASONING_EFFORT = "none"
-# Budget for one retry when a model spent its whole answer on reasoning anyway. 8192 is the
-# largest output many servers accept, so the retry itself is not rejected for asking too much.
+# Budget for one retry when a model spent its whole answer on reasoning anyway. Learn it only
+# after the provider accepts the enlarged request.
 _REASONING_RETRY_MAX_TOKENS = 8192
 
 
@@ -48,10 +48,16 @@ def _error_detail(response: requests.Response) -> tuple[str, str]:
 
 def _rejects_reasoning_effort(param: str, message: str) -> bool:
     """Whether a 400 is about reasoning_effort: named as the param, or (LiteLLM, Gemini) only in the message."""
-    if param == "reasoning_effort":
-        return True
+    if param:
+        return param == "reasoning_effort"
     text = message.lower()
-    return "reasoning" in text or "thinking" in text
+    return (
+        ("reasoning_effort" in text
+         and ("unsupported parameter" in text or "does not support parameters" in text))
+        or ("thinking level" in text and "not supported for this model" in text)
+        or "thinking is not supported for this model" in text
+        or "does not support thinking" in text
+    )
 
 
 def _spent_on_reasoning(body: dict, choice: dict) -> bool:
@@ -128,13 +134,13 @@ class OpenAICompatibleClient:
             return bool(self.base_url and self.api_key and self.embed_model and self.chat_model)
         return bool(self.base_url and self.embed_model and self.chat_model)
 
-    def _has_quirk(self, model: str, quirk: str) -> bool:
+    def _has_quirk(self, model: str, quirk: str, base_url: Optional[str] = None) -> bool:
         with _model_quirks_lock:
-            return quirk in _model_quirks.get((self.base_url, model), ())
+            return quirk in _model_quirks.get((base_url or self.base_url, model), ())
 
-    def _learn_quirk(self, model: str, quirk: str) -> None:
+    def _learn_quirk(self, model: str, quirk: str, base_url: Optional[str] = None) -> None:
         with _model_quirks_lock:
-            _model_quirks.setdefault((self.base_url, model), set()).add(quirk)
+            _model_quirks.setdefault((base_url or self.base_url, model), set()).add(quirk)
 
     def _headers(self) -> dict:
         headers = {"Content-Type": "application/json"}
@@ -202,20 +208,20 @@ class OpenAICompatibleClient:
 
     def _chat_payload(self, prompt: str, schema: Optional[dict], use_json_object: bool,
                       model: Optional[str] = None, max_tokens: int = _JUDGE_MAX_TOKENS,
-                      temperature: float = 0) -> dict:
+                      temperature: float = 0, base_url: Optional[str] = None) -> dict:
         model = model or self.chat_model
         payload = {
             "model": model,
             "messages": [{"role": "user", "content": prompt}],
             "stream": False,
         }
-        if not self._has_quirk(model, _DEFAULT_TEMPERATURE):
+        if not self._has_quirk(model, _DEFAULT_TEMPERATURE, base_url):
             payload["temperature"] = temperature
-        if not self._has_quirk(model, _NO_REASONING_EFFORT):
+        if not self._has_quirk(model, _NO_REASONING_EFFORT, base_url):
             payload["reasoning_effort"] = _REASONING_EFFORT
-        if self._has_quirk(model, _REASONING_BUDGET):
+        if self._has_quirk(model, _REASONING_BUDGET, base_url):
             max_tokens = max(max_tokens, _REASONING_RETRY_MAX_TOKENS)
-        if self._has_quirk(model, _MAX_COMPLETION_TOKENS):
+        if self._has_quirk(model, _MAX_COMPLETION_TOKENS, base_url):
             payload["max_completion_tokens"] = max(max_tokens, _REASONING_TOKEN_FLOOR)
         else:
             payload["max_tokens"] = max_tokens
@@ -232,56 +238,78 @@ class OpenAICompatibleClient:
             payload["response_format"] = {"type": "json_object"}
         return payload
 
-    def _post_chat(self, prompt: str, schema: Optional[dict], use_json_object: bool,
-                   timeout: int = 120, **payload_options: Any) -> requests.Response:
+    def _post_chat(self, prompt: str, schema: Optional[dict], use_json_object: bool, *,
+                   base_url: str, headers: dict, timeout: int = 120,
+                   **payload_options: Any) -> tuple[requests.Response, int]:
         model = payload_options.get("model") or self.chat_model
         for _attempt in range(4):
+            request_payload = self._chat_payload(prompt, schema, use_json_object, base_url=base_url,
+                                                 **payload_options)
+            sent_budget = request_payload.get("max_completion_tokens", request_payload.get("max_tokens", 0))
             r = self._request(
                 "POST",
-                f"{self.base_url}/chat/completions",
-                json=self._chat_payload(prompt, schema, use_json_object, **payload_options),
-                headers=self._headers(),
+                f"{base_url}/chat/completions",
+                json=request_payload,
+                headers=headers,
                 timeout=timeout,
             )
             if r.status_code != 400:
-                return r
+                return r, sent_budget
             # Reasoning models reject max_tokens and non-default temperature, one parameter per 400.
             param, message = _error_detail(r)
-            if param == "max_tokens" and not self._has_quirk(model, _MAX_COMPLETION_TOKENS):
-                self._learn_quirk(model, _MAX_COMPLETION_TOKENS)
+            # A value above the provider's cap does not mean max_tokens itself is unsupported.
+            if (param == "max_tokens" and "max_tokens" in request_payload
+                    and (not message or any(hint in message.lower() for hint in (
+                        "unsupported", "not supported", "does not support", "unrecognized",
+                    )))):
+                self._learn_quirk(model, _MAX_COMPLETION_TOKENS, base_url)
                 logger.info(f"OpenAI-compatible model {model} rejected max_tokens; retrying with max_completion_tokens")
-            elif param == "temperature" and not self._has_quirk(model, _DEFAULT_TEMPERATURE):
-                self._learn_quirk(model, _DEFAULT_TEMPERATURE)
+            elif param == "temperature" and "temperature" in request_payload:
+                self._learn_quirk(model, _DEFAULT_TEMPERATURE, base_url)
                 logger.info(f"OpenAI-compatible model {model} rejected temperature; retrying with its default")
-            elif (not self._has_quirk(model, _NO_REASONING_EFFORT)
+            elif ("reasoning_effort" in request_payload
                   and _rejects_reasoning_effort(param, message)):
-                self._learn_quirk(model, _NO_REASONING_EFFORT)
+                self._learn_quirk(model, _NO_REASONING_EFFORT, base_url)
                 logger.info(f"OpenAI-compatible model {model} rejected reasoning_effort; retrying without it")
             else:
-                return r
-        return r
+                return r, sent_budget
+        return r, sent_budget
 
     def _retry_if_reasoning_used_the_budget(self, r: requests.Response, prompt: str, schema: Optional[dict],
-                                            use_json_object: bool, **payload_options: Any) -> requests.Response:
+                                            use_json_object: bool, sent_budget: int,
+                                            base_url: str, headers: dict,
+                                            **payload_options: Any) -> requests.Response:
         """Ask once more with a larger budget when reasoning used up a reply's max_tokens.
 
         A model that thinks despite reasoning_effort "none" (or that rejected it) can spend
-        every token reasoning and return no answer. The larger budget is kept for that model
-        on that server, by every client.
+        every token reasoning and return no answer. Keep the larger budget for that model
+        only after the provider accepts the retry.
         """
         if r.status_code != 200:
             return r
         model = payload_options.get("model") or self.chat_model
-        if self._has_quirk(model, _REASONING_BUDGET):
-            return r
         body = r.json() or {}
         choice = (body.get("choices") or [{}])[0]
         if choice.get("finish_reason") != "length" or not _spent_on_reasoning(body, choice):
             return r
-        self._learn_quirk(model, _REASONING_BUDGET)
+        if sent_budget >= _REASONING_RETRY_MAX_TOKENS:
+            return r
+        retry_options = {**payload_options, "max_tokens": _REASONING_RETRY_MAX_TOKENS}
         logger.info(f"OpenAI-compatible model {model} used its response length on reasoning; "
                     f"retrying with up to {_REASONING_RETRY_MAX_TOKENS} tokens")
-        return self._post_chat(prompt, schema, use_json_object, **payload_options)
+        retry, _retry_budget = self._post_chat(prompt, schema, use_json_object,
+                                               base_url=base_url, headers=headers, **retry_options)
+        retry_body = (retry.json() or {}) if retry.status_code == 200 else {}
+        retry_choices = retry_body.get("choices") or []
+        retry_choice = retry_choices[0] if retry_choices else {}
+        retry_content = ((retry_choice.get("message") or {}).get("content") or "").strip()
+        if (retry.status_code == 200 and retry_choice.get("finish_reason") != "length"
+                and retry_content):
+            self._learn_quirk(model, _REASONING_BUDGET, base_url)
+            return retry
+        logger.info(f"OpenAI-compatible model {model} did not complete with the larger reasoning budget; "
+                    "keeping its prior budget")
+        return r
 
     def recap_json(self, prompt: str, model: str, num_predict: int = 2000) -> Optional[dict]:
         """Long-form JSON answer for story recaps, or None.
@@ -289,17 +317,20 @@ class OpenAICompatibleClient:
         Gated by the caller (``story_recap.recap_enabled``), not by ``is_configured``,
         which also needs an embedding model that recaps don't use.
         """
-        if not self.base_url or not prompt:
+        base_url = self.base_url
+        headers = self._headers()
+        model = model or self.chat_model
+        if not base_url or not prompt:
             return None
         options = {"model": model, "max_tokens": num_predict, "temperature": 0.2, "timeout": 900}
         try:
-            r = self._post_chat(prompt, None, True, **options)
+            r, sent_budget = self._post_chat(prompt, None, True, base_url=base_url, headers=headers, **options)
             if r.status_code == 400 and not self._json_object_unsupported:
                 self._json_object_unsupported = True
                 logger.info("OpenAI-compatible server rejected JSON object mode; falling back to prompt-only JSON")
-                r = self._post_chat(prompt, None, False, **options)
+                r, sent_budget = self._post_chat(prompt, None, False, base_url=base_url, headers=headers, **options)
             r = self._retry_if_reasoning_used_the_budget(r, prompt, None, not self._json_object_unsupported,
-                                                         **options)
+                                                         sent_budget, base_url, headers, **options)
             if r.status_code != 200:
                 logger.warning(f"OpenAI-compatible recap /chat/completions returned {r.status_code}: {_error_detail(r)[1]}")
                 return None
@@ -316,19 +347,22 @@ class OpenAICompatibleClient:
     def judge(self, prompt: str, schema: Optional[dict] = None) -> Optional[dict]:
         if not self.is_configured() or not prompt:
             return None
+        base_url = self.base_url
+        headers = self._headers()
+        model = self.chat_model
         try:
-            r = self._post_chat(prompt, schema, True)
+            r, sent_budget = self._post_chat(prompt, schema, True, base_url=base_url, headers=headers, model=model)
             if r.status_code == 400 and schema and not self._schema_format_unsupported:
                 self._schema_format_unsupported = True
                 logger.info("OpenAI-compatible server rejected JSON schema; falling back to JSON object mode")
-                r = self._post_chat(prompt, None, True)
+                r, sent_budget = self._post_chat(prompt, None, True, base_url=base_url, headers=headers, model=model)
             if r.status_code == 400 and not self._json_object_unsupported:
                 self._json_object_unsupported = True
                 logger.info("OpenAI-compatible server rejected JSON object mode; falling back to prompt-only JSON")
-                r = self._post_chat(prompt, None, False)
+                r, sent_budget = self._post_chat(prompt, None, False, base_url=base_url, headers=headers, model=model)
             r = self._retry_if_reasoning_used_the_budget(
                 r, prompt, None if self._schema_format_unsupported else schema,
-                not self._json_object_unsupported)
+                not self._json_object_unsupported, sent_budget, base_url, headers, model=model)
             if r.status_code != 200:
                 logger.warning(f"OpenAI-compatible /chat/completions returned {r.status_code}: {_error_detail(r)[1]}")
                 return None

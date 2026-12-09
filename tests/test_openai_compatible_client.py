@@ -141,6 +141,68 @@ class TestOpenAICompatibleClient(_EnvGuard):
                 other = client._chat_payload("Same book?", None, True, model="other")
                 self.assertEqual(other["reasoning_effort"], "none")
 
+    def test_reasoning_effort_message_fallback_is_specific_and_respects_other_params(self):
+        for message in (
+            "litellm.UnsupportedParamsError: does not support parameters: ['reasoning_effort']",
+            "Unsupported parameter: 'reasoning_effort'",
+            "Thinking level 'none' is not supported for this model",
+            "Thinking is not supported for this model",
+            "model chat does not support thinking",
+        ):
+            with self.subTest(message=message):
+                forget_model_quirks()
+                client = self._local_client()
+                client.session = MagicMock()
+                client.session.request.side_effect = [
+                    _FakeResp(400, {"error": {"param": None, "message": message}}),
+                    _FakeResp(200, {"choices": [{"message": {"content": '{"choice": 1}'}}]}),
+                ]
+                self.assertEqual(client.judge("JSON please"), {"choice": 1})
+                self.assertNotIn("reasoning_effort", client.session.request.call_args.kwargs["json"])
+
+        forget_model_quirks()
+        client = self._local_client()
+        client.session = MagicMock()
+        client.session.request.side_effect = [
+            _FakeResp(400, {"error": {"param": "response_format", "message": "Thinking is not supported for this model"}}),
+            _FakeResp(200, {"choices": [{"message": {"content": '{"choice": 1}'}}]}),
+        ]
+        self.assertEqual(client.judge("JSON please"), {"choice": 1})
+        self.assertEqual(client.session.request.call_args_list[1].kwargs["json"]["reasoning_effort"], "none")
+
+    def test_concurrent_learned_parameter_rejection_adapts_the_payload_already_sent(self):
+        for param, expected in (("max_tokens", "max_completion_tokens"),
+                                ("temperature", None), ("reasoning_effort", None)):
+            with self.subTest(param=param):
+                forget_model_quirks()
+                client = self._local_client()
+                client.session = MagicMock()
+                sent = []
+
+                def request(_method, _url, *, json, **_kwargs):
+                    sent.append(json)
+                    if len(sent) == 1:
+                        # Another request learns the rejection while this request is in flight.
+                        from src.api.openai_compatible_client import (
+                            _DEFAULT_TEMPERATURE, _MAX_COMPLETION_TOKENS, _NO_REASONING_EFFORT,
+                        )
+                        quirk = {"max_tokens": _MAX_COMPLETION_TOKENS,
+                                 "temperature": _DEFAULT_TEMPERATURE,
+                                 "reasoning_effort": _NO_REASONING_EFFORT}[param]
+                        client._learn_quirk("chat", quirk)
+                        return _FakeResp(400, {"error": {"param": param, "message": "unsupported"}})
+                    return _FakeResp(200, {"choices": [{"message": {"content": '{"choice": 1}'}}]})
+
+                client.session.request.side_effect = request
+                self.assertEqual(client.judge("JSON please", schema={"type": "object"}), {"choice": 1})
+                self.assertEqual(len(sent), 2)
+                self.assertEqual(sent[1]["response_format"]["type"], "json_schema")
+                if expected:
+                    self.assertIn(expected, sent[1])
+                    self.assertNotIn("max_tokens", sent[1])
+                else:
+                    self.assertNotIn(param, sent[1])
+
     def test_judge_retries_once_with_a_larger_budget_when_reasoning_used_it_up(self):
         client = self._local_client()
         client.session = MagicMock()
@@ -161,11 +223,106 @@ class TestOpenAICompatibleClient(_EnvGuard):
         client = self._local_client()
         client.session = MagicMock()
         client.session.request.return_value = _FakeResp(200, {
-            "choices": [{"finish_reason": "length", "message": {"content": '{"choice": 1'}}],
+            "choices": [{"finish_reason": "length", "message": {"content": '{"choice": 1}'}}],
             "usage": {"completion_tokens_details": {"reasoning_tokens": 0}},
         })
-        self.assertIsNone(client.judge("JSON please"))
+        self.assertEqual(client.judge("JSON please"), {"choice": 1})
         self.assertEqual(client.session.request.call_count, 1)
+
+    def test_failed_or_redundant_reasoning_budget_retry_is_not_cached(self):
+        from src.api.openai_compatible_client import _MAX_COMPLETION_TOKENS
+        forget_model_quirks()
+        client = self._local_client()
+        client.session = MagicMock()
+        client.session.request.side_effect = [
+            _FakeResp(200, {"choices": [{"finish_reason": "length", "message": {"reasoning": "Hmm"}}]}),
+            _FakeResp(400, {"error": {"param": "max_tokens",
+                                      "message": "max_tokens is too large: 8192. Maximum output is 4096 tokens."}}),
+            _FakeResp(200, {"choices": [{"finish_reason": "stop", "message": {"content": '{"choice": 2}'}}]}),
+        ]
+        self.assertIsNone(client.judge("JSON please"))
+        self.assertFalse(client._json_object_unsupported, "a retry cap error is not JSON-mode rejection")
+        self.assertEqual(client.recap_json("JSON", "chat"), {"choice": 2})
+        self.assertEqual(client.session.request.call_count, 3)
+        self.assertEqual(client.session.request.call_args_list[1].kwargs["json"]["max_tokens"], 8192)
+        self.assertEqual(client.session.request.call_args_list[2].kwargs["json"]["max_tokens"], 2000)
+        self.assertFalse(client._has_quirk("chat", "reasoning_budget"))
+        self.assertFalse(client._has_quirk("chat", _MAX_COMPLETION_TOKENS))
+        self.assertFalse(client._json_object_unsupported)
+
+        forget_model_quirks()
+        client = self._local_client()
+        client.session = MagicMock()
+        truncated = _FakeResp(200, {"choices": [{"finish_reason": "length", "message": {"reasoning": "Hmm"}}]})
+        client.session.request.return_value = truncated
+        self.assertIsNone(client.recap_json("JSON", "chat", num_predict=8192))
+        self.assertEqual(client.session.request.call_count, 1, "do not resend an already-large budget")
+        self.assertFalse(client._has_quirk("chat", "reasoning_budget"))
+
+        forget_model_quirks()
+        client = OpenAICompatibleClient(provider="openai")
+        client._learn_quirk("gpt-model", _MAX_COMPLETION_TOKENS, client.base_url)
+        client.session = MagicMock()
+        client.session.request.return_value = truncated
+        self.assertIsNone(client.recap_json("JSON", "gpt-model", num_predict=2000))
+        self.assertEqual(client.session.request.call_count, 1, "the OpenAI token floor already exceeds the retry budget")
+        self.assertFalse(client._has_quirk("gpt-model", "reasoning_budget"))
+
+    def test_incomplete_success_status_retry_does_not_cache_the_larger_budget(self):
+        forget_model_quirks()
+        client = self._local_client()
+        client.session = MagicMock()
+        client.session.request.side_effect = [
+            _FakeResp(200, {"choices": [{"finish_reason": "length", "message": {"reasoning": "Hmm"}}]}),
+            _FakeResp(200, {"choices": [{"finish_reason": "length", "message": {"content": ""}}]}),
+        ]
+        self.assertIsNone(client.judge("JSON please"))
+        self.assertFalse(client._has_quirk("chat", "reasoning_budget"))
+        self.assertEqual(client.session.request.call_count, 2)
+
+    def test_inflight_small_budget_still_gets_its_own_retry_after_concurrent_learning(self):
+        from src.api.openai_compatible_client import _REASONING_BUDGET
+        forget_model_quirks()
+        client = self._local_client()
+        truncated = _FakeResp(200, {
+            "choices": [{"finish_reason": "length", "message": {"reasoning": "Hmm"}}]})
+        client._learn_quirk("chat", _REASONING_BUDGET)
+        client.session = MagicMock()
+        client.session.request.return_value = _FakeResp(
+            200, {"choices": [{"finish_reason": "stop", "message": {"content": '{"choice": 1}'}}]})
+        result = client._retry_if_reasoning_used_the_budget(
+            truncated, "JSON", None, True, 200, "http://llama:8080/v1", {},
+            model="chat", max_tokens=200)
+        self.assertEqual(result.json()["choices"][0]["message"]["content"], '{"choice": 1}')
+        self.assertEqual(client.session.request.call_count, 1)
+        self.assertEqual(client.session.request.call_args.kwargs["json"]["max_tokens"], 8192)
+
+    def test_inflight_settings_change_keeps_retry_on_original_endpoint(self):
+        forget_model_quirks()
+        client = self._local_client()
+        replies = [
+            _FakeResp(400, {"error": {"param": "reasoning_effort", "message": "unsupported"}}),
+            _FakeResp(200, {"choices": [{"message": {"content": '{"summary": "old"}'}}]}),
+            _FakeResp(200, {"choices": [{"message": {"content": '{"summary": "new"}'}}]}),
+        ]
+        urls = []
+        payloads = []
+
+        def request(_method, url, *, json, **_kwargs):
+            urls.append(url)
+            payloads.append(json)
+            if len(urls) == 1:
+                os.environ["LLM_BASE_URL"] = "http://new.test/v1"
+            return replies.pop(0)
+
+        client._request = request
+        self.assertEqual(client.recap_json("Part", "chat"), {"summary": "old"})
+        self.assertEqual(client.recap_json("Next", "chat"), {"summary": "new"})
+        self.assertEqual(urls, ["http://llama:8080/v1/chat/completions"] * 2
+                         + ["http://new.test/v1/chat/completions"])
+        self.assertEqual(payloads[0]["reasoning_effort"], "none")
+        self.assertNotIn("reasoning_effort", payloads[1])
+        self.assertEqual(payloads[2]["reasoning_effort"], "none")
 
     def test_bad_payload_and_network_errors_return_none(self):
         client = self._local_client()
