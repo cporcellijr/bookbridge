@@ -364,6 +364,23 @@ class AnnotationSyncService:
         finally:
             self._lock.release()
 
+    def sync_kindle_user(self, user_id: int) -> bool:
+        """Run one reader's Kindle annotation spoke without overlapping a cycle."""
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
+            if not _highlight_sync_scheduled():
+                return False
+            for uid, creds in self._enumerate_users():
+                if uid == user_id and KindleAnnotationSync._enabled(creds):
+                    return self._kindle_sync.sync_user(user_id, creds)
+            return False
+        except Exception as e:
+            logger.error("Kindle triggered annotation sync failed for user %s: %s", user_id, e, exc_info=True)
+            return False
+        finally:
+            self._lock.release()
+
     def _enumerate_users(self) -> list:
         """(user_id, credential-dict) pairs; only the primary admin falls back to global."""
         users = []

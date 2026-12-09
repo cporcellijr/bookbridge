@@ -2463,6 +2463,7 @@ if __name__ == '__main__':
             alignment_service=container.alignment_service(),
             display_metadata=_highlight_export_display_metadata,
         )
+        client_poller.kindle_annotation_trigger = annotation_sync_service.sync_kindle_user
         threading.Thread(
             target=run_annotation_sync_daemon,
             args=(annotation_sync_service, _annotation_sync_interval),

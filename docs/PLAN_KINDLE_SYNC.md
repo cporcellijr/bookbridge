@@ -512,6 +512,77 @@ and note. Do not begin 9.3 until its modify probe.
 
 **9.2 deploy:** restart (no new migration).
 
+**9.1 + 9.2 live (2026-12-09):**
+- **Pull:** the 10:25 cycle imported the owner's pink highlight with its note onto the exact sentence.
+- **Push:** a BookOrbit highlight was POSTed at 10:41. The read-back bound it at 10:56 (`1 pending creates confirmed`), and the owner saw it in the iPhone Kindle app.
+- **Not yet observed:** the two pending highlights on `bookorbit:5313` wait for that sent document's first open.
+
+### Phase 10: Fast Kindle trigger (built 2026-12-09)
+
+**Goal.** A Kindle position reaches the other apps within about 30 s of the reader putting the Kindle to sleep or closing the app, instead of up to 5 minutes. The idle cost (one counter read per reader every 30 s) does not grow with the number of linked books; each detected change costs a normal poll and highlight pass.
+
+**Facts (live, 2026-12-09, owner's account).**
+- **The Kindle uploads its position only at three moments**, never while reading:
+  - **open:** e-ink only, and it sends the device's OLD position first, before its jump prompt;
+  - **sleep:** e-ink;
+  - **app close:** iPhone.
+
+  Evidence: no upload in ~9 min of app reading, nor in ~10 min of e-ink reading.
+- **The account counter catches every upload.** Every sidecar reply carries `syncToken` = base64(`<uuid>~~<n>`), where `n` is one write counter for the whole Amazon account. It moved with every device upload: app close 44082→44087, e-ink open 44091, e-ink sleep 44099. It also moves on our own writes (BookBridge's 11:01 write-back, 44095). Any document's sidecar shows the same counter.
+- **Cost of the 5-minute poll:** the app's 10:57 close position (263077, ~85.6%) was never synced. The poll did not run before the e-ink's stale open upload (59401, ~21%) replaced it at 11:01.
+- **The guard already handles stale opens.** At 11:01 the leader logic treated the 21% stale upload as a low-confidence single-client delta. Audio led and the Kindle was rewritten to 254226, so no app rewound. The 11:12 sleep upload led correctly ("genuine forward move ahead of stationary peer").
+
+**Design: hook the existing poller loop, no new daemon.**
+- **Where:** `ClientPoller.start` already runs every 10 s and calls `_watch_bookorbit_recent` each tick (`src/services/client_poller.py:151-160`). Add a sibling, `_watch_kindle_account`, built the same way.
+- **Per Kindle target:** for each reader with a connected Kindle (`_poll_targets('Kindle')`, :232), at most every 30 s:
+  1. Make one sidecar GET for one of their linked documents: the first linked one, kept while it answers; a 404, empty body or unreadable counter moves to the next at the following 30 s tick.
+  2. Decode the counter.
+  3. If it differs from the last value seen for (reader, device serial), run that reader's Kindle poll now through the existing `_poll_client_for_user('Kindle', …)`. That keeps the fingerprint compare, own-write suppression and leader guards exactly as they are.
+- **First value seen:** a baseline only, never a trigger.
+- **Throttling:** respect `_throttled_until` and `_amazon_error` from `kindle_sync_client`.
+- **Own writes:** they move the counter too, so each one causes an extra position poll and highlight pass that normally finds nothing (the write tracker covers the position echo). Accepted; do not try to predict counter values. Measure the real rate during audio playback.
+- **Keep the 5-minute poll as the fallback**, unchanged.
+- **Cost:** about 120 counter GETs an hour per idle reader. Each change adds one position GET per active linked book, one annotation GET per linked book (when highlight sync is on) and any document downloads. With 14 books, a change every 5 minutes is about 340 extra GETs an hour; every minute, about 1,700. The 5-minute poll is about 170 an hour today.
+
+**Decided (owner, 2026-12-09).**
+1. **Interval:** a fixed 30 s, no setting.
+2. **Highlights ride the same trigger:** a counter change also runs that reader's Kindle annotation sync (`KindleAnnotationSync.sync_user`) right away, in a background thread. It is gated as now: `KINDLE_ANNOTATION_SYNC` is on for the reader and the highlight interval is not 0. It never overlaps a running annotation cycle.
+
+**Tests.**
+- The counter decodes from a real `syncToken` shape.
+- The first value seen is a baseline, not a trigger.
+- A change triggers exactly one poll for that reader only; no change triggers none.
+- The 30 s spacing holds per reader.
+- A throttle skips the read.
+- A disconnected Kindle, or no linked documents, makes no calls.
+- A 404 on the probe document falls back to another linked document.
+- Our own write causes at most one extra poll and no sync.
+
+**Live verification.**
+1. Read on the e-ink Kindle and let it sleep. Expect `Kindle leads` in the log within about 30–40 s.
+2. Repeat with the iPhone app close.
+3. Open on the e-ink Kindle to confirm the stale open upload is still ignored.
+
+**Deploy:** restart.
+
+**As built (2026-12-09).**
+- `ClientPoller._watch_kindle_account` runs on the poller's 10 s loop whatever the Kindle poll mode is, gated on `INSTANT_SYNC_ENABLED`. It makes at most one counter GET per reader every 30 s, failures included.
+- The counter is kept per (reader, device serial). A device change during a read drops that reply and its error.
+- **First value:** the baseline. It also caches start positions for linked active books the poller has not seen yet.
+- **Change:** that reader's position poll runs for every active book. Books with no cached position count as moved, so a failed priming read or a newly linked book still syncs. Then `AnnotationSyncService.sync_kindle_user` runs in a thread (late-bound by `web_server`). It takes the annotation lock non-blocking; if a cycle holds it, that highlight pass waits for the next change or the scheduled cycle.
+- **Unchanged counter:** books whose read failed are re-read for up to 3 ticks, and books held for settle-wait are re-checked and released once still.
+- Only reads were added. The triggered highlight pass can still push pending Phase 9.2 creates and deletes, as the scheduled cycle does.
+
+**Review (Codex, 2026-12-09).**
+- **Fixed:** an account change consumed by a failed read; a held settle-wait never released; incomplete priming; an old connection's 429 throttling the new one; the type hint; shared condition-logger state in tests; the tests now include real-poll cases.
+- **Not changed:**
+  - A pending trigger is not kept when the annotation lock is busy. The scheduled cycle covers it.
+  - The prefix of the counter token is not validated. The token comes from Amazon over TLS, and a false change only costs one poll.
+  - The in-flight own-write window predates Phase 10: `record_write` runs after `set_position`'s read-back, and the follow-up sync cycle waits on the sync lock.
+  - Shared throttling across discovery and send is still a follow-up.
+
+**Verification:** full suite 9630 passed, 16 skipped (exit 0). The cold-start, failed-read retry, cold-priming and settle-release tests each fail with their piece of the fix reverted. Not yet live.
+
 ### Later
 
 - **Store purchases' highlights.** Out of scope: we never download store content (Phase 8), so a byte range can't be turned into text.

@@ -12,11 +12,15 @@ import os
 import threading
 import time
 from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING
 
 from src.services import observation_trail
 from src.utils.config_loader import env_truthy
 from src.utils.fixed_page_progress import coerce_page, is_cbz_book
 from src.utils.logging_utils import get_persistent_condition_logger
+
+if TYPE_CHECKING:
+    from src.sync_clients.kindle_sync_client import KindleSyncClient
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +72,12 @@ class ClientPoller:
         self._recent_retry: dict = {}
         # When each book's recently-read row last moved: {(user_id, abs_id): time}
         self._recent_moved_at: dict = {}
+        self._kindle_last_check: dict[int, float] = {}
+        self._kindle_counter: dict[tuple[int, str], int] = {}
+        self._kindle_probe_doc: dict[tuple[int, str], str] = {}
+        # Kindle books whose read failed, re-read on the next few ticks: {(user_id, serial): {abs_id: tries}}
+        self._kindle_recheck: dict[tuple[int, str], dict[str, int]] = {}
+        self.kindle_annotation_trigger = None
         self._running = False
         # Allow real user jumps through even inside self-write suppression windows.
         self._echo_tolerance = float(
@@ -157,6 +167,10 @@ class ClientPoller:
                 self._watch_bookorbit_recent()
             except Exception as e:
                 logger.debug(f"ClientPoller: BookOrbit recently-read check error: {e}")
+            try:
+                self._watch_kindle_account()
+            except Exception as e:
+                logger.debug(f"ClientPoller: Kindle account check error: {e}", exc_info=True)
             time.sleep(10)
 
     def stop(self) -> None:
@@ -435,6 +449,102 @@ class ClientPoller:
                     and not any((user_id, name, k[1]) in self._pending_sync for name in self._RECENT_WATCH_CLIENTS)]:
             del self._recent_moved_at[key]
         self._recent_snapshot[user_id] = current
+        return True
+
+    def _watch_kindle_account(self) -> None:
+        """Check one account sidecar per connected reader every 30 seconds."""
+        if not env_truthy('INSTANT_SYNC_ENABLED'):
+            return
+        conditions = get_persistent_condition_logger()
+        for user_id, sync_client in self._poll_targets('Kindle'):
+            if user_id is None:
+                continue
+            condition_key = f"kindle_account_watch_failed:{user_id}"
+            try:
+                ok = self._watch_kindle_account_for_user(user_id, sync_client)
+            except Exception as e:
+                logger.debug("ClientPoller: Kindle account check for user %s failed: %s",
+                             user_id, e, exc_info=True)
+                ok = False
+            if ok is True:
+                conditions.resolve(logger, condition_key,
+                                   "✅ Kindle account check works again for user %s", user_id)
+            elif ok is False:
+                conditions.warn(logger, condition_key,
+                                "⚠️ Kindle account check failed for user %s; Kindle changes "
+                                "wait for the scheduled sync", user_id)
+
+    def _watch_kindle_account_for_user(self, user_id: int, sync_client: "KindleSyncClient") -> bool | None:
+        """Read one probe, rotating on an unusable document at the next eligible tick.
+
+        None means no request was due. Remember only a valid counter; a missed
+        probe must not manufacture a change or replace the baseline.
+        """
+        from src.api.kindle_client import KindleClient, KindleDocumentNotFound, KindleError
+
+        now = time.monotonic()
+        last = self._kindle_last_check.get(user_id)
+        if last is not None and now - last < 30:
+            return None
+        if sync_client._throttled():
+            return None
+        device = sync_client._device()
+        if device is None:
+            return None
+        serial = device["device_serial"]
+        key = (user_id, serial)
+        docs = [link["doc_id"] for link in self._db.get_kindle_links(user_id, serial)
+                if link["status"] == "linked"]
+        if not docs:
+            return None
+        doc_id = self._kindle_probe_doc.get(key)
+        if doc_id not in docs:
+            doc_id = docs[0]
+        # Charge failed reads too; even rotating documents must respect the budget.
+        self._kindle_last_check[user_id] = time.monotonic()
+        try:
+            counter = KindleClient(device).get_account_change_counter(doc_id)
+        except KindleDocumentNotFound:
+            # Sent-but-unopened documents can return 404, so this is a probe miss,
+            # not evidence that the linked document was removed from the library.
+            counter = None
+        except KindleError as e:
+            if sync_client._device() == device:
+                sync_client._amazon_error(e, doc_id, "change check")
+            return False
+        if sync_client._device() != device:
+            return None
+        if counter is None:
+            self._kindle_probe_doc[key] = docs[(docs.index(doc_id) + 1) % len(docs)]
+            return False
+        self._kindle_probe_doc[key] = doc_id
+        previous = self._kindle_counter.get(key)
+        books = self._db.get_books_by_status('active')
+        uncached = {book.abs_id for book in books if (user_id, 'Kindle', book.abs_id) not in self._last_known}
+        recheck = self._kindle_recheck.get(key, {})
+        changed = previous is not None and previous != counter
+        if changed:
+            logger.info("📡 Kindle: account changed for user %s; checking positions now", user_id)
+            wanted = {book.abs_id for book in books}
+        else:
+            # The baseline caches start positions; later ticks re-read failed reads and books held to settle.
+            held = {abs_id for (uid, name, abs_id) in self._pending_sync if uid == user_id and name == 'Kindle'}
+            wanted = (uncached if previous is None else set()) | set(recheck) | held
+        failed: set = set()
+        if wanted:
+            self._poll_client_for_user(
+                'Kindle', sync_client, user_id, [book for book in books if book.abs_id in wanted],
+                self._is_settle_wait_enabled('Kindle'),
+                sync_unseen=uncached if previous is not None else (), failed=failed,
+            )
+        self._kindle_recheck[key] = {
+            abs_id: recheck.get(abs_id, 0) + 1 for abs_id in failed
+            if recheck.get(abs_id, 0) + 1 < self._RECENT_RETRY_TICKS
+        }
+        self._kindle_counter[key] = counter
+        trigger = self.kindle_annotation_trigger
+        if changed and trigger is not None:
+            threading.Thread(target=trigger, kwargs={'user_id': user_id}, daemon=True).start()
         return True
 
     def _poll_client(self, client_name: str) -> None:
