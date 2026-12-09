@@ -19,7 +19,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from src.api.bookfusion_upload_client import extract_epub_metadata
 from src.api.kindle_client import (MAX_SEND_BYTES, KindleAuthError, KindleClient, KindleError, KindleRateLimited,
@@ -62,6 +62,7 @@ _AUTHOR_SPLIT_RE = re.compile(r"\s*(?:&|;|\band\b)\s*", re.IGNORECASE)
 _guard = threading.Lock()
 _running: set = set()
 _last_result: dict = {}
+_discovered_on: dict = {}
 _sending: set = set()
 _send_runs: dict = {}
 _send_results: dict = {}
@@ -100,6 +101,7 @@ def forget_device(database_service, user_id: int, device_serial: Optional[str]) 
     """Drop the links and downloaded documents of a reader's former Kindle device."""
     with _guard:
         _last_result.pop(user_id, None)
+        _discovered_on.pop(user_id, None)
     if not device_serial:
         return
     database_service.delete_kindle_links(user_id, device_serial=device_serial)
@@ -112,10 +114,16 @@ def forget_user(user_id: int) -> None:
     shutil.rmtree(_user_cache_root(user_id), ignore_errors=True)
 
 
-def discovery_state(user_id: int) -> dict:
-    """``{"running": bool, "result": last result or None}`` for this reader."""
+def discovery_state(user_id: int, device_serial: Optional[str] = None) -> dict:
+    """``{"running": bool, "result": last result or None}`` for this reader.
+
+    With ``device_serial``, a result from a run against another Kindle connection is None.
+    """
     with _guard:
-        return {"running": user_id in _running, "result": _last_result.get(user_id)}
+        result = _last_result.get(user_id)
+        if device_serial is not None and _discovered_on.get(user_id) != device_serial:
+            result = None
+        return {"running": user_id in _running, "result": result}
 
 
 def reserve(user_id: int) -> bool:
@@ -125,6 +133,7 @@ def reserve(user_id: int) -> bool:
             return False
         _running.add(user_id)
         _last_result.pop(user_id, None)
+        _discovered_on.pop(user_id, None)
         return True
 
 
@@ -142,13 +151,16 @@ def discover(database_service, ebook_parser, user_id: int, reserved: bool = Fals
     if not reserved and not reserve(user_id):
         return {"status": "running"}
     result = {"status": "failed", "message": "Kindle discovery stopped unexpectedly"}
+    serial = None
     try:
+        serial = (connected_device(database_service, user_id) or {}).get("device_serial")
         result = _discover(database_service, ebook_parser, user_id)
         return result
     finally:
         with _guard:
             _running.discard(user_id)
             _last_result[user_id] = result
+            _discovered_on[user_id] = serial
 
 
 def _discover(database_service, ebook_parser, user_id: int) -> dict:
@@ -215,6 +227,8 @@ def _discover(database_service, ebook_parser, user_id: int) -> dict:
             counts["skipped"] += 1
             continue
         counts[saved["status"]] += 1
+        if saved["status"] == "linked":
+            mark_on_kindle(user_id, serial, chosen.abs_id, doc_id)
         logger.info("📱 Kindle document %s %s to '%s' for user %s", doc_id,
                     "linked" if saved["status"] == "linked" else "suggested", chosen.abs_id, user_id)
     _keep_linked_files_only(database_service, user_id, serial, folder)
@@ -284,14 +298,16 @@ def cached_document(user_id: int, device_serial: str, doc_id: str) -> Optional[P
     return max(files, key=lambda f: f.stat().st_mtime_ns) if files else None
 
 
-def send_book(database_service, ebook_parser, user_id: int, abs_id: str, *, retry_uncertain: bool = False) -> dict:
+def send_book(database_service, ebook_parser, user_id: int, abs_id: str, *, retry_uncertain: bool = False,
+              still_wanted: Optional[Callable[[], bool]] = None) -> dict:
     """Send a book's local EPUB to the reader's Kindle library and link the new document to it.
 
     ``{"status": "sent", "doc_id"}``, or: ``not_connected``, ``not_found``, ``not_claimed``,
     ``already_linked``, ``no_epub``, ``too_large``, ``running`` (the same book is being sent),
     ``uncertain`` (a recent send may have reached Amazon), ``not_linked`` (sent, link not saved:
     a retry links the same document without sending again), ``failed`` (``reason`` ``auth``
-    when the Kindle sign-in was refused).
+    when the Kindle sign-in was refused), ``cancelled`` (``still_wanted`` answered False, checked
+    before preparing and right before the upload is submitted).
     """
     key = (user_id, abs_id)
     with _guard:
@@ -299,7 +315,7 @@ def send_book(database_service, ebook_parser, user_id: int, abs_id: str, *, retr
             return {"status": "running"}
         _sending.add(key)
     try:
-        return _send_book(database_service, ebook_parser, user_id, abs_id, retry_uncertain)
+        return _send_book(database_service, ebook_parser, user_id, abs_id, retry_uncertain, still_wanted)
     except (OSError, ValueError):
         logger.warning("📱 Could not prepare '%s' for user %s's Kindle", abs_id, user_id, exc_info=True)
         return {"status": "failed"}
@@ -314,6 +330,57 @@ def _receipt_path(user_id: int, serial: str, abs_id: str) -> Path:
 
 def _sent_marker_path(user_id: int, serial: str, abs_id: str) -> Path:
     return kindle_cache_dir(user_id, serial) / f"sent-{hashlib.sha256(abs_id.encode()).hexdigest()}"
+
+
+def _send_file(book) -> Optional[str]:
+    return book.original_ebook_filename or book.ebook_filename
+
+
+def mark_on_kindle(user_id: int, serial: str, abs_id: str, doc_id: str, sent: bool = False) -> None:
+    """Remember that ``abs_id`` is on the Kindle as ``doc_id``, so the send runs never upload it again.
+
+    Kept when the link goes (the book removed and added again); dropped when the book gets
+    another ebook (``forget_replaced_ebook``).
+    """
+    path = _sent_marker_path(user_id, serial, abs_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"doc_id": doc_id, "sent": sent}), encoding="utf-8")
+
+
+def forget_replaced_ebook(database_service, previous, book) -> None:
+    """After a book was matched again: when its ebook changed, end every reader's Kindle pairing for it.
+
+    The Kindle documents hold the old ebook, so their links, positions and send records no longer
+    apply, and the new ebook can be sent.
+    """
+    if previous is None or not _send_file(previous) or _send_file(previous) == _send_file(book):
+        return
+    try:
+        dropped = database_service.forget_kindle_book(book.abs_id)
+        for user in database_service.list_users():
+            serial = (database_service.get_user_credentials(user.id) or {}).get("KINDLE_DEVICE_SERIAL") or ""
+            if _ID_RE.match(serial):
+                _sent_marker_path(user.id, serial, book.abs_id).unlink(missing_ok=True)
+                _receipt_path(user.id, serial, book.abs_id).unlink(missing_ok=True)
+    except Exception:
+        # The match itself is saved; only the Kindle bookkeeping is left behind.
+        logger.warning("📱 Could not remove the Kindle pairings of '%s' after its ebook changed", book.abs_id,
+                       exc_info=True)
+        return
+    logger.info("📱 '%s' has another ebook now; %d Kindle pairing(s) for it were removed", book.abs_id, dropped)
+
+
+def forget_found(user_id: int, serial: str, abs_id: str, doc_id: str) -> None:
+    """Drop the on-Kindle marker of a document discovery paired with ``abs_id`` and the reader rejected."""
+    path = _sent_marker_path(user_id, serial, abs_id)
+    try:
+        marker = json.loads(path.read_text(encoding="utf-8") or "{}")
+    except (OSError, ValueError):
+        return
+    if isinstance(marker, dict) and marker.get("doc_id") == doc_id and not marker.get("sent"):
+        path.unlink(missing_ok=True)
+
+
 
 
 def send_on_match_since(database_service, user_id: int) -> Optional[float]:
@@ -359,7 +426,7 @@ def missing_books(database_service, user_id: int, since: Optional[float] = None)
         claimed = claims.get(book.abs_id)
         if since is not None and (claimed is None or claimed <= since):
             continue
-        filename = book.original_ebook_filename or book.ebook_filename
+        filename = _send_file(book)
         if (book.abs_id in on_kindle or not filename or not filename.lower().endswith(".epub")
                 or _receipt_path(user_id, serial, book.abs_id).exists()
                 or _sent_marker_path(user_id, serial, book.abs_id).exists()):
@@ -413,14 +480,18 @@ def send_new_matches(database_service, ebook_parser, user_id: int) -> Optional[d
 
 
 def send_missing(database_service, ebook_parser, user_id: int, since: Optional[float] = None,
-                 limit: int = SEND_BACKFILL_LIMIT, reserved: bool = False, kind: str = BACKFILL) -> dict:
+                 limit: int = SEND_BACKFILL_LIMIT, reserved: bool = False, kind: str = BACKFILL,
+                 abs_ids: Optional[list] = None) -> dict:
     """Send up to ``limit`` of ``missing_books`` one at a time with ``send_book``.
 
-    Only uploads count toward ``limit``; books ``send_book`` refuses are skipped. Returns
-    the counts (``sent``, ``skipped``, ``failed``, ``total`` eligible, ``remaining`` not
-    looked at) with ``status`` ``done``, ``stopped`` (``reason`` ``auth``, ``throttled``,
-    ``uncertain`` or ``error``) or ``not_connected``; ``running`` when this reader already
-    has a run going. ``reserved`` means the caller already called ``reserve_send``.
+    Only uploads count toward ``limit``; books ``send_book`` refuses are skipped. With
+    ``abs_ids``, only those books (the ones the reader confirmed). The run stops before any
+    further upload once the Kindle connection changes or, for new matches, once "Send new
+    matches" is switched off or on again. Returns the counts (``sent``, ``skipped``,
+    ``failed``, ``total`` eligible, ``remaining`` not looked at) with ``status`` ``done``,
+    ``stopped`` (``reason`` ``auth``, ``throttled``, ``uncertain``, ``cancelled`` or ``error``)
+    or ``not_connected``; ``running`` when this reader already has a run going. ``reserved``
+    means the caller already called ``reserve_send``.
     """
     if not reserved and not reserve_send(user_id, kind):
         return {"status": "running"}
@@ -429,7 +500,7 @@ def send_missing(database_service, ebook_parser, user_id: int, since: Optional[f
         with _guard:
             _send_results[user_id] = progress
     try:
-        _send_missing(database_service, ebook_parser, user_id, since, limit, progress)
+        _send_missing(database_service, ebook_parser, user_id, since, limit, progress, kind, abs_ids)
     except Exception:
         logger.warning("📱 Sending books to user %s's Kindle stopped unexpectedly", user_id, exc_info=True)
         with _guard:
@@ -444,29 +515,44 @@ def send_missing(database_service, ebook_parser, user_id: int, since: Optional[f
 
 
 def _send_missing(database_service, ebook_parser, user_id: int, since: Optional[float], limit: int,
-                  progress: dict) -> None:
+                  progress: dict, kind: str = BACKFILL, abs_ids: Optional[list] = None) -> None:
     def update(**changes) -> None:
         with _guard:
             progress.update(changes)
 
-    if connected_device(database_service, user_id) is None:
+    device = connected_device(database_service, user_id)
+    if device is None:
         update(status="not_connected")
         return
+    serial = device["device_serial"]
+
+    def still_wanted() -> bool:
+        if (connected_device(database_service, user_id) or {}).get("device_serial") != serial:
+            return False
+        return kind != AUTO or send_on_match_since(database_service, user_id) == since
+
+    wanted = None if abs_ids is None else set(abs_ids)
     now = time.time()
     with _guard:
         books = [book for book in missing_books(database_service, user_id, since)
-                 if now >= _failed_until.get((user_id, book.abs_id), 0.0)]
+                 if now >= _failed_until.get((user_id, book.abs_id), 0.0)
+                 and (wanted is None or book.abs_id in wanted)]
     update(total=len(books), remaining=len(books))
     condition = f"kindle_send_missing:{user_id}"
     uploads = 0
     for index, book in enumerate(books):
         if uploads >= limit:
             break
-        result = send_book(database_service, ebook_parser, user_id, book.abs_id)
+        result = send_book(database_service, ebook_parser, user_id, book.abs_id, still_wanted=still_wanted)
         status = result["status"]
         update(remaining=len(books) - index - 1)
         if status == "not_connected":
             update(status="not_connected", remaining=len(books) - index)
+            return
+        if status == "cancelled":
+            update(status="stopped", reason="cancelled", remaining=len(books) - index)
+            logger.info("📱 Sending books to user %s's Kindle stopped: the Kindle connection or the reader's "
+                        "choice changed", user_id)
             return
         if status not in ("sent", "failed", "uncertain", "not_linked"):
             update(skipped=progress["skipped"] + 1)
@@ -514,10 +600,13 @@ def _write_send_receipt(path: Path, data: dict) -> None:
             temp.unlink(missing_ok=True)
 
 
-def _send_book(database_service, ebook_parser, user_id: int, abs_id: str, retry_uncertain: bool) -> dict:
+def _send_book(database_service, ebook_parser, user_id: int, abs_id: str, retry_uncertain: bool,
+               still_wanted: Optional[Callable[[], bool]] = None) -> dict:
     device = connected_device(database_service, user_id)
     if device is None:
         return {"status": "not_connected"}
+    if still_wanted is not None and not still_wanted():
+        return {"status": "cancelled"}
     book = database_service.get_book(abs_id)
     if book is None:
         return {"status": "not_found"}
@@ -558,6 +647,7 @@ def _send_book(database_service, ebook_parser, user_id: int, abs_id: str, retry_
         return {"status": "no_epub"}
 
     attempt = None
+    cancelled = False
     try:
         with open(path, "rb") as fh:
             original = os.fstat(fh.fileno())
@@ -569,7 +659,10 @@ def _send_book(database_service, ebook_parser, user_id: int, abs_id: str, retry_
             author = ((metadata.get("authors") or [""])[0] or "").strip()
 
             def reserve_submission() -> bool:
-                nonlocal attempt
+                nonlocal attempt, cancelled
+                if still_wanted is not None and not still_wanted():
+                    cancelled = True
+                    return False
                 current = database_service.get_book(abs_id)
                 if (connected_device(database_service, user_id) != device
                         or not database_service.is_user_linked(user_id, abs_id)
@@ -594,6 +687,10 @@ def _send_book(database_service, ebook_parser, user_id: int, abs_id: str, retry_
     except (KindleError, OSError) as e:
         if attempt is not None:
             receipt.unlink(missing_ok=True)
+        if cancelled:
+            logger.info("📱 Sending '%s' to user %s's Kindle cancelled before the upload was submitted",
+                        abs_id, user_id)
+            return {"status": "cancelled"}
         logger.warning("📱 Sending '%s' to user %s's Kindle failed: %s", abs_id, user_id, e, exc_info=True)
         reason = "auth" if isinstance(e, KindleAuthError) else "throttled" if isinstance(e, KindleRateLimited) else "amazon"
         return {"status": "failed", "reason": reason}
@@ -627,7 +724,7 @@ def _link_sent(database_service, user_id: int, abs_id: str, serial: str, receipt
         return {"status": "not_linked", "doc_id": doc_id}
     try:
         # Kept after the link: if the book is removed and added again, the send runs do not upload it twice.
-        _sent_marker_path(user_id, serial, abs_id).touch()
+        mark_on_kindle(user_id, serial, abs_id, doc_id, sent=True)
         receipt.unlink(missing_ok=True)
     except OSError:
         logger.warning("📱 Could not remove the linked Kindle receipt for '%s'", abs_id, exc_info=True)

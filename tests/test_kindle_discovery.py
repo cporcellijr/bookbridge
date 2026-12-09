@@ -99,9 +99,11 @@ class _Base(unittest.TestCase):
         self._env = {k: os.environ.get(k) for k in ("DATA_DIR", "KINDLE_ENABLED")}
         os.environ["DATA_DIR"] = self.tmp
         os.environ.pop("KINDLE_ENABLED", None)
-        self._state = (set(kindle_discovery._running), dict(kindle_discovery._last_result))
+        self._state = (set(kindle_discovery._running), dict(kindle_discovery._last_result),
+                       dict(kindle_discovery._discovered_on))
         kindle_discovery._running.clear()
         kindle_discovery._last_result.clear()
+        kindle_discovery._discovered_on.clear()
         self.svc = DatabaseService(os.path.join(self.tmp, "kindle.db"))
         self.reader = self.svc.create_user("reader", "pw", role="user")
         self.other = self.svc.create_user("other", "pw", role="user")
@@ -119,6 +121,8 @@ class _Base(unittest.TestCase):
         kindle_discovery._running.update(self._state[0])
         kindle_discovery._last_result.clear()
         kindle_discovery._last_result.update(self._state[1])
+        kindle_discovery._discovered_on.clear()
+        kindle_discovery._discovered_on.update(self._state[2])
         for key, value in self._env.items():
             if value is None:
                 os.environ.pop(key, None)
@@ -307,7 +311,7 @@ class KindleDiscoveryTest(_Base):
         listing = {"documents": [_doc(), _doc(doc_id="D2", title="Storm Season", authors=())], "complete": True}
         self._discover(_Client(listing, {DOC: BOOK_TEXT, "D2": BOOK_TEXT}))
         self.assertEqual(self._links(), {DOC: ("harbor", "linked"), "D2": ("storm", "suggested")})
-        self.assertEqual([p.name for p in self._cache().iterdir()], [f"{DOC}-1000.mobi"])
+        self.assertEqual([p.name for p in self._cache().glob("*.mobi")], [f"{DOC}-1000.mobi"])
 
     def test_text_that_could_not_be_judged_does_not_confirm(self):
         def cannot_judge(transcript, ebook, diagnostics=None):
@@ -1062,11 +1066,15 @@ class KindleSendOnMatchPollerTest(_SendMissingBase):
         self.assertEqual(sender.sent, [])
 
 
+BOTH = {"abs_ids": ["harbor", "storm"]}
+
+
 class KindleSendMissingRoutesTest(_AppMixin, _SendMissingBase):
     """Account → Integrations: "Send my books to Kindle"."""
 
     def _discovered(self):
         kindle_discovery._last_result[self.reader.id] = {"status": "done"}
+        kindle_discovery._discovered_on[self.reader.id] = SERIAL
 
     def test_preview_lists_the_books_that_would_be_sent(self):
         self.svc.save_kindle_link(self.reader.id, "D1", "harbor", SERIAL, "suggested")
@@ -1085,7 +1093,7 @@ class KindleSendMissingRoutesTest(_AppMixin, _SendMissingBase):
     def test_confirm_sends_in_the_background_and_reports_the_result(self):
         self._discovered()
         with patch.object(kindle_discovery, "KindleClient", _Numbered()):
-            resp = self.client.post("/api/kindle/send-missing")
+            resp = self.client.post("/api/kindle/send-missing", json=BOTH)
         self.assertEqual(resp.status_code, 202)
         data = self.client.get("/api/kindle/send-missing").get_json()
         self.assertEqual(data["result"], {"status": "done", "sent": 2, "skipped": 0, "failed": 0,
@@ -1097,13 +1105,13 @@ class KindleSendMissingRoutesTest(_AppMixin, _SendMissingBase):
         self._discovered()
         spawned = []
         with patch("src.web_server._spawn_user_background", lambda *a, **k: spawned.append(a)):
-            self.assertEqual(self.client.post("/api/kindle/send-missing").status_code, 202)
+            self.assertEqual(self.client.post("/api/kindle/send-missing", json=BOTH).status_code, 202)
             self.assertTrue(self.client.get("/api/kindle/send-missing").get_json()["running"])
-            again = self.client.post("/api/kindle/send-missing")
+            again = self.client.post("/api/kindle/send-missing", json=BOTH)
         self.assertEqual((again.status_code, again.get_json()["running"]), (202, True))
         self.assertEqual(len(spawned), 1)
         self.assertEqual(spawned[0][0], kindle_discovery.send_missing)
-        self.assertEqual(spawned[0][3:], (self.reader.id, None, 20, True))
+        self.assertEqual(spawned[0][3:], (self.reader.id, None, 20, True, "backfill", ["harbor", "storm"]))
 
     def test_signed_out_or_not_connected_and_only_the_readers_own_run(self):
         kindle_discovery.reserve_send(self.other.id)
@@ -1164,7 +1172,7 @@ class KindleSendMissingRoutesTest(_AppMixin, _SendMissingBase):
     def test_new_matches_being_sent_make_the_button_wait(self):
         self._discovered()
         kindle_discovery.reserve_send(self.reader.id, kindle_discovery.AUTO)
-        resp = self.client.post("/api/kindle/send-missing")
+        resp = self.client.post("/api/kindle/send-missing", json=BOTH)
         self.assertEqual(resp.status_code, 409)
         state = self.client.get("/api/kindle/send-missing?books=0").get_json()
         self.assertEqual((state["running"], state["busy"]), (False, True))
@@ -1183,6 +1191,142 @@ class KindleSendMissingRoutesTest(_AppMixin, _SendMissingBase):
                 self.assertIn('onclick="sendMissingToKindle()"', html)
                 self.assertIn("function sendMissingToKindle()", html)
                 self.assertNotIn("KINDLE_SEND_ON_MATCH_SINCE", html)
+
+
+
+class KindleWholeFeatureSendReviewTest(_SendMissingBase):
+    """Codex whole-feature review: a send run never outlives the reader's consent or account."""
+
+    def _opt_in(self, since="500"):
+        self.svc.set_user_credentials(self.reader.id, {"KINDLE_SEND_ON_MATCH": "true",
+                                                       "KINDLE_SEND_ON_MATCH_SINCE": since})
+
+    def _new_matches(self, sender):
+        with patch.object(kindle_discovery, "KindleClient", sender):
+            return kindle_discovery.send_new_matches(self.svc, self.parser, self.reader.id)
+
+    def test_switching_new_matches_off_or_on_again_stops_the_run(self):
+        for change in ({"KINDLE_SEND_ON_MATCH": "false", "KINDLE_SEND_ON_MATCH_SINCE": ""},
+                       {"KINDLE_SEND_ON_MATCH_SINCE": "9999999999"}):
+            with self.subTest(change):
+                kindle_discovery.forget_device(self.svc, self.reader.id, SERIAL)
+                self._connect(self.reader.id)
+                self._opt_in()
+                sender = _Numbered(after_send=lambda: self.svc.set_user_credentials(self.reader.id, change))
+                result = self._new_matches(sender)
+                self.assertEqual(len(sender.sent), 1)
+                self.assertEqual((result["status"], result["reason"]), ("stopped", "cancelled"))
+
+    def test_a_reconnect_between_books_stops_the_run(self):
+        sender = _Numbered(after_send=lambda: self._connect(self.reader.id, OTHER_SERIAL))
+        result = self._run(sender)
+        self.assertEqual(len(sender.sent), 1)
+        self.assertEqual((result["status"], result["reason"]), ("stopped", "cancelled"))
+        self.assertEqual(self._links(serial=OTHER_SERIAL), {})
+
+    def test_a_reconnect_during_an_upload_sends_nothing_to_the_new_account(self):
+        sender = _Numbered(after_slot=lambda: self._connect(self.reader.id, OTHER_SERIAL))
+        result = self._run(sender)
+        self.assertEqual((sender.sent, result["status"], result["failed"]), ([], "stopped", 0))
+
+    def test_a_backfill_sends_only_the_books_the_reader_confirmed(self):
+        self._epub_book("later", 3000)
+        sender = _Numbered()
+        result = self._run(sender, abs_ids=["storm"])
+        self.assertEqual([name for name, _t, _a in sender.sent], ["storm.epub"])
+        self.assertEqual(result["total"], 1)
+
+    def test_another_ebook_under_the_same_book_unpairs_the_kindle_and_can_be_sent(self):
+        self._run(_Numbered(), abs_ids=["harbor"])
+
+        def rematch(filename):
+            previous = self.svc.get_book("harbor")
+            book = Book(abs_id="harbor", abs_title="The Silent Harbor", ebook_filename=filename,
+                        original_ebook_filename=filename)
+            self.svc.save_book(book)
+            kindle_discovery.forget_replaced_ebook(self.svc, previous, book)
+
+        rematch("harbor.epub")
+        self.assertIn("SENT1", self._links())
+        self.assertIsNotNone(self.svc.get_state("harbor", "kindle", user_id=self.reader.id))
+        _write_epub(Path(self.tmp) / "harbor2.epub", "The Silent Harbor", "Ann Writer")
+        rematch("harbor2.epub")
+        self.assertEqual(self._links(), {})
+        self.assertIsNone(self.svc.get_state("harbor", "kindle", user_id=self.reader.id))
+        self.assertEqual(self._missing(), ["harbor", "storm"])
+
+    def test_a_book_found_on_the_kindle_is_not_sent_after_it_is_removed_and_added_again(self):
+        self._discover(_Client({"documents": [_doc()], "complete": True}, {DOC: BOOK_TEXT}))
+        self.assertEqual(self._links(), {DOC: ("harbor", "linked")})
+        self.svc.unlink_user_book(self.reader.id, "harbor")
+        self.svc.link_user_book(self.reader.id, "harbor")
+        self.assertEqual(self._missing(), ["storm"])
+
+
+class KindleWholeFeatureRoutesReviewTest(_AppMixin, _SendMissingBase):
+    """Codex whole-feature review: what the pages and the admin can start."""
+
+    def _discovered(self):
+        kindle_discovery._last_result[self.reader.id] = {"status": "done"}
+        kindle_discovery._discovered_on[self.reader.id] = SERIAL
+
+    def test_a_former_accounts_discovery_finishing_late_does_not_count(self):
+        def late(db, parser, user_id):
+            self._connect(user_id, OTHER_SERIAL)
+            return {"status": "done", "complete": True, "linked": 0, "suggested": 0, "unmatched": 0, "skipped": 0}
+
+        with patch.object(kindle_discovery, "_discover", late):
+            kindle_discovery.discover(self.svc, self.parser, self.reader.id)
+        self.assertEqual(self.client.post("/api/kindle/send-missing", json={"abs_ids": ["harbor"]}).status_code, 409)
+
+    def test_the_button_sends_the_previewed_books_only(self):
+        self._discovered()
+        preview = self.client.get("/api/kindle/send-missing").get_json()
+        self._epub_book("later", 3000)
+        sender = _Numbered()
+        with patch.object(kindle_discovery, "KindleClient", sender):
+            resp = self.client.post("/api/kindle/send-missing",
+                                    json={"abs_ids": [book["abs_id"] for book in preview["books"]]})
+        self.assertEqual(resp.status_code, 202)
+        self.assertEqual([name for name, _t, _a in sender.sent], ["harbor.epub", "storm.epub"])
+        self.assertEqual(self.client.post("/api/kindle/send-missing").status_code, 400)
+
+    def test_dismissing_a_found_pairing_lets_the_book_be_sent(self):
+        self.svc.save_kindle_link(self.reader.id, DOC, "harbor", SERIAL, "suggested")
+        self.assertEqual(self.client.post(f"/api/kindle/links/{DOC}/confirm").status_code, 200)
+        self.assertEqual(self.client.post(f"/api/kindle/links/{DOC}/dismiss").status_code, 200)
+        self.svc.unlink_user_book(self.reader.id, "harbor")
+        self.svc.link_user_book(self.reader.id, "harbor")
+        self.assertEqual(self._missing(), ["storm", "harbor"])
+
+    def test_sharing_the_catalog_restarts_every_readers_new_match_clock(self):
+        from src.web.admin_actions import _apply_user_admin_action
+        self.svc.set_user_credentials(self.reader.id, {"KINDLE_SEND_ON_MATCH": "true",
+                                                       "KINDLE_SEND_ON_MATCH_SINCE": "1500"})
+        self.svc.save_book(Book(abs_id="theirs", abs_title="Theirs", ebook_filename="harbor.epub"))
+        self.svc.link_user_book(self.other.id, "theirs")
+        self.svc.unlink_user_book(self.reader.id, "theirs")
+        before = time.time()
+        with patch.dict(os.environ, {"SHARE_ALL_BOOKS_WITH_ALL_USERS": "true"}):
+            _message, error = _apply_user_admin_action({"action": "share_library"})
+        self.assertIsNone(error)
+        self.assertGreaterEqual(kindle_discovery.send_on_match_since(self.svc, self.reader.id), before)
+
+    def test_an_admin_cannot_switch_new_matches_on_for_a_reader(self):
+        self.svc.create_user("boss", "pw", role="admin")
+        self.client.post("/logout")
+        self.client.post("/login", data={"username": "boss", "password": "pw"})
+        self.client.post(f"/admin/users/{self.reader.id}/integrations",
+                         data={"KINDLE_ENABLED": "on", "KINDLE_SEND_ON_MATCH": "on"})
+        creds = self.svc.get_user_credentials(self.reader.id)
+        self.assertNotEqual(creds.get("KINDLE_SEND_ON_MATCH"), "true")
+        self.svc.set_user_credentials(self.reader.id, {"KINDLE_SEND_ON_MATCH": "true",
+                                                       "KINDLE_SEND_ON_MATCH_SINCE": "1500"})
+        self.client.post(f"/admin/users/{self.reader.id}/integrations", data={"KINDLE_ENABLED": "on"})
+        creds = self.svc.get_user_credentials(self.reader.id)
+        self.assertEqual((creds["KINDLE_SEND_ON_MATCH"], creds["KINDLE_SEND_ON_MATCH_SINCE"]), ("true", "1500"))
+        page = self.client.get(f"/admin/users/{self.reader.id}/integrations").get_data(as_text=True)
+        self.assertNotIn('name="KINDLE_SEND_ON_MATCH"', page)
 
 
 if __name__ == "__main__":

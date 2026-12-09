@@ -6204,8 +6204,10 @@ class SyncManager:
                     sent_kindle_waiting and not any_significant_delta
                     and not page_delta_triggered and not char_delta_triggered
                 )
-                if kindle_fill_only:
-                    kindle_fill_only = self._should_initialize_followers(config, abs_id, title_snip)
+                if kindle_fill_only and not self._should_initialize_followers(config, abs_id, title_snip):
+                    # The first open is not reader movement: it must not resolve other apps' discrepancies.
+                    logger.debug(f"'{abs_id}' '{title_snip}' Kindle first-open fill not due yet; nothing else synced")
+                    continue
                 init_followers_only = kindle_fill_only
 
                 # Write-only trackers are driven by an idle cooldown rather than the
@@ -6782,6 +6784,10 @@ class SyncManager:
 
                 # Save sync results from other clients
                 for client_name, result in results.items():
+                    if (result.success and getattr(result, 'skipped', False) is True
+                            and result.location is None and not result.updated_state):
+                        # Skipped with nothing read: the stored state (e.g. a Kindle placeholder) stays.
+                        continue
                     if result.success:
                         # The position in a skipped result is a genuine fresh read of the
                         # service (from a live get_progress() call inside update_progress()).

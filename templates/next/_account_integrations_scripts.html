@@ -421,7 +421,8 @@
                     setKindleStatus(found);
                     return;
                 }
-                kindleRequest('/api/kindle/send-missing').then(function (result) {
+                let chosen = data.books.slice(0, data.limit).map(function (book) { return book.abs_id; });
+                kindleRequest('/api/kindle/send-missing', { abs_ids: chosen }).then(function (result) {
                     if (!result.ok || !result.data.ok) {
                         setKindleStatus(result.data.message || {{ _('Could not start sending books to your Kindle.')|tojson }});
                         return;

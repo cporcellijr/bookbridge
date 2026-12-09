@@ -216,6 +216,10 @@ def api_kindle_link_action(doc_id: str, action: str) -> object:
     if status == "linked" and saved["status"] != "linked":
         return web.jsonify({"ok": False, "message": _("That book already syncs with another Kindle document"),
                             "status": saved["status"]}), 409
+    if saved["status"] == "linked":
+        kindle_discovery.mark_on_kindle(user.id, device["device_serial"], saved["abs_id"], doc_id)
+    elif saved["status"] == "dismissed":
+        kindle_discovery.forget_found(user.id, device["device_serial"], saved["abs_id"], doc_id)
     logger.info("📱 Kindle document %s %s by user %s", doc_id, saved["status"], user.id)
     return web.jsonify({"ok": True, "status": saved["status"]})
 
@@ -282,16 +286,22 @@ def api_kindle_send_missing() -> object:
     user, refusal = _signed_in_user()
     if refusal:
         return refusal
-    if kindle_discovery.connected_device(web.database_service, user.id) is None:
+    device = kindle_discovery.connected_device(web.database_service, user.id)
+    if device is None:
         return web.jsonify({"ok": False, "message": _("Connect a Kindle and switch it on first")}), 400
-    # Books already on the Kindle are paired by discovery first, so they are not sent twice.
-    discovery = kindle_discovery.discovery_state(user.id)
+    # Books already on the Kindle are paired by discovery (of this Kindle connection) first, so they are not sent twice.
+    discovery = kindle_discovery.discovery_state(user.id, device["device_serial"])
     found = discovery["result"] or {}
     if discovery["running"] or found.get("status") != "done":
         return web.jsonify({"ok": False, "message": _("Run Find my Kindle books first")}), 409
     if found.get("skipped"):
         return web.jsonify({"ok": False, "message": _("Some Kindle documents could not be checked yet. Run Find my "
                                                       "Kindle books again first")}), 409
+    # Only the books the reader was shown and confirmed.
+    abs_ids = (web.request.get_json(silent=True) or {}).get("abs_ids")
+    if (not isinstance(abs_ids, list) or not abs_ids or len(abs_ids) > kindle_discovery.SEND_BACKFILL_LIMIT
+            or not all(isinstance(abs_id, str) for abs_id in abs_ids)):
+        return web.jsonify({"ok": False, "message": _("Reload the page and choose the books to send again")}), 400
     if not kindle_discovery.reserve_send(user.id):
         if kindle_discovery.send_missing_state(user.id)["running"]:
             return web.jsonify({"ok": True, "running": True}), 202
@@ -300,7 +310,7 @@ def api_kindle_send_missing() -> object:
     try:
         web._spawn_user_background(kindle_discovery.send_missing, web.database_service, web.container.ebook_parser(),
                                    user.id, None, kindle_discovery.SEND_BACKFILL_LIMIT, True,
-                                   label="kindle send missing")
+                                   kindle_discovery.BACKFILL, abs_ids, label="kindle send missing")
     except Exception:
         kindle_discovery.release_send(user.id)
         raise

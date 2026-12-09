@@ -461,7 +461,7 @@ class KindleWriteTest(_Base):
         self.assertIsNone(write_tracker.get_recent_write("Kindle", "harbor", suppression_window=60))
 
 
-class KindleSyncCycleTest(_Base):
+class _CycleBase(_Base):
     """A real sync cycle between KoSync and the Kindle, with only the services faked."""
 
     def setUp(self):
@@ -501,6 +501,16 @@ class KindleSyncCycleTest(_Base):
         with patch.object(ksc, "KindleClient", kindle):
             self.manager.sync_cycle(target_abs_id="harbor")
 
+    def _kosync_at_60(self):
+        self.kosync.get_progress.return_value = (0.6, "/body/DocFragment[3]/p[4]")
+        leader_text = " ".join(PARAS[24].split()[:30])
+        self.parser.resolve_xpath.return_value = leader_text
+        self.parser.get_text_at_percentage.return_value = leader_text
+        self.parser.find_text_location.return_value = LocatorResult(percentage=0.6, xpath="/body/DocFragment[3]/p[4]")
+        self.parser.get_perfect_ko_xpath.return_value = "/body/DocFragment[3]/p[4]"
+
+
+class KindleSyncCycleTest(_CycleBase):
     def test_kosync_leads_and_the_kindle_follows(self):
         self._kosync_at_60()
         kindle = _Kindle([{"guid": GUID, "most_recent": _offset_of(PARAS[8]), "furthest": 0}])
@@ -513,14 +523,6 @@ class KindleSyncCycleTest(_Base):
         self._cycle(again)
         self.assertEqual(again.writes, [])
         self.kosync.update_progress.assert_not_called()
-
-    def _kosync_at_60(self):
-        self.kosync.get_progress.return_value = (0.6, "/body/DocFragment[3]/p[4]")
-        leader_text = " ".join(PARAS[24].split()[:30])
-        self.parser.resolve_xpath.return_value = leader_text
-        self.parser.get_text_at_percentage.return_value = leader_text
-        self.parser.find_text_location.return_value = LocatorResult(percentage=0.6, xpath="/body/DocFragment[3]/p[4]")
-        self.parser.get_perfect_ko_xpath.return_value = "/body/DocFragment[3]/p[4]"
 
     def test_an_unconfirmed_write_does_not_turn_the_old_position_into_a_leader(self):
         self._kosync_at_60()
@@ -702,3 +704,113 @@ class KindleRegistryTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class _Peer:
+    """Another reading app at a fixed position that has not moved since the last cycle."""
+
+    def __init__(self, name, pct, para):
+        from src.sync_clients.sync_client_interface import SyncClient
+        self.name, self.pct, self.para, self.requests = name, pct, para, []
+        self.__class__ = type("_PeerClient", (SyncClient,), dict(_Peer.__dict__))
+        SyncClient.__init__(self, None)
+
+    def is_configured(self):
+        return True
+
+    def get_service_state(self, book, prev_state, title_snip="", bulk_context=None):
+        from src.sync_clients.sync_client_interface import ServiceState
+        return ServiceState(current={"pct": self.pct}, previous_pct=self.pct, delta=0.0, threshold=0.01,
+                            is_configured=True, display=(self.name, "{prev:.4%} -> {curr:.4%}"), value_formatter=str)
+
+    def get_text_from_current_state(self, book, state):
+        return " ".join(PARAS[self.para].split()[:30])
+
+    def get_locator_from_text(self, txt, epub, pct):
+        return LocatorResult(percentage=self.pct, xpath="/body/DocFragment[1]/p[1]")
+
+    def update_progress(self, book, request):
+        from src.sync_clients.sync_client_interface import SyncResult
+        self.requests.append(request.locator_result.percentage)
+        return SyncResult(request.locator_result.percentage, True)
+
+
+class KindleWholeFeatureReviewTest(_CycleBase):
+    """Codex whole-feature review: reading progress is never overwritten or lost."""
+
+    def _sent_state(self, offset=None):
+        metadata = {"kindle_doc": BINDING, kindle_discovery.SENT_MARKER: True}
+        if offset is not None:
+            metadata["kindle_offset"] = offset
+        self.svc.save_state(State(abs_id="harbor", client_name="kindle", percentage=0.0, last_updated=time.time(),
+                                  user_id=self.reader.id, locator_json=json.dumps(metadata)))
+
+    def _kindle_metadata(self):
+        return json.loads(self.svc.get_state("harbor", "kindle", user_id=self.reader.id).locator_json or "{}")
+
+    def test_a_sync_while_the_sent_document_is_being_prepared_keeps_its_marker(self):
+        self._kosync_at_60()
+        self._sent_state()
+        self._cycle(_Kindle(error=KindleDocumentNotFound(DOC)))
+        metadata = self._kindle_metadata()
+        self.assertEqual((metadata.get("kindle_doc"), metadata.get(kindle_discovery.SENT_MARKER)), (BINDING, True))
+
+    def test_a_first_open_waiting_out_the_fill_cooldown_writes_nowhere(self):
+        behind, ahead = _Peer("Behind", 0.3, 12), _Peer("Ahead", 0.5, 20)
+        self.manager.sync_clients = {"Behind": behind, "Ahead": ahead, "Kindle": self.client}
+        for name, pct in (("behind", 0.3), ("ahead", 0.5)):
+            self.svc.save_state(State(abs_id="harbor", client_name=name, percentage=pct, last_updated=1.0))
+        opened = _offset_of(PARAS[0])
+        self._sent_state(opened)
+        self.manager._follower_init_attempts[(self.reader.id, "harbor")] = time.monotonic()
+        kindle = _Kindle([{"guid": GUID, "most_recent": opened, "furthest": opened}])
+        self._cycle(kindle)
+        self.assertEqual((behind.requests, ahead.requests, kindle.writes), ([], [], []))
+
+    def test_a_first_open_fill_never_overwrites_a_reader_who_moved(self):
+        opened, moved = _offset_of(PARAS[0]), _offset_of(PARAS[3])
+        self._sent_state(opened)
+        request = UpdateProgressRequest(locator_result=LocatorResult(percentage=0.6),
+                                        txt=" ".join(PARAS[24].split()[:30]), fill_if_absent=True)
+        kindle = _Kindle([{"guid": GUID, "most_recent": moved, "furthest": moved}])
+        with patch.object(ksc, "KindleClient", kindle):
+            result = self.client.update_progress(self.book, request)
+        self.assertEqual((kindle.writes, result.skipped, result.location, result.updated_state or None), ([], True, None, None))
+        still = _Kindle([{"guid": GUID, "most_recent": opened, "furthest": opened}])
+        with patch.object(ksc, "KindleClient", still):
+            self.client.update_progress(self.book, request)
+        self.assertEqual(len(still.writes), 1)
+
+    def test_a_target_inside_one_huge_block_is_not_moved_to_its_start(self):
+        html = ("<html><body><div>" + "<br/>".join(PARAS) + "</div></body></html>").encode()
+        self._cache(_mobi_bytes(html))
+        ksc._document_map.cache_clear()
+        here = html.index(PARAS[8].encode())
+        kindle = _Kindle([{"guid": GUID, "most_recent": here, "furthest": here}])
+        with patch.object(ksc, "KindleClient", kindle):
+            result = self.client.update_progress(self.book, UpdateProgressRequest(
+                locator_result=LocatorResult(percentage=0.6), txt=" ".join(PARAS[24].split()[:30])))
+        self.assertEqual(kindle.writes, [])
+        self.assertTrue(result.skipped)
+
+
+class KindleRelinkPollerTest(_Base):
+    def test_a_new_document_link_is_its_starting_point_not_a_sync(self):
+        from src.services.client_poller import ClientPoller
+        self._cache()
+        self.svc.save_state(State(abs_id="harbor", client_name="kindle", percentage=0.9, last_updated=1.0,
+                                  user_id=self.reader.id,
+                                  locator_json=json.dumps({"kindle_doc": f"{SERIAL}:OLDDOC"})))
+        poller = ClientPoller(self.svc, Mock(), {})
+        poller._last_known[(self.reader.id, "Kindle", "harbor")] = (
+            "state", 0.9, (("kindle_doc", f"{SERIAL}:OLDDOC"), ("kindle_offset", 5)))
+
+        def poll(offset):
+            kindle = _Kindle([{"guid": GUID, "most_recent": offset, "furthest": 0}])
+            with patch.object(ksc, "KindleClient", kindle), \
+                    patch("src.services.client_poller.threading.Thread") as thread:
+                poller._poll_client_for_user("Kindle", self.client, self.reader.id, [self.book], False)
+            return [c.kwargs["kwargs"] for c in thread.call_args_list]
+
+        self.assertEqual(poll(_offset_of(PARAS[20])), [])
+        self.assertEqual(poll(_offset_of(PARAS[30])), [{"target_abs_id": "harbor", "user_id": self.reader.id}])
