@@ -140,6 +140,14 @@ class KindleLinksMixin:
             return next((link for link in self.get_kindle_links(user_id, device_serial)
                          if link["doc_id"] == doc_id), None)
 
+    def forget_kindle_book(self, abs_id: str) -> int:
+        """Delete every reader's Kindle links and Kindle position for ``abs_id``; returns the links deleted."""
+        with self.get_session() as session:
+            session.query(State).filter(State.abs_id == abs_id, State.client_name == "kindle").delete(
+                synchronize_session=False)
+            return int(session.query(UserKindleLink).filter(UserKindleLink.abs_id == abs_id).delete(
+                synchronize_session=False) or 0)
+
     def delete_kindle_links(self, user_id: int, device_serial: Optional[str] = None,
                             keep_device_serial: Optional[str] = None) -> int:
         """Delete this reader's links: only those through ``device_serial`` when given,

@@ -196,7 +196,7 @@
                 </div>
                 {% endif %}
                 {% for key, label, ftype in fields %}
-                    {% if key == gate_key %}
+                    {% if key == gate_key or key == 'KINDLE_SEND_ON_MATCH' %}
                     {% elif ftype == 'bool' %}
                     <div class="toggle-row">
                         <input type="checkbox" id="{{ key }}" name="{{ key }}"

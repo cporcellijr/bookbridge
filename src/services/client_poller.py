@@ -580,6 +580,11 @@ class ClientPoller:
                         daemon=True,
                     ).start()
                     continue
+                if client_name == "Kindle" and last_marker is not None and last_binding != current_binding:
+                    self._last_known[cache_key] = current_marker
+                    logger.info("📡 Kindle poll: '%s' is linked to another Kindle document; its position is the "
+                                "starting point, not a move", book.abs_title)
+                    continue
                 marker_changed = self._state_changed(last_marker, current_marker, last_pct, current_pct)
                 echo_tolerance = self._echo_tolerance
                 if (is_cbz_book(book)

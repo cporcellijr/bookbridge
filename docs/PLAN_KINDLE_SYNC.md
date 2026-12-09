@@ -9,7 +9,7 @@ Sync reading position between BookBridge and the **stock Kindle reader** (no jai
 - Kindle → BookBridge: the Kindle's position drives ABS, KoSync, Storyteller and the rest like any other leader.
 - BookBridge → Kindle: a position from listening or reading elsewhere reaches the Kindle as its own "Go to that location?" prompt.
 
-Out of scope: Kindle Store purchases (DRM; never downloaded), USB-sideloaded books (they never reach Amazon's cloud), PDFs (no text positions).
+Out of scope: Kindle Store purchases until Phase 8 (percentage only; their content is never downloaded), USB-sideloaded books (they never reach Amazon's cloud), PDFs (no text positions).
 
 ## Why this works (spike results, 2026-12-08)
 
@@ -203,10 +203,70 @@ Both parts reuse `kindle_discovery.send_book` unchanged, so its refusals, the du
 - Not handled: `migrate_book_data` moves links but not receipts/markers (keyed by the old abs_id).
 - Backfill routes: `GET /api/kindle/send-missing` (preview list + run state), `POST /api/kindle/send-missing` (409 until a discovery run for the current device finished with nothing left unchecked, or while new matches are being sent; 202 when started or already running; `?books=0` returns the run state only). The page confirms with a dialog listing the books.
 
+### Whole-feature Codex review fixes (2026-12-09)
+
+Ten blockers, each with a test that fails without its fix (`KindleWholeFeatureReviewTest`, `KindleRelinkPollerTest` in `test_kindle_sync_client.py`; `KindleWholeFeatureSendReviewTest`, `KindleWholeFeatureRoutesReviewTest` in `test_kindle_discovery.py`).
+
+- B1: a sync result that is skipped with nothing read (`location` None, no `updated_state`) no longer overwrites the stored state, so a sync while a sent document is still being prepared keeps its `kindle_sent` placeholder (shared fix in `sync_manager`'s follower-state save loop).
+- B2: a first-open fill waiting out the follower-fill cooldown skips the book for that cycle instead of falling through to the targeted discrepancy path (which wrote other apps). A fill (`fill_if_absent`) writes only while the fresh Kindle offset equals the stored opening offset on the same `serial:doc` binding; otherwise it is skipped with nothing saved, so the reader's move is seen next read.
+- B3: the poller treats a changed `kindle_doc` binding as initialization (cached, no targeted sync). Not changed: a delta-0 instant sync from another app still picks the furthest position among all apps (general behaviour, `_determine_leader` untouched).
+- B4: re-matching a book to another ebook (single match, batch match, forge match) calls `kindle_discovery.forget_replaced_ebook`: every reader's Kindle links and Kindle position for the book, and their send markers and receipts, are removed, so the replacement can be sent. Same ebook saved again: kept. Not done in `save_book`: re-alignment renames `ebook_filename` for the same ebook, so a filename check there would unpair Kindles that hold the right book.
+- B5: a write whose block start lies more than max(2000 characters, the sync threshold) before the matched passage (one wrapper `<div>` with `<br>`s) is skipped with an INFO line instead of collapsing toward 0%.
+- B6: send runs are bound to the Kindle connection they started with; new-match runs also to the `…_SINCE` value they started with. Either changing stops the run (`stopped`/`cancelled`), checked before each book, before staging and right before the upload is submitted (`send_book(still_wanted=…)`). The backfill button posts the previewed book ids (`abs_ids`, at most 20) and only those are sent; a POST without them is a 400.
+- B7: a discovery result is stored with the serial it ran against; the backfill check needs a result from the current connection.
+- B8: the admin "Share Library" bulk claim restarts every active reader's new-match clock.
+- B9: a document discovery linked (or the reader confirmed) leaves the same on-Kindle marker as a send, so removing and re-adding the book never uploads it; dismissing that pairing removes a discovery marker (never a send marker).
+- B10: `KINDLE_SEND_ON_MATCH` is not shown on, nor saved from, the admin's per-user integrations page; only the reader's own Account → Integrations changes it.
+- Not done (review "should fix" / nits, later): a shared per-connection cooldown for 401/429 across all Kindle calls; disconnect/delete leaving state rows and the send summary; untranslated messages.
+
+### Phase 8: Kindle Store purchases, by percentage (planned 2026-12-08; needs the 8.0 probe before the design is final)
+
+**Goal.** A book the reader bought in the Kindle Store, and also has in BookBridge as an EPUB from elsewhere, syncs its position both ways at percentage level. The Kindle and the other apps open within about a chapter of each other, not on the exact sentence.
+
+**Why it is possible.** Reading positions of store books come through the same sidecar as sent documents (`type=EBOK&key=<ASIN>`). The book's total length is in the first record of its download, which is not DRM-encrypted: a 64 KB `Range` request on `FSDownloadContent` reads the header only. For joint MOBI6 + KF8 files, the length comes from the KF8 part (EXTH record 121 points at it). Source of the idea: OpenWhisper (natedwhite; no license file, but the author gave the owner express permission to reuse anything, owner 2026-12-08). Our `mobi_text.mobi_html` already reads `text_length` from record 0; following EXTH 121 to the KF8 part is new.
+
+**Hard rules.**
+- Never download or decrypt a store book's content: header bytes only.
+- If Amazon ignores the `Range` header, stop reading after 64 KB and close the connection.
+- No text, so no text confirmation: a store book is only ever *suggested*, and the reader confirms the pairing.
+
+**8.0 probe (read-only, owner OK needed).**
+1. Does the owner's account have store books, and does `syncMetaData` list them as `EBOK`? Our 12-08 probe (no type filter, `item_count=1000`) returned 13 `PDOC` and no `EBOK`: either the account has none, or the listing needs other parameters.
+2. Sidecar `GET` for one store ASIN: are `most_recent_read`/`lpr` present, and in what unit?
+3. A 64 KB `Range` request for the same ASIN:
+   - Does it answer 206?
+   - Is it `BOOKMOBI` (byte offsets and `text_length` usable), or a KFX/YJ container (different position units: unsupported until shown otherwise)?
+   - Does `location / text_length` match the percentage the Kindle shows?
+
+**8.1 Pairing.**
+- Store books appear in "Find my Kindle books" as suggestions, matched on title and author with the existing title rules.
+- `user_kindle_links` gains `content_type` (`PDOC` default, `EBOK`): additive migration. A link of either type still means one document per book.
+
+**8.2 Read.**
+- `KindleSyncClient` reads `pct = location / text_length` for an `EBOK` link, with `text_length` cached per ASIN and content size.
+- Same poller tick, own-write suppression and fingerprints as PDOC.
+- **Open:** how `_determine_leader` and the follower path handle a leader with a percentage and no text. Find the precedent before designing; do not add a new path in `sync_manager`.
+
+**8.3 Write.**
+- `pos = round(pct × text_length)` for `type=EBOK`, guid read fresh before the write, as for PDOC.
+- Whether the Kindle accepts an arbitrary byte offset (it may snap to its nearest position) is verified on the device before this ships.
+
+**Limits to tell the reader.**
+- The store edition and the reader's EPUB differ in front and back matter, so expect a few percent of drift.
+- KFX-only store books are not supported unless 8.0 shows a usable length.
+
+**Tests.**
+- header parsing: MOBI6, joint KF8, not-MOBI → unsupported;
+- 206 vs 200 handling (never more than 64 KB read);
+- pct read and write round trip;
+- EBOK pairing is suggested only;
+- the migration base→head.
+
+**Deploy:** migration + restart.
+
 ### Later
 
 - **Highlights and notes.** The same sidecar carries them, and the write rules are known from the prior art. They would go through the annotation hub.
-- **Store purchases.** Reading the position works for them too, but turning it into text would need the book's content. Not planned.
 
 ## Deploy
 
@@ -217,6 +277,15 @@ Phases 1, 2, 4 and 6: restart. Phase 3: migration + restart (start.sh runs `alem
 - **`creationTime` is not an update time.** Both sidecar records still said `2026-12-08 18:57:39.0` after their locations moved twice (our write, then the Kindle's own sync: most_recent 93645, furthest 93792). Phase 4 cannot use it for freshness.
 - **Downloads are not byte-stable.** A second download was the same size (534592) with 70 bytes changed in the header area (offsets 4203–4402). The decoded text was identical. Phase 3's cache must key on `content_size` or the decoded text, never on a file hash.
 - **`has_more` was `true`** in the full listing that held all 3 documents. Whether later pages exist (and how to ask for them) is unknown. The client reads the first page and logs at INFO when `has_more` is set.
+
+## Probed after Phase 7 (live, 2026-12-08, ideas from OpenWhisper)
+
+- **`syncMetaData?item_count=1000`** still answered `has_more` true (13 PDOCs). Not the paging fix.
+- **Sidecar `syncToken`:**
+  - The value is `base64("<uuid>~~<n>")`, where `n` is one write counter for the whole account.
+  - It stays the same across reads. Any write bumps it, even rewriting the same location (`creationTime` does not move).
+  - `md5` differs on every read.
+  - Not used: comparing offsets plus the write tracker already covers what it would tell us. Using it to detect change would also turn a write that doesn't move the position into a sync cycle that does nothing.
 
 ## Carried into later phases (Codex review of Phase 1, 2026-12-08)
 

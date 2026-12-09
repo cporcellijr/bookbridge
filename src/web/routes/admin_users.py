@@ -81,7 +81,7 @@ def admin_user_integrations(user_id):
 
     message = error = None
     if web.request.method == 'POST':
-        error = web._apply_user_integrations(user_id)
+        error = web._apply_user_integrations(user_id, own_account=False)
         if error and web._request_wants_json():
             return web.jsonify({"error": error}), 400
         if not error:

@@ -120,6 +120,14 @@ def _apply_user_admin_action(form):
                 result = web.database_service.share_all_books_with_active_users()
                 links = result.get('links', 0)
                 users = result.get('users', 0)
+                if links:
+                    try:
+                        for user in web.database_service.list_users():
+                            if user.active:
+                                kindle_discovery.restart_send_on_match(web.database_service, user.id)
+                    except Exception:
+                        web.logger.warning("📱 Could not restart the Kindle new-match clocks after sharing the library",
+                                           exc_info=True)
                 web.logger.info(
                     "🔗 Shared %d existing book link(s) across %d active user(s) (share-all-books reconcile)",
                     links, users,

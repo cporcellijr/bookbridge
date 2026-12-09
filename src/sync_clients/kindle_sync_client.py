@@ -44,6 +44,8 @@ _ANCHOR_WORDS = 10
 # The Kindle saves its own page position a little past the block it was sent to; within this
 # many characters past the target it is already there and is not written again.
 _ALREADY_THERE_CHARS = 300
+# Snapping a write to its block start may move it back at most this far (or the sync threshold, if larger).
+_SNAP_LIMIT_CHARS = 2000
 _BLOCK_TAGS = frozenset(b"p div h1 h2 h3 h4 h5 h6 blockquote li dd dt pre table tr td".split())
 # Real markup only: comments, then tags whose quoted attribute values may hold '<' or '>'.
 _MARKUP_TAG = re.compile(rb"""<!--.*?-->|<(?:[^>"']|"[^"]*"|'[^']*')*>""", re.DOTALL)
@@ -350,6 +352,15 @@ class KindleSyncClient(SyncClient):
             if _sent_unopened(stored, binding):
                 return SyncResult(None, True, skipped=True)
             return SyncResult(None, False)
+        if request.fill_if_absent:
+            # Fill only the placeholder that is still where it opened; the reader may have just moved.
+            metadata = _metadata_of(self._db.get_state(book.abs_id, "kindle", user_id=self._user_id))
+            if not (metadata.get("kindle_doc") == binding and metadata.get(kindle_discovery.SENT_MARKER)
+                    and metadata.get("kindle_offset") is not None
+                    and metadata.get("kindle_offset") == current.get("most_recent")):
+                logger.info("📱 '%s' Kindle document %s moved since it was opened; not filled from the other apps",
+                            book.abs_id, doc_id)
+                return SyncResult(None, True, skipped=True)
         document = self._document(device, doc_id, client)
         if document is None or not document[1]:
             return SyncResult(None, False)
@@ -378,6 +389,13 @@ class KindleSyncClient(SyncClient):
         pct = char_index_at(offsets, target) / len(text)
         before = current.get("most_recent")
         seen = _pct_at(document, before)
+        if index - char_index_at(offsets, target) > max(_SNAP_LIMIT_CHARS, self._delta_threshold() * len(text)):
+            # One block holds much of the book (a wrapper <div> with <br>s): its start is not this passage.
+            logger.info("📱 '%s' passage in Kindle document %s is inside a block too long to place; "
+                        "the Kindle was left where it is", book.abs_id, doc_id)
+            if seen is None or request.fill_if_absent:
+                return SyncResult(None, True, skipped=True)
+            return SyncResult(seen, True, {"pct": seen, "kindle_offset": before, "kindle_doc": binding}, skipped=True)
         if seen is not None and 0 <= char_index_at(offsets, before) - char_index_at(offsets, target) <= _ALREADY_THERE_CHARS:
             logger.debug("📱 '%s' Kindle already at the target passage in %s; not written again", book.abs_id, doc_id)
             return SyncResult(seen, True, {"pct": seen, "kindle_offset": before, "kindle_doc": binding}, skipped=True)

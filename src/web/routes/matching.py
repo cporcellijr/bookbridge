@@ -2,6 +2,8 @@
 
 from typing import Any
 
+from src.services import kindle_discovery
+
 
 _WEB_MODULE = None
 
@@ -529,6 +531,7 @@ def match():
         )
 
         web.database_service.save_book(book)
+        kindle_discovery.forget_replaced_ebook(web.database_service, current_book_entry, book)
         web._claim_book_for_current_user(abs_id)
 
         # [DUPLICATE MERGE] Perform Migration if needed

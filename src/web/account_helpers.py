@@ -43,10 +43,11 @@ def _display_settings_for(user) -> dict:
     return cached
 
 
-def _apply_user_integrations(user_id):
+def _apply_user_integrations(user_id, own_account: bool = True):
     """Save the posted per-user integration fields to a user's credential store
     and invalidate their cached client bundle. Secrets keep-if-blank, text
-    clears-if-blank, toggles save true/false.
+    clears-if-blank, toggles save true/false. ``own_account`` False (an admin
+    editing a reader) leaves "Send new matches to my Kindle" as the reader set it.
 
     Admin users can inherit master/global settings; regular users require
     explicit per-user account values so they do not accidentally sync admin
@@ -81,7 +82,9 @@ def _apply_user_integrations(user_id):
             return 'Selected audiobook destination library is not accessible for scanning.'
     # "Send new matches to my Kindle" sends only books claimed after it was switched on (cleared when off).
     from src.services.kindle_discovery import send_on_match_since
-    if values.get('KINDLE_SEND_ON_MATCH') != 'true':
+    if not own_account:
+        values.pop('KINDLE_SEND_ON_MATCH', None)
+    elif values.get('KINDLE_SEND_ON_MATCH') != 'true':
         values['KINDLE_SEND_ON_MATCH_SINCE'] = ''
     elif send_on_match_since(web.database_service, user_id) is None:
         values['KINDLE_SEND_ON_MATCH_SINCE'] = str(time.time())

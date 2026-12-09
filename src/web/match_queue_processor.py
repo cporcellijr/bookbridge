@@ -2,6 +2,8 @@
 
 from importlib import import_module
 
+from src.services import kindle_discovery
+
 _WEB_MODULE = None
 
 def _web_server():
@@ -329,6 +331,7 @@ def _process_batch_queue(queue_items):
         )
 
         web.database_service.save_book(book)
+        kindle_discovery.forget_replaced_ebook(web.database_service, current_book_entry, book)
         web._claim_book_for_user_id(web.get_current_user_id(), book.abs_id)
 
         # Trigger Hardcover/StoryGraph automatch in the background.
@@ -531,6 +534,7 @@ def _process_forge_match_queue(queue_items):
             )
 
             web.database_service.save_book(book)
+            kindle_discovery.forget_replaced_ebook(web.database_service, current_book_entry, book)
             web._claim_book_for_user_id(web.get_current_user_id(), book.abs_id)
 
             web._enqueue_tracker_automatch(clients.sync_clients, book)
