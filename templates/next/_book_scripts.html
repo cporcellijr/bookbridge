@@ -92,6 +92,11 @@
             'Audiobook': _('Audiobook'),
             'Unknown format': _('Unknown format'),
             'No details': _('No details'),
+            'ISBN/UID: {isbn}': _('ISBN/UID: {isbn}'),
+            'Loading...': _('Loading...'),
+            'Load more': _('Load more'),
+            'Choose an edition before linking.': _('Choose an edition before linking.'),
+            'Failed to load StoryGraph editions': _('Failed to load StoryGraph editions'),
             'Track on StoryGraph without progress sync': _('Track on StoryGraph without progress sync'),
             'Linking...': _('Linking...'),
             'Link failed': _('Link failed'),
@@ -153,6 +158,9 @@
                         </div>
                         <div class="sg-editions-label" id="sg-editions-label">{{ _('Select Edition') }}</div>
                         <div id="sg-editions"></div>
+                        <p id="sg-selection-hint" class="hc-text-muted" role="status"></p>
+                        <button type="button" id="sg-load-more" class="hc-btn-cancel" onclick="loadMoreStorygraphEditions()" style="display:none;">{{ _('Load more') }}</button>
+                        <p id="sg-page-error" class="hc-text-error" role="status"></p>
                         <p class="hc-text-muted">
                             <a id="sg-found-url" href="#" target="_blank" rel="noopener noreferrer">{{ _('Open in StoryGraph') }}</a>
                         </p>

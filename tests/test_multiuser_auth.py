@@ -1036,6 +1036,35 @@ class TestMultiUserAuth(unittest.TestCase):
         registry.get_clients.assert_called_with(reg.id)
         hardcover_client.is_configured.assert_called()
 
+    def test_storygraph_edition_page_is_reader_scoped_and_access_checked(self):
+        reg = self.svc.create_user("sg-reader", "pw", role="user")
+        admin = self.svc.get_user_by_username("admin")
+        self.svc.save_book(Book(abs_id="sg-claimed", abs_title="Claimed",
+                                ebook_filename="c.epub", status="active", user_id=reg.id))
+        self.svc.save_book(Book(abs_id="sg-unclaimed", abs_title="Unclaimed",
+                                ebook_filename="u.epub", status="active", user_id=admin.id))
+        storygraph = MagicMock()
+        storygraph.is_configured.return_value = True
+        storygraph.get_book_editions_page.return_value = {
+            "editions": [{"id": "edition-2"}], "has_more": False,
+        }
+        registry = MagicMock()
+        registry.get_clients.return_value = SimpleNamespace(storygraph_client=storygraph)
+        self.mock_container.user_client_registry = MagicMock(return_value=registry)
+        self.client.post("/login", data={"username": "sg-reader", "password": "pw"})
+        url = "/api/storygraph/editions?book_id=book-1&page=2&abs_id="
+        self.assertEqual(self.client.get(url + "sg-unclaimed").status_code, 403)
+        storygraph.get_book_editions_page.assert_not_called()
+        response = self.client.get(url + "sg-claimed")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json(), {"editions": [{"id": "edition-2"}], "has_more": False})
+        registry.get_clients.assert_called_with(reg.id)
+        storygraph.get_book_editions_page.assert_called_once_with("book-1", 2)
+        storygraph.get_book_editions_page.return_value = None
+        self.assertEqual(self.client.get(url + "sg-claimed").status_code, 502)
+        self.assertEqual(self.client.get("/api/storygraph/editions?book_id=book-1&page=0&abs_id=sg-claimed").status_code, 400)
+        self.assertEqual(self.client.get("/api/storygraph/editions?book_id=../x&page=2&abs_id=sg-claimed").status_code, 400)
+
     def test_regular_user_cannot_mutate_unclaimed_book_routes(self):
         admin = self.svc.get_user_by_username("admin")
         self.svc.save_book(Book(

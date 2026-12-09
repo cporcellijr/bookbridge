@@ -1,4 +1,5 @@
 import logging
+import re
 import time
 
 from flask import Blueprint, flash, g, jsonify, redirect, request, url_for
@@ -225,14 +226,11 @@ def api_storygraph_resolve():
         except Exception as exc:
             logger.warning("Failed to save StoryGraph rating for %s: %s", abs_id, exc, exc_info=True)
 
-    editions = []
-    try:
-        raw_editions = storygraph_client.get_book_editions(book_id)
-        if isinstance(raw_editions, list):
-            editions = raw_editions
-    except Exception as exc:
-        logger.warning("Failed to fetch StoryGraph editions for %s: %s", book_id, exc, exc_info=True)
+    edition_page = _fetch_edition_page(storygraph_client, book_id, 1)
+    if edition_page is None:
+        return jsonify({"found": False, "message": "Failed to load StoryGraph editions"}), 502
 
+    linked = bool(existing_details and str(existing_details.storygraph_book_id) == book_id)
     return jsonify(
         {
             "found": True,
@@ -242,11 +240,48 @@ def api_storygraph_resolve():
             "url": match.get("url") or storygraph_client.book_url(book_id),
             "rating": rating_fields.get("storygraph_rating"),
             "review_count": rating_fields.get("storygraph_review_count"),
-            "linked": bool(existing_details and str(existing_details.storygraph_book_id) == book_id),
-            "linked_edition_id": existing_details.storygraph_edition_id if existing_details else None,
-            "editions": editions,
+            "linked": linked,
+            "linked_edition_id": existing_details.storygraph_edition_id if linked else None,
+            **edition_page,
         }
     )
+
+
+def _fetch_edition_page(storygraph_client, book_id: str, page: int) -> dict | None:
+    try:
+        result = storygraph_client.get_book_editions_page(book_id, page)
+        if isinstance(result, dict) and isinstance(result.get("editions"), list):
+            return {"editions": result["editions"], "has_more": bool(result.get("has_more"))}
+    except Exception as exc:
+        logger.warning("Failed to fetch StoryGraph editions for %s: %s", book_id, exc, exc_info=True)
+    return None
+
+
+@storygraph_bp.route("/api/storygraph/editions", methods=["GET"])
+def api_storygraph_editions():
+    """Fetch one additional edition page using the requesting reader's client."""
+    database_service, container, error_response = _get_dependencies()
+    if error_response:
+        return error_response
+
+    abs_id = request.args.get("abs_id", "").strip()
+    book_id = request.args.get("book_id", "").strip()
+    page = request.args.get("page", type=int)
+    if not abs_id or not re.fullmatch(r"[A-Za-z0-9-]{1,128}", book_id) or page is None or page < 2:
+        return jsonify({"error": "Invalid edition page request"}), 400
+    if not _user_may_modify_book(database_service, abs_id):
+        return _forbidden_book_response()
+    if not database_service.get_book(abs_id):
+        return jsonify({"error": "Book not found"}), 404
+
+    storygraph_client = _storygraph_client(container)
+    if not storygraph_client.is_configured():
+        return jsonify({"error": "StoryGraph not configured"}), 400
+
+    result = _fetch_edition_page(storygraph_client, book_id, page)
+    if result is None:
+        return jsonify({"error": "Failed to load StoryGraph editions"}), 502
+    return jsonify(result)
 
 
 @storygraph_bp.route("/link-storygraph/<abs_id>", methods=["POST"])

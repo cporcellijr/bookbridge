@@ -2775,6 +2775,7 @@ class CleanFlaskIntegrationTest(unittest.TestCase):
         self.mock_abs_client.get_item_details.return_value = {
             'media': {'metadata': {'title': 'Bridge Book', 'authorName': 'Bridge Author', 'isbn': '1234567890'}}
         }
+        self.mock_storygraph_client.get_book_editions_page.return_value = {"editions": [], "has_more": False}
         self.mock_storygraph_client.resolve_book.return_value = {
             'book_id': 'sg-1',
             'title': 'Bridge Book',
@@ -2794,6 +2795,34 @@ class CleanFlaskIntegrationTest(unittest.TestCase):
             author='Bridge Author',
             isbn='1234567890',
         )
+
+    def test_storygraph_first_edition_page_failure_is_not_an_empty_success(self):
+        client = self.mock_storygraph_client
+        client.is_configured.return_value = True
+        client.resolve_book_from_input.return_value = {"book_id": "sg-1", "title": "Book"}
+        client.get_book_editions_page.return_value = None
+        self.mock_database_service.get_storygraph_details.return_value = None
+
+        response = self.client.get("/api/storygraph/resolve?abs_id=abs-storygraph-1&input=sg-1")
+
+        self.assertEqual(response.status_code, 502)
+        self.assertEqual(response.get_json(), {
+            "found": False, "message": "Failed to load StoryGraph editions",
+        })
+        client.get_book_editions_page.assert_called_once_with("sg-1", 1)
+
+    def test_storygraph_manual_resolve_does_not_select_other_books_edition(self):
+        from src.db.models import StorygraphDetails
+        client = self.mock_storygraph_client
+        client.is_configured.return_value = True
+        client.resolve_book_from_input.return_value = {"book_id": "other", "title": "Other", "url": "https://app.thestorygraph.com/books/other"}
+        client.get_book_editions_page.return_value = {"editions": [], "has_more": False}
+        self.mock_database_service.get_storygraph_details.return_value = StorygraphDetails(
+            abs_id="abs-storygraph-1", storygraph_book_id="original", storygraph_edition_id="saved")
+        response = self.client.get("/api/storygraph/resolve?abs_id=abs-storygraph-1&input=other")
+        self.assertEqual(response.status_code, 200)
+        self.assertIsNone(response.get_json()["linked_edition_id"])
+        self.assertFalse(response.get_json()["has_more"])
 
     def test_link_storygraph_saves_details_and_sets_status(self):
         from src.db.models import Book

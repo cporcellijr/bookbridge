@@ -601,6 +601,77 @@ class TestStorygraphKeepsYourEdition(unittest.TestCase):
 
         self.assertTrue(mock_get.call_args.args[0].endswith("/books/book-1/editions?page=2"))
 
+    @patch("src.api.storygraph_client.requests.get")
+    def test_picker_page_metadata_and_next_link(self, mock_get):
+        pane = _edition_pane("ed-1").replace(
+            "<p>Language: English</p>",
+            "<p>Language: English</p><p><span>ISBN/UID:</span> 9780063021426</p>"
+            "<p>Edition Pub Date: 23 Aug 2022</p><p>Publisher: Harper Voyager</p>",
+        )
+        mock_get.return_value = Mock(status_code=200, headers={}, text=pane +
+            _edition_pane("ed-2") + '<a id="next_link" href="/books/book-1/editions?page=3">More...</a>')
+        result = self.client.get_book_editions_page("book-1", 2)
+        self.assertTrue(result["has_more"])
+        self.assertEqual([e["id"] for e in result["editions"]], ["ed-1", "ed-2"])
+        first, second = result["editions"]
+        self.assertEqual((first["isbn"], first["publication_date"], first["publisher"]),
+                         ("9780063021426", "23 Aug 2022", "Harper Voyager"))
+        self.assertFalse(second.get("publisher"))
+        self.assertTrue(mock_get.call_args.args[0].endswith("?page=2"))
+        mock_get.return_value.text = pane
+        self.assertFalse(self.client.get_book_editions_page("book-1", 3)["has_more"])
+        mock_get.return_value.status_code = 503
+        self.assertIsNone(self.client.get_book_editions_page("book-1", 3))
+        self.assertEqual(self.client.get_book_editions("book-1", 3), [])
+
+    @patch("src.api.storygraph_client.requests.get")
+    def test_picker_rejects_followed_sign_in_redirect(self, mock_get):
+        mock_get.return_value = Mock(
+            status_code=200, headers={}, text="<html><h1>Sign in</h1></html>",
+            url="https://app.thestorygraph.com/users/sign_in?redirect=true",
+        )
+        for page in (1, 2):
+            with self.subTest(page=page):
+                self.assertIsNone(self.client.get_book_editions_page("book-1", page))
+                self.assertEqual(self.client.get_book_editions("book-1", page), [])
+
+    @patch("src.api.storygraph_client.requests.get")
+    def test_picker_rejects_sign_in_form_at_editions_url(self, mock_get):
+        mock_get.return_value = Mock(
+            status_code=200, headers={},
+            url="https://app.thestorygraph.com/books/book-1/editions",
+            text='<form action="/users/sign_in"><input type="password" name="user[password]"></form>',
+        )
+        self.assertIsNone(self.client.get_book_editions_page("book-1"))
+
+    @patch("src.api.storygraph_client.requests.get")
+    def test_picker_normalizes_missing_metadata_placeholders(self, mock_get):
+        pane = _edition_pane("ed-1").replace(
+            "<p>Language: English</p>",
+            "<p>Language: Not specified</p><p><span>ISBN/UID:</span> None</p>"
+            "<p>Edition Pub Date: Not specified</p><p>Publisher: NONE</p>",
+        )
+        valid = _edition_pane("ed-2").replace(
+            "<p>Language: English</p>",
+            "<p>Language: English</p><p>ISBN/UID: 000850184X</p>"
+            "<p>Edition Pub Date: 01 Sep 2022</p><p>Publisher: None Such Press</p>",
+        )
+        mock_get.return_value = Mock(status_code=200, headers={}, text=pane + valid)
+        first, second = self.client.get_book_editions_page("book-1")["editions"]
+        self.assertEqual(first["language"], "")
+        for field in ("isbn", "publication_date", "publisher"):
+            self.assertIsNone(first[field])
+        self.assertEqual((second["isbn"], second["publication_date"], second["publisher"]),
+                         ("000850184X", "01 Sep 2022", "None Such Press"))
+
+    @patch("src.api.storygraph_client.requests.get")
+    def test_picker_accepts_valid_empty_editions_page(self, mock_get):
+        mock_get.return_value = Mock(status_code=200, headers={},
+            url="https://app.thestorygraph.com/books/book-1/editions?page=2",
+            text="<html><div id='editions'></div></html>")
+        self.assertEqual(self.client.get_book_editions_page("book-1", 2),
+                         {"editions": [], "has_more": False})
+
     def test_find_shelved_edition_looks_past_the_first_page(self):
         pages = {1: [{"id": "ed-1", "status_id": None}], 2: [{"id": "ed-2", "status_id": 2}]}
         with patch.object(self.client, "get_book_editions", side_effect=lambda b, p: pages.get(p, [])):

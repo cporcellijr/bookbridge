@@ -389,27 +389,32 @@ class StorygraphClient:
         return f"{self.base_url}/books/{book_id}"
 
     def get_book_editions(self, book_id: str, page: int = 1) -> list[dict]:
-        """
-        Fetches one page of a book's editions (StoryGraph lists them a page at a time).
-        Returns a list of dicts with: id, book_id, title, format, pages, audio_seconds, is_audio, language,
-        and status_id: your reading status for that edition (see _parse_status_id), or None when it isn't
-        on your lists.
+        """Return a single page of editions, or an empty list on failure (sync callers)."""
+        result = self.get_book_editions_page(book_id, page)
+        return result["editions"] if result is not None else []
 
-        Mirrors the Lua plugin's findEditions: format from .edition-info p "Format: X" labels,
-        pages/duration from p.text-xs.font-light.
-        """
+    def get_book_editions_page(self, book_id: str, page: int = 1) -> Optional[dict]:
+        """Return edition metadata and next-page availability; None on request failure."""
         if not book_id:
-            return []
+            return None
 
         path = f"/books/{book_id}/editions" + (f"?page={int(page)}" if page and int(page) > 1 else "")
         resp = self._request(path)
         if not resp or resp.status_code != 200:
-            return []
+            return None
+
+        # requests follows redirects by default; the final sign-in page can be HTTP 200.
+        response_url = getattr(resp, "url", None)
+        if isinstance(response_url, str) and urlparse(response_url).path.rstrip("/") == "/users/sign_in":
+            return None
 
         soup = BeautifulSoup(resp.text, "html.parser")
+        panes = soup.select(".book-pane")
+        if not panes and soup.select_one('form[action*="/users/sign_in"] input[type="password"]'):
+            return None
         editions = []
 
-        for pane in soup.select(".book-pane"):
+        for pane in panes:
             ed_id = pane.get("data-book-id")
             if not ed_id:
                 continue
@@ -419,15 +424,15 @@ class StorygraphClient:
             if title_node:
                 title = title_node.get_text(" ", strip=True)
 
-            # Format and language from .edition-info p elements ("Format: Paperback", etc.)
-            format_raw = ""
-            language = ""
+            # StoryGraph renders the same labels in its desktop and mobile panes.
+            metadata = {}
             for p in pane.select(".edition-info p"):
-                text = p.get_text(" ", strip=True)
-                if "Format:" in text:
-                    format_raw = re.sub(r".*Format:\s*", "", text).strip()
-                elif "Language:" in text:
-                    language = re.sub(r".*Language:\s*", "", text).strip()
+                label, separator, value = p.get_text(" ", strip=True).partition(":")
+                value = value.strip()
+                if separator and value and value.casefold() not in {"none", "not specified"}:
+                    metadata.setdefault(label.strip(), value)
+            format_raw = metadata.get("Format", "")
+            language = metadata.get("Language", "")
 
             # Normalize via _classify_format; fall back to raw string if unrecognised
             if format_raw:
@@ -463,10 +468,18 @@ class StorygraphClient:
                 "audio_seconds": audio_seconds,
                 "is_audio": is_audio,
                 "language": language,
+                "publisher": metadata.get("Publisher"),
+                "publication_date": metadata.get("Edition Pub Date"),
+                "isbn": metadata.get("ISBN/UID"),
                 "status_id": status_id,
             })
 
-        return editions
+        next_link = soup.select_one("a#next_link[href]")
+        has_more = bool(next_link and re.search(
+            r"[?&]page=" + str(int(page or 1) + 1) + r"(?:&|$)",
+            next_link["href"],
+        ))
+        return {"editions": editions, "has_more": has_more}
 
     def find_shelved_edition(self, book_id: str, first_page: Optional[list] = None,
                              max_pages: int = SHELVED_EDITION_MAX_PAGES) -> Optional[dict]:
