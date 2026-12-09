@@ -73,10 +73,6 @@ class ClientPoller:
         # When each book's recently-read row last moved: {(user_id, abs_id): time}
         self._recent_moved_at: dict = {}
         self._kindle_last_check: dict[int, float] = {}
-        self._kindle_counter: dict[tuple[int, str], int] = {}
-        self._kindle_probe_doc: dict[tuple[int, str], str] = {}
-        # Kindle books whose read failed, re-read on the next few ticks: {(user_id, serial): {abs_id: tries}}
-        self._kindle_recheck: dict[tuple[int, str], dict[str, int]] = {}
         self.kindle_annotation_trigger = None
         self._running = False
         # Allow real user jumps through even inside self-write suppression windows.
@@ -451,8 +447,11 @@ class ClientPoller:
         self._recent_snapshot[user_id] = current
         return True
 
+    _KINDLE_HOT_INTERVAL = 30
+    _KINDLE_HOT_COUNT = 2
+
     def _watch_kindle_account(self) -> None:
-        """Check one account sidecar per connected reader every 30 seconds."""
+        """Read the current Kindle books per connected reader."""
         if not env_truthy('INSTANT_SYNC_ENABLED'):
             return
         conditions = get_persistent_condition_logger()
@@ -475,75 +474,36 @@ class ClientPoller:
                                 "wait for the scheduled sync", user_id)
 
     def _watch_kindle_account_for_user(self, user_id: int, sync_client: "KindleSyncClient") -> bool | None:
-        """Read one probe, rotating on an unusable document at the next eligible tick.
-
-        None means no request was due. Remember only a valid counter; a missed
-        probe must not manufacture a change or replace the baseline.
-        """
-        from src.api.kindle_client import KindleClient, KindleDocumentNotFound, KindleError
-
+        """Poll at most two linked active books, ranked by this reader's state times."""
         now = time.monotonic()
         last = self._kindle_last_check.get(user_id)
-        if last is not None and now - last < 30:
+        if last is not None and now - last < self._KINDLE_HOT_INTERVAL:
             return None
         if sync_client._throttled():
             return None
         device = sync_client._device()
         if device is None:
             return None
-        serial = device["device_serial"]
-        key = (user_id, serial)
-        docs = [link["doc_id"] for link in self._db.get_kindle_links(user_id, serial)
-                if link["status"] == "linked"]
-        if not docs:
+
+        # Charge the tick before selection, including failed attempts.
+        self._kindle_last_check[user_id] = now
+        linked = {link["abs_id"] for link in self._db.get_kindle_links(user_id, device["device_serial"])
+                  if link["status"] == "linked"}
+        books = [book for book in self._db.get_books_by_status('active') if book.abs_id in linked]
+        if not books:
             return None
-        doc_id = self._kindle_probe_doc.get(key)
-        if doc_id not in docs:
-            doc_id = docs[0]
-        # Charge failed reads too; even rotating documents must respect the budget.
-        self._kindle_last_check[user_id] = time.monotonic()
-        try:
-            counter = KindleClient(device).get_account_change_counter(doc_id)
-        except KindleDocumentNotFound:
-            # Sent-but-unopened documents can return 404, so this is a probe miss,
-            # not evidence that the linked document was removed from the library.
-            counter = None
-        except KindleError as e:
-            if sync_client._device() == device:
-                sync_client._amazon_error(e, doc_id, "change check")
-            return False
-        if sync_client._device() != device:
-            return None
-        if counter is None:
-            self._kindle_probe_doc[key] = docs[(docs.index(doc_id) + 1) % len(docs)]
-            return False
-        self._kindle_probe_doc[key] = doc_id
-        previous = self._kindle_counter.get(key)
-        books = self._db.get_books_by_status('active')
-        uncached = {book.abs_id for book in books if (user_id, 'Kindle', book.abs_id) not in self._last_known}
-        recheck = self._kindle_recheck.get(key, {})
-        changed = previous is not None and previous != counter
-        if changed:
-            logger.info("📡 Kindle: account changed for user %s; checking positions now", user_id)
-            wanted = {book.abs_id for book in books}
-        else:
-            # The baseline caches start positions; later ticks re-read failed reads and books held to settle.
-            held = {abs_id for (uid, name, abs_id) in self._pending_sync if uid == user_id and name == 'Kindle'}
-            wanted = (uncached if previous is None else set()) | set(recheck) | held
-        failed: set = set()
-        if wanted:
-            self._poll_client_for_user(
-                'Kindle', sync_client, user_id, [book for book in books if book.abs_id in wanted],
-                self._is_settle_wait_enabled('Kindle'),
-                sync_unseen=uncached if previous is not None else (), failed=failed,
-            )
-        self._kindle_recheck[key] = {
-            abs_id: recheck.get(abs_id, 0) + 1 for abs_id in failed
-            if recheck.get(abs_id, 0) + 1 < self._RECENT_RETRY_TICKS
-        }
-        self._kindle_counter[key] = counter
+        newest: dict[str, float] = {}
+        for state in self._db.get_all_states(user_id, abs_ids={book.abs_id for book in books}):
+            newest[state.abs_id] = max(newest.get(state.abs_id, 0.0), state.last_updated or 0.0)
+        books.sort(key=lambda book: (-newest.get(book.abs_id, 0.0), book.abs_id))
+        hot_books = books[:self._KINDLE_HOT_COUNT]
+        moved: set[str] = set()
+        self._poll_client_for_user(
+            'Kindle', sync_client, user_id, hot_books,
+            self._is_settle_wait_enabled('Kindle'), moved=moved,
+        )
         trigger = self.kindle_annotation_trigger
-        if changed and trigger is not None:
+        if moved and trigger is not None:
             threading.Thread(target=trigger, kwargs={'user_id': user_id}, daemon=True).start()
         return True
 
@@ -624,7 +584,7 @@ class ClientPoller:
         return recent
 
     def _poll_client_for_user(self, client_name, sync_client, user_id, active_books, wait_for_settle,
-                              sync_unseen=(), failed=None, settle_ready=None) -> int:
+                              sync_unseen=(), failed=None, settle_ready=None, moved: set[str] | None = None) -> int:
         """Fetch current position for each active book for one user and trigger
         sync on change. Returns the number of books checked.
 
@@ -632,6 +592,7 @@ class ClientPoller:
         position syncs instead of only being cached. ``failed``: a set that collects
         abs_ids whose position could not be read. ``settle_ready``: when given, only
         these held books may be released as settled; the rest stay held.
+        ``moved``: when supplied, collects accepted movements after echo suppression.
         """
         if not sync_client or not sync_client.is_configured():
             return 0
@@ -722,6 +683,8 @@ class ClientPoller:
                             f"📡 {client_name} poll: Ignoring self-triggered change for '{book.abs_title}'"
                         )
                     elif echo_verdict is False:
+                        if moved is not None and last_marker is not None:
+                            moved.add(book.abs_id)
                         self._trigger_or_defer_sync(
                             client_name, book, last_pct, current_pct,
                             wait_for_settle, during_suppression=True, user_id=user_id,
@@ -732,6 +695,8 @@ class ClientPoller:
                             recent_pct is not None
                             and abs(current_pct - recent_pct) > echo_tolerance
                         ):
+                            if moved is not None and last_marker is not None:
+                                moved.add(book.abs_id)
                             self._trigger_or_defer_sync(
                                 client_name, book, last_pct, current_pct,
                                 wait_for_settle, during_suppression=True, user_id=user_id,
@@ -741,6 +706,8 @@ class ClientPoller:
                                 f"📡 {client_name} poll: Ignoring self-triggered change for '{book.abs_title}'"
                             )
                     else:
+                        if moved is not None and last_marker is not None:
+                            moved.add(book.abs_id)
                         self._trigger_or_defer_sync(
                             client_name, book, last_pct, current_pct, wait_for_settle, user_id=user_id
                         )

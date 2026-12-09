@@ -260,27 +260,6 @@ class KindleLoginTest(unittest.TestCase):
 
 
 class KindlePositionTest(_KeyMixin, unittest.TestCase):
-    def test_account_counter_padded_and_unpadded(self):
-        raw = base64.b64encode(b"12345678-1234-1234-1234-123456789abc~~44087").decode()
-        for token in (raw, raw.rstrip("=")):
-            with self.subTest(token=token):
-                client, session = self._client([_Resp(200, json.dumps({"payload": {"syncToken": token}}).encode())])
-                self.assertEqual(client.get_account_change_counter(DOC), 44087)
-                self._assert_signed(session.calls[0], "GET", SIDECAR_PATH, b"")
-                self.assertEqual(len(session.calls), 1)
-
-    def test_malformed_account_counter_is_not_a_change(self):
-        for token in (None, 123, "", "!!", base64.b64encode(b"uuid~~not-int").decode(),
-                      base64.b64encode(b"1234").decode(), base64.b64encode(b"uuid~~-1").decode()):
-            with self.subTest(token=token):
-                client, _ = self._client([_Resp(200, json.dumps({"payload": {"syncToken": token}}).encode())])
-                self.assertIsNone(client.get_account_change_counter(DOC))
-        client, _ = self._client([_Resp(200, b""), _Resp(200, b"<html>"), _Resp(404)])
-        self.assertIsNone(client.get_account_change_counter(DOC))
-        self.assertIsNone(client.get_account_change_counter(DOC))
-        with self.assertRaises(KindleDocumentNotFound):
-            client.get_account_change_counter(DOC)
-
     def test_reads_both_records(self):
         client, session = self._client([_Resp(200, _sidecar(_rec("kindle.lpr", 50000), _rec("kindle.most_recent_read", 46401)))])
         self.assertEqual(client.get_position(DOC), {"guid": GUID, "most_recent": 46401, "furthest": 50000})

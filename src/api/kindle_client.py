@@ -445,26 +445,6 @@ class KindleClient:
             _recent_listing[key] = (now, copy.deepcopy(listing))
         return listing
 
-    def get_account_change_counter(self, doc_id: str) -> Optional[int]:
-        """Read the account-wide change counter from one linked PDOC sidecar."""
-        path = f"/FionaCDEServiceEngine/sidecar?type=PDOC&key={urllib.parse.quote(doc_id, safe='')}"
-        response = self._signed("GET", CDE_URL, path, doc_id=doc_id)
-        if not response.content.strip():
-            return None
-        try:
-            body = response.json()
-            payload = body.get("payload") if isinstance(body, dict) else None
-            token = payload.get("syncToken") if isinstance(payload, dict) else None
-            if not isinstance(token, str) or not token:
-                return None
-            decoded = base64.b64decode(token + "=" * (-len(token) % 4), validate=True).decode()
-            prefix, sep, counter = decoded.rpartition("~~")
-            if not prefix or not sep or not re.fullmatch(r"[0-9]+", counter):
-                return None
-            return int(counter)
-        except (ValueError, UnicodeError):
-            return None
-
     def get_position(self, doc_id: str) -> Optional[dict]:
         """Positions of one document: ``guid``, ``most_recent``, ``furthest`` (MOBI byte offsets).
 
