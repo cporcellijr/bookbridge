@@ -66,7 +66,7 @@ PER_USER_CREDENTIAL_KEYS = frozenset({
     "BOOKFUSION_ANNOTATION_SYNC",
     # Stock Kindle (Amazon device credentials come from the connect flow, never typed)
     "KINDLE_ENABLED", "KINDLE_ADP_TOKEN", "KINDLE_DEVICE_KEY", "KINDLE_DEVICE_SERIAL", "KINDLE_DEVICE_NAME",
-    "KINDLE_SEND_ON_MATCH",
+    "KINDLE_SEND_ON_MATCH", "KINDLE_ANNOTATION_SYNC",
     # Trackers (write targets are per-user accounts)
     "HARDCOVER_TOKEN", "HARDCOVER_ENABLED",
     "HARDCOVER_GRIMMORY_LIST_SYNC", "HARDCOVER_GRIMMORY_LIST_PREFIX",
@@ -235,6 +235,7 @@ PER_USER_FIELD_GROUPS = [
     ]),
     (N_("Kindle"), [
         ("KINDLE_ENABLED", N_("Enabled"), "bool"),
+        ("KINDLE_ANNOTATION_SYNC", N_("Import Kindle highlights and notes"), "bool"),
         ("KINDLE_SEND_ON_MATCH", N_("Send new matches to my Kindle (books you add from now on)"), "bool"),
     ]),
     (N_("BookOrbit"), [

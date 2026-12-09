@@ -25,7 +25,7 @@ from src.db.database_service import DatabaseService
 from src.db.models import Book, BookAlignment, BookAlignmentBackup
 
 ROOT = Path(__file__).resolve().parents[1]
-HEAD = "f9c2a6e1d4b7"
+HEAD = "a9d4c7e2b6f1"
 PREVIOUS = "d2a6f1c8e3b4"
 _MAP = json.dumps([{"char": i * 40, "ts": i * 1.5} for i in range(5000)])
 

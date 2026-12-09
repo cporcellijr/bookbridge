@@ -469,7 +469,7 @@ class KindleLinksMigrationTest(unittest.TestCase):
         self.assertTrue(unique["ix_user_kindle_links_user_doc"])
         self.assertTrue(unique["ix_user_kindle_links_user_book_linked"])
         self.assertIn("WHERE status = 'linked'", self._index_sql("ix_user_kindle_links_user_book_linked"))
-        self.assertEqual(ScriptDirectory.from_config(self.cfg).get_heads(), ["f9c2a6e1d4b7"])
+        self.assertEqual(ScriptDirectory.from_config(self.cfg).get_heads(), ["a9d4c7e2b6f1"])
         # A run that stopped after creating the table still gets every index on the next upgrade.
         with self.engine.begin() as conn:
             conn.execute(sa.text("DROP INDEX ix_user_kindle_links_user_book_linked"))

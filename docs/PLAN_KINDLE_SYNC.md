@@ -58,6 +58,7 @@ All BookBridge code is written fresh. The prior art is reference only:
 | bunkford/whispersync.koplugin | none | protocol facts (write rules); no code |
 | tldev/flyleaf | none | protocol facts (PDOC read); no code |
 | mkb79/kindle, mkb79/audible | AGPL-3.0 | concepts only; never a dependency (BookBridge is MIT) |
+| pwr/KSP | unstated (NOASSERTION) | protocol facts (annotation write/delete XML); no code |
 | crosspoint-reader/crosspoint-sync | MIT | code may be ported, with attribution |
 | dkuester/NickelInkSync | MIT | not needed (KFX path); reference only |
 
@@ -238,6 +239,19 @@ Ten blockers, each with a test that fails without its fix (`KindleWholeFeatureRe
    - Is it `BOOKMOBI` (byte offsets and `text_length` usable), or a KFX/YJ container (different position units: unsupported until shown otherwise)?
    - Does `location / text_length` match the percentage the Kindle shows?
 
+**8.0 results (live, 2026-12-09, owner's free store book, ASIN B093GVNHQV, Kindle showed 8% at the end of chapter 1):**
+1. `syncMetaData?type=EBOK` lists store books: 48 `EBOK` + 14 `PDOC`, `has_more` true. A book bought minutes earlier was **not** in the listing (paging or delay). Probes used its ASIN directly.
+2. Sidecar `GET type=EBOK&key=<ASIN>` → 200, same JSON shape as PDOC: `kindle.most_recent_read` and `kindle.lpr`, both `location` 11760. The record id `…-EBOK-furthest-page-read` confirms the type.
+3. `FSDownloadContent?type=EBOK` with `Range: bytes=0-65535` → **206**, `Content-Range: bytes 0-65535/606952`, `application/x-mobipocket-ebook`.
+   - It has the 60-byte Amazon prefix, then `BOOKMOBI`: MOBI6 (version 6, UTF-8, compression 2).
+   - **Encryption type 2** (DRM): the text records are encrypted, but record 0 is readable.
+   - `text_length` = 137437. EXTH 121 = 0xFFFFFFFF: no KF8 part in this book.
+4. 11760 / 137437 = **8.56%**, and the Kindle showed 8%. **The percentage maths matches.**
+- Still unknown:
+  - other store books may be joint MOBI6+KF8, or KFX-only (one sample so far);
+  - how to find new purchases when the listing misses them.
+- **8.3 write probe (owner OK, 2026-12-09):** `POST ?type=EBOK` with `<book key="<ASIN>" type="EBOK" guid="<from sidecar>"><last_read begin="34359" pos="34359" …/>` (25%) → 200, empty body. The read-back shows `most_recent_read` and `lpr` both at 34359 (Amazon raised furthest itself, as with PDOC). **On the device:** after Sync the owner had to choose the sync from the menu (no automatic prompt; possibly too soon after the write, as with PDOC in Phase 5). It landed at **26%, start of page 21 of 82**: the Kindle snaps to the start of the page holding the offset. **Store-book position write is proven** for this MOBI6 book.
+
 **8.1 Pairing.**
 - Store books appear in "Find my Kindle books" as suggestions, matched on title and author with the existing title rules.
 - `user_kindle_links` gains `content_type` (`PDOC` default, `EBOK`): additive migration. A link of either type still means one document per book.
@@ -264,9 +278,170 @@ Ten blockers, each with a test that fails without its fix (`KindleWholeFeatureRe
 
 **Deploy:** migration + restart.
 
+### Phase 9: Highlights and notes (probed 2026-12-09; 9.1 built, not deployed)
+
+**Goal.** Highlights and notes made on the stock Kindle, in a linked Send-to-Kindle document, show up on the reader's other apps through the annotation hub. Highlights made elsewhere show up on the Kindle. Deletes travel both ways.
+
+**Proven live (2026-12-09, owner's Kindle, A Psalm for the Wild-Built):**
+
+| | Read | Create | Delete |
+|---|---|---|---|
+| Highlight | ✅ incl. colour | ✅ shown on device after Sync | ✅ removed from device after Sync |
+| Note | ✅ | ✅ shown on device | ✅ (only with the note text, see below) |
+
+**Protocol facts (each from a live read-back).**
+- **Read:** the sidecar GET that Phase 4 already makes returns one record per annotation in `payload.records[]`, next to the position records:
+  - `{"type":"kindle.highlight","startPosition":"144365","endPosition":"144500","annotationId":"a2bb…","creationTime":"2026-12-09 13:31:28.0","lastModificationTime":"…","metadata":{"mchl_color":"pink"}}`
+  - `{"type":"kindle.note","text":"Test note. ","startPosition":"144498","endPosition":"144500","annotationId":"a1d3…",…}`
+  - Positions are strings holding MOBI byte offsets, the same coordinates as `last_read`. `endPosition` is the **last byte of the last character** (inclusive).
+  - There is no text in a highlight record: the text comes from our decoded MOBI. The `byte → char` map gave the exact sentence on the owner's screen.
+  - Times are UTC, with no zone in the string.
+  - A highlight without `metadata` is yellow.
+- **Notes are separate records.** A note has no reference to its highlight. The Kindle anchors it on the highlight's **last character** (same `endPosition`), so pair a note with the highlight that shares its `endPosition`. A note with no partner is a standalone note. The Kindle appends a trailing space to note text.
+- Adding a note does **not** change the highlight's `lastModificationTime`. Change detection must look at both records.
+- **Write:** the same POST as `last_read` (`?type=PDOC`, no `key=`, XML with no whitespace, fresh guid), with these children:
+  - `<highlight action="create" begin="A" end="B" timestamp="T"/>`
+  - `<note action="create" begin="E" end="B" timestamp="T">text</note>`, where E is the first byte of the highlight's last character.
+
+  The reply is 200 with an empty body and **no annotation id**. The ids appear on the next sidecar read.
+- **Delete:**
+  - `<highlight action="delete" begin end timestamp/>` removes the highlight, matched by its range.
+  - `<note action="delete">` **with no text silently does nothing** (200, note stays). With the note text as the element body, it works.
+- **Unverified:**
+  - `action="modify"` for note edits;
+  - a colour attribute on create;
+  - whether a note edited on the Kindle keeps its `annotationId`;
+  - `kindle.bookmark` records (page bookmarks).
+- The write format comes from pwr/KSP `src/handlers/sidecar.py`, a proxy that parses what real Kindles upload. Its licence is unstated (NOASSERTION): protocol facts only, no code.
+
+**Design: an annotation-hub spoke, modelled on `KavitaAnnotationSync`.**
+- **Where it lives:**
+  - `src/services/kindle_annotation_sync.py`, called from `AnnotationSyncService.run_cycle` like the other spokes.
+  - Spoke key `@kindle`, per-reader setting `KINDLE_ANNOTATION_SYNC` (boolean, default off; use `/add-setting`).
+  - Runs only when the reader's Kindle is connected and the book has a `linked` row for that device (the `KindleSyncClient` rules).
+- **Hub columns** (additive migration on `koreader_annotations`):
+  - `kindle_annotation_id` (String, the highlight's id; indexed) and `kindle_note_id` (String);
+  - `kindle_version` (the pair's newest `lastModificationTime`);
+  - `kindle_synced_at`;
+  - `kindle_binding` (`serial:doc_id`; a relink resets the rows);
+  - `kindle_pending`.
+
+  Same roles as the `kavita_*` columns, plus the note id because one hub row is two Kindle records.
+- **Pull** (one sidecar GET per linked book per cycle):
+  1. Pair notes to highlights.
+  2. Take the highlighted text from the cached MOBI.
+  3. Find it in the EPUB: the highlight text plus about 40 characters of MOBI context each side, normalised (quotes, dashes, whitespace), with the Kindle percentage as the tie-breaker for repeats. This turns the range into EPUB chapter offsets, and `BookFusionOffsetResolver.offsets_to_xpointers` turns those into `pos0`/`pos1`.
+  4. Pass adds, edits and gone records to `apply_spoke_annotations(…, trust_positions=False)`, as Kavita does.
+  5. Map the colour: `mchl_color` → KOReader colour.
+  6. A highlight the EPUB can't place is skipped with a persistent-condition INFO, never guessed.
+- **Push:**
+  1. Take the hub row's EPUB text (`xpointer_to_offsets`).
+  2. Find the same passage in the MOBI text, with context and a percentage hint.
+  3. Compute byte `begin` and inclusive `end`.
+  4. POST the highlight and note in one body, after recording `kindle_pending=create` with the binding first.
+  5. Bind the new ids on the next read **by place** (begin/end), since the reply carries none. This is Kavita's lost-reply pattern.
+  6. Deletes send the highlight range, plus the note with its text.
+  7. Note edits: first probe `modify` on a throwaway highlight. If it doesn't work, use delete + create.
+- **Echo and safety:**
+  - A row the hub got from the Kindle is never pushed back (existing spoke ack state).
+  - Audio-bookmark rows (`AUDIO_BOOKMARK_SOURCES`) are never pushed (owner decision).
+  - Pushes are capped per book per cycle, as `_MAX_PUSH_PER_BOOK` does for Kavita.
+  - The pull respects `_throttled_until` from `kindle_sync_client`.
+  - Amazon errors go through the same persistent-condition logging.
+- **Cost:** one extra sidecar GET per linked book per highlight-sync cycle. Sharing Phase 4's 5-minute read is possible later but couples two daemons. Not in v1.
+
+**Decided (owner, 2026-12-09).**
+1. Write colour: send no colour attribute; pushed highlights are yellow on the Kindle. Colour on write may be probed later.
+2. Audio-bookmark rows (`AUDIO_BOOKMARK_SOURCES`) are never pushed to the Kindle.
+3. Kindle page bookmarks (`kindle.bookmark`) are out of v1: ignored on pull, never pushed.
+
+**Order.**
+- 9.1 pull only;
+- 9.2 push create + delete;
+- 9.3 note edits (after the `modify` probe).
+
+Each step is live-verified on a linked book with a throwaway highlight, and cleaned up afterwards.
+
+**Tests.**
+- The pinned 144365–144500 sentence, end-inclusive;
+- note pairing by `endPosition` and an unpaired note;
+- a repeated phrase resolved by context, then by the percentage hint;
+- a lost create reply bound by place;
+- note delete carries its text;
+- a relink resets the rows;
+- the setting is off, or the Kindle is disconnected → no calls;
+- the migration base→head.
+
+**Deploy:** migration + restart.
+
+**As built — 9.1 pull only (2026-12-09; uncommitted, not live).**
+
+- New `KindleAnnotationSync` in the annotation cycle, gated by the explicit per-reader
+  `KINDLE_ANNOTATION_SYNC` setting (default false, no admin environment inheritance).
+  Rechecks the connection, claimed link, setting and ebook mapping before applying a snapshot.
+- `get_annotation_records` preserves every sidecar record; an unopened, malformed,
+  wrong-document or unavailable snapshot cannot tombstone rows. No Amazon annotation POSTs.
+- Shared annotation repository accepts Kindle string IDs without changing existing integer
+  IDs. The note ID and device/document binding are saved in the same transaction as the row
+  and spoke ack. Standalone notes use `note:<annotationId>` as the primary spoke ID and
+  retain their raw Kindle note ID separately. Ambiguous end-anchor groups are not paired.
+- Exact normalized matching uses the BookFusion chapter mapper directly (avoids reparsing
+  the spine for each match and anchors the end in the last selected node). Text normalizes
+  curly quotes/dashes/whitespace and retains the raw character offsets. Short selections
+  need at least 12 matching context characters. Equal context scores require a unique
+  percentage match within five percentage points, separated from the next candidate by
+  at least 0.1 percentage points; otherwise skip. Cross-spine ranges are skipped.
+- Note and highlight timestamps are independent: newest timestamp plus note ID, with
+  content comparison at an unchanged version only when the hub has no unsent edit.
+  Existing bound positions stay canonical, as with Kavita; Kindle-side range changes
+  under a reused ID have not been established by a live probe.
+- Rebinding clears the old spoke columns and ack after a successful snapshot without
+  interpreting the old copy as deleted. The spoke shares the progress client's
+  throttling/error handling; its MOBI download lets Kindle errors reach that handler.
+- Migration `a9d4c7e2b6f1` adds the six columns and ID index. Eight migration head
+  expectations advanced, without removing their previous coverage.
+
+**Automated verification:** focused 74 passed / 54 subtests / 1 warning; full suite
+9575 passed / 16 skipped / 17 warnings, exit 0, 210.34 s (worktree baseline 9553
+passed after the documented 57 ignored Omni tests, +22). Temporary SQLite base→head
+verified. Pinned 144365–144500 regression uses synthetic markup with the exact offsets,
+not the owner's cached book.
+
+New tests (20 in `tests/test_kindle_annotation_sync.py`, two in
+`tests/test_kindle_client.py`):
+
+- `test_pinned_144365_144500_end_inclusive`
+- `test_inclusive_utf8_and_entity_ends`
+- `test_invalid_and_partial_ranges_never_approximate`
+- `test_repeat_uses_context_before_position`
+- `test_equal_context_uses_percentage_hint_or_skips_tie`
+- `test_adjacent_blocks_map_but_cross_chapter_highlight_does_not`
+- `test_notes_pair_only_on_unique_end_and_bookmarks_are_ignored`
+- `test_duplicate_or_malformed_ids_refuse_snapshot`
+- `test_pull_add_note_color_exact_xpointers_and_ack_without_echo`
+- `test_note_added_removed_and_edited_without_highlight_timestamp_change`
+- `test_deleting_remote_highlight_tombstones_it`
+- `test_unavailable_or_invalid_snapshots_never_tombstone`
+- `test_unplaceable_highlight_is_skipped_and_bookmarks_ignored`
+- `test_standalone_note_maps_one_character_with_context`
+- `test_relink_clears_spoke_binding_without_tombstoning_old_rows`
+- `test_off_disconnected_and_unlinked_never_call_amazon`
+- `test_on_spelling_enables_spoke_and_no_admin_env_fallback`
+- `test_disconnect_during_read_discards_snapshot`
+- `test_rate_limit_is_shared_with_position_sync`
+- `test_base_to_head_on_temporary_sqlite_has_all_additive_columns`
+- `test_annotation_records_keep_every_highlight_and_note`
+- `test_annotation_records_distinguish_empty_from_malformed_snapshot`
+
+
+**Gate:** 9.1 awaits owner-approved integration, migration + restart and live verification
+on a disposable annotation. The real linked EPUB/MOBI mapping, device colour/note/delete
+behavior and cleanup are not yet verified by this implementation. Keep 9.2 unstarted until
+that gate passes, and 9.3 unstarted until the modify probe is complete.
+
 ### Later
 
-- **Highlights and notes.** The same sidecar carries them, and the write rules are known from the prior art. They would go through the annotation hub.
+- **Store purchases' highlights.** Out of scope: we never download store content (Phase 8), so a byte range can't be turned into text.
 
 ## Deploy
 

@@ -8,6 +8,10 @@ import logging
 
 logger = logging.getLogger('src.db.database_service')
 
+def _spoke_id(field: str, value: object) -> int | str:
+    return str(value) if field in {"kindle_annotation_id", "kindle_note_id"} else int(value)
+
+
 class AnnotationsMixin:
     """Database operations for annotations."""
 
@@ -126,7 +130,7 @@ class AnnotationsMixin:
         candidates = [r for r in candidates
                       if (r.source_device in AUDIO_BOOKMARK_SOURCES) == generated_copy and not self._is_point(r)]
         if server_id_field:
-            bound_to = {None} if spoke_id is None else {None, int(spoke_id)}
+            bound_to = {None} if spoke_id is None else {None, _spoke_id(server_id_field, spoke_id)}
             candidates = [r for r in candidates if getattr(r, server_id_field, None) in bound_to]
         fragment = self._doc_fragment_index(fields.get("pos0"))
         if fragment is not None:
@@ -518,7 +522,7 @@ class AnnotationsMixin:
                     continue  # page bookmarks only travel between KOReader devices
                 spoke_id = getattr(row, server_id_field, None)
                 if row.source_device in AUDIO_BOOKMARK_SOURCES and spoke_id is not None:
-                    audio_bookmark_server_ids.append(int(spoke_id))
+                    audio_bookmark_server_ids.append(_spoke_id(server_id_field, spoke_id))
                 state = self._get_device_state(session, row.id, spoke_key)
                 acked = int(state.acked_version or 0) if state is not None else 0
                 if row.deleted:
@@ -531,7 +535,7 @@ class AnnotationsMixin:
                             has_pending_audio_bookmark_deletes = True
                         spoke_id = getattr(row, server_id_field, None)
                         if spoke_id is not None:
-                            pending_deletes.append({"_id": row.id, "serverId": int(spoke_id)})
+                            pending_deletes.append({"_id": row.id, "serverId": _spoke_id(server_id_field, spoke_id)})
                     continue
                 # BookOrbit hashes the raw pos0 it received; send its convention.
                 keys.append({"k": self._bookorbit_annotation_key(row.datetime, row.pos0), "dt": row.datetime})
@@ -566,7 +570,8 @@ class AnnotationsMixin:
                                 scope_to_book: bool = False,
                                 keep_unsent_edits: bool = False,
                                 merge_keys: tuple = ("drawer", "color", "note"),
-                                skip_other_hash_matches: bool = False) -> dict:
+                                skip_other_hash_matches: bool = False,
+                                extra_spoke_fields: tuple[str, ...] = ()) -> dict:
         """Apply a spoke's (e.g. BookOrbit's) toApply delta into the canonical store.
 
         ``trust_positions=False`` is for spokes whose positions are lossy
@@ -592,6 +597,9 @@ class AnnotationsMixin:
         hash is neither applied nor acked, since this hash's key lists never list
         that row and the spoke would read the ack plus the omission as a deletion.
 
+        ``extra_spoke_fields`` stores additional spoke-specific bookkeeping from
+        the entry atomically with the row and its ack.
+
         Returns the ack payload data: applied [{serverId, version}] and deleted
         [{serverId}] to report back to the spoke."""
         doc_md5 = str(doc_md5 or "").strip().lower()
@@ -611,7 +619,7 @@ class AnnotationsMixin:
                 if spoke_id is not None:
                     query = session.query(KoreaderAnnotation).filter(
                         KoreaderAnnotation.user_id == user_id,
-                        getattr(KoreaderAnnotation, server_id_field) == int(spoke_id),
+                        getattr(KoreaderAnnotation, server_id_field) == _spoke_id(server_id_field, spoke_id),
                     )
                     if scope_to_book:
                         query = query.filter(KoreaderAnnotation.md5 == doc_md5)
@@ -644,14 +652,17 @@ class AnnotationsMixin:
                 if row is not None and row.source_device in AUDIO_BOOKMARK_SOURCES:
                     # Keep remote identity bookkeeping current while retaining the
                     # generated anchor and content as the source of truth.
-                    setattr(row, server_id_field, int(spoke_id))
+                    setattr(row, server_id_field, _spoke_id(server_id_field, spoke_id))
                     if spoke_version is not None:
                         setattr(row, version_field, int(spoke_version))
                     setattr(row, synced_at_field, utcnow())
+                    for field in extra_spoke_fields:
+                        if field in entry:
+                            setattr(row, field, entry[field])
                     if (row.datetime == dt and row.pos0 == fields["pos0"]
                             and not self._annotation_content_differs(row, fields)):
                         self._set_device_state(session, row.id, spoke_key, acked_version=row.version)
-                    applied_acks.append({"serverId": int(spoke_id), "version": int(spoke_version or 1), "status": "applied"})
+                    applied_acks.append({"serverId": _spoke_id(server_id_field, spoke_id), "version": int(spoke_version or 1), "status": "applied"})
                     continue
 
                 if row is None:
@@ -659,18 +670,24 @@ class AnnotationsMixin:
                         md5=doc_md5, user_id=user_id, ann_key=ann_key,
                         datetime=dt, source_device=spoke_key, **fields,
                     )
-                    setattr(row, server_id_field, int(spoke_id))
+                    setattr(row, server_id_field, _spoke_id(server_id_field, spoke_id))
                     if spoke_version is not None:
                         setattr(row, version_field, int(spoke_version))
                     setattr(row, synced_at_field, utcnow())
+                    for field in extra_spoke_fields:
+                        if field in entry:
+                            setattr(row, field, entry[field])
                     session.add(row)
                     session.flush()
                     self._set_device_state(session, row.id, spoke_key, acked_version=row.version)
                 else:
-                    setattr(row, server_id_field, int(spoke_id))
+                    setattr(row, server_id_field, _spoke_id(server_id_field, spoke_id))
                     if spoke_version is not None:
                         setattr(row, version_field, int(spoke_version))
                     setattr(row, synced_at_field, utcnow())
+                    for field in extra_spoke_fields:
+                        if field in entry:
+                            setattr(row, field, entry[field])
                     if row.deleted:
                         row.deleted = False
                         row.deleted_at = None
@@ -705,7 +722,7 @@ class AnnotationsMixin:
                     if not unsent:
                         self._set_device_state(session, row.id, spoke_key, acked_version=row.version)
                 applied_acks.append({
-                    "serverId": int(spoke_id),
+                    "serverId": _spoke_id(server_id_field, spoke_id),
                     "version": int(spoke_version or 1),
                     "status": "applied",
                 })
@@ -716,7 +733,7 @@ class AnnotationsMixin:
                     continue
                 query = session.query(KoreaderAnnotation).filter(
                     KoreaderAnnotation.user_id == user_id,
-                    getattr(KoreaderAnnotation, server_id_field) == int(spoke_id),
+                    getattr(KoreaderAnnotation, server_id_field) == _spoke_id(server_id_field, spoke_id),
                 )
                 if scope_to_book:
                     query = query.filter(KoreaderAnnotation.md5 == doc_md5)
@@ -728,7 +745,7 @@ class AnnotationsMixin:
                     row.updated_at = utcnow()
                     self._set_device_state(session, row.id, spoke_key,
                                            acked_version=row.version, ack_deleted=True)
-                deleted_acks.append({"serverId": int(spoke_id), "status": "applied"})
+                deleted_acks.append({"serverId": _spoke_id(server_id_field, spoke_id), "status": "applied"})
 
             session.commit()
         return {"applied": applied_acks, "deleted": deleted_acks}
@@ -758,9 +775,9 @@ class AnnotationsMixin:
                     server_ids = server_ids_by_annotation_id or {}
                     versions = versions_by_annotation_id or {}
                     if ann_key in server_ids and server_ids[ann_key] is not None:
-                        setattr(row, server_id_field, int(server_ids[ann_key]))
+                        setattr(row, server_id_field, _spoke_id(server_id_field, server_ids[ann_key]))
                     elif ann_id in server_ids and server_ids[ann_id] is not None:
-                        setattr(row, server_id_field, int(server_ids[ann_id]))
+                        setattr(row, server_id_field, _spoke_id(server_id_field, server_ids[ann_id]))
                     if ann_key in versions and versions[ann_key] is not None:
                         setattr(row, version_field, int(versions[ann_key]))
                     elif ann_id in versions and versions[ann_id] is not None:
@@ -814,7 +831,7 @@ class AnnotationsMixin:
             session.commit()
 
     def get_spoke_server_ids_for_book(self, user_id, doc_md5: str,
-                                      server_id_field: str = "bookorbit_server_id") -> list[int]:
+                                      server_id_field: str = "bookorbit_server_id") -> list[int | str]:
         """Known remote annotation ids for a spoke/book, excluding local tombstones."""
         doc_md5 = str(doc_md5 or "").strip().lower()
         with self.get_session() as session:
@@ -828,7 +845,7 @@ class AnnotationsMixin:
                 )
                 .all()
             )
-            return [int(r[0]) for r in rows if r[0] is not None]
+            return [_spoke_id(server_id_field, r[0]) for r in rows if r[0] is not None]
 
     def get_unacked_annotation_versions(self, user_id, doc_md5: str, spoke_key: str) -> dict:
         """``{annotation_id: version}`` for alive rows whose current version the

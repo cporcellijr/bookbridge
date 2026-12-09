@@ -97,7 +97,7 @@ ALL_SETTINGS = [
     # Stock Kindle (Send-to-Kindle documents; each reader connects their own Amazon device)
     # (the device credentials are per-user only, written by the connect flow: see CONNECT_MANAGED_KEYS)
     'KINDLE_ENABLED', 'KINDLE_POLL_MODE', 'KINDLE_POLL_SECONDS', 'KINDLE_POLL_WAIT_FOR_SETTLE',
-    'KINDLE_SEND_ON_MATCH',
+    'KINDLE_SEND_ON_MATCH', 'KINDLE_ANNOTATION_SYNC',
 
     # CWA (Calibre-Web Automated)
     'CWA_ENABLED', 'CWA_SERVER', 'CWA_WEB_URL', 'CWA_USERNAME', 'CWA_PASSWORD',
@@ -475,6 +475,7 @@ DEFAULT_CONFIG = {
     'BOOKFUSION_POLL_WAIT_FOR_SETTLE': 'false',
     'KINDLE_ENABLED': 'false',
     'KINDLE_SEND_ON_MATCH': 'false',
+    'KINDLE_ANNOTATION_SYNC': 'false',
     # Owner decision 2026-12-08: the Kindle has no change notification, so it gets its own 5-minute timer.
     'KINDLE_POLL_MODE': 'custom',
     'KINDLE_POLL_SECONDS': '300',
