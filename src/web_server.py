@@ -2353,6 +2353,13 @@ if __name__ == '__main__':
 
     logger.info("=== Unified ABS Manager Started (Integrated Mode) ===")
 
+    # Run connection checks in the background so the admin UI can start during a service outage.
+    threading.Thread(
+        target=manager.startup_checks,
+        daemon=True,
+        name="startup-connection-checks",
+    ).start()
+
     # Start sync daemon in background thread
     sync_daemon_thread = threading.Thread(target=sync_daemon, daemon=True)
     sync_daemon_thread.start()

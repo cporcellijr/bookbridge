@@ -19,7 +19,9 @@ targets the admin's own clients instead, and touches no stored credential.
 import logging
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
+from src.api.hardcover_client import HardcoverClient
 from src.sync_manager import SyncManager
 
 
@@ -82,6 +84,48 @@ def _manager(global_clients, database_service=None, registry=None):
 
 
 class StartupCheckTargetTests(unittest.TestCase):
+    def test_manager_defers_network_probes_but_keeps_migration_and_cleanup_order(self):
+        client = _Client("Hardcover")
+        events = []
+        migration = SimpleNamespace(migrate_legacy_data=lambda: events.append("migration"))
+
+        with patch.object(
+            SyncManager,
+            "cleanup_stale_jobs",
+            autospec=True,
+            side_effect=lambda manager: events.append("cleanup"),
+        ):
+            SyncManager(
+                sync_clients={"Hardcover": client},
+                migration_service=migration,
+                defer_network_startup_checks=True,
+            )
+
+        self.assertEqual(["migration", "cleanup"], events)
+        self.assertFalse(client.checked)
+
+    @patch("src.api.hardcover_client.time.sleep")
+    @patch("src.api.hardcover_client.requests.post")
+    def test_hardcover_long_limit_does_not_block_later_client_checks(self, mock_post, mock_sleep):
+        mock_post.return_value = SimpleNamespace(
+            status_code=429,
+            headers={"Retry-After": "23143"},
+            text="throttled",
+        )
+        hardcover = HardcoverClient(credentials={
+            "HARDCOVER_TOKEN": "startup-token", "HARDCOVER_ENABLED": "true",
+            "__allow_global_fallback__": False,
+        })
+        storygraph = _Client("StoryGraph")
+        manager = _manager({"Hardcover": hardcover, "StoryGraph": storygraph})
+
+        with patch.object(HardcoverClient, "_cooldowns", {}, create=True):
+            manager.startup_checks()
+
+        self.assertTrue(storygraph.checked)
+        mock_post.assert_called_once()
+        mock_sleep.assert_not_called()
+
     def test_admin_client_is_preferred_over_the_global_one(self):
         stale_global = _Client("Hardcover", fails="401 invalid_token")
         admin_client = _Client("Hardcover")
