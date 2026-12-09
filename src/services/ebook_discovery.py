@@ -242,7 +242,7 @@ def ebook_identity_keys(record: Any) -> set[str]:
         alias_key = ebook_key(alias_source, alias_id)
         if alias_key:
             keys.add(alias_key)
-    for path_field in ("path", "ebook_filename", "original_ebook_filename"):
+    for path_field in ("path", "source_path", "ebook_filename", "original_ebook_filename"):
         path_key = ebook_key("", path=_get(record, path_field))
         if path_key:
             keys.add(path_key)
@@ -322,6 +322,75 @@ def _legacy_basename(value):
     text = str(value).replace("\\\\", "/").strip()
     basename = posixpath.basename(text).casefold()
     return basename or None
+
+
+class PairedEbooks:
+    """Exact ebook identities claimed by this reader's audiobook pairs."""
+
+    def __init__(self, mapped_books=(), database=None, user_id=None):
+        books = [b for b in mapped_books if _get(b, "sync_mode") in (None, "audiobook")]
+        if database is not None and user_id is not None:
+            private = {_get(b, "abs_id"): _get(b, "ebook_source") for b in books
+                       if _get(b, "ebook_source") in {"BookOrbit", "BookFusion"}}
+            overrides = database.get_pair_ebook_id_overrides(user_id, private) if private else {}
+            for i, book in enumerate(books):
+                key = _get(book, "abs_id")
+                if key in overrides and overrides[key] != _get(book, "ebook_source_id"):
+                    fields = book if isinstance(book, dict) else vars(book)
+                    books[i] = dict(fields, ebook_source_id=overrides[key], ebook_source_file_id=None)
+        self.keys, _ = _mapped_identity_index(books)
+        self.editions = defaultdict(list)
+        for book in books:
+            source = normalize_ebook_source(_get(book, "ebook_source"))
+            key = ebook_key(source, _get(book, "ebook_source_id"))
+            if key and source in {"Booklore", "BookOrbit"}:
+                # Both providers can put multiple EPUBs under one book ID.
+                self.keys.discard(key)
+                names = {_get(book, field) for field in ("ebook_filename", "original_ebook_filename")}
+                self.editions[key].append((_string_or_none(_get(book, "ebook_source_file_id")), names - {None}))
+
+    def contains(self, candidate):
+        if not self.keys and not self.editions:
+            return False
+        keys = ebook_identity_keys(candidate)
+        groups = keys & self.editions.keys()
+        if not groups:
+            return bool(keys & self.keys)
+        file_id = _string_or_none(_get(candidate, "source_file_id"))
+        filename = _get(candidate, "ebook_filename", "name", "filename")
+        primary = _get(candidate, "primary_ebook")
+        for key in groups:
+            for paired_id, names in self.editions[key]:
+                if file_id is not None and paired_id is not None:
+                    if file_id == paired_id:
+                        return True
+                elif paired_id is None and isinstance(primary, bool):
+                    # An unpinned mapping follows the provider's primary EPUB through renames.
+                    if primary:
+                        return True
+                elif filename in names or (not names and paired_id is None):
+                    return True
+        return False
+
+    def filter_suggestion(self, suggestion):
+        """Filter before picking or scoring the top cached match, preserving the raw cache."""
+        matches = suggestion.get("matches") or []
+        eligible = []
+        for match in matches:
+            if self.contains(match):
+                continue
+            file_id = match.get("source_file_id")
+            provider = ebook_key(match.get("source"), match.get("source_id"))
+            if file_id is not None and (provider in self.editions or match.get("primary_ebook") is False):
+                # A sibling edition must survive the queue and hashing by file ID.
+                match = dict(match, ebook_source_file_id=str(file_id))
+            eligible.append(match)
+        return dict(suggestion, matches=eligible) if eligible or not matches else None
+
+    def cache_keys(self):
+        editions = {json.dumps([key, file_id]) if file_id is not None else key
+                    for key, files in self.editions.items() for file_id, _names in files}
+        return sorted(self.keys | editions)
 
 
 def _entry_fingerprint(record, exclude_local_files):

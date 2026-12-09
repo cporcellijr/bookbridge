@@ -18,7 +18,7 @@ def scan_library_suggestions(
     """Run one provider scan, retaining inverse discovery and legacy pair results."""
     web = _web_server()
     from copy import deepcopy
-    from src.services.ebook_discovery import build_discovery_snapshot, build_ebook_inventory
+    from src.services.ebook_discovery import PairedEbooks, build_discovery_snapshot, build_ebook_inventory
 
     attempted_at = web.time.time()
     persisted = web._load_persisted_suggestions_cache()
@@ -94,7 +94,8 @@ def scan_library_suggestions(
             "scanned_at": persisted.get("scanned_at", 0.0),
         }
 
-    mapped_books = list(service.database_service.get_all_books(user_id=web.get_current_user_id()) or [])
+    user_id = web.get_current_user_id()
+    mapped_books = list(service.database_service.get_all_books(user_id=user_id) or [])
     service.get_audiobooks_conditionally = lambda: audio_candidates
     original_ebook_loader = service.get_searchable_ebooks
     service.get_searchable_ebooks = lambda term: ebook_candidates if not term else original_ebook_loader(term)
@@ -129,6 +130,8 @@ def scan_library_suggestions(
         now=attempted_at,
     )
     snapshot["source_states"] = source_states
+    paired_ebooks = PairedEbooks(mapped_books, service.database_service, user_id)
+    snapshot["paired_ebook_keys"] = paired_ebooks.cache_keys()
     cached_suggestions = deepcopy(cached_suggestions_by_abs or {})
     cached_no_match = list(cached_no_match_abs_ids or [])
     cached_suggestions, cached_no_match, invalidated = web._invalidate_suggestions_pair_cache(
@@ -142,6 +145,7 @@ def scan_library_suggestions(
         cached_suggestions_by_abs=cached_suggestions,
         cached_no_match_abs_ids=cached_no_match,
         progress_callback=progress_callback,
+        mapped_books=mapped_books, paired_ebooks=paired_ebooks,
     )
     try:
         clients = web.uc()
@@ -376,6 +380,7 @@ def _auto_match_suggestions(results: object, user_id: int | None) -> object:
                 audio_provider_file_id=suggestion.get('audio_provider_file_id'),
                 ebook_source=top.get('source'),
                 ebook_source_id=str(top.get('source_id')) if top.get('source_id') is not None else None,
+                ebook_source_file_id=top.get('ebook_source_file_id'),
                 kosync_doc_id=kosync_doc_id,
                 user_id=user_id,
             )

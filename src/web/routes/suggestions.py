@@ -2,6 +2,7 @@
 
 from typing import Any
 
+from src.services.ebook_discovery import PairedEbooks
 
 _WEB_MODULE = None
 
@@ -170,11 +171,10 @@ def suggestions_page():
             return web._match_queue_response()
 
         elif action == 'add_many_to_queue':
-            if web.request.form.get('bulk_kind') == 'ebook_only':
-                from src.api.suggestions_redesign import _current_inputs, _project
+            from src.api.suggestions_redesign import _current_inputs, _project
 
-                user_id = web.get_current_user_id()
-                persisted, mapped, queue, ignored = _current_inputs(web, user_id)
+            persisted, mapped, queue, ignored = _current_inputs(web, web.get_current_user_id())
+            if web.request.form.get('bulk_kind') == 'ebook_only':
                 projection = _project(
                     web, persisted, mapped, queue, ignored,
                     tab='ebook_only', filters={}, sort='series',
@@ -216,12 +216,12 @@ def suggestions_page():
 
             keys = web.request.form.getlist('bridge_keys')
             seen_generation = web.request.form.get('generation')
-            if seen_generation is not None:
-                from src.services.suggestions_view import _pair_scan
-                if seen_generation != str(_pair_scan(web._load_persisted_suggestions_cache()).get("generation")):
-                    return web.jsonify({"error": "stale_generation"}), 409
-            suggestions_state = web._rehydrate_suggestions_state_from_cache(suggestions_state)
-            cache_by_abs = suggestions_state.get('scan_cache_by_abs', {}) or {}
+            if seen_generation is None:
+                persisted = web._rehydrate_suggestions_state_from_cache(suggestions_state)
+            pairs = _project(web, persisted, mapped, queue, ignored, tab="pairs", filters={}, sort="series")
+            if seen_generation is not None and seen_generation != str(pairs["generation"]):
+                return web.jsonify({"error": "stale_generation"}), 409
+            cache_by_abs = {entry["bridge_key"]: entry for entry in pairs["entries"]}
 
             # "Add all exact" is rechecked here rather than trusting the page's list.
             exact_only = web.request.form.get('bulk_intent') == 'exact'
@@ -238,7 +238,10 @@ def suggestions_page():
                 if not suggestion:
                     skipped_missing += 1
                     continue
-                block = web._suggestion_bulk_block(suggestion)
+                if suggestion["queued"]:
+                    already_queued += 1
+                    continue
+                block = suggestion["bulk_block_reason"]
                 # A tie needs the ebook picked on the card, even for a selected audiobook.
                 if block and (exact_only or block == 'tie'):
                     skipped_manual += 1
@@ -380,7 +383,9 @@ def suggestions_page():
     if isinstance(companion_keys, set):
         scan_results = [item for item in scan_results
                         if (item.get('bridge_key') or item.get('abs_id')) not in companion_keys]
-    for book in web.database_service.get_all_books(user_id=web.get_current_user_id()):
+    user_id = web.get_current_user_id()
+    mapped_books = web.database_service.get_all_books(user_id=user_id)
+    for book in mapped_books:
         abs_id = str(getattr(book, 'abs_id', '') or '').strip()
         if abs_id:
             active_suggestion_keys.add(abs_id)
@@ -464,6 +469,8 @@ def suggestions_page():
     from src.api.suggestions_redesign import suggestions_tab_counts
 
     template_name = web.ui_template('suggestions.html')
+    paired_ebooks = PairedEbooks(mapped_books, web.database_service, user_id)
+    scan_results = [filtered for item in scan_results if (filtered := paired_ebooks.filter_suggestion(item))]
     return web.render_template(
         template_name,
         discover_process_summary=(web.session.pop('discover_process_summary', None)

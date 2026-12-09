@@ -731,7 +731,7 @@ class BookOrbitClient:
                     from src.utils.provider_ebook_files import ebook_files
                     for file in ebook_files(self.get_book_detail(hit.get("id")), "BookOrbit"):
                         out.append(dict(enriched, fileName=file["filename"],
-                                        sourceFileId=file["id"], ebookFileId=file["id"]))
+                                        sourceFileId=file["id"], ebookFileId=file["id"], primaryEbook=file["primary"]))
                 else:
                     out.append(enriched)
             elif strict:
