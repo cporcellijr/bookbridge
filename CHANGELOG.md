@@ -20,8 +20,13 @@ All notable changes to BookBridge will be documented in this file.
 
 ### Fixed
 
-- **Hardcover rate limits no longer stall startup or syncs (#658).** Startup connection probes run in the background after synchronous migration and stale-job cleanup. Long `Retry-After` responses pause requests for that token and resume automatically; other clients continue their checks.
 - **OpenAI-compatible recaps and match judges handle reasoning models.** BookBridge asks providers to turn reasoning off when supported. If reasoning still cuts a reply short, it can retry with a larger budget and remember what worked for that server and model. Contributed by [@jeffhammett](https://github.com/jeffhammett) in #657.
+
+## [7.16.1] - 2026-12-09
+
+### Fixed
+
+- **Hardcover rate limits no longer block startup.** BookBridge opens the admin panel while integration connection checks run in the background. A long Hardcover retry delay pauses requests for the affected token until that delay expires. [#658](https://github.com/cporcellijr/bookbridge/issues/658)
 
 ## [7.16.0] - 2026-12-07
 
