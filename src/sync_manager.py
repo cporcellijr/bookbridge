@@ -224,7 +224,8 @@ class SyncManager:
                  epub_cache_dir=None,
                  data_dir=None,
                  books_dir=None,
-                 user_client_registry=None):
+                 user_client_registry=None,
+                 defer_network_startup_checks: bool = False):
 
         logger.info("=== Sync Manager Starting ===")
         # Multi-user: builds per-user client bundles for per-user sync cycles.
@@ -312,7 +313,11 @@ class SyncManager:
         self._tracker_cooldown_timers_lock = threading.Lock()
 
         self._setup_sync_clients(sync_clients)
-        self.startup_checks()
+        if not defer_network_startup_checks:
+            self.startup_checks()
+        if self.migration_service:
+            logger.info("🔄 Checking for legacy data to migrate...")
+            self.migration_service.migrate_legacy_data()
         self.cleanup_stale_jobs()
 
     def _same_timeline_position(self, config: dict, first: str, second: str) -> bool:
@@ -1828,7 +1833,8 @@ class SyncManager:
 
         return [(name, per_user.get(name, client)) for name, client in global_clients.items()]
 
-    def startup_checks(self):
+    def startup_checks(self) -> None:
+        """Verify configured service connections without blocking app setup."""
         # Check configured sync clients
         for client_name, client in self._startup_check_targets():
             try:
@@ -1880,11 +1886,6 @@ class SyncManager:
                     logger.warning("⚠️ ABS ebook methods missing - ebook search may not work")
             except Exception as e:
                 logger.warning(f"⚠️ ABS ebook check failed: {e}", exc_info=True)
-
-        # Run the one-time migration.
-        if self.migration_service:
-            logger.info("🔄 Checking for legacy data to migrate...")
-            self.migration_service.migrate_legacy_data()
 
         # Clean up orphaned cache files.
         # DISABLED: Current logic is too aggressive (deletes original_ebook_filename for linked books).

@@ -13,6 +13,9 @@ Key features:
 
 import os
 import logging
+import hashlib
+import math
+import threading
 import time
 from typing import Any, Optional, Dict, List
 from datetime import date
@@ -31,6 +34,10 @@ class HardcoverRateLimitError(Exception):
 
 
 class HardcoverClient:
+    _LONG_RETRY_THRESHOLD_SECONDS = 10.0
+    _cooldowns: dict[str, float] = {}
+    _cooldowns_lock = threading.Lock()
+
     def __init__(self, credentials: dict = None):
         self._creds = credentials  # multi-user: per-user HARDCOVER_TOKEN
         self.api_url = "https://api.hardcover.app/v1/graphql"
@@ -163,11 +170,34 @@ class HardcoverClient:
         if retry_after:
             try:
                 delay = float(retry_after)
-                if delay > 0:
+                if math.isfinite(delay) and delay > 0:
                     return delay
             except (TypeError, ValueError):
                 pass
         return float(2 ** (attempt - 1))
+
+    def _cooldown_key(self) -> str:
+        """Share cooldowns across client instances without retaining credentials."""
+        return hashlib.sha256((self.token or "").encode("utf-8")).hexdigest()
+
+    def _cooldown_remaining(self) -> float:
+        key = self._cooldown_key()
+        with self._cooldowns_lock:
+            remaining = self._cooldowns.get(key, 0.0) - time.monotonic()
+            if remaining <= 0:
+                self._cooldowns.pop(key, None)
+                return 0.0
+            return remaining
+
+    def _start_cooldown(self, seconds: float) -> None:
+        if not math.isfinite(seconds) or seconds <= 0:
+            return
+        key = self._cooldown_key()
+        with self._cooldowns_lock:
+            deadline = time.monotonic() + seconds
+            if not math.isfinite(deadline):
+                return
+            self._cooldowns[key] = max(self._cooldowns.get(key, 0.0), deadline)
 
     def is_configured(self):
         # Hardcover and StoryGraph are independent now — each is gated solely by its
@@ -199,6 +229,13 @@ class HardcoverClient:
 
         try:
             for attempt in range(1, max_attempts + 1):
+                cooldown = self._cooldown_remaining()
+                if cooldown:
+                    if is_read_only:
+                        raise HardcoverRateLimitError(
+                            f"Hardcover request skipped during rate-limit cooldown ({cooldown:.0f}s remaining)"
+                        )
+                    return None
                 response = requests.post(
                     self.api_url,
                     json={"query": query, "variables": variables or {}},
@@ -219,20 +256,28 @@ class HardcoverClient:
                         )
                     return None
 
-                if response.status_code == 429 and is_read_only:
-                    if attempt < max_attempts:
-                        delay = self._get_retry_delay(response, attempt)
-                        logger.warning(
-                            "⚠️ Hardcover rate limited read query. Retrying in %.1fs (attempt %d/%d).",
-                            delay,
-                            attempt,
-                            max_attempts,
+                if response.status_code == 429:
+                    delay = self._get_retry_delay(response, attempt)
+                    if delay > self._LONG_RETRY_THRESHOLD_SECONDS:
+                        self._start_cooldown(delay)
+                        logger.warning("⚠️ Hardcover rate limited; pausing requests for %.1fs.", delay)
+                        if is_read_only:
+                            raise HardcoverRateLimitError(
+                                f"Hardcover read query throttled; requests paused for {delay:.0f}s"
+                            )
+                    if is_read_only:
+                        if attempt < max_attempts:
+                            logger.warning(
+                                "⚠️ Hardcover rate limited read query. Retrying in %.1fs (attempt %d/%d).",
+                                delay,
+                                attempt,
+                                max_attempts,
+                            )
+                            time.sleep(delay)
+                            continue
+                        raise HardcoverRateLimitError(
+                            f"Hardcover read query throttled after {max_attempts} attempts"
                         )
-                        time.sleep(delay)
-                        continue
-                    raise HardcoverRateLimitError(
-                        f"Hardcover read query throttled after {max_attempts} attempts"
-                    )
 
                 # Hardcover's beta API returns transient 5xx in long clusters (measured
                 # 4/20 success with a 12-request failure streak on 2026-08-20), and
@@ -244,6 +289,10 @@ class HardcoverClient:
                     and attempt < max_attempts
                 ):
                     delay = self._get_retry_delay(response, attempt)
+                    if delay > self._LONG_RETRY_THRESHOLD_SECONDS:
+                        self._start_cooldown(delay)
+                        logger.warning("Hardcover server unavailable; pausing requests for %.1fs.", delay)
+                        return None
                     logger.debug(
                         "Hardcover returned %s on a read query. Retrying in %.1fs (attempt %d/%d).",
                         response.status_code,
@@ -253,6 +302,11 @@ class HardcoverClient:
                     )
                     time.sleep(delay)
                     continue
+
+                if 500 <= response.status_code < 600:
+                    delay = self._get_retry_delay(response, attempt)
+                    if delay > self._LONG_RETRY_THRESHOLD_SECONDS:
+                        self._start_cooldown(delay)
 
                 status = response.status_code
                 if status in (401, 403):
