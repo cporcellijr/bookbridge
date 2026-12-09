@@ -457,10 +457,29 @@ class ClientPoller:
             total_checked += self._poll_client_for_user(
                 client_name, sync_client, user_id, active_books, wait_for_settle
             )
+            if client_name == 'Kindle' and user_id is not None:
+                self._send_new_matches_to_kindle(user_id, sync_client)
 
         logger.debug(
             f"📡 {client_name} poll: checked {total_checked} across {len(targets)} target(s)"
         )
+
+    def _send_new_matches_to_kindle(self, user_id: int, sync_client) -> None:
+        """"Send new matches to my Kindle": send this reader's newly claimed books in the background."""
+        from src.services import kindle_discovery
+        from src.utils.user_context import reset_current_user_id, set_current_user_id
+
+        def run() -> None:
+            token = set_current_user_id(user_id)
+            try:
+                kindle_discovery.send_new_matches(self._db, sync_client.ebook_parser, user_id)
+            except Exception as e:
+                logger.debug(f"ClientPoller: Kindle new-match send failed for user {user_id}: {e}", exc_info=True)
+            finally:
+                reset_current_user_id(token)
+
+        # One send run per reader: a tick during a slow run returns at once.
+        threading.Thread(target=run, daemon=True).start()
 
     def _self_write_window(self, client_name: str) -> int:
         """Self-write lookback covering one full poll gap for this client.

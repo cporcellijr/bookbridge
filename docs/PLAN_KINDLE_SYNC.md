@@ -180,7 +180,7 @@ Evidence is captured as log lines and read-backs. Test positions are reset after
 - An upload receipt under the reader's device cache records the submission before the final request and retains a known SKU while linking is pending. A repeat with a known SKU retries the link. If Amazon's response is lost, the reader can explicitly retry after an hour after checking their Kindle library. A send already submitted to Amazon can finish if the reader disconnects while it is in flight.
 - `POST /api/kindle/send/<abs_id>` saves the link and unopened state together. A sent document answers 404 until it is first opened on the Kindle, however long that takes; until then it logs "waiting to be opened" (INFO), never "no longer in the library" (found live 2026-12-08: five unopened sends would have warned after the original one-hour limit). Opening the document once supplies the GUID needed for writes. The next Kindle check or **Sync Now** can fill the Kindle from the reader's existing position while the other apps are settled. That initial handoff writes only to Kindle. The opening position becomes ordinary reading progress when the reader moves it or BookBridge confirms its write.
 
-### Phase 7: send books without opening each one (proposed 2026-12-08, awaiting owner approval)
+### Phase 7: send books without opening each one (approved and built 2026-12-08, not live-tested)
 
 Both parts reuse `kindle_discovery.send_book` unchanged, so its refusals, the durable send receipt, the "uncertain" block and the sent-document placeholder apply to every automatic send.
 
@@ -193,6 +193,15 @@ Both parts reuse `kindle_discovery.send_book` unchanged, so its refusals, the du
 **Tests:** eligibility (claimed-after cut-off, active, EPUB, linked/suggested/receipt excluded), ordering and limit, stop on auth/throttle, poller hook only with the setting on and a connected Kindle, the setting's on/off writes `…_SINCE`, backfill route auth/preview/confirm/progress, both settings spellings (`true`/`on`).
 
 **Deploy:** restart (new per-user settings bootstrap on boot; no migration).
+
+**As built:**
+- `KINDLE_SEND_ON_MATCH_SINCE` is stamped by the per-user save (`_apply_user_integrations`) whenever the box is on without a valid start time, and cleared when it is off, so switching it off and on again never sends books added while it was off. It is not a field (not in `PER_USER_FIELD_GROUPS`) and is read straight from the reader's own credentials, so it needs no `CONNECT_MANAGED_KEYS` entry.
+- A book with no claim time is never "new". `active` is `Book.status` (`get_books_by_status('active', user_id=…)`).
+- The hook runs in `ClientPoller._poll_client` after each reader's Kindle poll, on a background thread; it only exists while `KINDLE_POLL_MODE` is `custom` (the default). Counting: `sent`; `failed` = failed, uncertain or sent-but-not-linked; everything else `skipped`. A sign-in refusal or throttling stops the run and logs through the persistent-condition logger.
+- Codex review fixes (2026-12-08): a book BookBridge sent keeps a `sent-<sha256(abs_id)>` marker in the device's cache folder, so removing and re-adding it never uploads it again (the book page can still send it). Connecting a Kindle and the share-all bulk claim of a re-enabled reader restart the `…_SINCE` clock (`restart_send_on_match`); a disconnect forgets the last discovery result. Only uploads count toward the limits: refused books are skipped and the run goes on. An uncertain send stops the run like auth/throttling. The automatic path pauses for an hour after auth/throttling; a book Amazon refused is not retried by send runs for a day (in memory). Owner default: claims the reader did not make by hand (share-all fan-out of a new match, KOReader auto-claim, shelf watch) count as books added.
+- Two readers who connect the same Amazon account each send their own copy: links and send records are per reader.
+- Not handled: `migrate_book_data` moves links but not receipts/markers (keyed by the old abs_id).
+- Backfill routes: `GET /api/kindle/send-missing` (preview list + run state), `POST /api/kindle/send-missing` (409 until a discovery run for the current device finished with nothing left unchecked, or while new matches are being sent; 202 when started or already running; `?books=0` returns the run state only). The page confirms with a dialog listing the books.
 
 ### Later
 

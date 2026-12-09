@@ -1,5 +1,6 @@
 """Per-reader integration save, test-credential and shared-library helpers, moved from web_server."""
 
+import time
 from importlib import import_module
 
 _WEB_MODULE = None
@@ -78,6 +79,12 @@ def _apply_user_integrations(user_id):
             return error
         if not any(str(item.get('id')) == destination for item in libraries):
             return 'Selected audiobook destination library is not accessible for scanning.'
+    # "Send new matches to my Kindle" sends only books claimed after it was switched on (cleared when off).
+    from src.services.kindle_discovery import send_on_match_since
+    if values.get('KINDLE_SEND_ON_MATCH') != 'true':
+        values['KINDLE_SEND_ON_MATCH_SINCE'] = ''
+    elif send_on_match_since(web.database_service, user_id) is None:
+        values['KINDLE_SEND_ON_MATCH_SINCE'] = str(time.time())
     web.database_service.set_user_credentials(user_id, values)
     _after_user_integrations_saved(user_id)
     return None
@@ -228,6 +235,10 @@ def _share_library_with_new_user(new_user, returning: bool = False) -> int:
     kind = "re-enabled" if returning else "new"
     try:
         linked = web.database_service.backfill_user_books_for_user(new_user.id)
+        if linked:
+            # A bulk claim is not the reader adding books: don't send them all to the Kindle.
+            from src.services.kindle_discovery import restart_send_on_match
+            restart_send_on_match(web.database_service, new_user.id)
         web.logger.info(
             "🔗 Shared %d existing book(s) with %s user '%s' (share-all-books enabled)",
             linked, kind, web.sanitize_log_data(new_user.username),
