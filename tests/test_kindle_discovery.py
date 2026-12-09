@@ -1,12 +1,14 @@
 """Stock Kindle Phase 3: links between a reader's Kindle documents and their books."""
 
+import json
 import os
 import random
 import shutil
 import tempfile
+import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import sqlalchemy as sa
@@ -14,7 +16,7 @@ from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
 
-from src.api.kindle_client import KindleError, KindleRateLimited
+from src.api.kindle_client import KindleError, KindleRateLimited, KindleSendUncertain
 from src.db.database_service import DatabaseService
 from sqlalchemy.exc import IntegrityError
 
@@ -106,6 +108,9 @@ class _Base(unittest.TestCase):
         self._connect(self.reader.id)
         self.parser = _Parser({"harbor.epub": BOOK_TEXT, "storm.epub": OTHER_TEXT},
                               {"harbor.epub": "Ann Writer", "storm.epub": "Bo Teller"})
+        self.parser.resolve_book_path = lambda name: Path(self.tmp) / name
+        self.parser.search_dirs = lambda: [Path(self.tmp)]
+        self.parser.epub_cache_dir = None
         self._book("harbor", "The Silent Harbor", "harbor.epub")
         self._book("storm", "Storm Season", "storm.epub")
 
@@ -475,6 +480,161 @@ class KindleLinksMigrationTest(unittest.TestCase):
         self.assertIn("user_kindle_links", sa.inspect(self.engine).get_table_names())
 
 
+SENT_DOC = "38FD3B47052C47E2AF47793F7CAD4411"
+
+
+def _write_epub(path: Path, title: str, author: str) -> Path:
+    import zipfile
+
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr("mimetype", "application/epub+zip")
+        zf.writestr("META-INF/container.xml", '<?xml version="1.0"?><container version="1.0" '
+                    'xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles>'
+                    '<rootfile full-path="content.opf" media-type="application/oebps-package+xml"/>'
+                    '</rootfiles></container>')
+        zf.writestr("content.opf", '<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" '
+                    'version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
+                    f'<dc:title>{title}</dc:title><dc:creator>{author}</dc:creator></metadata></package>')
+    return path
+
+
+class _Sender:
+    """Stands in for KindleClient: records each send and returns ``SENT_DOC`` (or raises ``error``)."""
+
+    def __init__(self, error=None, after_slot=None, after_send=None):
+        self.error, self.sent = error, []
+        self.after_slot, self.after_send = after_slot, after_send
+
+    def __call__(self, creds):
+        self.creds = creds
+        return self
+
+    def send_document(self, handle, size, title, author, *, before_send):
+        if self.after_slot:
+            self.after_slot()
+        if not before_send():
+            raise KindleError("send cancelled")
+        self.sent.append((Path(handle.name).name, title, author))
+        if self.error:
+            raise self.error
+        if self.after_send:
+            self.after_send()
+        return SENT_DOC
+
+
+class KindleSendTest(_Base):
+    def setUp(self):
+        super().setUp()
+        self._send_state = set(kindle_discovery._sending)
+        kindle_discovery._sending.clear()
+        _write_epub(Path(self.tmp) / "harbor.epub", "The Silent Harbor: A Novel", "Ann Writer")
+        self.parser.resolve_book_path = self._resolve
+
+    def tearDown(self):
+        kindle_discovery._sending.clear()
+        kindle_discovery._sending.update(self._send_state)
+        super().tearDown()
+
+    def _resolve(self, name):
+        path = Path(self.tmp) / name
+        if not path.exists():
+            raise FileNotFoundError(name)
+        return path
+
+    def _send(self, sender, abs_id="harbor", user_id=None, **kwargs):
+        with patch.object(kindle_discovery, "KindleClient", sender):
+            return kindle_discovery.send_book(self.svc, self.parser, user_id or self.reader.id, abs_id, **kwargs)
+
+    def test_sends_the_epub_and_links_the_new_document(self):
+        sender = _Sender()
+        self.assertEqual(self._send(sender), {"status": "sent", "doc_id": SENT_DOC})
+        self.assertEqual(sender.sent, [("harbor.epub", "The Silent Harbor: A Novel", "Ann Writer")])
+        self.assertEqual(sender.creds["device_serial"], SERIAL)
+        self.assertEqual(self._links(), {SENT_DOC: ("harbor", "linked")})
+        state = self.svc.get_state("harbor", "kindle", user_id=self.reader.id)
+        self.assertEqual(json.loads(state.locator_json),
+                         {"kindle_doc": f"{SERIAL}:{SENT_DOC}", kindle_discovery.SENT_MARKER: True})
+        self.assertIsNone(self.svc.get_state("harbor", "kindle", user_id=self.other.id))
+
+    def test_prefers_the_original_epub_and_falls_back_to_the_library_title(self):
+        (Path(self.tmp) / "bare.epub").write_bytes(b"not a zip")
+        self.svc.save_book(Book(abs_id="harbor", abs_title="The Silent Harbor", ebook_filename="harbor.epub",
+                                original_ebook_filename="bare.epub"))
+        sender = _Sender()
+        self.assertEqual(self._send(sender)["status"], "sent")
+        self.assertEqual(sender.sent, [("bare.epub", "The Silent Harbor", "")])
+
+    def test_refuses_without_sending(self):
+        (Path(self.tmp) / "storm.mobi").write_bytes(b"x")
+        self.svc.save_book(Book(abs_id="mobi", abs_title="Mobi", ebook_filename="storm.mobi"))
+        self.svc.link_user_book(self.reader.id, "mobi")
+        sender = _Sender()
+        cases = (("not_connected", "harbor", self.other.id), ("not_found", "missing", None),
+                 ("no_epub", "storm", None), ("no_epub", "mobi", None))
+        for status, abs_id, user_id in cases:
+            with self.subTest(status=status, abs_id=abs_id):
+                self.assertEqual(self._send(sender, abs_id, user_id), {"status": status})
+        self.svc.save_kindle_link(self.reader.id, DOC, "harbor", SERIAL, "linked")
+        self.assertEqual(self._send(sender), {"status": "already_linked"})
+        kindle_discovery._sending.add((self.reader.id, "storm"))
+        self.assertEqual(self._send(sender, "storm"), {"status": "running"})
+        self.assertEqual(sender.sent, [])
+
+    def test_a_failed_send_links_nothing_and_frees_the_book(self):
+        failing = _Sender(error=KindleError("Amazon returned HTTP 500"))
+        with self.assertLogs("src.services.kindle_discovery", "WARNING"):
+            result = self._send(failing)
+        self.assertEqual(result, {"status": "failed", "reason": "amazon"})
+        self.assertEqual(self._links(), {})
+        self.assertEqual(kindle_discovery._sending, set())
+        self.assertIsNone(self.svc.get_state("harbor", "kindle", user_id=self.reader.id))
+        self.assertEqual(self._send(_Sender())["status"], "sent")
+
+    def test_a_refused_link_retries_the_existing_document_without_resending(self):
+        sender = _Sender()
+        with patch.object(self.svc, "save_kindle_link", return_value=None):
+            self.assertEqual(self._send(sender), {"status": "not_linked", "doc_id": SENT_DOC})
+        self.assertEqual(self._send(sender), {"status": "sent", "doc_id": SENT_DOC})
+        self.assertEqual(len(sender.sent), 1)
+
+    def test_an_uncertain_send_requires_a_cooldown_and_an_explicit_retry(self):
+        sender = _Sender(error=KindleSendUncertain("final reply lost"))
+        with self.assertLogs("src.services.kindle_discovery", "WARNING"):
+            self.assertEqual(self._send(sender), {"status": "uncertain"})
+        self.assertEqual(self._send(sender, retry_uncertain=True), {"status": "uncertain", "can_retry": False})
+        future = time.time() + kindle_discovery.SENT_GRACE_SECONDS + 1
+        with patch.object(kindle_discovery.time, "time", return_value=future):
+            self.assertEqual(self._send(sender), {"status": "uncertain", "can_retry": True})
+            self.assertEqual(len(sender.sent), 1)
+            sender.error = None
+            self.assertEqual(self._send(sender, retry_uncertain=True)["status"], "sent")
+        self.assertEqual(len(sender.sent), 2)
+
+    def test_a_reconnect_during_upload_cancels_submission(self):
+        sender = _Sender(after_slot=lambda: self._connect(self.reader.id, OTHER_SERIAL))
+        with self.assertLogs("src.services.kindle_discovery", "WARNING"):
+            self.assertEqual(self._send(sender)["status"], "failed")
+        self.assertEqual(sender.sent, [])
+        self.assertEqual(self._links(), {})
+
+    def test_a_rematch_before_local_linking_stops_the_old_ebook_from_linking(self):
+        def rematch():
+            self.svc.save_book(Book(abs_id="harbor", abs_title="The Silent Harbor", ebook_filename="other.epub"))
+
+        sender = _Sender(after_send=rematch)
+        with self.assertLogs("src.services.kindle_discovery", "WARNING"):
+            self.assertEqual(self._send(sender)["status"], "not_linked")
+            self.assertEqual(self._send(sender)["status"], "not_linked")
+        self.assertEqual(len(sender.sent), 1)
+        self.assertEqual(self._links(), {})
+
+    def test_a_suggestion_blocks_a_duplicate_send(self):
+        self.svc.save_kindle_link(self.reader.id, DOC, "harbor", SERIAL, "suggested")
+        sender = _Sender()
+        self.assertEqual(self._send(sender)["status"], "suggested")
+        self.assertEqual(sender.sent, [])
+
+
 class KindleDiscoveryRoutesTest(_Base):
     def setUp(self):
         super().setUp()
@@ -591,6 +751,64 @@ class KindleDiscoveryRoutesTest(_Base):
                 self.assertIn("function renderKindleLinks(links)", html)
                 self.assertIn('linked: "Linked"', html)
 
+
+    def _show_kindle(self):
+        import src.web_server as ws
+        bundle = Mock()
+        bundle.sync_clients = {"Kindle": Mock(is_configured=Mock(return_value=True))}
+        ws.container.user_client_registry().get_clients.return_value = bundle
+
+    def test_send_route_sends_the_book_and_links_it(self):
+        _write_epub(Path(self.tmp) / "harbor.epub", "The Silent Harbor", "Ann Writer")
+        self.parser.resolve_book_path = lambda name: Path(self.tmp) / name
+        fake = _Sender()
+        with patch.object(kindle_discovery, "KindleClient", fake):
+            resp = self.client.post("/api/kindle/send/harbor")
+            again = self.client.post("/api/kindle/send/harbor")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json()["doc_id"], SENT_DOC)
+        self.assertEqual(self._links(), {SENT_DOC: ("harbor", "linked")})
+        self.assertEqual((again.status_code, again.get_json()["status"]), (409, "already_linked"))
+        self.assertEqual(len(fake.sent), 1)
+
+    def test_send_route_refusals(self):
+        with patch.object(kindle_discovery, "KindleClient", _Sender()) as fake:
+            self.svc.save_book(Book(abs_id="theirs", abs_title="Theirs", ebook_filename="t.epub"))
+            self.svc.link_user_book(self.other.id, "theirs")
+            self.svc.unlink_user_book(self.reader.id, "theirs")
+            self.assertEqual(self.client.post("/api/kindle/send/theirs").status_code, 403)
+            resp = self.client.post("/api/kindle/send/storm")
+            self.assertEqual((resp.status_code, resp.get_json()["status"]), (400, "no_epub"))
+            self.client.post("/logout")
+            self.assertEqual(self.client.post("/api/kindle/send/harbor").status_code, 401)
+        self.assertEqual(fake.sent, [])
+
+    def _page(self, mode):
+        self.svc.set_user_credentials(self.reader.id, {"UI_MODE": mode})
+        self.parser.cached_book_path = lambda name: None
+        self.parser.resolve_book_path = lambda name: None
+        resp = self.client.get("/book/harbor" if mode == "new" else "/")
+        self.assertEqual(resp.status_code, 200)
+        return resp.get_data(as_text=True)
+
+    def test_book_pages_offer_send_to_kindle_until_the_book_is_linked(self):
+        self._show_kindle()
+        for mode in ("new", "classic"):
+            with self.subTest(mode):
+                html = self._page(mode)
+                self.assertIn('sendToKindle("harbor", this)', html)
+                self.assertIn("function sendToKindle(absId, el, retry = false)", html)
+        self.svc.save_kindle_link(self.reader.id, SENT_DOC, "harbor", SERIAL, "linked")
+        for mode, linked_marker in (("new", 'data-service="kindle"'), ("classic", "Syncs with your Kindle")):
+            with self.subTest(mode, linked=True):
+                html = self._page(mode)
+                self.assertNotIn('sendToKindle("harbor", this)', html)
+                self.assertIn(linked_marker, html)
+
+    def test_book_pages_hide_kindle_without_a_connected_kindle(self):
+        for mode in ("new", "classic"):
+            with self.subTest(mode):
+                self.assertNotIn('sendToKindle("harbor", this)', self._page(mode))
 
 if __name__ == "__main__":
     unittest.main()

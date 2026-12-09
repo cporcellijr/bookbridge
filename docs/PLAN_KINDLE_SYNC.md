@@ -1,6 +1,6 @@
 # Plan: stock Kindle sync (Send-to-Kindle documents)
 
-Status: **Phase 1 committed 2026-12-08** (`b01ffa4b`; `src/api/kindle_client.py`, `src/utils/mobi_text.py`, `tests/test_kindle_client.py`; branch `feature/kindle-sync`, worktree `bb-wt-kindle-sync`, not pushed). Live read + download through the new client match the spike. **Phase 2 committed `c5dddb17` and live-verified 2026-12-08** (owner connected from Account > Integrations; Test listed 3 documents); Phases 1+2 in local dev, not pushed. **Phase 3 built 2026-12-08** (links + discovery; not committed, not live-verified). Phases 4–5 not started.
+Status: Phases 1–5 are on local dev and verified live for the owner. Phase 6 adds Send to Kindle from the book page. Token longevity and request rate are still being observed.
 
 ## Goal
 
@@ -163,15 +163,31 @@ Tests, with no network:
 
 Evidence is captured as log lines and read-backs. Test positions are reset afterwards.
 
-### Later (not in this plan)
+**Results (2026-12-08, live, owner's Kindle):**
+- Restart: 3 Kindle settings bootstrapped, poller "Kindle: 300s". First check recorded both linked documents as starting points; one sat at 0.00% while its book was at 82% elsewhere, so the starting-point rule prevented a rewind of every service.
+- Kindle → others: Kindle at offset 31177 (6.46%, passage confirmed on the device) filled KoSync and BookOrbit, which had no position (same paragraph).
+- KOReader → Kindle (forward, a chapter): written at the chapter's first block (offset 65719, 16.42%; KOReader 17.26% page-based, BookOrbit 16.41%), confirmed by read-back; the Kindle landed on the right paragraph, but only after the owner chose sync on the Kindle (no prompt on open).
+- Audio → Kindle: a BookOrbit audiobook position (82.5%) was written to the other linked document (0% → 82.94%), matching KoSync/BookOrbit.
+- Own-write echo: the Kindle reading back BookBridge's write was excluded from leader selection.
+- Backward: not tested. KoSync ignores a lower position from a device ("awaiting fresh forward reading"), so KOReader cannot drive it; owner dropped the step.
+- Found: after the Kindle lands on a written block it saves its own page position a few hundred bytes later; when KoSync's page-based percentage still leads, the discrepancy re-sync writes the block start again (a small backward write, logged). The same re-sync rewrites an unchanged Kindle target. Harmless, but redundant Amazon calls; fix: skip the write when the Kindle already sits at or just past the target in the same block.
+- Step 4 (token longevity, request rate over a few days) is still open.
 
-- **BookBridge sends books to Kindle.** There is no email (SMTP) code in BookBridge today, so this needs either SMTP settings or Amazon's web uploader (unverified). For v1, readers keep sending books themselves.
+### Phase 6: Send to Kindle
+
+- A signed-in reader can send a local EPUB from a book they claim. Classic and New offer the action on active EPUB mappings with no linked or suggested Kindle document. The send route verifies the file exists inside a library or cache root. It prefers the original EPUB and takes its title and first author from EPUB metadata.
+- The Kindle app API at `kd.amazon.com` allocates an upload slot. BookBridge streams up to 200 MiB from the same open file to the verified `zme-caps.amazon.com` HTTPS origin, using a separate session and rejecting redirects. After rechecking the reader, device and file, it submits the slot for archiving without target devices. The signed requests use the existing device key and raw PKCS#1 v1.5 padding over the SHA-256 digest. The returned SKU identifies the personal document.
+- An upload receipt under the reader's device cache records the submission before the final request and retains a known SKU while linking is pending. A repeat with a known SKU retries the link. If Amazon's response is lost, the reader can explicitly retry after an hour after checking their Kindle library. A send already submitted to Amazon can finish if the reader disconnects while it is in flight.
+- `POST /api/kindle/send/<abs_id>` saves the link and unopened state together. The first successful position is a follower until it moves or receives a confirmed position from another service. A recent unopened document that answers 404 shows "still being prepared." Opening the document once supplies the GUID needed for writes.
+
+### Later
+
 - **Highlights and notes.** The same sidecar carries them, and the write rules are known from the prior art. They would go through the annotation hub.
 - **Store purchases.** Reading the position works for them too, but turning it into text would need the book's content. Not planned.
 
 ## Deploy
 
-Phases 1, 2 and 4: restart. Phase 3: migration + restart (start.sh runs `alembic upgrade head`). No rebuild; no new dependencies.
+Phases 1, 2, 4 and 6: restart. Phase 3: migration + restart (start.sh runs `alembic upgrade head`). No rebuild; no new dependencies.
 
 ## Found while building Phase 1 (live, 2026-12-08)
 

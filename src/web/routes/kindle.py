@@ -47,6 +47,7 @@ def register(app: Any, web_module: Any) -> None:
     app.add_url_rule('/api/kindle/discover', 'api_kindle_discover', api_kindle_discover, methods=['POST'])
     app.add_url_rule('/api/kindle/links', 'api_kindle_links', api_kindle_links, methods=['GET'])
     app.add_url_rule('/api/kindle/links/<doc_id>/<action>', 'api_kindle_link_action', api_kindle_link_action, methods=['POST'])
+    app.add_url_rule('/api/kindle/send/<abs_id>', 'api_kindle_send', api_kindle_send, methods=['POST'])
 
 
 def _signed_in_user():
@@ -212,3 +213,43 @@ def api_kindle_link_action(doc_id: str, action: str) -> object:
                             "status": saved["status"]}), 409
     logger.info("📱 Kindle document %s %s by user %s", doc_id, saved["status"], user.id)
     return web.jsonify({"ok": True, "status": saved["status"]})
+
+
+def api_kindle_send(abs_id: str) -> object:
+    """Send the book's EPUB to the reader's Kindle library and link the new document to the book."""
+    web = _web_server()
+    user, refusal = _signed_in_user()
+    if refusal:
+        return refusal
+    # The link needs the reader's own claim, admins included: check before anything reaches Amazon.
+    if not web.database_service.is_user_linked(user.id, abs_id):
+        return web._forbidden_book_response(json_response=True)
+    payload = web.request.get_json(silent=True)
+    retry = isinstance(payload, dict) and payload.get("retry_uncertain") is True
+    result = kindle_discovery.send_book(web.database_service, web.container.ebook_parser(), user.id, abs_id,
+                                        retry_uncertain=retry)
+    if result["status"] == "sent":
+        return web.jsonify({"ok": True, "doc_id": result["doc_id"],
+                            "message": _("Sent. Open the book on your Kindle once it arrives; it syncs from then on")})
+    if result["status"] == "failed" and result.get("reason") == "auth":
+        result["status"] = "reconnect"
+    if result["status"] == "failed" and result.get("reason") == "throttled":
+        result["status"] = "throttled"
+    code, message = {
+        "not_connected": (400, _("Connect a Kindle and switch it on first")),
+        "not_found": (404, _("Book not found")),
+        "not_claimed": (403, _("Add this book to your library first")),
+        "already_linked": (409, _("This book already syncs with a Kindle document")),
+        "suggested": (409, _("There is already a matching Kindle document. Review it under Integrations")),
+        "no_epub": (400, _("This book has no EPUB file to send")),
+        "too_large": (400, _("This book is larger than Amazon's 200 MB Send to Kindle limit")),
+        "running": (409, _("This book is already being sent")),
+        "uncertain": (409, _("Amazon may already have this book. Check your Kindle library and use Find my Kindle "
+                             "books under Integrations before sending it again")),
+        "not_linked": (409, _("Sent to your Kindle, but not linked yet. Try again to link the existing document")),
+        "reconnect": (502, _("Amazon refused the Kindle sign-in. Reconnect your Kindle under Integrations")),
+        "throttled": (429, _("Amazon is limiting Kindle requests. Try again later")),
+        "failed": (502, _("Amazon did not accept the book. Try again later")),
+    }[result["status"]]
+    return web.jsonify({"ok": False, "status": result["status"], "message": message,
+                        "can_retry": result.get("can_retry", False)}), code

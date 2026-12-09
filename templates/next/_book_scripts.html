@@ -404,6 +404,44 @@
                 updateReadalongStatus(document.querySelector(`.book-card[data-abs-id="${absId}"]`), ready);
             }
 
+            function sendToKindle(absId, el, retry = false) {
+                if (el.dataset.busy) {
+                    return;
+                }
+                const prompt = retry
+                    ? {{ _('Send again only if you checked your Kindle library and the book is absent. Send it again?')|tojson }}
+                    : {{ _('Send this book to your Kindle library? Open it once on your Kindle to start syncing.')|tojson }};
+                if (!confirm(prompt)) {
+                    return;
+                }
+                el.dataset.busy = '1';
+                el.setAttribute('aria-busy', 'true');
+                fetch('/api/kindle/send/' + encodeURIComponent(absId), {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ retry_uncertain: retry })
+                }).then(response => response.json().catch(() => ({})))
+                    .then(data => {
+                        if (data.status === 'uncertain' && data.can_retry && !retry) {
+                            delete el.dataset.busy;
+                            el.removeAttribute('aria-busy');
+                            sendToKindle(absId, el, true);
+                            return;
+                        }
+                        alert(data.message || {{ _('Sending to the Kindle failed')|tojson }});
+                        if (data.ok) {
+                            location.reload();
+                            return;
+                        }
+                        delete el.dataset.busy;
+                        el.removeAttribute('aria-busy');
+                    }).catch(() => {
+                        alert({{ _('Sending to the Kindle failed')|tojson }});
+                        delete el.dataset.busy;
+                        el.removeAttribute('aria-busy');
+                    });
+            }
+
             function clearPosition(absId) {
                 if (!confirm({{ _('Clear all progress for this book?')|tojson }})) {
                     return;

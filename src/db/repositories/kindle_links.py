@@ -1,9 +1,10 @@
 """Per-reader Kindle document links (see ``UserKindleLink``)."""
 from typing import Optional
 
+from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
-from ..models import Book, UserBook, UserCredential, UserKindleLink
+from ..models import Book, State, UserBook, UserCredential, UserKindleLink
 from src.utils.time_utils import utcnow
 
 KINDLE_LINK_STATUSES = ("linked", "suggested", "dismissed")
@@ -58,33 +59,49 @@ class KindleLinksMixin:
                      if link["abs_id"] == abs_id and link["status"] == "linked"), None)
 
     def save_kindle_link(self, user_id: int, doc_id: str, abs_id: str, device_serial: str, status: str,
-                         title: Optional[str] = None, author: Optional[str] = None) -> Optional[dict]:
+                         title: Optional[str] = None, author: Optional[str] = None, *,
+                         sent_state: Optional[State] = None,
+                         expected_files: Optional[tuple] = None) -> Optional[dict]:
         """Create or replace the row for one document; None when refused.
 
         Refused (nothing written) unless ``device_serial`` is the reader's connected
         Kindle and the reader claims ``abs_id``. A book syncs with at most one
-        document per reader: a ``linked`` request for a book that already has another
-        linked document is saved as ``suggested``.
+        document per reader: a ``linked`` discovery request for a book that already
+        has another linked document is saved as ``suggested``. For a send, validate
+        the mapping and commit the unopened state together with the link.
         """
         if status not in KINDLE_LINK_STATUSES:
             raise ValueError(f"unknown Kindle link status {status!r}")
         try:
-            return self._save_kindle_link(user_id, doc_id, abs_id, device_serial, status, title, author)
+            return self._save_kindle_link(user_id, doc_id, abs_id, device_serial, status, title, author,
+                                          sent_state, expected_files)
         except IntegrityError:
-            if status != "linked":
+            if status != "linked" or sent_state is not None:
                 raise
             # Another writer linked this book first.
             return self._save_kindle_link(user_id, doc_id, abs_id, device_serial, "suggested", title, author)
 
-    def _save_kindle_link(self, user_id, doc_id, abs_id, device_serial, status, title, author) -> Optional[dict]:
+    def _save_kindle_link(self, user_id, doc_id, abs_id, device_serial, status, title, author,
+                          sent_state=None, expected_files=None) -> Optional[dict]:
         with self.get_session() as session:
+            if sent_state is not None:
+                session.execute(text("BEGIN IMMEDIATE"))
+                files = session.query(Book.original_ebook_filename, Book.ebook_filename).filter(
+                    Book.abs_id == abs_id
+                ).first()
+                if files is None or tuple(files) != expected_files:
+                    return None
             if not self._kindle_write_allowed(session, user_id, abs_id, device_serial):
                 return None
             if status == "linked" and self._other_linked_doc(session, user_id, abs_id, doc_id):
+                if sent_state is not None:
+                    return None
                 status = "suggested"
             row = session.query(UserKindleLink).filter(
                 UserKindleLink.user_id == user_id, UserKindleLink.doc_id == doc_id,
             ).first()
+            if sent_state is not None and row is not None and (row.abs_id != abs_id or row.device_serial != device_serial):
+                return None
             now = utcnow()
             if row is None:
                 row = UserKindleLink(user_id=user_id, doc_id=doc_id, created_at=now)
@@ -92,6 +109,8 @@ class KindleLinksMixin:
             row.abs_id, row.device_serial, row.status = abs_id, device_serial, status
             row.title, row.author, row.updated_at = title, author, now
             session.flush()
+            if sent_state is not None:
+                self._save_state_in_session(session, sent_state)
             return self._serialize_kindle_link(row)
 
     def update_kindle_link_status(self, user_id: int, doc_id: str, device_serial: str, status: str) -> Optional[dict]:

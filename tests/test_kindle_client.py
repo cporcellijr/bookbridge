@@ -7,6 +7,7 @@ import tempfile
 import time
 import unittest
 import urllib.parse
+from unittest.mock import patch
 from datetime import datetime, timedelta, timezone
 
 import requests
@@ -20,9 +21,11 @@ from src.api.kindle_client import (
     KindleDocumentNotFound,
     KindleError,
     KindleRateLimited,
+    KindleSendUncertain,
     build_login,
     last_read_body,
     register,
+    send_digest_header,
     sign_headers,
 )
 from src.utils.mobi_text import _palmdoc_decompress, char_index_at, mobi_html, plain_text_map
@@ -48,7 +51,12 @@ class _Session:
         self.calls = []
 
     def request(self, method, url, data=None, headers=None, timeout=None, allow_redirects=True):
-        self.calls.append({"method": method, "url": url, "data": data, "headers": headers, "allow_redirects": allow_redirects})
+        call = {"method": method, "url": url, "data": data, "headers": headers, "allow_redirects": allow_redirects}
+        if method == "PUT":
+            prepared = requests.Request(method, url, data=data, headers=headers).prepare()
+            call["prepared_headers"] = prepared.headers
+            call["prepared_body"] = prepared.body.read()
+        self.calls.append(call)
         response = self.responses.pop(0)
         if isinstance(response, Exception):
             raise response
@@ -349,6 +357,144 @@ class KindleWriteTest(_KeyMixin, unittest.TestCase):
             client.set_position(DOC, None, 93792)
         with self.assertRaises(ValueError):
             client.set_position(DOC, GUID, -1)
+        self.assertEqual(session.calls, [])
+
+
+SKU = "38FD3B47052C47E2AF47793F7CAD4411"
+UPLOAD = "https://zme-caps.amazon.com/slot?signature=abc"
+
+
+class KindleSendTest(_KeyMixin, unittest.TestCase):
+    def setUp(self):
+        fd, self.path = tempfile.mkstemp(suffix=".epub")
+        os.write(fd, b"PK-epub-bytes")
+        os.close(fd)
+        self.addCleanup(os.remove, self.path)
+
+    def _open_padding(self, header):
+        signature, date = header.split(":", 1)
+        numbers = self.key.public_key().public_numbers()
+        size = (numbers.n.bit_length() + 7) // 8
+        return pow(int.from_bytes(base64.b64decode(signature), "big"), numbers.e, numbers.n).to_bytes(size, "big"), date
+
+    def test_digest_header_is_pkcs1_padding_over_the_bare_sha256_digest(self):
+        now = datetime(2026, 12, 8, 19, 0, 0, tzinfo=timezone.utc)
+        header = send_digest_header("POST", "/import/upload-url", b'{"a": 1}', "{enc:TOKEN}", self.key, now=now)
+        block, date = self._open_padding(header)
+        digest = hashlib.sha256(b'POST\n/import/upload-url\n2026-12-08T19:00:00Z\n{"a": 1}\n{enc:TOKEN}').digest()
+        self.assertEqual(date, "2026-12-08T19:00:00Z")
+        self.assertEqual(block, b"\x00\x01" + b"\xff" * (len(block) - 35) + b"\x00" + digest)
+
+    def _replies(self, sku=SKU, upload=UPLOAD):
+        return [_Resp(200, json.dumps({"statusCode": 0, "uploadUrl": upload, "stkToken": "STK", "expiryTime": 60}).encode()),
+                _Resp(200), _Resp(200, json.dumps({"statusCode": 0, "sku": sku}).encode())]
+
+    def _send(self, client, title="T", author="A", size=None, before_send=None):
+        with open(self.path, "rb") as fh:
+            return client.send_document(fh, os.path.getsize(self.path) if size is None else size,
+                                        title, author, before_send=before_send)
+
+    def test_send_asks_for_a_slot_uploads_the_file_then_sends_it(self):
+        client, session = self._client(self._replies())
+        self.assertEqual(self._send(client, "The Silent Harbor", "Ann Writer"), SKU)
+        slot, put, send = session.calls
+        self.assertEqual([c["method"] for c in session.calls], ["POST", "PUT", "POST"])
+        self.assertEqual([c["url"] for c in session.calls], [
+            "https://kd.amazon.com/import/upload-url", UPLOAD, "https://kd.amazon.com/import/kindle-doc/send-to-kindle"])
+        self.assertTrue(all(c["allow_redirects"] is False for c in session.calls))
+        for call, path in ((slot, "/import/upload-url"), (send, "/import/kindle-doc/send-to-kindle")):
+            self.assertEqual(call["headers"]["X-ADP-Authentication-Token"], "{enc:TOKEN}")
+            block, date = self._open_padding(call["headers"]["X-ADP-Request-Digest"])
+            message = b"\n".join([b"POST", path.encode(), date.encode(), call["data"], b"{enc:TOKEN}"])
+            self.assertEqual(block[-32:], hashlib.sha256(message).digest())
+            self.assertEqual(json.loads(call["data"])["clientInfo"]["appName"], "ShellExtension")
+        self.assertEqual(json.loads(slot["data"])["fileSize"], 13)
+        self.assertEqual(put["prepared_headers"]["Content-Length"], "13")
+        self.assertEqual(put["prepared_body"], b"PK-epub-bytes")
+        self.assertNotIn("X-ADP-Authentication-Token", put["headers"])
+        body = json.loads(send["data"])
+        self.assertEqual((body["stkToken"], body["fileSize"], body["archive"], body["targetDevices"]), ("STK", 13, True, []))
+        self.assertEqual(body["documentMetadata"],
+                         {"author": "Ann Writer", "title": "The Silent Harbor", "inputFormat": "epub", "crc32": 0})
+
+    def test_upload_address_must_be_the_verified_https_origin(self):
+        for label, upload in (("http", "http://zme-caps.amazon.com/slot"),
+                              ("other Amazon host", "https://evil.amazon.com/slot"),
+                              ("Amazon subdomain", "https://zme-caps.amazon.com.evil.test/slot"),
+                              ("credentials", "https://user:pass@zme-caps.amazon.com/slot"),
+                              ("nonstandard port", "https://zme-caps.amazon.com:444/slot")):
+            with self.subTest(label):
+                client, session = self._client(self._replies(upload=upload)[:1])
+                with self.assertRaises(KindleError):
+                    self._send(client)
+                self.assertEqual(len(session.calls), 1)
+                self.assertEqual(session.calls[0]["method"], "POST")
+
+    def test_storage_403_is_not_reported_as_a_device_auth_failure(self):
+        client, session = self._client(self._replies()[:1] + [_Resp(403)])
+        with self.assertRaises(KindleError) as ctx:
+            self._send(client)
+        self.assertNotIsInstance(ctx.exception, KindleAuthError)
+        self.assertEqual(len(session.calls), 2)
+
+    def test_malformed_status_code_is_rejected_without_echoing_reply_data(self):
+        for status in (None, False, 0.0, "secret-reply-value"):
+            with self.subTest(status=status):
+                body = json.dumps({"statusCode": status}).encode()
+                client, session = self._client([_Resp(200, body)])
+                with self.assertRaises(KindleError) as ctx:
+                    self._send(client)
+                self.assertNotIn("secret-reply-value", str(ctx.exception))
+                self.assertEqual(len(session.calls), 1)
+
+    def test_final_timeout_is_uncertain_and_does_not_expose_transport_details(self):
+        client, session = self._client(self._replies()[:2] + [requests.Timeout("secret-token-value")])
+        with self.assertRaises(KindleSendUncertain) as ctx:
+            self._send(client)
+        self.assertNotIn("secret-token-value", str(ctx.exception))
+        self.assertEqual([c["method"] for c in session.calls], ["POST", "PUT", "POST"])
+
+    def test_before_send_cancellation_never_calls_final_endpoint(self):
+        client, session = self._client(self._replies())
+        with self.assertRaisesRegex(KindleError, "nothing was sent"):
+            self._send(client, before_send=lambda: False)
+        self.assertEqual([c["method"] for c in session.calls], ["POST", "PUT"])
+
+    def test_declared_size_must_match_file_before_upload(self):
+        client, session = self._client(self._replies()[:1])
+        with self.assertRaisesRegex(KindleError, "file changed"):
+            self._send(client, size=12)
+        self.assertEqual([c["method"] for c in session.calls], ["POST"])
+
+    def test_send_refusals_raise_kindle_errors(self):
+        refused = [_Resp(200, json.dumps({"statusCode": 1}).encode())]
+        cases = (
+            ("slot refused", refused, 1),
+            ("slot not json", [_Resp(200, b"<html>")], 1),
+            ("plain http upload", self._replies(upload="http://zme-caps.amazon.com/slot")[:1], 1),
+            ("upload rejected", self._replies()[:1] + [_Resp(500)], 2),
+            ("bad sku", self._replies(sku="../x"), 3),
+            ("no sku", self._replies(sku=None), 3),
+            ("throttled", [_Resp(429)], 1),
+        )
+        for label, replies, calls in cases:
+            with self.subTest(label):
+                client, session = self._client(replies)
+                with self.assertRaises(KindleError):
+                    self._send(client)
+                self.assertEqual(len(session.calls), calls)
+
+    def test_a_file_over_the_limit_is_not_sent(self):
+        client, session = self._client([])
+        with patch.object(kindle_client, "MAX_SEND_BYTES", 12), self.assertRaises(KindleError):
+            self._send(client)
+        self.assertEqual(session.calls, [])
+
+    def test_invalid_size_is_rejected_before_request(self):
+        client, session = self._client([])
+        for size in (-1, True, 1.5):
+            with self.subTest(size=size), self.assertRaises(KindleError):
+                self._send(client, size=size)
         self.assertEqual(session.calls, [])
 
 

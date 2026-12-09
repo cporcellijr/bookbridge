@@ -6,6 +6,7 @@ import os
 import random
 import shutil
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -224,6 +225,55 @@ class KindleReadTest(_Base):
             get_persistent_condition_logger().reset()
             with self.subTest(label), self.assertLogs("src.sync_clients.kindle_sync_client", level="INFO"):
                 self.assertIsNone(self._state(kindle))
+
+    def _sent(self, age: float = 0.0, offset=None):
+        """The state send_book leaves: this document was sent by BookBridge ``age`` seconds ago."""
+        metadata = {"kindle_doc": BINDING, kindle_discovery.SENT_MARKER: True}
+        if offset is not None:
+            metadata["kindle_offset"] = offset
+        state = State(abs_id="harbor", client_name="kindle", percentage=0.0, user_id=self.reader.id,
+                      last_updated=time.time() - age, locator_json=json.dumps(metadata))
+        self.svc.save_state(state)
+        return self.svc.get_state("harbor", "kindle", user_id=self.reader.id)
+
+    def test_a_sent_document_is_still_being_prepared_until_the_grace_period_ends(self):
+        self._sent()
+        gone = _Kindle(error=KindleDocumentNotFound(DOC))
+        with self.assertLogs("src.sync_clients.kindle_sync_client", level="INFO") as logs:
+            self.assertIsNone(self._state(gone))
+        self.assertEqual([r.levelname for r in logs.records], ["INFO"])
+        self.assertIn("still being prepared", logs.output[0])
+        # The grace period ends with no position ever read: the first "not found" after it is a warning.
+        self._sent(age=kindle_discovery.SENT_GRACE_SECONDS + 1)
+        with self.assertLogs("src.sync_clients.kindle_sync_client", level="INFO") as logs:
+            self.assertIsNone(self._state(gone))
+        self.assertEqual([r.levelname for r in logs.records], ["WARNING"])
+        self.assertIn("no longer in", logs.output[0])
+
+    def test_a_write_to_a_document_being_prepared_downloads_nothing(self):
+        self._sent()
+        for kindle in (_Kindle(error=KindleDocumentNotFound(DOC)), _Kindle([{"guid": None, "most_recent": None}])):
+            with self.subTest(kindle.error), self.assertLogs("src.sync_clients.kindle_sync_client", level="INFO") as logs:
+                self.assertTrue(self._write(kindle, PARAS[5], 0.2).skipped)
+            self.assertEqual((kindle.downloads, kindle.writes), ([], []))
+            self.assertTrue(all(r.levelname == "INFO" for r in logs.records))
+
+    def test_a_sent_document_is_a_placeholder_until_read_on_the_kindle(self):
+        self._cache()
+        opened = _offset_of(PARAS[0])
+        state = self._state(_Kindle([{"guid": GUID, "most_recent": opened, "furthest": opened}]), self._sent())
+        self.assertTrue(state.follower_only)
+        self.assertEqual(state.delta, 0.0)
+        saved = self.svc.get_state("harbor", "kindle", user_id=self.reader.id)
+        metadata = json.loads(saved.locator_json)
+        self.assertEqual((metadata["kindle_offset"], metadata[kindle_discovery.SENT_MARKER]), (opened, True))
+        # Still where it opened: still a placeholder.
+        self.assertTrue(self._state(_Kindle([{"guid": GUID, "most_recent": opened, "furthest": 0}]), saved).follower_only)
+        # Read on the Kindle: an ordinary position that moved from where it opened.
+        moved = self._state(_Kindle([{"guid": GUID, "most_recent": _offset_of(PARAS[10]), "furthest": 0}]), saved)
+        self.assertFalse(moved.follower_only)
+        self.assertGreater(moved.delta, 0)
+        self.assertNotIn(kindle_discovery.SENT_MARKER, moved.current)
 
     def test_an_unreadable_cached_copy_is_downloaded_again(self):
         self._cache(b"not a mobi")
@@ -523,6 +573,44 @@ class KindleSyncCycleTest(_Base):
         self.assertEqual(kindle.writes, [])
         self.assertAlmostEqual(self._saved("kindle"), self.text.index(PARAS[30]) / len(self.text))
 
+
+    def test_a_sent_document_opened_at_its_start_never_rewinds_the_reader(self):
+        """First open of a sent book at 0% while the other app holds BookBridge's own write at 80%."""
+        from src.services import write_tracker as tracker
+        from src.sync_clients.sync_client_interface import ServiceState, SyncClient, SyncResult
+
+        class _Reader(SyncClient):
+            def __init__(self):
+                super().__init__(None)
+                self.requests = []
+
+            def is_configured(self):
+                return True
+
+            def get_service_state(self, book, prev_state, title_snip="", bulk_context=None):
+                return ServiceState(current={"pct": 0.8}, previous_pct=0.8, delta=0.0, threshold=0.01,
+                                    is_configured=True, display=("Reader", "{prev:.4%} -> {curr:.4%}"),
+                                    value_formatter=str)
+
+            def get_text_from_current_state(self, book, state):
+                return None
+
+            def update_progress(self, book, request):
+                self.requests.append(request.locator_result.percentage)
+                return SyncResult(request.locator_result.percentage, True)
+
+        reader = _Reader()
+        self.manager.sync_clients = {"Reader": reader, "Kindle": self.client}
+        self.parser.find_text_location.return_value = LocatorResult(percentage=0.0, xpath="/body/DocFragment[1]/p[1]")
+        self.svc.save_state(State(abs_id="harbor", client_name="reader", percentage=0.8, last_updated=1.0))
+        tracker.record_write("Reader", "harbor", 0.8, user_id=self.reader.id)
+        self.svc.save_state(State(abs_id="harbor", client_name="kindle", percentage=0.0, last_updated=time.time(),
+                                  user_id=self.reader.id,
+                                  locator_json=json.dumps({"kindle_doc": BINDING, kindle_discovery.SENT_MARKER: True})))
+        opened = _offset_of(PARAS[0])
+        self._cycle(_Kindle([{"guid": GUID, "most_recent": opened, "furthest": opened}]))
+        self.assertEqual(reader.requests, [])
+        self.assertEqual(self._saved("reader"), 0.8)
 
 class KindlePollerTest(_Base):
     """The Kindle is checked on its own timer; our own write does not bounce a sync back."""

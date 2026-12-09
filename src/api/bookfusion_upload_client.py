@@ -12,7 +12,7 @@ import logging
 import os
 import zipfile
 from dataclasses import dataclass, field
-from typing import Any, List, Optional
+from typing import Any, BinaryIO, List, Optional
 from xml.etree import ElementTree
 
 import requests
@@ -393,10 +393,10 @@ class BookFusionUploadClient:
 # ------------------------------------------------------------------
 
 
-def extract_epub_metadata(epub_path: str) -> dict:
+def extract_epub_metadata(epub_path: str | BinaryIO) -> dict:
     """Parse a local EPUB file and return its Dublin Core metadata.
 
-    Opens the EPUB (a ZIP archive), reads ``META-INF/container.xml`` to locate
+    Accepts a path or an open binary file and reads ``META-INF/container.xml`` to locate
     the package document (OPF), then extracts the Dublin Core fields.
 
     Returns a dict with keys:

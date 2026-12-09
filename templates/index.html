@@ -327,6 +327,21 @@
                 </div>
                 {% endif %}
 
+                {% if integrations.kindle %}
+                <div class="service-item progress-item-hc" title="{% if mapping.kindle_linked %}{{ _('Syncs with your Kindle') }}{% elif mapping.kindle_suggested %}{{ _('On your Kindle · confirm the match under Integrations') }}{% else %}{{ _('Not linked') }}{% endif %}">
+                    <span class="service-icon {% if not mapping.kindle_linked %}grayscale-muted{% endif %}" aria-hidden="true">📱</span>
+                    <span class="service-name">{{ _('Kindle') }}</span>
+                    {% if mapping.kindle_linked %}
+                    <span class="service-value">{{ '%.1f' | format(mapping.states.kindle.percentage) if mapping.states.kindle is defined else '0.0' }}%</span>
+                    {% elif mapping.kindle_sendable %}
+                    <span class="service-value cursor-pointer color-inherit kindle-send-btn" role="button" tabindex="0"
+                        title="{{ _('Send to Kindle') }}" aria-label="{{ _('Send to Kindle') }}"
+                        onkeydown="if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); this.click(); }"
+                        onclick='sendToKindle({{ mapping.abs_id|tojson }}, this)'><span class="link-icon">+</span></span>
+                    {% endif %}
+                </div>
+                {% endif %}
+
                 {% if integrations.hardcover %}
                 <div class="service-item progress-item-hc">
                     <a href="{{ mapping.hardcover_url|default('https://hardcover.app') }}" target="_blank"
@@ -3932,6 +3947,44 @@
 
             function _setReadalongBadge(absId, ready) {
                 updateReadalongStatus(document.querySelector(`.book-card[data-abs-id="${absId}"]`), ready);
+            }
+
+            function sendToKindle(absId, el, retry = false) {
+                if (el.dataset.busy) {
+                    return;
+                }
+                const prompt = retry
+                    ? {{ _('Send again only if you checked your Kindle library and the book is absent. Send it again?')|tojson }}
+                    : {{ _('Send this book to your Kindle library? Open it once on your Kindle to start syncing.')|tojson }};
+                if (!confirm(prompt)) {
+                    return;
+                }
+                el.dataset.busy = '1';
+                el.setAttribute('aria-busy', 'true');
+                fetch('/api/kindle/send/' + encodeURIComponent(absId), {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ retry_uncertain: retry })
+                }).then(response => response.json().catch(() => ({})))
+                    .then(data => {
+                        if (data.status === 'uncertain' && data.can_retry && !retry) {
+                            delete el.dataset.busy;
+                            el.removeAttribute('aria-busy');
+                            sendToKindle(absId, el, true);
+                            return;
+                        }
+                        alert(data.message || {{ _('Sending to the Kindle failed')|tojson }});
+                        if (data.ok) {
+                            location.reload();
+                            return;
+                        }
+                        delete el.dataset.busy;
+                        el.removeAttribute('aria-busy');
+                    }).catch(() => {
+                        alert({{ _('Sending to the Kindle failed')|tojson }});
+                        delete el.dataset.busy;
+                        el.removeAttribute('aria-busy');
+                    });
             }
 
             function updateCtcAlignmentStatus(card, isCtc) {

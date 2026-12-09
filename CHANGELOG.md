@@ -6,6 +6,10 @@ All notable changes to BookBridge will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Stock Kindle support.** Connect a Kindle from Account → Integrations, pair existing Send to Kindle documents, or send a local EPUB from its book page. Reading positions sync after the document has been opened on the Kindle.
+
 ## [7.16.0] - 2026-12-07
 
 ### Added

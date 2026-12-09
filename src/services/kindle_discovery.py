@@ -8,16 +8,23 @@ suggested or dismissed are left alone; a document that could not be downloaded i
 skipped and tried again on the next run.
 """
 
+import hashlib
+import json
 import logging
 import math
 import os
 import re
 import shutil
+import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Optional
 
-from src.api.kindle_client import KindleClient, KindleError, KindleRateLimited
+from src.api.bookfusion_upload_client import extract_epub_metadata
+from src.api.kindle_client import (MAX_SEND_BYTES, KindleAuthError, KindleClient, KindleError, KindleRateLimited,
+                                   KindleSendUncertain)
+from src.db.models import State
 from src.services.map_quality import transcript_text_overlap
 from src.utils.mobi_text import mobi_html, plain_text_map
 from src.utils.string_utils import author_match_floor, calculate_similarity, clean_book_title, same_volume
@@ -31,6 +38,12 @@ TEXT_OVERLAP_MIN = 0.5
 TEXT_TOKENS_MIN = 1000
 # Amazon downloads per run; the rest are picked up by the next run.
 MAX_DOWNLOADS_PER_RUN = 20
+# How long a document BookBridge sent may answer "not found" while Amazon converts it, and how
+# long a send whose outcome is unknown blocks sending the same book again.
+SENT_GRACE_SECONDS = 3600
+# Kindle state metadata key: this document was sent by BookBridge and its position is still the
+# placeholder it started with (see KindleSyncClient.get_service_state).
+SENT_MARKER = "kindle_sent"
 
 _ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _EBOOK_EXT_RE = re.compile(r"\.(epub|mobi|azw3?|kfx|pdf|txt|docx?|rtf|html?)\s*$", re.IGNORECASE)
@@ -38,6 +51,7 @@ _AUTHOR_SPLIT_RE = re.compile(r"\s*(?:&|;|\band\b)\s*", re.IGNORECASE)
 _guard = threading.Lock()
 _running: set = set()
 _last_result: dict = {}
+_sending: set = set()
 
 
 def _user_cache_root(user_id: int) -> Path:
@@ -251,6 +265,167 @@ def cached_document(user_id: int, device_serial: str, doc_id: str) -> Optional[P
     """The newest downloaded copy of a document for this reader's device, if any."""
     files = _cached_file(kindle_cache_dir(user_id, device_serial), doc_id)
     return max(files, key=lambda f: f.stat().st_mtime_ns) if files else None
+
+
+def send_book(database_service, ebook_parser, user_id: int, abs_id: str, *, retry_uncertain: bool = False) -> dict:
+    """Send a book's local EPUB to the reader's Kindle library and link the new document to it.
+
+    ``{"status": "sent", "doc_id"}``, or: ``not_connected``, ``not_found``, ``not_claimed``,
+    ``already_linked``, ``no_epub``, ``too_large``, ``running`` (the same book is being sent),
+    ``uncertain`` (a recent send may have reached Amazon), ``not_linked`` (sent, link not saved:
+    a retry links the same document without sending again), ``failed`` (``reason`` ``auth``
+    when the Kindle sign-in was refused).
+    """
+    key = (user_id, abs_id)
+    with _guard:
+        if key in _sending:
+            return {"status": "running"}
+        _sending.add(key)
+    try:
+        return _send_book(database_service, ebook_parser, user_id, abs_id, retry_uncertain)
+    except (OSError, ValueError):
+        logger.warning("📱 Could not prepare '%s' for user %s's Kindle", abs_id, user_id, exc_info=True)
+        return {"status": "failed"}
+    finally:
+        with _guard:
+            _sending.discard(key)
+
+
+def _write_send_receipt(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                         delete=False) as handle:
+            temp = Path(handle.name)
+            json.dump(data, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        temp.replace(path)
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
+
+
+def _send_book(database_service, ebook_parser, user_id: int, abs_id: str, retry_uncertain: bool) -> dict:
+    device = connected_device(database_service, user_id)
+    if device is None:
+        return {"status": "not_connected"}
+    book = database_service.get_book(abs_id)
+    if book is None:
+        return {"status": "not_found"}
+    if not database_service.is_user_linked(user_id, abs_id):
+        return {"status": "not_claimed"}
+    serial = device["device_serial"]
+    links = database_service.get_kindle_links(user_id, serial)
+    if any(link["abs_id"] == abs_id and link["status"] == "linked" for link in links):
+        return {"status": "already_linked"}
+    key = hashlib.sha256(abs_id.encode()).hexdigest()
+    receipt = kindle_cache_dir(user_id, serial) / f"send-{key}.json"
+    try:
+        pending = json.loads(receipt.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        pending = None
+    else:
+        if not isinstance(pending, dict) or not isinstance(pending.get("submitted_at"), (int, float)):
+            raise ValueError("invalid Kindle send receipt")
+    if pending and pending.get("doc_id"):
+        return _link_sent(database_service, user_id, abs_id, serial, receipt, pending)
+    if any(link["abs_id"] == abs_id and link["status"] == "suggested" for link in links):
+        return {"status": "suggested"}
+    if pending:
+        ready = time.time() - pending["submitted_at"] >= SENT_GRACE_SECONDS
+        if not (ready and retry_uncertain):
+            return {"status": "uncertain", "can_retry": ready}
+    files = (book.original_ebook_filename, book.ebook_filename)
+    filename = files[0] or files[1]
+    try:
+        path = Path(ebook_parser.resolve_book_path(filename)).resolve(strict=True) if filename else None
+    except (OSError, TypeError, ValueError):
+        logger.warning("📱 Ebook file for '%s' could not be found to send to the Kindle", abs_id, exc_info=True)
+        path = None
+    if path is None or not path.is_file() or path.suffix.lower() != ".epub":
+        return {"status": "no_epub"}
+    roots = [*ebook_parser.search_dirs(), ebook_parser.epub_cache_dir]
+    if not any(path.is_relative_to(Path(root).resolve()) for root in roots if root):
+        logger.warning("📱 Ebook file for '%s' links outside the library; not sending it to the Kindle", abs_id)
+        return {"status": "no_epub"}
+
+    attempt = None
+    try:
+        with open(path, "rb") as fh:
+            original = os.fstat(fh.fileno())
+            size = original.st_size
+            if size > MAX_SEND_BYTES:
+                return {"status": "too_large"}
+            metadata = extract_epub_metadata(fh)
+            title = (metadata.get("title") or "").strip() or book.abs_title or path.stem
+            author = ((metadata.get("authors") or [""])[0] or "").strip()
+
+            def reserve_submission() -> bool:
+                nonlocal attempt
+                current = database_service.get_book(abs_id)
+                if (connected_device(database_service, user_id) != device
+                        or not database_service.is_user_linked(user_id, abs_id)
+                        or current is None or (current.original_ebook_filename, current.ebook_filename) != files
+                        or any(row["abs_id"] == abs_id and row["status"] in ("linked", "suggested")
+                               for row in database_service.get_kindle_links(user_id, serial))):
+                    return False
+                current_file = path.stat()
+                if (not os.path.samestat(original, current_file)
+                        or (original.st_size, original.st_mtime_ns) != (current_file.st_size, current_file.st_mtime_ns)):
+                    return False
+                record = {"submitted_at": time.time(), "files": files, "title": title, "author": author}
+                _write_send_receipt(receipt, record)
+                attempt = record
+                return True
+
+            doc_id = KindleClient(device).send_document(fh, size, title, author, before_send=reserve_submission)
+    except KindleSendUncertain:
+        logger.warning("📱 Sending '%s' to user %s's Kindle may have reached Amazon",
+                       abs_id, user_id, exc_info=True)
+        return {"status": "uncertain"}
+    except (KindleError, OSError) as e:
+        if attempt is not None:
+            receipt.unlink(missing_ok=True)
+        logger.warning("📱 Sending '%s' to user %s's Kindle failed: %s", abs_id, user_id, e, exc_info=True)
+        reason = "auth" if isinstance(e, KindleAuthError) else "throttled" if isinstance(e, KindleRateLimited) else "amazon"
+        return {"status": "failed", "reason": reason}
+    if attempt is None:
+        raise ValueError("Kindle send bypassed submission check")
+    attempt["doc_id"] = doc_id
+    try:
+        _write_send_receipt(receipt, attempt)
+    except OSError:
+        logger.warning("📱 Could not save the receipt for Kindle document %s", doc_id, exc_info=True)
+    return _link_sent(database_service, user_id, abs_id, serial, receipt, attempt)
+
+
+def _link_sent(database_service, user_id: int, abs_id: str, serial: str, receipt: Path, attempt: dict) -> dict:
+    """Link a document BookBridge sent to the book, and mark its position as a placeholder."""
+    doc_id = attempt["doc_id"]
+    sent_state = State(
+        abs_id=abs_id, client_name="kindle", user_id=user_id, last_updated=attempt["submitted_at"], percentage=0.0,
+        locator_json=json.dumps({"kindle_doc": f"{serial}:{doc_id}", SENT_MARKER: True}, sort_keys=True),
+    )
+    try:
+        saved = database_service.save_kindle_link(user_id, doc_id, abs_id, serial, "linked",
+                                                  title=attempt["title"], author=attempt["author"] or None,
+                                                  sent_state=sent_state, expected_files=tuple(attempt["files"]))
+    except Exception:
+        logger.warning("📱 '%s' was sent to user %s's Kindle as %s, but the link could not be saved",
+                       abs_id, user_id, doc_id, exc_info=True)
+        saved = None
+    if not saved or saved.get("status") != "linked":
+        logger.warning("📱 '%s' was sent to user %s's Kindle as %s, but the link was not saved", abs_id, user_id, doc_id)
+        return {"status": "not_linked", "doc_id": doc_id}
+    try:
+        receipt.unlink(missing_ok=True)
+    except OSError:
+        logger.warning("📱 Could not remove the linked Kindle receipt for '%s'", abs_id, exc_info=True)
+    logger.info("📱 '%s' sent to user %s's Kindle as document %s; it syncs once opened on the Kindle",
+                abs_id, user_id, doc_id)
+    return {"status": "sent", "doc_id": doc_id}
 
 
 def _cached_file(folder: Path, doc_id: str) -> list:

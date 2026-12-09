@@ -75,30 +75,27 @@ class StateMixin:
 
     def _save_state(self, state: State) -> State:
         with self.get_session() as session:
-            existing = session.query(State).filter(
-                State.abs_id == state.abs_id,
-                State.client_name == state.client_name,
-                State.user_id == state.user_id,
-            ).first()
-            self._mark_progress_written(session, state.abs_id)
+            return self._save_state_in_session(session, state)
 
-            if existing:
-                # Update existing state
-                for attr in ['last_updated', 'percentage', 'timestamp', 'xpath', 'cfi',
-                             'service_updated_at', 'status', 'locator_source', 'locator_json']:
-                    if hasattr(state, attr):
-                        setattr(existing, attr, getattr(state, attr))
-                session.flush()
-                session.refresh(existing)
-                session.expunge(existing)
-                return existing
-            else:
-                # Create new state
-                session.add(state)
-                session.flush()
-                session.refresh(state)
-                session.expunge(state)
-                return state
+    def _save_state_in_session(self, session, state: State) -> State:
+        existing = session.query(State).filter(
+            State.abs_id == state.abs_id,
+            State.client_name == state.client_name,
+            State.user_id == state.user_id,
+        ).first()
+        self._mark_progress_written(session, state.abs_id)
+        if existing:
+            for attr in ['last_updated', 'percentage', 'timestamp', 'xpath', 'cfi',
+                         'service_updated_at', 'status', 'locator_source', 'locator_json']:
+                if hasattr(state, attr):
+                    setattr(existing, attr, getattr(state, attr))
+            state = existing
+        else:
+            session.add(state)
+        session.flush()
+        session.refresh(state)
+        session.expunge(state)
+        return state
 
     def delete_states_for_book(self, abs_id: str, user_id: int = None) -> int:
         """Delete states for a book. Scoped to a user when user_id is given."""

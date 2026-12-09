@@ -13,15 +13,17 @@ write URL without ``key=`` and the timestamp formats.
 import base64
 import copy
 import hashlib
+import json
 import logging
 import os
+import re
 import secrets
 import tempfile
 import threading
 import time
 import urllib.parse
 from datetime import datetime, timezone
-from typing import Optional
+from typing import BinaryIO, Callable, Optional
 from xml.etree import ElementTree
 from xml.sax.saxutils import escape
 
@@ -43,7 +45,16 @@ DEFAULT_DEVICE_NAME = "BookBridge"
 USER_AGENT = "okhttp/3.12.1"
 TODO_URL = "https://todo-ta-g7g.amazon.com"
 CDE_URL = "https://cde-ta-g7g.amazon.com"
+SEND_URL = "https://kd.amazon.com"
 MIN_LISTING_INTERVAL = 300
+# Amazon's Send to Kindle size limit.
+MAX_SEND_BYTES = 200 * 1024 * 1024
+# The Send to Kindle service expects a desktop Send to Kindle app's client description.
+_SEND_CLIENT_INFO = {"appName": "ShellExtension", "appVersion": "1.1.1.253",
+                     "os": "MacOSX_10.14.6_x64", "osArchitecture": "x64"}
+_SEND_ID = re.compile(r"[0-9A-Za-z]{10,64}")
+# Verified Send to Kindle upload origin for the supported amazon.com workflow.
+_STORAGE_HOST = "zme-caps.amazon.com"
 
 _REQUEST_TIMEOUT = 30
 _DOWNLOAD_TIMEOUT = 120
@@ -63,6 +74,14 @@ class KindleAuthError(KindleError):
 
 class KindleDocumentNotFound(KindleError):
     """Amazon no longer knows the document id."""
+
+
+class KindleSendRefused(KindleError):
+    """Send to Kindle answered with a non-zero status: the request was not carried out."""
+
+
+class KindleSendUncertain(KindleError):
+    """The final Send to Kindle call may have reached Amazon: the book may be in the library."""
 
 
 class KindleRateLimited(KindleError):
@@ -206,6 +225,40 @@ def sign_headers(method: str, path_and_query: str, body: bytes, adp_token: str, 
     }
 
 
+def _is_storage_url(url: object) -> bool:
+    """An https upload address on the verified Send to Kindle storage host."""
+    if not isinstance(url, str):
+        return False
+    try:
+        parts = urllib.parse.urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return False
+    host = (parts.hostname or "").lower()
+    if (parts.scheme != "https" or port not in (None, 443) or parts.username or parts.password
+            or host != _STORAGE_HOST):
+        logger.warning("📱 Send to Kindle offered an upload address on an unexpected host; not uploading")
+        return False
+    return True
+
+
+def send_digest_header(method: str, path: str, body: bytes, adp_token: str, private_key: rsa.RSAPrivateKey,
+                       now: Optional[datetime] = None) -> str:
+    """``X-ADP-Request-Digest`` for the Send to Kindle service: ``base64(signature):DATE``.
+
+    Same message as :func:`sign_headers`, but the signature is PKCS#1 v1.5 over the
+    bare SHA-256 digest (no DigestInfo), which ``cryptography`` does not offer.
+    """
+    date = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    digest = hashlib.sha256(b"\n".join([method.encode(), path.encode(), date.encode(), body, adp_token.encode()])).digest()
+    numbers = private_key.private_numbers()
+    modulus = numbers.public_numbers.n
+    size = (modulus.bit_length() + 7) // 8
+    block = b"\x00\x01" + b"\xff" * (size - 3 - len(digest)) + b"\x00" + digest
+    signature = pow(int.from_bytes(block, "big"), numbers.d, modulus).to_bytes(size, "big")
+    return base64.b64encode(signature).decode() + ":" + date
+
+
 def last_read_body(doc_id: str, guid: str, pos: int, now: Optional[datetime] = None) -> bytes:
     """The exact sidecar write body: no prolog, no whitespace, local time with a colon-less offset."""
     when = now if now is not None and now.tzinfo is not None else (now or datetime.now()).astimezone()
@@ -240,6 +293,12 @@ class KindleClient:
         self._adp_token = token
         self._key = _load_private_key(str(credentials.get("device_private_key") or ""))
         self.session = session or requests.Session()
+        # The upload goes to Amazon's storage: no cookies from the account calls, no proxy/.netrc
+        # credentials. An injected session is a test transport and serves both.
+        self._storage_session = session
+        if self._storage_session is None:
+            self._storage_session = requests.Session()
+            self._storage_session.trust_env = False
 
     def _signed(self, method: str, base: str, path_and_query: str, body: bytes = b"",
                 content_type: Optional[str] = None, timeout: int = _REQUEST_TIMEOUT,
@@ -248,12 +307,23 @@ class KindleClient:
         headers = sign_headers(method, path_and_query, body, self._adp_token, self._key)
         if content_type:
             headers["Content-Type"] = content_type
+        return self._request(method, base + path_and_query, body or None, headers, timeout, doc_id)
+
+    def _request(self, method: str, url: str, data, headers: dict, timeout: int,
+                 doc_id: Optional[str] = None, storage: bool = False) -> requests.Response:
+        """Send one request; raise a Kindle error (never carrying request data) unless it is 2xx.
+
+        ``storage`` marks the unsigned upload to Amazon's file storage: there a 401/403
+        means an expired or refused upload slot, not a Kindle sign-in problem.
+        """
+        session = self._storage_session if storage else self.session
         try:
-            # no redirects: the signed headers must never follow a request to another host
-            r = self.session.request(method, base + path_and_query, data=body or None, headers=headers,
-                                     timeout=timeout, allow_redirects=False)
+            # no redirects: signed headers or the reader's file must never follow a request to another host
+            r = session.request(method, url, data=data, headers=headers, timeout=timeout, allow_redirects=False)
         except requests.RequestException as exc:
             raise KindleError(f"Kindle request failed ({type(exc).__name__})") from None
+        if storage and not 200 <= r.status_code < 300:
+            raise KindleError(f"Amazon's upload storage refused the file (HTTP {r.status_code})")
         if r.status_code == 404 and doc_id:
             raise KindleDocumentNotFound(doc_id)
         if r.status_code in (429, 503) and "Retry-After" in (r.headers or {}):
@@ -365,6 +435,72 @@ class KindleClient:
             "most_recent": _int_or_none(most_recent.get("location")),
             "furthest": _int_or_none(furthest.get("location")),
         }
+
+    def _send_post(self, path: str, payload: dict) -> dict:
+        """One Send to Kindle service call; its JSON reply, which must report ``statusCode`` 0."""
+        body = json.dumps({"clientInfo": _SEND_CLIENT_INFO, **payload}, indent=4).encode()
+        headers = {
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "Accept-Language": "en-US,*",
+            "User-Agent": "Mozilla/5.0",
+            "X-ADP-Authentication-Token": self._adp_token,
+            "X-ADP-Request-Digest": send_digest_header("POST", path, body, self._adp_token, self._key),
+        }
+        r = self._request("POST", SEND_URL + path, body, headers, _REQUEST_TIMEOUT)
+        try:
+            reply = r.json()
+        except ValueError:
+            raise KindleError("Send to Kindle reply is not JSON") from None
+        status = reply.get("statusCode") if isinstance(reply, dict) else None
+        if type(status) is not int:
+            raise KindleError("Send to Kindle reply has no status")
+        if status != 0:
+            raise KindleSendRefused(f"Send to Kindle refused the request (status {status})")
+        return reply
+
+    def send_document(self, fh: BinaryIO, size: int, title: str, author: str, file_format: str = "epub",
+                      before_send: Optional[Callable[[], bool]] = None) -> str:
+        """Add an open file of ``size`` bytes to the reader's Kindle library; return its document id.
+
+        ``before_send`` is asked right before the final call; False cancels the send
+        (``KindleError``) with nothing added. A failure of that final call that may still
+        have reached Amazon raises ``KindleSendUncertain``. The id is the one sidecar and
+        download calls use, but Amazon answers 404 for it until it has converted the file
+        (minutes), and it has no position until the first open.
+        """
+        if type(size) is not int or size < 0:
+            raise KindleError("The ebook file size is invalid")
+        if size > MAX_SEND_BYTES:
+            raise KindleError(f"The file is larger than Amazon's {MAX_SEND_BYTES // (1024 * 1024)} MB Send to Kindle limit")
+        slot = self._send_post("/import/upload-url", {"fileSize": size})
+        upload_url, token = slot.get("uploadUrl"), slot.get("stkToken")
+        if not isinstance(token, str) or not token or not _is_storage_url(upload_url):
+            raise KindleError("Send to Kindle gave no usable upload address")
+        fh.seek(0)
+        if os.fstat(fh.fileno()).st_size != size:
+            raise KindleError("The ebook file changed while it was being sent")
+        self._request("PUT", upload_url, fh, {"Content-Length": str(size)}, _DOWNLOAD_TIMEOUT, storage=True)
+        if before_send is not None and not before_send():
+            raise KindleError("The book or the Kindle connection changed while sending; nothing was sent")
+        try:
+            sent = self._send_post("/import/kindle-doc/send-to-kindle", {
+                "archive": True,
+                "fileSize": size,
+                "forceConvert": False,
+                "shouldExtractWebContent": False,
+                "stkToken": token,
+                "targetDevices": [],
+                "documentMetadata": {"author": author, "title": title, "inputFormat": file_format, "crc32": 0},
+            })
+        except (KindleAuthError, KindleRateLimited, KindleSendRefused):
+            raise
+        except KindleError as e:
+            raise KindleSendUncertain(f"Amazon's answer to the send was lost ({e})") from None
+        doc_id = sent.get("sku")
+        if not isinstance(doc_id, str) or not _SEND_ID.fullmatch(doc_id):
+            raise KindleSendUncertain("Send to Kindle returned no document id")
+        return doc_id
 
     def download(self, doc_id: str, dest: str) -> str:
         """Download the document's MOBI to ``dest``; return ``dest``.
