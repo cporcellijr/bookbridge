@@ -14,7 +14,7 @@ from src.api.kindle_client import KindleError, KindleRateLimited
 from src.db.database_service import DatabaseService
 from src.db.models import Book
 from src.services.kindle_annotation_sync import (
-    KindleAnnotationSync, SPOKE_KEY, _EpubPassages, mobi_span, pair_records,
+    KindleAnnotationSync, SPOKE_KEY, _EpubPassages, _normalized, mobi_span, mobi_byte_range, pair_records,
 )
 from src.sync_clients import kindle_sync_client
 from src.utils.mobi_text import plain_text_map
@@ -64,6 +64,19 @@ class TestKindlePlacement(unittest.TestCase):
             bounds = mobi_span(doc, begin, begin + len(selection) - 1)
             self.assertEqual(doc[1][slice(*bounds)], expected)
             self.assertIsNone(mobi_span(doc, begin, begin + len(selection) - 2))
+
+    def test_inverse_byte_placement_includes_utf8_and_entity_last_character(self):
+        doc = document("<p>The selected café &amp; more</p>".encode())
+        ep = passages("<p>The selected café &amp; more</p>")
+        for quote, raw_end in (("The selected café", "é".encode()),
+                               ("The selected café &", b"&amp;")):
+            start = doc[1].index(quote)
+            stop = start + len(quote)
+            entry = ep.locate(doc[1], start, stop)
+            begin, end, anchor = ep.to_mobi(entry, doc, _normalized(doc[1]))
+            self.assertEqual(mobi_span(doc, begin, end), (start, stop))
+            self.assertEqual(doc[0][anchor:end + 1], raw_end)
+            self.assertEqual(mobi_byte_range(doc, start, stop), (begin, end, anchor))
 
     def test_invalid_and_partial_ranges_never_approximate(self):
         doc = document("<p>é</p>".encode())
@@ -179,6 +192,7 @@ class TestKindlePull(EpubCase):
         self.assertEqual(len(self.rows()), 1)
         self.assertEqual(self.map.call_count, 1)
         self.client._signed.assert_not_called()
+        self.client.write_annotations.assert_not_called()
 
     def test_note_added_removed_and_edited_without_highlight_timestamp_change(self):
         self.snapshot(self.highlight)
@@ -276,6 +290,202 @@ class TestKindlePull(EpubCase):
         self.assertFalse(self.run_spoke())
         self.assertFalse(self.run_spoke())
         self.assertEqual(self.client.get_annotation_records.call_count, 1)
+
+    def hub_highlight(self, quote=TARGET, stamp="2026-12-09 08:00:00",
+                      note="Test note.", device="kobo", **overrides):
+        start = self.doc[1].index(quote)
+        mapped = _EpubPassages(self.spine).locate(self.doc[1], start, start + len(quote))
+        entry = dict(mapped, datetime=stamp, color="pink", drawer="lighten", note=note)
+        entry.update(overrides)
+        self.db.exchange_koreader_annotations(self.user.id, device, [
+            {"hash": DOC, "keys": [], "keysComplete": False, "changes": [entry]}], points=True)
+        return next(r for r in self.rows() if r.datetime == stamp)
+
+    def spoke_state(self):
+        return self.db.get_annotation_spoke_state(
+            self.user.id, DOC, SPOKE_KEY, server_id_field="kindle_annotation_id",
+            version_field="kindle_version")
+
+    def hub_delete(self):
+        self.db.exchange_koreader_annotations(self.user.id, "kobo", [
+            {"hash": DOC, "keys": [], "keysComplete": True, "changes": []}])
+
+    def bind_created(self):
+        self.snapshot()
+        row = self.hub_highlight()
+        self.assertTrue(self.run_spoke())
+        self.snapshot({**self.highlight, "metadata": {}}, self.note)
+        self.assertTrue(self.run_spoke())
+        self.assertEqual(self.rows()[0].id, row.id)
+        return self.rows()[0]
+
+    def test_push_create_reserves_before_post_then_binds_on_next_snapshot(self):
+        self.snapshot()
+        row = self.hub_highlight()
+        def sent(doc_id, guid, writes):
+            self.assertEqual((doc_id, guid), (PDOC, "guid"))
+            self.assertEqual(writes, [("highlight", "create", self.begin, self.end, None),
+                                      ("note", "create", self.end, self.end, "Test note.")])
+            pending = self.rows()[0]
+            self.assertEqual(pending.kindle_pending, f"create:{self.begin}:{self.end}")
+            self.assertEqual(pending.kindle_binding, SERIAL + ":" + PDOC)
+            self.assertIsNone(pending.kindle_annotation_id)
+            self.assertEqual(len(self.spoke_state()["changes"]), 1)
+        self.client.write_annotations.side_effect = sent
+        self.assertTrue(self.run_spoke())
+        self.assertEqual(self.client.get_annotation_records.call_count, 1)
+        self.assertEqual(len(self.spoke_state()["changes"]), 1)
+        self.snapshot({**self.highlight, "metadata": {}}, self.note)
+        self.assertTrue(self.run_spoke())
+        bound, = self.rows()
+        self.assertEqual((bound.id, bound.kindle_annotation_id, bound.kindle_note_id),
+                         (row.id, "a2bb-uuid", "a1d3-note"))
+        self.assertIsNone(bound.kindle_pending)
+        self.assertEqual(self.spoke_state()["changes"], [])
+        self.assertFalse(self.run_spoke())
+        self.assertEqual(self.rows()[0].color, "pink")
+        self.client.write_annotations.assert_called_once()
+
+    def test_lost_create_reply_does_not_resend_and_late_read_binds(self):
+        self.snapshot()
+        row = self.hub_highlight()
+        self.client.write_annotations.side_effect = KindleError("lost reply")
+        self.run_spoke()
+        self.assertTrue(self.rows()[0].kindle_pending)
+        self.assertFalse(self.run_spoke())
+        self.client.write_annotations.assert_called_once()
+        self.snapshot(self.highlight, self.note)
+        self.assertTrue(self.run_spoke())
+        self.assertEqual(self.rows()[0].id, row.id)
+        self.assertEqual(self.rows()[0].kindle_annotation_id, self.highlight["annotationId"])
+        self.assertEqual(self.spoke_state()["changes"], [])
+        self.client.write_annotations.assert_called_once()
+
+    def test_push_delete_uses_raw_note_and_waits_for_readback(self):
+        row = self.bind_created()
+        self.client.write_annotations.reset_mock()
+        self.hub_delete()
+        self.assertTrue(self.run_spoke())
+        self.client.write_annotations.assert_called_once_with(PDOC, "guid", [
+            ("highlight", "delete", self.begin, self.end, None),
+            ("note", "delete", self.end, self.end, "Test note. ")])
+        self.assertEqual(len(self.spoke_state()["pending_deletes"]), 1)
+        self.snapshot()
+        self.assertTrue(self.run_spoke())
+        self.assertEqual(self.spoke_state()["pending_deletes"], [])
+        self.assertEqual([r.id for r in self.rows(deleted=True)], [row.id])
+        self.client.write_annotations.assert_called_once()
+
+    def test_partial_delete_retries_only_remaining_note_without_import(self):
+        row = self.bind_created()
+        self.hub_delete()
+        self.run_spoke()
+        self.snapshot(self.note)
+        self.client.write_annotations.reset_mock()
+        self.assertTrue(self.run_spoke())
+        self.client.write_annotations.assert_called_once_with(PDOC, "guid", [
+            ("note", "delete", self.end, self.end, "Test note. ")])
+        self.assertEqual([r.id for r in self.rows(deleted=True)], [row.id])
+        self.snapshot()
+        self.assertTrue(self.run_spoke())
+        self.assertEqual(self.spoke_state()["pending_deletes"], [])
+
+    def test_delete_already_absent_is_acked_without_post(self):
+        self.bind_created()
+        self.hub_delete()
+        self.snapshot()
+        self.client.write_annotations.reset_mock()
+        self.assertTrue(self.run_spoke())
+        self.assertEqual(self.spoke_state()["pending_deletes"], [])
+        self.client.write_annotations.assert_not_called()
+
+
+    def test_delete_pending_create_binds_late_then_removes_it(self):
+        self.snapshot()
+        row = self.hub_highlight()
+        self.run_spoke()
+        self.hub_delete()
+        self.snapshot(self.highlight, self.note)
+        self.client.write_annotations.reset_mock()
+        self.assertTrue(self.run_spoke())
+        self.assertEqual([r.id for r in self.rows(deleted=True)], [row.id])
+        self.client.write_annotations.assert_called_once_with(PDOC, "guid", [
+            ("highlight", "delete", self.begin, self.end, None),
+            ("note", "delete", self.end, self.end, "Test note. ")])
+
+    def test_standalone_note_delete_has_no_highlight_operation(self):
+        offset = self.doc[2][self.doc[1].index("left.") + 2]
+        self.snapshot(record("note", "solo", offset, offset, text="Separate note "))
+        self.run_spoke()
+        row, = self.rows()
+        self.db.exchange_koreader_annotations(self.user.id, "kobo", [
+            {"hash": DOC, "keysComplete": False, "changes": [
+                dict(datetime=row.datetime, pos0=row.pos0, pos1=row.pos1, text=row.text,
+                     drawer=row.drawer, color=row.color, note=row.note)]}])
+        self.hub_delete()
+        self.assertTrue(self.run_spoke())
+        self.client.write_annotations.assert_called_once_with(PDOC, "guid", [
+            ("note", "delete", offset, offset, "Separate note ")])
+
+    def test_note_edits_on_bound_row_are_not_pushed_or_acked(self):
+        row = self.bind_created()
+        self.hub_highlight(note="Edited locally", datetime_updated="2026-12-09 14:00:00")
+        self.client.write_annotations.reset_mock()
+        self.assertFalse(self.run_spoke())
+        self.assertEqual(self.rows()[0].id, row.id)
+        self.assertEqual(self.rows()[0].note, "Edited locally")
+        self.assertEqual(len(self.spoke_state()["changes"]), 1)
+        self.client.write_annotations.assert_not_called()
+
+    def test_audio_highlights_and_page_bookmarks_are_not_pushed(self):
+        self.snapshot()
+        self.hub_highlight(device="bookorbit-audio")
+        self.hub_highlight(quote="A second paragraph ends the book.", stamp="2026-12-09 08:01:00",
+                           pos1=None, drawer=None, text=None, note=None)
+        self.assertEqual(len(self.rows()), 2)
+        self.assertFalse(self.run_spoke())
+        self.client.write_annotations.assert_not_called()
+
+    def test_unplaceable_and_overlapping_hub_ranges_are_skipped(self):
+        self.snapshot(self.highlight, self.note)
+        self.hub_highlight()
+        self.hub_highlight(quote="A second paragraph ends the book.", stamp="2026-12-09 08:01:00",
+                           text="Not the recorded selection.")
+        self.run_spoke()
+        self.client.write_annotations.assert_not_called()
+        self.assertEqual(len(self.spoke_state()["changes"]), 2)
+
+    def test_per_book_post_cap(self):
+        self.snapshot()
+        self.hub_highlight(note=None)
+        self.hub_highlight(quote="A second paragraph ends the book.", stamp="2026-12-09 08:01:00", note=None)
+        with patch("src.services.kindle_annotation_sync._MAX_PUSH_PER_BOOK", 1):
+            self.assertTrue(self.run_spoke())
+        self.client.write_annotations.assert_called_once()
+        self.assertEqual(sum(bool(row.kindle_pending) for row in self.rows()), 1)
+
+    def test_disconnect_after_mapping_stops_push(self):
+        self.snapshot()
+        self.hub_highlight()
+        def disconnect(*args):
+            self.db.set_user_credentials(self.user.id, {"KINDLE_ADP_TOKEN": ""})
+            return self.doc
+        self.map.side_effect = disconnect
+        self.assertFalse(self.run_spoke())
+        self.client.write_annotations.assert_not_called()
+        self.assertIsNone(self.rows()[0].kindle_pending)
+
+    def test_push_throttle_blocks_further_requests_and_keeps_uncertain_create(self):
+        self.snapshot()
+        self.hub_highlight()
+        self.hub_highlight(quote="A second paragraph ends the book.", stamp="2026-12-09 08:01:00", note=None)
+        self.client.write_annotations.side_effect = KindleRateLimited(120)
+        self.run_spoke()
+        self.assertFalse(self.run_spoke())
+        self.client.write_annotations.assert_called_once()
+        self.assertEqual(self.client.get_annotation_records.call_count, 1)
+        self.assertEqual(sum(bool(row.kindle_pending) for row in self.rows()), 1)
+
 
 
 class TestKindleAnnotationMigration(unittest.TestCase):
