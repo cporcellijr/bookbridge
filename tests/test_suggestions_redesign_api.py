@@ -140,10 +140,14 @@ def test_pair_selection_rejects_stale_generation():
 
 
 def test_queue_selection_is_revalidated_and_written_once_preserving_other_users():
-    app, web, _db, patches = _app_and_patches()
+    app, web, db, patches = _app_and_patches()
     foreign = {"bridge_key": "other-user", "user_id": 99}
     writes = []
     try:
+        db.get_all_books.return_value = [dict(abs_id="other", sync_mode="audiobook",
+                                               ebook_source="Kavita", ebook_source_id="paired")]
+        matches = web._load_persisted_suggestions_cache.return_value["scan_cache_by_abs"]["abs-1"]["matches"]
+        matches.insert(0, dict(matches[0], source="Kavita", source_id="paired", ebook_filename="paired.epub"))
         web.MATCH_QUEUE_LOCK = threading.RLock()
         web._read_match_queue_unlocked = lambda: [foreign]
         web._match_queue_scope = lambda: (7, False)
@@ -167,6 +171,7 @@ def test_queue_selection_is_revalidated_and_written_once_preserving_other_users(
         assert writes[0][0] == foreign
         assert writes[0][1]["user_id"] == 7
         assert writes[0][1]["bridge_key"] == "abs-1"
+        assert writes[0][1]["ebook_filename"] == "/books/the-book.epub"
     finally:
         _close(patches)
 

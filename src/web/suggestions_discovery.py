@@ -1,5 +1,6 @@
 """C27 helpers extracted from web_server with no behavior change."""
 
+import json
 from importlib import import_module
 from typing import Optional
 
@@ -242,7 +243,13 @@ def _suggestions_discovery_sources_complete(source_states):
 
 
 def _invalidate_suggestions_pair_cache(cached_suggestions, cached_no_match, previous, current):
+    from src.api.llm_settings import llm_setting_truthy
+    from src.services.ebook_discovery import ebook_identity_keys
+
     previous = previous if isinstance(previous, dict) else {}
+    released = set(previous.get("paired_ebook_keys", ())).difference(current.get("paired_ebook_keys", ()))
+    # Embedding retrieval can find matches outside the metadata shortlist.
+    semantic_release = bool(released) and llm_setting_truthy("OLLAMA_RERANK_SUGGESTIONS", "false")
     old_audio = previous.get("audio_fingerprints_by_key") or {}
     new_audio = current.get("audio_fingerprints_by_key") or {}
     invalid = {
@@ -254,6 +261,12 @@ def _invalidate_suggestions_pair_cache(cached_suggestions, cached_no_match, prev
     for key in set(old_entries) | set(new_entries):
         old = old_entries.get(key) or {}
         new = new_entries.get(key) or {}
+        if released and not old and new.get("search_complete") and "candidate_audio_keys" in new:
+            # A newly visible ebook already invalidates its candidate audiobooks below.
+            released.difference_update(ebook_identity_keys(new))
+            file_id = new.get("source_file_id")
+            if file_id is not None:
+                released.discard(json.dumps([key, str(file_id)]))
         if old.get("fingerprint") != new.get("fingerprint"):
             invalid.update(old.get("audio_keys") or [])
             invalid.update(new.get("audio_keys") or [])
@@ -261,6 +274,10 @@ def _invalidate_suggestions_pair_cache(cached_suggestions, cached_no_match, prev
             invalid.update(new.get("candidate_audio_keys") or [])
             if new.get("unknown_reason") == "candidate_search_incomplete":
                 invalid.update(cached_no_match or [])
+    if released or semantic_release:
+        # Ebook-only mappings and secondary files can be absent from inverse discovery.
+        # In that case even a cached miss can now be a match.
+        return {}, [], len(cached_suggestions or {}) + len(cached_no_match or [])
     if not invalid:
         return cached_suggestions, cached_no_match, 0
     filtered = {
@@ -277,9 +294,7 @@ def _reconcile_discovery_with_pair_matches(snapshot, cache_by_abs):
     identity_to_audio = {}
     for bridge_key, suggestion in (cache_by_abs or {}).items():
         for match in suggestion.get("matches") or []:
-            match_record = dict(match)
-            match_record["path"] = match.get("source_path")
-            for identity in ebook_identity_keys(match_record):
+            for identity in ebook_identity_keys(match):
                 identity_to_audio.setdefault(identity, set()).add(str(bridge_key))
     for entry in (snapshot.get("entries") or {}).values():
         if entry.get("classification") != "no_audio":

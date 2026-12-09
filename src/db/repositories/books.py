@@ -554,6 +554,20 @@ class BooksMixin:
                 session.expunge(book)
             return books
 
+    def get_pair_ebook_id_overrides(self, user_id, private_books):
+        """Reader-local IDs for paired BookOrbit and BookFusion books, including missing links."""
+        with self.get_session() as session:
+            others = session.query(UserBook.abs_id).filter(UserBook.user_id != user_id)
+            shared = session.query(UserBook.abs_id).filter(UserBook.user_id == user_id, UserBook.abs_id.in_(others))
+            overrides = {abs_id: None for abs_id, in shared if abs_id in private_books}
+        for source, load, field in (
+            ("BookOrbit", self.get_user_bookorbit_links_for_books, "ebook_id"),
+            ("BookFusion", self.get_user_bookfusion_links_for_books, "bookfusion_id"),
+        ):
+            ids = [key for key, provider in private_books.items() if provider == source]
+            overrides.update({key: link.get(field) for key, link in load(user_id, ids).items()})
+        return overrides
+
     def get_linked_book_statuses(
         self, user_id: int | None, abs_ids: set[str],
     ) -> dict[str, str | None]:

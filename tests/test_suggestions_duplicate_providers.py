@@ -13,6 +13,8 @@ import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
+
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 from src.services.suggestions_service import SuggestionsService
@@ -183,6 +185,41 @@ def test_duplicate_of_already_matched_book_is_suppressed():
 
     assert result["stats"]["total_unmatched"] == 0
     assert result["suggestions"] == []
+
+
+@pytest.mark.parametrize("audio,source,stored_source", [
+    ("ABS", "Grimmory", "Booklore"), ("ABS", "Kavita", "Kavita"), ("BookOrbit", "CWA", "CWA"),
+])
+def test_scan_skips_the_paired_ebook_but_keeps_an_ebook_only_edition(audio, source, stored_source):
+    svc = _build_service([_ab(audio, "new", "Same Book", "Author X")])
+    ebooks = [_ebook("Same Book", "Author X", source, key) for key in ("1", "2")]
+    svc.get_searchable_ebooks = lambda term: ebooks
+    cached = svc.scan_library_suggestions()["cache_by_abs"]
+    svc.database_service.get_all_books.return_value = [
+        SimpleNamespace(abs_id="other-audio", sync_mode="audiobook", ebook_source=stored_source,
+                        ebook_source_id="1", ebook_filename=ebooks[0].name),
+        SimpleNamespace(abs_id="ebook-only", sync_mode="ebook_only", ebook_source=stored_source,
+                        ebook_source_id="2", ebook_filename=ebooks[1].name),
+    ]
+    for cache in ({}, cached):
+        suggestions = svc.scan_library_suggestions(cached_suggestions_by_abs=cache)["suggestions"]
+        assert len(suggestions) == 1
+        assert [m["source_id"] for m in suggestions[0]["matches"]] == ["2"]
+
+
+@pytest.mark.parametrize("search_only", [True, False])
+def test_paired_ebook_is_excluded_in_catalog_and_title_search(search_only):
+    svc = _build_service([_ab("ABS", "unpaired", "Same Book", "Author X")])
+    ebook = _ebook("Same Book", "Author X")
+    svc.database_service.get_all_books.return_value = [
+        SimpleNamespace(abs_id="other", sync_mode="audiobook", ebook_source="Grimmory",
+                        ebook_source_id=ebook.source_id, ebook_filename=ebook.name),
+    ]
+    svc.get_searchable_ebooks = MagicMock(side_effect=lambda term: [] if search_only and not term else [ebook])
+    assert svc.scan_library_suggestions()["suggestions"] == []
+    assert [call.args[0] for call in svc.get_searchable_ebooks.call_args_list] == (
+        ["", "Same Book"]
+    )
 
 
 def test_two_pathless_bookorbit_records_are_never_collapsed_in_scan():

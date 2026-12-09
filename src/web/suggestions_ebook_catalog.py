@@ -285,7 +285,8 @@ def get_searchable_ebooks(
                         if not files:
                             expanded.append(book)
                         for file in files:
-                            expanded.append(dict(book, fileName=file["filename"], sourceFileId=file["id"]))
+                            expanded.append(dict(book, fileName=file["filename"], sourceFileId=file["id"],
+                                                 primaryEbook=file["primary"]))
                     books = expanded
                 for b in books:
                     fname = b.get('fileName', '')
@@ -305,6 +306,7 @@ def get_searchable_ebooks(
                             series_name=series_name,
                             series_sequence=series_sequence,
                             source_file_id=b.get('sourceFileId'),
+                            primary_ebook=True if not search_term else b.get('primaryEbook'),
                             ebook_file_id=b.get('ebookFileId'),
                         ))
         except Exception as e:
@@ -397,6 +399,7 @@ def get_searchable_ebooks(
                     series_name=series_name,
                     series_sequence=series_sequence,
                     source_file_id=b.get('sourceFileId'),
+                    primary_ebook=True if not search_term else b.get('primaryEbook'),
                     ebook_file_id=b.get('ebookFileId'),
                     edition_audio_ids=b.get('editionAudioIds'),
                 ))

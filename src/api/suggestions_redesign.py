@@ -10,7 +10,7 @@ from typing import Any, Optional
 from flask import jsonify, request
 from werkzeug.exceptions import HTTPException
 
-from src.services.ebook_discovery import _legacy_basename, _mapped_identity_index, ebook_identity_keys
+from src.services.ebook_discovery import _legacy_basename, _mapped_identity_index, ebook_identity_keys, PairedEbooks
 from src.utils.ebook_sources import normalize_ebook_source
 
 
@@ -231,6 +231,7 @@ def _project(web, persisted, mapped_books, queue, ignored_pair_keys, *, tab, fil
         ebook_snapshot=persisted.get("ebook_discovery"),
         mapped_books=mapped_books,
         queue=queue,
+        paired_ebooks=PairedEbooks(mapped_books, web.database_service, _user_id(web)) if tab == "pairs" else None,
         ignored_pair_keys=ignored_pair_keys,
         ebook_ignored=persisted.get("ebook_ignored", {}),
         bulk_block=web._suggestion_bulk_block,
@@ -343,13 +344,7 @@ def _resolve_current_pair_selection(web, payload):
     except ValueError as exc:
         status = 409 if str(exc) == "stale_generation" else 400
         return None, None, None, _api_error(str(exc), status)
-    cache = persisted.get("scan_cache_by_abs", {}) or {}
-    by_bridge = {}
-    for cache_key, suggestion in cache.items():
-        if not isinstance(suggestion, dict):
-            continue
-        bridge_key = str(suggestion.get("bridge_key") or suggestion.get("abs_id") or cache_key)
-        by_bridge[bridge_key] = suggestion
+    by_bridge = {entry["bridge_key"]: entry for entry in projected["entries"]}
     result["selected_records"] = [
         by_bridge[bridge_key]
         for bridge_key in result["selected_bridge_keys"]

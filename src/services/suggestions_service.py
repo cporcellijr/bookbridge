@@ -3,7 +3,7 @@ import re
 import unicodedata
 from typing import Callable, Iterable, List, Set, Any, Dict, Optional
 
-from src.services.ebook_discovery import AudioCandidateIndex, ebook_key
+from src.services.ebook_discovery import AudioCandidateIndex, PairedEbooks, ebook_key
 from src.utils.language_key import language_key
 from src.services.llm_matching import craft_search_terms
 from src.utils.ebook_sources import normalize_ebook_source
@@ -48,6 +48,7 @@ class SuggestionsService:
         self.logger = logger
         self.calibre_identifier_resolver = calibre_identifier_resolver
         self.ollama_client = ollama_client
+        self._paired_ebooks = PairedEbooks()
         # Per-scan embedding cache (text -> vector); a fresh service is built per scan.
         # Backed by the persistent embedding_cache table across scans.
         self._ollama_embed_cache: Dict[str, Any] = {}
@@ -206,6 +207,8 @@ class SuggestionsService:
         exclude_local_files = suggestions_exclude_local_files(self.database_service)
 
         for candidate in candidates or []:
+            if self._paired_ebooks.contains(candidate):
+                continue
             candidate_source = (getattr(candidate, 'source', None) or '').strip()
             if exclude_local_files and candidate_source == "Local File":
                 continue
@@ -277,6 +280,8 @@ class SuggestionsService:
                 "language": candidate_language,
                 "source": candidate_source,
                 "source_id": source_id,
+                "source_file_id": getattr(candidate, "source_file_id", None),
+                "primary_ebook": getattr(candidate, "primary_ebook", None),
                 "search_text": f"{candidate_title} {candidate_author}".strip(),
                 "name": getattr(candidate, 'name', ''),
                 "display_name": getattr(candidate, 'display_name', None) or getattr(candidate, 'name', ''),
@@ -456,17 +461,7 @@ class SuggestionsService:
         for candidate_info in candidate_pool:
             ident = candidate_info.get("abs_identifier")
             if ident and str(ident).strip() == target:
-                return {
-                    "ebook_filename": candidate_info["name"],
-                    "display_name": candidate_info["display_name"],
-                    "author": candidate_info.get("author", ""),
-                    "language": candidate_info.get("language", ""),
-                    "source": candidate_info.get("source", ""),
-                    "source_id": candidate_info.get("source_id"),
-                    "source_path": candidate_info.get("path") or "",
-                    "score": 100.0,
-                    "match_reason": "authoritative",
-                }
+                return dict(self._match_from_pool(candidate_info, 100.0), match_reason="authoritative")
         return None
 
     def _find_bookorbit_edition_match(self, candidate_pool: List[dict], ab: dict) -> Optional[dict]:
@@ -714,6 +709,8 @@ class SuggestionsService:
             "language": candidate_info.get("language", ""),
             "source": candidate_info.get("source", ""),
             "source_id": candidate_info.get("source_id"),
+            "source_file_id": candidate_info.get("source_file_id"),
+            "primary_ebook": candidate_info.get("primary_ebook"),
             "source_path": candidate_info.get("path") or "",
             "score": round(score, 1),
         }
@@ -890,7 +887,11 @@ class SuggestionsService:
 
     @staticmethod
     def _match_identity(match: dict) -> tuple:
-        return (match.get("source") or "", str(match.get("source_id") or match.get("ebook_filename") or ""))
+        source = normalize_ebook_source(match.get("source"))
+        edition = None
+        if source in {"BookOrbit", "Booklore"}:
+            edition = match.get("source_file_id") or match.get("ebook_filename")
+        return (source, str(match.get("source_id") or match.get("ebook_filename") or ""), str(edition or ""))
 
     @classmethod
     def bulk_ineligibility(cls, suggestion: dict, min_score: float = 100.0,
@@ -1709,10 +1710,11 @@ class SuggestionsService:
                 )
                 return
             chosen["ebook_filename"] = best["name"]
-            if best.get("source_id"):
-                chosen["source_id"] = best["source_id"]
-            if best.get("source"):
-                chosen["source"] = best["source"]
+            chosen["source_file_id"] = best.get("source_file_id")
+            chosen["primary_ebook"] = best.get("primary_ebook")
+            chosen["source_path"] = best.get("path") or ""
+            chosen["source_id"] = best.get("source_id")
+            chosen["source"] = best.get("source")
             chosen["language"] = best.get("language", "")
             self.logger.info(
                 f"🔎 Resolved real file for '{audio_title}' -> {best['name']} (match {best_score:.0f})"
@@ -2211,6 +2213,8 @@ class SuggestionsService:
         cached_suggestions_by_abs: Optional[Dict[str, dict]] = None,
         cached_no_match_abs_ids: Optional[List[str]] = None,
         progress_callback: Optional[Callable[[dict], None]] = None,
+        mapped_books=None,
+        paired_ebooks=None,
     ) -> dict:
         """Scan unmatched audiobooks, reusing cache and only scanning newly unmatched IDs."""
         cached_suggestions_by_abs = dict(cached_suggestions_by_abs or {})
@@ -2257,7 +2261,10 @@ class SuggestionsService:
         companion_keys = self.database_service.get_companion_suggestion_keys(scan_user_id)
         if isinstance(companion_keys, set):
             matched_bridge_keys.update(companion_keys)
-        for book in self.database_service.get_all_books(user_id=scan_user_id):
+        if mapped_books is None:
+            mapped_books = self.database_service.get_all_books(user_id=scan_user_id)
+        self._paired_ebooks = paired_ebooks or PairedEbooks(mapped_books, self.database_service, scan_user_id)
+        for book in mapped_books:
             abs_id = getattr(book, "abs_id", None)
             if abs_id:
                 matched_bridge_keys.add(str(abs_id))
@@ -2310,6 +2317,7 @@ class SuggestionsService:
             abs_id: suggestion
             for abs_id, suggestion in cached_suggestions_by_abs.items()
             if abs_id in unmatched_abs_ids and abs_id not in ignored_source_ids
+            and not any(self._paired_ebooks.contains(m) for m in suggestion.get("matches") or [])
         }
         no_match_abs_ids_set = {
             abs_id for abs_id in cached_no_match_abs_ids_set
@@ -2464,7 +2472,8 @@ class SuggestionsService:
             else:
                 no_match_abs_ids_set.add(bridge_key)
 
-        suggestions = list(cache_by_abs.values())
+        suggestions = [self._paired_ebooks.filter_suggestion(row) for row in cache_by_abs.values()]
+        suggestions = [row for row in suggestions if row is not None]
         suggestions.sort(key=lambda s: s.get('matches', [{}])[0].get('score', 0), reverse=True)
 
         emit_progress(

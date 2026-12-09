@@ -1745,6 +1745,43 @@ class TestMatchPathsRegression(unittest.TestCase):
         self.assertEqual(response.headers.get("X-Skipped-Manual"), "1")
         self.assertEqual({item["bridge_key"] for item in web_server._load_match_queue()}, {"ok", "local"})
 
+    def test_add_all_exact_queues_the_same_unpaired_edition_as_the_pairs_tab(self):
+        self._as_user()
+        self._bulk_guard_cache()
+        cache = web_server.SUGGESTIONS_STATE_STORE["state-guard"]["scan_cache_by_abs"]
+        first, second = cache["tie"]["matches"]
+        for match, file_id in ((first, "10"), (second, "20")):
+            match.update(source="Grimmory", source_id="42", ebook_filename="Book.epub", source_file_id=file_id)
+        web_server._save_persisted_suggestions_cache({"scan_cache_by_abs": cache, "scan_generation": "paired-ebook-test"})
+        db = self.mock_container.mock_database_service
+        db.get_all_books.return_value = [
+            Book(abs_id="other-audio", ebook_source="Booklore", ebook_source_id="42",
+                 ebook_source_file_id="10", ebook_filename="Book.epub", sync_mode="audiobook"),
+        ]
+        entry = next(row for row in self._discovery_entries() if row["bridge_key"] == "tie")
+        self.assertTrue(entry["bulk_eligible"])
+        self.assertEqual([m["source_file_id"] for m in entry["matches"]], ["20"])
+        response = self.client.post(
+            "/suggestions", data={"action": "add_many_to_queue", "bridge_keys": ["tie"],
+                                  "bulk_intent": "exact", "generation": "paired-ebook-test"},
+            headers={"X-Requested-With": "XMLHttpRequest"},
+        )
+        self.assertEqual(response.status_code, 200)
+        queued, = web_server._load_match_queue()
+        client = self.mock_container.mock_booklore_client
+
+        def download(book_id, filename, target, *, ebook_file_id):
+            self.assertEqual((book_id, filename, ebook_file_id), ("42", "Book.epub", "20"))
+            target.write_bytes(b"second edition")
+            return True
+
+        client.download_ebook_to_path.side_effect = download
+        self.mock_container.mock_ebook_parser.get_kosync_id.return_value = "second-hash"
+        web_server._process_batch_queue([queued])
+        client.download_ebook_to_path.assert_called_once()
+        saved = db.save_book.call_args.args[0]
+        self.assertEqual((saved.ebook_source_file_id, saved.kosync_doc_id), ("20", "second-hash"))
+
     def test_suggestion_cards_mark_what_add_all_exact_will_take(self):
         self._as_user()
         self._bulk_guard_cache()

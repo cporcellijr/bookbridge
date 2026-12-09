@@ -304,6 +304,7 @@ def _queue_item_from_suggestion(suggestion: dict) -> "dict | None":
         'ebook_display_name': top.get('display_name') or ebook_filename,
         'ebook_source': top.get('source'),
         'ebook_source_id': top.get('source_id'),
+        'ebook_source_file_id': top.get('ebook_source_file_id'),
         'ebook_source_path': top.get('source_path') or '',
         'storyteller_uuid': '',
     }
