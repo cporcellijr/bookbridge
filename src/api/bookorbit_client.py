@@ -2900,6 +2900,7 @@ class BookOrbitClient:
             book_id = raw.get("id")
             detail = self.get_book_detail(book_id)
             filename = ""
+            pf = None
             if detail:
                 pf = self._primary_file(detail, kind="ebook") or self._primary_file(detail)
                 filename = (pf or {}).get("filename") or ""
@@ -2908,6 +2909,7 @@ class BookOrbitClient:
                 "title": (raw.get("title") or "").strip(),
                 "author": self._format_authors(raw.get("authors")),
                 "fileName": filename,
+                **({"sourceFileId": pf["id"]} if pf and pf.get("id") is not None else {}),
                 "language": self._card_language(raw, detail),
                 "editionAudioIds": self._cached_edition_audio_ids(raw),
             })
@@ -2946,6 +2948,7 @@ class BookOrbitClient:
             book_id = raw.get("id")
             detail = self.get_book_detail(book_id)
             filename = ""
+            pf = None
             if detail:
                 pf = self._primary_file(detail, kind="ebook") or self._primary_file(detail)
                 filename = (pf or {}).get("filename") or ""
@@ -2954,6 +2957,7 @@ class BookOrbitClient:
                 "title": (raw.get("title") or "").strip(),
                 "author": self._format_authors(raw.get("authors")),
                 "fileName": filename,
+                **({"sourceFileId": pf["id"]} if pf and pf.get("id") is not None else {}),
                 "progress": progress,
                 "language": self._card_language(raw, detail),
                 "editionAudioIds": self._cached_edition_audio_ids(raw),

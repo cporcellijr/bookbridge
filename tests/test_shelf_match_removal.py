@@ -153,6 +153,45 @@ class TestShelveMatchedEbook(unittest.TestCase):
         self.kavita.add_book_id_to_shelf.assert_called_once_with(23, "BookBridge")
         self.kavita.remove_book_id_from_shelf.assert_called_once_with(23, "Up Next")
 
+    def test_kavita_watch_approval_uses_default_collections_when_blank(self):
+        self.kavita.remove_book_id_from_shelf.return_value = True
+        metadata = {"source_name": "Kavita", "grimmory_id": "23", "grimmory_filename": "book.epub"}
+        with patch.object(web_server, "uc", return_value=Mock(kavita_client=self.kavita)),              patch.object(web_server, "user_setting", return_value=""),              patch.object(web_server, "defer_shelf_add", return_value=False),              patch.dict(os.environ, {"KAVITA_SHELF_WATCH_NAME": ""}):
+            self.assertTrue(web_server._complete_shelf_watch_approval(metadata))
+        self.kavita.add_book_id_to_shelf.assert_called_once_with("23", "BookBridge")
+        self.kavita.remove_book_id_from_shelf.assert_called_once_with("23", "Up Next")
+        self.booklore.remove_from_shelf.assert_not_called()
+
+    def test_watch_approval_moves_exact_book_id_not_namesake(self):
+        for source, client in (("BookOrbit", self.bookorbit), ("BookLore", self.booklore)):
+            with self.subTest(source=source):
+                client.add_book_id_to_shelf.return_value = True
+                client.remove_book_id_from_shelf.return_value = True
+                metadata = {"source_name": source, "grimmory_id": "23", "grimmory_filename": "duplicate.epub"}
+                with (
+                    patch("src.web.shelf_watch_service._shelf_watch_clients_for", return_value=(client, "Up Next", "Kobo")),
+                    patch.object(web_server, "defer_shelf_add", return_value=False),
+                ):
+                    self.assertTrue(web_server._complete_shelf_watch_approval(metadata))
+                client.add_book_id_to_shelf.assert_called_once_with("23", "Kobo")
+                client.remove_book_id_from_shelf.assert_called_once_with("23", "Up Next")
+                client.remove_from_shelf.assert_not_called()
+                client.move_between_shelves.assert_not_called()
+
+    def test_watch_approval_logs_exact_id_failure_and_keeps_source_on_failed_add(self):
+        meta = {"source_name": "BookOrbit", "grimmory_id": "23", "grimmory_filename": "duplicate.epub"}
+        for add_ok in (False, True):
+            with self.subTest(add_ok=add_ok):
+                self.bookorbit.reset_mock()
+                self.bookorbit.add_book_id_to_shelf.return_value = add_ok
+                self.bookorbit.remove_book_id_from_shelf.return_value = False
+                with patch("src.web.shelf_watch_service._shelf_watch_clients_for",
+                           return_value=(self.bookorbit, "Up Next", "Kobo")),                      patch.object(web_server, "defer_shelf_add", return_value=False),                      self.assertLogs(web_server.logger.name, level="WARNING") as logs:
+                    self.assertFalse(web_server._complete_shelf_watch_approval(meta))
+                self.assertIn("bookorbit:23", " ".join(logs.output))
+                self.assertIn("remove" if add_ok else "add", " ".join(logs.output))
+                self.assertEqual(self.bookorbit.remove_book_id_from_shelf.call_count, int(add_ok))
+
     def test_noop_when_booklore_not_configured(self):
         self.booklore.is_configured.return_value = False
         with patch.dict(os.environ, {"BOOKLORE_SHELF_WATCH_ENABLED": "true"}):

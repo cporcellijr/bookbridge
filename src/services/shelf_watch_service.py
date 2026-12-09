@@ -966,6 +966,19 @@ class ShelfWatchService:
             'grimmory_title': grimmory_book.get('title') or '',
             'source_name': self._source_name,
         }
+        file_id = grimmory_book.get('sourceFileId')
+        if file_id is None:
+            file_id = grimmory_book.get('ebookFileId')
+        if file_id is None and self._source_name == 'BookLore':
+            primary = grimmory_book.get('primaryFile')
+            if isinstance(primary, dict) and (primary.get('fileName') or grimmory_book.get('fileName')) == filename:
+                file_id = primary.get('id')
+                if file_id is None:
+                    file_id = primary.get('bookFileId')
+        if file_id is None and self._source_name == 'Kavita':
+            file_id = grimmory_book.get('file_id')
+        if file_id is not None:
+            origin_payload['ebook_file_id'] = file_id
         if acquisition_request_id is not None:
             origin_payload['acquisition_request_id'] = acquisition_request_id
         suggestion = PendingSuggestion(

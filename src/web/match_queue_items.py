@@ -121,7 +121,7 @@ def _record_forge_match_job(abs_id: str, progress: float = 0.0, last_error: str 
         return None
 
 
-def _queue_item_from_match_form(clients) -> "dict | None":
+def _queue_item_from_match_form(clients, *, watch_review: bool = False) -> "dict | None":
     """Build one canonical match-queue item from the submitted selection."""
     web = _web_server()
     submitted_key = (web.request.form.get('audiobook_id') or '').strip()
@@ -158,9 +158,10 @@ def _queue_item_from_match_form(clients) -> "dict | None":
         web.request.form.get('ebook_source_path') or web.request.form.get('source_path') or ''
     ).strip() or None
     ebook_source_file_id = (web.request.form.get('ebook_source_file_id') or '').strip() or None
-    if ebook_source_file_id and web.normalize_ebook_source(ebook_source) not in {'BookOrbit', 'Booklore'}:
+    file_id_sources = {'BookOrbit', 'Booklore', 'Kavita'} if watch_review else {'BookOrbit', 'Booklore'}
+    if ebook_source_file_id and web.normalize_ebook_source(ebook_source) not in file_id_sources:
         web.abort(400)
-    if ebook_source_file_id:
+    if ebook_source_file_id and not watch_review:
         from src.utils.provider_ebook_files import explicit_ebook_file_id
         ebook_source_file_id = explicit_ebook_file_id(clients, ebook_source, ebook_source_id, ebook_source_file_id)
     if audio_source and ebook_filename and web.is_comic_ebook_filename(ebook_filename):

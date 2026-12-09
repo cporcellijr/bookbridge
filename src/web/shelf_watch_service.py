@@ -19,13 +19,19 @@ def _shelf_watch_clients_for(meta: dict):
     if source == 'BookOrbit':
         return (
             clients.bookorbit_client,
-            web.os.environ.get('BOOKORBIT_SHELF_WATCH_NAME', 'Up Next'),
-            web.user_setting('BOOKORBIT_SHELF_NAME', 'Kobo'),
+            (web.os.environ.get('BOOKORBIT_SHELF_WATCH_NAME') or '').strip() or 'Up Next',
+            (web.user_setting('BOOKORBIT_SHELF_NAME', 'Kobo') or '').strip() or 'Kobo',
+        )
+    if source == 'Kavita':
+        return (
+            clients.kavita_client,
+            (web.os.environ.get('KAVITA_SHELF_WATCH_NAME') or '').strip() or 'Up Next',
+            (web.user_setting('KAVITA_COLLECTION_NAME', 'BookBridge') or '').strip() or 'BookBridge',
         )
     return (
         clients.booklore_client,
-        web.os.environ.get('BOOKLORE_SHELF_WATCH_NAME', 'Up Next'),
-        web.user_setting('BOOKLORE_SHELF_NAME', 'Kobo'),
+        (web.os.environ.get('BOOKLORE_SHELF_WATCH_NAME') or '').strip() or 'Up Next',
+        (web.user_setting('BOOKLORE_SHELF_NAME', 'Kobo') or '').strip() or 'Kobo',
     )
 
 
@@ -81,40 +87,96 @@ def _is_other_book_in_watched_library(item: dict, metadata: dict) -> bool:
 
 
 def _watch_suggestion_review(source_id: str) -> "tuple[list, list, str] | None":
-    """The recorded audiobook and ebook for Review on a shelf/reading-watch suggestion.
-
-    Searching the suggested audiobook's title can miss it (blank metadata) or turn up
-    another book's ebook, so Review offers exactly the pair the watcher scanned. The
-    page pre-selects a lone result. Reads only the acting user's own suggestions.
-    """
+    """Return the acting reader's saved candidates and exact watched ebook."""
     web = _web_server()
+    from src.utils.provider_ebook_files import ebook_files, provider_book_detail, select_ebook_file
+
     pending = web.database_service.get_pending_suggestion(source_id, user_id=web.get_current_user_id())
     if not pending or getattr(pending, 'origin', None) not in ('shelf_watch', 'reading_watch'):
         return None
-    metadata = pending.origin_metadata or {}
-    match = next((m for m in pending.matches if m.get('bridge_key') == source_id), None)
+    metadata = pending.origin_metadata
+    matches = pending.matches
+    if not isinstance(metadata, dict) or not isinstance(matches, list):
+        return None
     audiobooks = []
-    if match:
-        title = match.get('audio_title') or pending.title or ''
-        audiobooks = [web.AudioResult(
-            source=match.get('audio_source') or '',
-            source_id=str(match.get('audio_source_id') or ''),
+    for match in matches:
+        if not isinstance(match, dict):
+            return None
+        audio_source = match.get('audio_source')
+        audio_id = match.get('audio_source_id')
+        if audio_source not in ('ABS', 'BookLore', 'BookOrbit') or not audio_id:
+            return None
+        title = match.get('audio_title') or (pending.title if web._build_bridge_key(audio_source, audio_id) == source_id else None) or str(audio_id)
+        audiobooks.append(web.AudioResult(
+            source=audio_source,
+            source_id=str(audio_id),
             title=title,
+            subtitle=match.get('audio_subtitle') or '',
+            series_label=match.get('audio_series_label') or '',
+            series_name=match.get('audio_series_name'),
+            series_sequence=match.get('audio_series_sequence'),
             authors=match.get('audio_author') or '',
+            language=match.get('audio_language') or '',
             cover_url=match.get('audio_cover_url') or '',
             duration=match.get('audio_duration'),
             display_name=title,
             provider_book_id=match.get('audio_provider_book_id') or None,
             provider_file_id=match.get('audio_provider_file_id') or None,
-        )]
-    ebook_title = metadata.get('grimmory_title') or web.Path(metadata.get('grimmory_filename') or '').stem
-    watched = (_watch_library_key(metadata.get('source_name') or 'BookLore'),
-               str(metadata.get('grimmory_id') or ''))
-    ebooks = [
-        ebook for ebook in (web._search_ebooks_with_fallback(ebook_title) if ebook_title else [])
-        if (_watch_library_key(ebook.source), str(ebook.source_id or '')) == watched
-    ]
-    return audiobooks, ebooks, ebook_title.lower()
+            score=match.get('score'),
+            match_reason=match.get('match_reason'),
+        ))
+    if not any(web._build_bridge_key(ab.source, ab.source_id) == source_id for ab in audiobooks):
+        return None
+
+    filename = metadata.get('grimmory_filename') or ''
+    title = metadata.get('grimmory_title') or ''
+    if not isinstance(filename, str) or not isinstance(title, str):
+        return None
+    title = title or web.Path(filename).stem
+    book_id = str(metadata.get('grimmory_id') or '').strip()
+    source = web.normalize_ebook_source(metadata.get('source_name') or 'BookLore')
+    expected_file_id = web._first_not_none(
+        metadata.get('ebook_file_id'), metadata.get('source_file_id'),
+        metadata.get('grimmory_file_id'),
+    )
+    ebooks = []
+    if source in ('BookOrbit', 'Booklore') and book_id.isdecimal() and filename:
+        clients = web._scan_user_clients()
+        client = clients.bookorbit_client if source == 'BookOrbit' else clients.booklore_client
+        if client and client.is_configured():
+            try:
+                detail = provider_book_detail(client, source, book_id)
+            except Exception:
+                web.logger.warning("Watch review: could not read watched ebook %s:%s", source, book_id, exc_info=True)
+                detail = None
+            if isinstance(detail, dict) and str(detail.get('id')) == book_id:
+                selected = select_ebook_file(detail, source, filename, expected_file_id)
+                if selected:
+                    book_metadata = detail.get('metadata') or {}
+                    ebooks.append(web.EbookResult(
+                        selected['filename'], title=title,
+                        authors=web._coerce_author_display(detail.get('authors') or book_metadata.get('authors')),
+                        language=detail.get('language') or book_metadata.get('language'),
+                        source=source, source_id=book_id, source_file_id=selected['id'],
+                        watch_only_ebook=len(ebook_files(detail, source)) == 1,
+                    ))
+    elif source == 'Kavita' and book_id.isdecimal() and filename:
+        clients = web._scan_user_clients()
+        client = getattr(clients, 'kavita_client', None)
+        if client and client.is_configured():
+            try:
+                selected = client.get_exact_ebook(book_id, filename, expected_file_id)
+            except Exception:
+                web.logger.warning("Watch review: could not read watched Kavita chapter %s", book_id, exc_info=True)
+                selected = None
+            if selected:
+                ebooks.append(web.EbookResult(
+                    selected['fileName'], title=title,
+                    authors=selected.get('authors'), language=selected.get('language'),
+                    source=source, source_id=book_id, source_file_id=selected.get('file_id'),
+                    watch_only_ebook=True,
+                ))
+    return audiobooks, ebooks, title.lower()
 
 
 def _complete_shelf_watch_approval(meta: dict, *, remove_only: bool = False, book=None) -> bool:
@@ -128,6 +190,24 @@ def _complete_shelf_watch_approval(meta: dict, *, remove_only: bool = False, boo
     try:
         library_client, watch_shelf, kobo_shelf = _shelf_watch_clients_for(meta)
         if not library_client or not library_client.is_configured():
+            return False
+        source = _watch_library_key(meta.get('source_name') or 'BookLore')
+        book_id = meta.get('grimmory_id')
+        if book_id:
+            # Exact provider book identity takes priority over filename.
+            same_shelf = (library_client._shelf_key(watch_shelf) == library_client._shelf_key(kobo_shelf)
+                          if source in ('bookorbit', 'kavita') else watch_shelf == kobo_shelf)
+            if same_shelf:
+                return True
+            if not remove_only and not web.defer_shelf_add(web.database_service, book, web.get_current_user_id()):
+                if not library_client.add_book_id_to_shelf(book_id, kobo_shelf):
+                    web.logger.warning("Shelf-watch approval failed to add %s:%s to '%s'", source, book_id, kobo_shelf)
+                    return False
+            if not library_client.remove_book_id_from_shelf(book_id, watch_shelf):
+                web.logger.warning("Shelf-watch approval failed to remove %s:%s from '%s'", source, book_id, watch_shelf)
+                return False
+            return True
+        if source == 'kavita':
             return False
         if watch_shelf == kobo_shelf:
             return True

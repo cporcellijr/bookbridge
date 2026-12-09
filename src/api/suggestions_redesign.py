@@ -118,10 +118,15 @@ def suggestions_search():
             return _api_error("admin_required", 403)
         if exc.code == 409:
             return _api_error("stale_generation", 409)
+        if review and exc.code == 404:
+            return _api_error("watch_review_unavailable", 404)
+        if review and exc.code == 410:
+            return _api_error("watch_ebook_unavailable", 410)
         raise
     return jsonify({
         "query": effective,
         "mode": mode,
+        **({"review_source_id": review} if mode == "review" else {}),
         "audiobooks": [
             {
                 "source": ab.source or "",
@@ -139,6 +144,7 @@ def suggestions_search():
                 "duration": ab.duration,
                 "provider_book_id": ab.provider_book_id or ab.source_id or "",
                 "provider_file_id": ab.provider_file_id or "",
+                **({"score": ab.score, "match_reason": ab.match_reason} if mode == "review" else {}),
             }
             for ab in audiobooks
         ],

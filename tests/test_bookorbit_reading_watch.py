@@ -48,14 +48,14 @@ class TestListContinueReadingBooks(unittest.TestCase):
         }
         self.client._make_request = MagicMock(return_value=self._mock_response(200, payload))
         self.client.get_book_detail = MagicMock(return_value={
-            "files": [{"format": "epub", "filename": "book-one.epub", "role": "primary"}]
+            "files": [{"id": 10, "format": "epub", "filename": "book-one.epub", "role": "primary"}]
         })
 
         out = self.client.list_continue_reading_books(min_progress=1.0)
 
         self.assertEqual(out, [{
             "id": 1, "title": "Book One", "author": "A. Author",
-            "fileName": "book-one.epub", "progress": 10.2, "language": "", "editionAudioIds": [],
+            "fileName": "book-one.epub", "sourceFileId": 10, "progress": 10.2, "language": "", "editionAudioIds": [],
         }])
 
     def test_filters_below_min_progress_and_null_progress(self):

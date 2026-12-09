@@ -927,7 +927,8 @@ class StorytellerAPIClient:
         body_lower = (body or "").lower()
         return status_code == 404 and "could not open readaloud" in body_lower
 
-    def download_book(self, book_uuid: str, output_path: Path, polling: bool = False) -> bool:
+    def download_book(self, book_uuid: str, output_path: Path, polling: bool = False, *,
+                      allow_local_fallback: bool = True) -> bool:
         """Download the processed EPUB3 artifact."""
         # Endpoint: GET /api/v2/books/{uuid}/files?format=readaloud
         # Note: 'readaloud' format usually implies the processed EPUB3
@@ -970,7 +971,7 @@ class StorytellerAPIClient:
             log_fn = logger.debug if polling else logger.warning
             log_fn(f"⚠️ API download raised exception: {e}")
 
-        if polling:
+        if polling or not allow_local_fallback:
             return False
 
         # Fallback: Local File Copy
@@ -1104,7 +1105,8 @@ class StorytellerAPIClient:
             logger.debug(f"Could not inspect EPUB for audio: {e}")
             return False
 
-    def download_slim_book(self, book_uuid: str, dest_path, *, polling: bool = False) -> bool:
+    def download_slim_book(self, book_uuid: str, dest_path, *, polling: bool = False,
+                           allow_local_fallback: bool = True) -> bool:
         """Download the ReadAloud EPUB and cache an audio-stripped copy at dest_path.
 
         The full artifact only exists in a private staging directory. Returns True
@@ -1115,7 +1117,8 @@ class StorytellerAPIClient:
             with tempfile.TemporaryDirectory(dir=dest_path.parent, prefix=dest_path.name + ".") as staging:
                 tmp_full = Path(staging) / "full.tmp"
                 tmp_slim = Path(staging) / "slim.tmp"
-                if not self.download_book(book_uuid, tmp_full, polling=polling):
+                if not self.download_book(book_uuid, tmp_full, polling=polling,
+                                          **({} if allow_local_fallback else {"allow_local_fallback": False})):
                     return False
                 self._strip_audio_from_epub(tmp_full, tmp_slim)
                 os.replace(tmp_slim, dest_path)

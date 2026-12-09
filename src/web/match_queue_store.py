@@ -43,10 +43,10 @@ def _read_match_queue_unlocked() -> list:
 def _write_match_queue_unlocked(items: list) -> bool:
     web = _web_server()
     queue_file = _match_queue_file_path()
-    queue_file.parent.mkdir(parents=True, exist_ok=True)
     payload = {"items": items if isinstance(items, list) else [], "updated_at": web.time.time()}
     temp_file = queue_file.with_suffix('.tmp')
     try:
+        queue_file.parent.mkdir(parents=True, exist_ok=True)
         temp_file.write_text(web.json.dumps(payload, ensure_ascii=False), encoding='utf-8')
         temp_file.replace(queue_file)
         return True
@@ -162,23 +162,49 @@ def _save_match_queue(items: list) -> None:
         _write_match_queue_unlocked(preserved + replacements)
 
 
-def _match_queue_add(item: dict) -> bool:
-    """Append an actor-owned item unless its bridge key is already in that scope."""
+def _match_queue_add(item: dict, *, idempotent: bool = False, watch_only_ebook: bool = False) -> bool | None:
+    """Append an actor-owned item. For watch review: True=stored, False=conflict, None=write failure."""
     web = _web_server()
     user_id, include_legacy = _match_queue_scope()
     scoped_item = _match_queue_stamp(item, user_id)
     with web.MATCH_QUEUE_LOCK:
         items = _read_match_queue_unlocked()
         bridge_key = scoped_item.get('bridge_key')
-        if bridge_key and any(
-            existing.get('bridge_key') == bridge_key
-            and _match_queue_item_visible(existing, user_id, include_legacy)
-            for existing in items
-        ):
-            return False
+        for index, existing in enumerate(items):
+            existing_key = existing.get('bridge_key') or (existing.get('abs_id') if idempotent else None)
+            if not bridge_key or existing_key != bridge_key:
+                continue
+            if not _match_queue_item_visible(existing, user_id, include_legacy):
+                continue
+            if not idempotent or not _same_watch_review_pairing(existing, scoped_item, watch_only_ebook=watch_only_ebook):
+                return False
+            # Upgrade an identical ordinary queue entry to strict review
+            # resolution, preserving its position and existing intent.
+            if existing.get('watch_review_source_id') == scoped_item.get('watch_review_source_id'):
+                return True
+            items[index] = dict(existing, watch_review_source_id=scoped_item['watch_review_source_id'],
+                                ebook_source=scoped_item['ebook_source'], ebook_source_path='',
+                                ebook_source_file_id=scoped_item.get('ebook_source_file_id'))
+            return True if _write_match_queue_unlocked(items) else None
         items.append(scoped_item)
-        _write_match_queue_unlocked(items)
-        return True
+        written = _write_match_queue_unlocked(items)
+        return (True if written else None) if idempotent else True
+
+
+def _same_watch_review_pairing(existing: dict, selected: dict, *, watch_only_ebook: bool = False) -> bool:
+    """Compare identities, not title/cover/display metadata."""
+    web = _web_server()
+    if web.normalize_ebook_source(existing.get('ebook_source')) != web.normalize_ebook_source(selected.get('ebook_source')):
+        return False
+    fields = ('audio_source', 'audio_source_id', 'audio_provider_book_id', 'audio_provider_file_id',
+              'ebook_source_id', 'ebook_filename', 'storyteller_uuid')
+    old_file = str(existing.get('ebook_source_file_id') or '')
+    new_file = str(selected.get('ebook_source_file_id') or '')
+    file_matches = old_file == new_file or (
+        watch_only_ebook and not old_file and bool(new_file) and not existing.get('watch_review_source_id')
+    )
+    return (file_matches and not existing.get('audio_only') and not selected.get('audio_only')
+            and all(str(existing.get(key) or '') == str(selected.get(key) or '') for key in fields))
 
 
 def _match_queue_move(queue_key: str, direction: str) -> str:

@@ -41,6 +41,8 @@ class AudioResult:
     series_name: Optional[str] = None
     series_sequence: Optional[float] = None
     series_source: Optional[str] = None
+    score: Optional[float] = None
+    match_reason: Optional[str] = None
 
 
 def _series_label(series_name: str | None, series_index: str | int | float | None, title: str) -> str:

@@ -368,6 +368,7 @@ class EbookResult:
         path=None, source=None, source_id=None, abs_identifier=None, language=None,
         series_name=None, series_sequence=None, source_file_id=None,
         ebook_file_id=None, file_mtime_ns=None, file_size=None, edition_audio_ids=None, primary_ebook=None,
+        watch_only_ebook=False,
     ):
         web = _web_server()
         self.name = name
@@ -386,6 +387,7 @@ class EbookResult:
         self.source_file_id = source_file_id
         self.ebook_file_id = ebook_file_id
         self.primary_ebook = primary_ebook
+        self.watch_only_ebook = watch_only_ebook
         self.file_mtime_ns = file_mtime_ns
         self.file_size = file_size
         self.has_metadata = booklore_id is not None or (title is not None and title != name)

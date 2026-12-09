@@ -32,7 +32,14 @@ def _suggestions_search_results(
     storyteller_search_failed = False
     mode = "search"
     review_pair = web._watch_suggestion_review(review) if review else None
-    if ebook_key:
+    if review:
+        if not review_pair:
+            web.abort(404)
+        audiobooks, ebooks, search = review_pair
+        if not ebooks:
+            web.abort(410)
+        mode = "review"
+    elif ebook_key:
         from src.services.suggestions_view import project_suggestions
         persisted = web._load_persisted_suggestions_cache()
         snapshot = persisted.get("ebook_discovery") or {}
@@ -53,9 +60,6 @@ def _suggestions_search_results(
         search = search or entry.get("title") or ""
         audiobooks = web._search_audiobooks_with_fallback(search) if search else []
         mode = "ebook_key"
-    elif review_pair:
-        audiobooks, ebooks, search = review_pair
-        mode = "review"
     elif search:
         audiobooks = web._search_audiobooks_with_fallback(search, fuzzy=True)
         ebooks = web._search_ebooks_with_fallback(search, fuzzy=True)

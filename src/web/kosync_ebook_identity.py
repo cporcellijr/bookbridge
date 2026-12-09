@@ -27,6 +27,38 @@ def find_ebook_file(filename):
     return matches[0] if matches else None
 
 
+def same_pinned_watch_ebook(book: object, filename: str | None, source: str | None,
+                            book_id: str | int | None, file_id: str | int | None) -> bool:
+    """An existing hash can survive watch approval only for an exact pinned identity."""
+    web = _web_server()
+    return bool(book and book_id and file_id
+                and str(book.ebook_source_file_id or '') == str(file_id)
+                and str(book.ebook_source_id or '') == str(book_id)
+                and web.normalize_ebook_source(book.ebook_source) == web.normalize_ebook_source(source)
+                and (book.original_ebook_filename or book.ebook_filename) == filename)
+
+
+def hash_watch_review_ebook(filename: str, source: str, book_id: str | int,
+                            file_id: str | int | None) -> str | None:
+    """Hash the exact watched provider file, never a local or provider namesake."""
+    web = _web_server()
+    try:
+        clients = web._scan_user_clients()
+        client_name = {
+            'BookOrbit': 'bookorbit_client',
+            'Booklore': 'booklore_client',
+            'Kavita': 'kavita_client',
+        }.get(web.normalize_ebook_source(source))
+        client = getattr(clients, client_name, None) if client_name else None
+        if not client or not client.is_configured() or not book_id:
+            return None
+        from src.utils.provider_ebook_files import hash_selected_ebook
+        return hash_selected_ebook(client, web.container.ebook_parser(), book_id, filename, file_id)
+    except Exception:
+        web.logger.warning("Could not hash exact watched ebook", exc_info=True)
+        return None
+
+
 def get_kosync_id_for_ebook(ebook_filename, booklore_id=None, original_filename=None,
                             bookorbit_id=None, kavita_id=None, source_path=None, ebook_source_file_id=None):
     """Get KOSync document ID for an ebook.

@@ -125,6 +125,8 @@
     const SEARCH_ERRORS = {
         clients_unavailable: {{ _('Your library services could not be reached. Check your integrations and try again.')|tojson }},
         stale_generation: {{ _('The Ebook Only list changed since you opened it. Search for the book instead.')|tojson }},
+        watch_review_unavailable: {{ _('This watch suggestion is no longer available. Return to the dashboard and open a current suggestion.')|tojson }},
+        watch_ebook_unavailable: {{ _('The watched ebook could not be read. Check your library connection and the original ebook, then retry.')|tojson }},
     };
     // Same msgids as the server-rendered counts; num='{count}' keeps the placeholder for bbPlural.
     const ITEM_COUNT = {% call(n) plural_forms() %}{{ ngettext('%(num)s item', '%(num)s items', n, num='{count}') }}{% endcall %};
@@ -371,9 +373,17 @@
         const hasEbook = !!document.getElementById('selected_ebook_filename').value;
         const hasStoryteller = !!document.getElementById('selected_storyteller_uuid').value;
         const audioOnly = document.getElementById('selected_audio_only').value === 'true';
-        document.getElementById('addToQueueBtn').disabled = editionSelectionPending || !(hasEbook || hasStoryteller || (audioOnly && hasAudio));
+        const review = activeTab === 'search' && views.search?.mode === 'review' ? views.search : null;
+        const blockedReview = review && (!watchReviewCanQueue(review, selectedSearchIndex) || !hasEbook || audioOnly);
+        document.getElementById('addToQueueBtn').disabled = editionSelectionPending || blockedReview || !(hasEbook || hasStoryteller || (audioOnly && hasAudio));
     }
 
+
+    function watchReviewCanQueue(view, index) {
+        const originalIndex = view.audiobooks.findIndex(book =>
+            (book.source === 'ABS' ? String(book.source_id) : book.source.toLowerCase() + ':' + book.source_id) === view.review_source_id);
+        return originalIndex >= 0 && index === originalIndex;
+    }
 
     function clearSelectedStorytellerCards() {
         document.querySelectorAll('#storytellerCardGrid .st-card').forEach((card) => card.classList.remove('selected'));
@@ -651,6 +661,7 @@
         document.getElementById('selected_audio_duration').value = '';
         document.getElementById('selected_audio_provider_book_id').value = '';
         document.getElementById('selected_audio_provider_file_id').value = '';
+        document.getElementById('selected_watch_review_source_id').value = '';
         setSelectedEbook('', '', '', '');
         selectedStorytellerUuid = '';
         document.getElementById('selected_storyteller_uuid').value = '';
@@ -711,11 +722,13 @@
     // Search tab review: index into views.search.audiobooks, or -1 for "No audiobook".
     function selectSearchResult(index) {
         const view = views.search;
-        if (!view) return;
+        if (!view || (view.mode === 'review' && index < 0)) return;
         const book = index >= 0 ? view.audiobooks[index] : null;
         if (index >= 0 && !book) return;
         clearSelection();
         selectedSearchIndex = index;
+        const watchReview = view.mode === 'review';
+        document.getElementById('selected_watch_review_source_id').value = watchReview ? view.review_source_id : '';
         document.querySelectorAll('.sugg-row.search-row').forEach((row) => row.classList.toggle('reviewing', Number(row.dataset.index) === index));
 
         document.getElementById('selectionPlaceholder').style.display = 'none';
@@ -749,7 +762,7 @@
         const grid = document.getElementById('ebookCardGrid');
         const emptyLabel = document.getElementById('ebookGridEmpty');
         grid.innerHTML = '';
-        if (book) {
+        if (book && !watchReview) {
             const card = document.createElement('div');
             card.className = 'ebook-card audio-only-card';
             card.innerHTML = '<div class="card-badges"><span class="source-badge unknown"></span></div><div class="ebook-icon">🎧</div><div class="ebook-title"></div>';
@@ -769,12 +782,25 @@
             language: ebook.language,
             linked: !!ebook.abs_identifier,
         })));
-        ebookChoices.forEach((choice) => grid.appendChild(buildEbookCard(choice)));
+        ebookChoices.forEach((choice) => {
+            const card = buildEbookCard(choice);
+            if (watchReview) {
+                const ebook = view.ebooks[0];
+                const label = card.querySelector('.ebook-edition-label');
+                if (label) label.textContent = ebook.name;
+                card.onclick = () => selectEbookCard(card, ebook.name, ebook.display_name, ebook.source, ebook.source_id, ebook.path, ebook.source_file_id);
+            }
+            grid.appendChild(card);
+        });
         emptyLabel.textContent = T.noSearchEbooks;
         emptyLabel.classList.toggle('hidden', ebookChoices.length > 0);
         if (ebookChoices.length === 1) {
             const only = grid.querySelector('.ebook-card:not(.audio-only-card)');
             if (only) only.click();
+        }
+        if (watchReview) {
+            const blocked = !watchReviewCanQueue(view, index);
+            setFeedback(blocked ? {{ _('Alternative audiobook approval is not available in watch review yet. The original suggestion has not been changed.')|tojson }} : '', blocked);
         }
         updateAddButton();
     }
@@ -808,6 +834,11 @@
 
     async function submitQueueMutation(form, action, submitter) {
         const queuedKey = action === 'add_to_queue' ? selectedSuggestionId : null;
+        const submittedReviewId = action === 'add_to_queue' && form.querySelector('[name="watch_review_source_id"]')?.value;
+        const submittedTab = activeTab;
+        const submittedView = views.search;
+        const submittedIndex = selectedSearchIndex;
+        const submittedStoryteller = selectedStorytellerUuid;
         if (submitter) submitter.disabled = true;
         try {
             const response = await fetch(form.getAttribute('action'), {
@@ -815,6 +846,36 @@
                 body: new FormData(form),
                 headers: { 'X-Requested-With': 'XMLHttpRequest' },
             });
+            if (response.status === 409 && submittedReviewId) {
+                const error = await response.json().catch(() => ({}));
+                // Do not replace a different search the reader started during POST.
+                if (watchReviewId === submittedReviewId) {
+                    views.search = null;
+                    watchReviewSelection = null;
+                    if (activeTab !== 'search') {
+                        if (inflight.search) inflight.search.abort();
+                        inflight.search = null;
+                        searchEpoch += 1;
+                        return;
+                    }
+                    await runSearch();
+                    if (activeTab === 'search' && watchReviewId === submittedReviewId && views.search?.mode === 'review') {
+                        setFeedback(error.error === 'watch_review_queue_conflict'
+                            ? {{ _('This audiobook is already queued with a different pairing. Remove that item before adding this pairing.')|tojson }}
+                            : {{ _('The watch suggestion or its ebook changed. Review the refreshed results before trying again.')|tojson }}, true);
+                    }
+                }
+                return;
+            }
+            if (response.status === 500 && submittedReviewId) {
+                const error = await response.json().catch(() => ({}));
+                if (error.error === 'watch_review_queue_write_failed') {
+                    if (activeTab === 'search' && watchReviewId === submittedReviewId) {
+                        setFeedback({{ _('Could not save the match queue. Please try again.')|tojson }}, true);
+                    }
+                    return;
+                }
+            }
             if (!response.ok) throw new Error(`HTTP ${response.status}`);
             const html = await response.text();
             const queueList = document.getElementById('queueList');
@@ -822,8 +883,17 @@
             renderQueueCount();
             if (action === 'add_to_queue') {
                 if (queuedKey) selectedKeys.delete(queuedKey);
-                clearSelection();
-                if (activeTab === 'search') setFeedback(T.addedToQueue);
+                // A late queue response belongs to the selection that submitted it,
+                // not to a different tab or a new search opened during the request.
+                const sameSelection = activeTab === submittedTab && (
+                    submittedTab === 'search'
+                        ? views.search === submittedView && selectedSearchIndex === submittedIndex
+                        : selectedSuggestionId === queuedKey
+                ) && selectedStorytellerUuid === submittedStoryteller;
+                if (sameSelection) {
+                    clearSelection();
+                    if (activeTab === 'search') setFeedback(T.addedToQueue);
+                }
             }
             // Pair rows show their queued state; refresh them only where that tab exists and has loaded.
             if (views.pairs) loadView('pairs');
@@ -831,7 +901,8 @@
             console.error('Queue update failed; reloading to resync.', err);
             window.location.reload();
         } finally {
-            if (submitter) submitter.disabled = false;
+            if (submittedReviewId) updateAddButton();
+            else if (submitter) submitter.disabled = false;
         }
     }
 
@@ -946,8 +1017,10 @@
     let currentGroups = new Map();
     let activeTab = TABS[0];
     let tabState = { pairs: { ...DEFAULTS.pairs }, ebook_only: { ...DEFAULTS.ebook_only }, search: { ...DEFAULTS.search } };
-    // A one-shot hand-off into Search (?review= or ?ebook_key=&generation=); dropped from the URL once used.
+    // Ebook-only hand-offs are one-shot; watch review survives retry and reload until an explicit search.
     let searchHandoff = null;
+    let watchReviewId = '';
+    let watchReviewSelection = null;
     const hiddenKeys = { pairs: new Set(), ebook_only: new Set(), search: new Set() };
     const expandedGroups = { pairs: new Set(), ebook_only: new Set(), search: new Set() };
     const searchCollapsed = { pairs: new Set(), ebook_only: new Set(), search: new Set() };
@@ -988,7 +1061,8 @@
             if (params.has('q')) tabState.search.q = params.get('q') || '';
             const handoff = {};
             ['review', 'ebook_key', 'generation'].forEach((key) => { if (params.get(key)) handoff[key] = params.get(key); });
-            if (handoff.review || handoff.ebook_key) searchHandoff = handoff;
+            if (handoff.review) watchReviewId = handoff.review;
+            else if (handoff.ebook_key) searchHandoff = handoff;
         } else if ([...params.keys()].some((key) => key !== 'tab')) {
             tabState[activeTab] = cleanState(activeTab, {
                 q: params.get('q') || '',
@@ -1018,6 +1092,7 @@
         const params = new URLSearchParams({ tab: activeTab });
         if (st.q) params.set('q', st.q);
         if (activeTab === 'search') {
+            if (watchReviewId) params.set('review', watchReviewId);
             history.replaceState(null, '', `${window.location.pathname}?${params}${window.location.hash}`);
             return;
         }
@@ -1059,7 +1134,8 @@
     let searchEpoch = 0;
     async function runSearch() {
         const st = tabState.search;
-        const handoff = searchHandoff;
+        const handoff = watchReviewId ? {review: watchReviewId} : searchHandoff;
+        watchReviewSelection = null;
         searchHandoff = null;
         if (inflight.search) inflight.search.abort();
         const epoch = ++searchEpoch;
@@ -1074,9 +1150,11 @@
         const params = new URLSearchParams();
         if (st.q) params.set('q', st.q);
         Object.entries(handoff || {}).forEach(([key, value]) => params.set(key, value));
-        clearSelection();
-        setFeedback('');
-        if (activeTab === 'search') renderList();
+        if (activeTab === 'search') {
+            clearSelection();
+            setFeedback('');
+            renderList();
+        }
         try {
             const response = await fetch(`/api/suggestions/search?${params}`, {
                 signal: controller.signal,
@@ -1104,9 +1182,30 @@
         syncControls();
         renderList();
         const view = views.search;
+        if (view?.mode === 'review') restoreWatchReviewSelection();
         // A lone audiobook (or none, with ebooks to add by themselves) opens straight in review.
-        if (view && view.audiobooks.length === 1) selectSearchResult(0);
+        else if (view && view.audiobooks.length === 1) selectSearchResult(0);
         else if (view && !view.audiobooks.length && view.ebooks.length) selectSearchResult(-1);
+    }
+
+    function restoreWatchReviewSelection() {
+        const view = views.search;
+        if (view?.mode !== 'review') return;
+        const saved = watchReviewSelection;
+        watchReviewSelection = null;
+        if (saved?.view === view && saved.index != null) {
+            selectSearchResult(saved.index);
+            if (saved.storyteller) {
+                const card = [...document.querySelectorAll('#storytellerCardGrid .st-card')]
+                    .find(item => item.dataset.value === saved.storyteller);
+                if (card) selectStoryteller(card, saved.storyteller);
+            }
+        } else if (view.audiobooks.length === 1) {
+            selectSearchResult(0);
+        } else if (view.ebooks.length) {
+            const ebook = view.ebooks[0];
+            setSelectedEbook(ebook.name, ebook.display_name, ebook.source, ebook.source_id, ebook.path, ebook.source_file_id);
+        }
     }
 
 {% if discover_next %}
@@ -1117,6 +1216,7 @@
         views.search = null;
         loadErrors.search = null;
         searchHandoff = null;
+        watchReviewId = '';
         tabState.search.q = '';
         $('searchTabInput').value = '';
         clearSelection();
@@ -1130,7 +1230,7 @@
         searchEpoch += 1;
         views.search = null;
         loadErrors.search = null;
-        if (activeTab === 'search' && tabState.search.q) runSearch();
+        if (activeTab === 'search' && (tabState.search.q || watchReviewId)) runSearch();
     };
 
 {% endif %}
@@ -1247,8 +1347,15 @@
     function setTab(tab, focus) {
         if (!TABS.includes(tab)) return;
         scrollPos[activeTab] = $('resultsList').scrollTop;
-        // The review panel is shared by Pair Suggestions and Search; a selection never crosses tabs.
-        if (tab !== activeTab) clearSelection();
+        // Keep the shared form isolated; retain a watch selection only for
+        // its own cached Search result, never apply it to another tab.
+        const changedTab = tab !== activeTab;
+        if (changedTab) {
+            if (activeTab === 'search' && views.search?.mode === 'review') {
+                watchReviewSelection = {view: views.search, index: selectedSearchIndex, storyteller: selectedStorytellerUuid};
+            }
+            clearSelection();
+        }
         activeTab = tab;
         TABS.forEach((name) => {
             const button = $(`tab-${name}`);
@@ -1270,7 +1377,8 @@
         syncControls();
         saveState();
         renderList();
-        if (!views[tab] && (tab !== 'search' || searchHandoff || tabState.search.q)) loadView(tab);
+        if (changedTab && tab === 'search') restoreWatchReviewSelection();
+        if (!views[tab] && (tab !== 'search' || searchHandoff || watchReviewId || tabState.search.q)) loadView(tab);
     }
 
     function renderTabCounts() {
@@ -1538,7 +1646,10 @@
 
     function searchRowHtml(book, index) {
         const [label, cls] = AUDIO_BADGES[book.source] || [book.source || '', 'unknown'];
-        const sub = [book.authors, book.subtitle || book.series_label].filter(Boolean).map(esc).join(' · ');
+        const watchReview = views.search?.mode === 'review';
+        const identity = watchReview ? [book.provider_book_id || book.source_id, book.provider_file_id].filter(Boolean).join(' / ') : '';
+        const score = watchReview && book.score != null ? bbFormat({{ _('Saved score: {score}%%')|tojson }}, {score: book.score}) : '';
+        const sub = [book.authors, book.subtitle || book.series_label, identity, score].filter(Boolean).map(esc).join(' · ');
         return `<div class="sugg-row pair-row search-row${selectedSearchIndex === index ? ' reviewing' : ''}" role="listitem" data-index="${index}">
             <span class="row-seq"></span>
             <img class="row-cover" src="${esc(book.cover_url)}" alt="" loading="lazy" onerror="this.style.opacity='0.25';">
@@ -1551,7 +1662,7 @@
             </div>
             <div class="row-actions">
                 <button type="button" class="btn btn-small btn-muted" data-act="review-search" title="${esc(T.reviewTitle)}">${esc(T.review)}</button>
-                <button type="button" class="btn btn-small btn-muted" data-act="link-existing">${esc({{ _('Link to existing book')|tojson }})}</button>
+                ${watchReview ? '' : `<button type="button" class="btn btn-small btn-muted" data-act="link-existing">${esc({{ _('Link to existing book')|tojson }})}</button>`}
             </div>
         </div>`;
     }
@@ -1584,14 +1695,16 @@
             list.innerHTML = `<div class="empty"><p>${esc(T.searchPrompt)}</p></div>`;
         } else {
             const rows = view.audiobooks.map((book, index) => searchRowHtml(book, index));
-            if (view.ebooks.length) rows.unshift(searchGhostRowHtml());
+            const watchReview = view.mode === 'review';
+            if (view.ebooks.length && !watchReview) rows.unshift(searchGhostRowHtml());
+            const pinned = watchReview && view.ebooks.length ? `<div class="empty"><p>${esc({{ _('Watched ebook')|tojson }})}: ${esc(view.ebooks[0].display_name || view.ebooks[0].name)} · ${esc(view.ebooks[0].source_id)}</p><p>${esc({{ _('Choose an audiobook to review the saved pairing.')|tojson }})}</p></div>` : '';
             const empty = view.audiobooks.length ? ''
                 : `<div class="empty"><p>${esc(view.ebooks.length ? T.noAudioFound : T.noResults)}</p></div>`;
 {% if discover_next %}
-            list.innerHTML = (rows.length ? `<div class="flat-list" role="list">${rows.join('')}</div>` : '') + empty + acqActionsHtml(view);
+            list.innerHTML = pinned + (rows.length ? `<div class="flat-list" role="list">${rows.join('')}</div>` : '') + empty + (watchReview ? '' : acqActionsHtml(view));
 {% else %}
-            list.innerHTML = (rows.length ? `<div class="flat-list" role="list">${rows.join('')}</div>` : '') + empty
-                + (typeof acqActionsHtml === 'function' ? acqActionsHtml(view) : '');
+            list.innerHTML = pinned + (rows.length ? `<div class="flat-list" role="list">${rows.join('')}</div>` : '') + empty
+                + (!watchReview && typeof acqActionsHtml === 'function' ? acqActionsHtml(view) : '');
 {% endif %}
         }
         list.scrollTop = scrollPos.search || 0;
@@ -1892,6 +2005,7 @@
                 if (event.ctrlKey || event.metaKey || event.shiftKey) return;
                 // Same page: hand the saved ebook identity to Search instead of navigating.
                 event.preventDefault();
+                watchReviewId = '';
                 searchHandoff = { ebook_key: entry.ebook_key, generation: views.ebook_only ? String(views.ebook_only.generation ?? '') : '' };
                 tabState.search.q = '';
                 views.search = null;
@@ -1953,6 +2067,8 @@
     $('searchTabForm').addEventListener('submit', (event) => {
         event.preventDefault();
         tabState.search.q = $('searchTabInput').value.trim();
+        searchHandoff = null;
+        watchReviewId = '';
         saveState();
         runSearch();
     });

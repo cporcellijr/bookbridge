@@ -708,6 +708,27 @@ class TestStorytellerArtifactPublication(unittest.TestCase):
                 self.assertTrue(self.client.download_book("uuid-1", target))
             self.assertEqual(zipfile.ZipFile(target).read("mimetype"), b"application/epub+zip")
 
+    def test_strict_download_denial_does_not_use_mounted_epub(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mounted = root / "Book.epub"
+            mounted.write_bytes(self._epub_bytes(root))
+            target = root / "artifact.epub"
+            response = Mock(status_code=403, text="Forbidden")
+            response.__enter__ = Mock(return_value=response)
+            response.__exit__ = Mock(return_value=False)
+            self.client.session.get.return_value = response
+            details = Mock(status_code=200)
+            details.json.return_value = {"readaloud": {"filepath": "/ebooks/Book.epub"}}
+            self.client._make_request = Mock(return_value=details)
+            with patch.dict(os.environ, {"STORYTELLER_LIBRARY_DIR": tmp}):
+                self.assertFalse(self.client.download_slim_book("uuid-1", target, allow_local_fallback=False))
+                self.assertFalse(target.exists())
+                self.client._make_request.assert_not_called()
+                self.assertTrue(self.client.download_slim_book("uuid-1", target))
+                self.assertTrue(target.exists())
+                self.client._make_request.assert_called_once()
+
     def test_missing_local_fallback_is_a_quiet_retryable_miss(self):
         """Fleet 10492: every cycle logged two ERRORs and a traceback for a file that
         is simply not mounted here. It is a miss the next cycle retries."""

@@ -55,6 +55,8 @@ def suggestions_page():
     if web.request.method == 'POST':
         action = web.request.form.get('action')
         if clients is None:
+            if action == 'add_to_queue' and (web.request.form.get('watch_review_source_id') or '').strip():
+                return web.jsonify({'error': 'watch_review_queue_unavailable'}), 409
             web.flash("Your own library connections are unavailable, so this can't run right now.", "warning")
             return web.redirect(web.url_for('suggestions'))
         if action in ('forge_and_match_queue', 'forge_only_queue') and not storyteller_enabled:
@@ -156,9 +158,48 @@ def suggestions_page():
             return web.redirect(web.url_for('suggestions'))
 
         elif action == 'add_to_queue':
-            queue_item = web._queue_item_from_match_form(clients)
-            if queue_item:
-                web._match_queue_add(queue_item)
+            review_id = (web.request.form.get('watch_review_source_id') or '').strip()
+            if review_id:
+                # Until watch suggestions have their own approval identity, only the
+                # original audio key can safely finish this suggestion.
+                review = web._watch_suggestion_review(review_id)
+                ebook = review[1][0] if review and review[1] else None
+                audio = next((ab for ab in review[0]
+                              if web._build_bridge_key(ab.source, ab.source_id) == review_id), None) if review else None
+                if not ebook or not audio:
+                    return web.jsonify({'error': 'watch_review_queue_unavailable'}), 409
+                # Mismatched providers are a review conflict, not a generic form error.
+                submitted_source = web.request.form.get('ebook_source') or web.request.form.get('source_type')
+                if web.normalize_ebook_source(submitted_source) != ebook.source:
+                    return web.jsonify({'error': 'watch_review_queue_unavailable'}), 409
+                queue_item = web._queue_item_from_match_form(clients, watch_review=True)
+                if (not queue_item
+                        or queue_item['bridge_key'] != review_id
+                        or queue_item['audio_source'] != audio.source
+                        or str(queue_item['audio_source_id']) != str(audio.source_id)
+                        or str(queue_item.get('audio_provider_book_id') or '') != str(audio.provider_book_id or audio.source_id)
+                        or str(queue_item.get('audio_provider_file_id') or '') != str(audio.provider_file_id or '')
+                        or web.normalize_ebook_source(queue_item['ebook_source']) != ebook.source
+                        or str(queue_item['ebook_source_id']) != str(ebook.source_id)
+                        or queue_item['ebook_filename'] != ebook.name
+                        or str(web.request.form.get('ebook_source_file_id') or '') != str(ebook.source_file_id or '')):
+                    return web.jsonify({'error': 'watch_review_queue_unavailable'}), 409
+                queue_item.update(
+                    watch_review_source_id=review_id,
+                    ebook_source=ebook.source,
+                    ebook_source_id=str(ebook.source_id),
+                    ebook_source_path='',
+                    ebook_source_file_id=str(ebook.source_file_id) if ebook.source_file_id is not None else None,
+                )
+                added = web._match_queue_add(queue_item, idempotent=True, watch_only_ebook=ebook.watch_only_ebook)
+                if added is None:
+                    return web.jsonify({'error': 'watch_review_queue_write_failed'}), 500
+                if not added:
+                    return web.jsonify({'error': 'watch_review_queue_conflict'}), 409
+            else:
+                queue_item = web._queue_item_from_match_form(clients)
+                if queue_item:
+                    web._match_queue_add(queue_item)
             return web._match_queue_response()
 
         elif action == 'remove_from_queue':

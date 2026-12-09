@@ -3,6 +3,7 @@
 from importlib import import_module
 
 from src.services import kindle_discovery
+from src.web.kosync_ebook_identity import hash_watch_review_ebook, same_pinned_watch_ebook
 
 _WEB_MODULE = None
 
@@ -10,6 +11,13 @@ def _web_server():
     if _WEB_MODULE is not None:
         return _WEB_MODULE
     return import_module("src.web_server")
+
+
+def _hash_watched_queue_ebook(item):
+    return hash_watch_review_ebook(
+        item.get('ebook_filename'), item.get('ebook_source'),
+        item.get('ebook_source_id'), item.get('ebook_source_file_id'),
+    )
 
 
 def _process_forge_only_queue(queue_items, forge_stage_mode=None):
@@ -185,6 +193,7 @@ def _process_batch_queue(queue_items):
                 storyteller_uuid=item.get('storyteller_uuid'),
                 ebook_source_path=item.get('ebook_source_path'),
                 ebook_source_file_id=item.get('ebook_source_file_id'),
+                **({'watch_review': True} if item.get('watch_review_source_id') else {}),
             )
             if err_msg:
                 web.logger.warning(
@@ -205,7 +214,15 @@ def _process_batch_queue(queue_items):
         original_ebook_filename = item['ebook_filename']
         duration = item['duration']
         booklore_id = None
-        kosync_doc_id = None
+        watch_review = bool(item.get('watch_review_source_id'))
+        kosync_doc_id = _hash_watched_queue_ebook(item) if watch_review else None
+        if watch_review and not kosync_doc_id:
+            web.logger.warning(
+                "Batch Match skipped unavailable watched ebook for '%s' (%s:%s)",
+                web.sanitize_log_data(item.get('abs_title') or item.get('abs_id')),
+                item.get('ebook_source'), item.get('ebook_source_id'),
+            )
+            continue
 
         if storyteller_uuid:
             # Storyteller Tri-Link Logic (mirrors match POST handler)
@@ -216,23 +233,25 @@ def _process_batch_queue(queue_items):
                     storyteller_uuid,
                     item.get('abs_title'),
                     original_ebook_filename=ebook_filename,
+                    **({'strict_selection': True} if watch_review else {}),
                 )
                 if target_filename:
                     original_ebook_filename = ebook_filename  # Preserve original (may be empty for storyteller-only)
                     ebook_filename = target_filename  # Override filename (artifact or original under NO_EPUB_CACHE)
 
-                    kosync_doc_id = web._compute_storyteller_trilink_kosync_id(
-                        original_ebook_filename,
-                        target_filename,
-                        "Batch Match Tri-Link",
-                    )
+                    if not watch_review:
+                        kosync_doc_id = web._compute_storyteller_trilink_kosync_id(
+                            original_ebook_filename,
+                            target_filename,
+                            "Batch Match Tri-Link",
+                        )
                 else:
                     web.logger.warning(f"⚠️ Failed to obtain Storyteller artifact '{storyteller_uuid}' for '{item['abs_title']}', skipping")
                     continue
             except Exception as e:
                 web.logger.error(f"❌ Storyteller Tri-Link failed for '{item['abs_title']}': {e}", exc_info=True)
                 continue
-        else:
+        elif not watch_review:
             # Standard path: Get booklore_id if available for API-based hash computation
             if clients.booklore_client.is_configured():
                 book = clients.booklore_client.find_book_by_filename(ebook_filename)
@@ -258,7 +277,8 @@ def _process_batch_queue(queue_items):
         # (including manual overrides) to prevent re-match from reverting.
         current_book_entry = web.database_service.get_book(item['abs_id'])
         from src.utils.provider_ebook_files import same_ebook_selection
-        if current_book_entry and current_book_entry.kosync_doc_id and same_ebook_selection(
+        same_selection = same_pinned_watch_ebook if watch_review else same_ebook_selection
+        if current_book_entry and current_book_entry.kosync_doc_id and same_selection(
             current_book_entry, original_ebook_filename or ebook_filename, item.get('ebook_source'), item.get('ebook_source_id'), item.get('ebook_source_file_id'),
         ):
             web.logger.info(f"🔄 Preserving existing hash '{current_book_entry.kosync_doc_id}' for '{item['abs_id']}' instead of new hash '{kosync_doc_id}'")
@@ -343,7 +363,8 @@ def _process_batch_queue(queue_items):
         shelf_filename = original_ebook_filename or ebook_filename
         if not web._complete_shelf_watch_approval(shelf_watch_meta, book=book) and shelf_filename:
             web._shelve_matched_ebook(shelf_filename, item.get('ebook_source'),
-                                  item.get('ebook_source_id'), book=book)
+                                  item.get('ebook_source_id'), book=book,
+                                  **({'strict_selection': True} if watch_review else {}))
         if clients.storyteller_client.is_configured():
             if book.storyteller_uuid:
                 clients.storyteller_client.add_to_collection_by_uuid(book.storyteller_uuid)
@@ -424,6 +445,7 @@ def _process_forge_match_queue(queue_items):
                     storyteller_uuid=storyteller_uuid,
                     ebook_source_path=item.get('ebook_source_path'),
                     ebook_source_file_id=item.get('ebook_source_file_id'),
+                    **({'watch_review': True} if item.get('watch_review_source_id') else {}),
                 )
                 if err_msg:
                     web.logger.warning(
@@ -440,7 +462,15 @@ def _process_forge_match_queue(queue_items):
             ebook_filename = item['ebook_filename']
             original_ebook_filename = item['ebook_filename']
             duration = item['duration']
-            kosync_doc_id = None
+            watch_review = bool(item.get('watch_review_source_id'))
+            kosync_doc_id = _hash_watched_queue_ebook(item) if watch_review else None
+            if watch_review and not kosync_doc_id:
+                web.logger.warning(
+                    "Batch Forge skipped unavailable watched ebook for '%s' (%s:%s)",
+                    web.sanitize_log_data(item.get('abs_title') or item.get('abs_id')),
+                    item.get('ebook_source'), item.get('ebook_source_id'),
+                )
+                continue
 
             try:
                 web.logger.info(
@@ -453,16 +483,18 @@ def _process_forge_match_queue(queue_items):
                     storyteller_uuid,
                     item.get('abs_title'),
                     original_ebook_filename=ebook_filename,
+                    **({'strict_selection': True} if watch_review else {}),
                 )
                 if target_filename:
                     original_ebook_filename = ebook_filename
                     ebook_filename = target_filename
 
-                    kosync_doc_id = web._compute_storyteller_trilink_kosync_id(
-                        original_ebook_filename,
-                        target_filename,
-                        "Batch Forge Tri-Link",
-                    )
+                    if not watch_review:
+                        kosync_doc_id = web._compute_storyteller_trilink_kosync_id(
+                            original_ebook_filename,
+                            target_filename,
+                            "Batch Forge Tri-Link",
+                        )
                 else:
                     web.logger.warning(
                         "Batch Forge: Failed to obtain Storyteller artifact '%s' for '%s', skipping",
@@ -487,7 +519,12 @@ def _process_forge_match_queue(queue_items):
                 continue
 
             current_book_entry = web.database_service.get_book(item['abs_id'])
-            if current_book_entry and current_book_entry.kosync_doc_id:
+            if current_book_entry and current_book_entry.kosync_doc_id and (
+                not watch_review or same_pinned_watch_ebook(
+                    current_book_entry, original_ebook_filename, item.get('ebook_source'),
+                    item.get('ebook_source_id'), item.get('ebook_source_file_id'),
+                )
+            ):
                 kosync_doc_id = current_book_entry.kosync_doc_id
             access = web._existing_mapping_access(
                 current_book_entry,
@@ -546,7 +583,8 @@ def _process_forge_match_queue(queue_items):
             shelf_filename = original_ebook_filename or ebook_filename
             if not web._complete_shelf_watch_approval(shelf_watch_meta, book=book) and shelf_filename:
                 web._shelve_matched_ebook(
-                    shelf_filename, item.get('ebook_source'), item.get('ebook_source_id'), book=book
+                    shelf_filename, item.get('ebook_source'), item.get('ebook_source_id'), book=book,
+                    **({'strict_selection': True} if watch_review else {}),
                 )
             if clients.storyteller_client.is_configured() and book.storyteller_uuid:
                 clients.storyteller_client.add_to_collection_by_uuid(book.storyteller_uuid)
@@ -600,15 +638,25 @@ def _process_forge_match_queue(queue_items):
         text_item = web._build_forge_text_item(source_type, source_id, source_path, original_filename)
         if item.get('ebook_source_file_id'):
             text_item['ebook_source_file_id'] = item['ebook_source_file_id']
-        initial_booklore_id = source_id if text_item.get('source') == 'Booklore' else None
-        kosync_doc_id = web.get_kosync_id_for_ebook(
-            original_filename,
-            initial_booklore_id,
-            bookorbit_id=source_id if text_item.get('source') == 'BookOrbit' else None,
-            kavita_id=source_id if text_item.get('source') == 'Kavita' else None,
-            ebook_source_file_id=item.get('ebook_source_file_id'),
-            source_path=source_path,
-        )
+        if item.get('watch_review_source_id'):
+            kosync_doc_id = _hash_watched_queue_ebook(item)
+            if not kosync_doc_id:
+                web.logger.warning(
+                    "Batch Forge skipped unavailable watched ebook for '%s' (%s:%s)",
+                    web.sanitize_log_data(item.get('abs_title') or item.get('abs_id')),
+                    item.get('ebook_source'), item.get('ebook_source_id'),
+                )
+                continue
+        else:
+            initial_booklore_id = source_id if text_item.get('source') == 'Booklore' else None
+            kosync_doc_id = web.get_kosync_id_for_ebook(
+                original_filename,
+                initial_booklore_id,
+                bookorbit_id=source_id if text_item.get('source') == 'BookOrbit' else None,
+                kavita_id=source_id if text_item.get('source') == 'Kavita' else None,
+                ebook_source_file_id=item.get('ebook_source_file_id'),
+                source_path=source_path,
+            )
         if not kosync_doc_id:
             web.logger.warning(
                 "Batch Forge: Could not compute KOSync ID for '%s', continuing with forge fallback hash",

@@ -53,6 +53,7 @@ def _create_or_update_library_audio_mapping(
     storyteller_uuid,
     ebook_source_path=None,
     ebook_source_file_id=None,
+    watch_review: bool = False,
 ):
     """Create/refresh a mapping whose audio lives on a library provider
     (Grimmory or BookOrbit) instead of ABS."""
@@ -71,11 +72,19 @@ def _create_or_update_library_audio_mapping(
     if existing_book and not original_ebook_filename:
         original_ebook_filename = existing_book.original_ebook_filename
 
+    watched_hash = None
+    if watch_review:
+        from src.web.kosync_ebook_identity import hash_watch_review_ebook
+        watched_hash = hash_watch_review_ebook(original_ebook_filename, ebook_source, ebook_source_id, ebook_source_file_id)
+        if not watched_hash:
+            return None, "Could not compute KOSync ID for watched ebook", 404
+
     if storyteller_uuid:
         artifact_filename, _artifact_path = web._download_storyteller_artifact(
             storyteller_uuid,
             audio_title,
             original_ebook_filename=original_ebook_filename,
+            **({'strict_selection': True} if watch_review else {}),
         )
         if not artifact_filename:
             return None, "Failed to download Storyteller artifact", 500
@@ -87,12 +96,14 @@ def _create_or_update_library_audio_mapping(
     booklore_ebook_id = None
     if web.is_grimmory_source(ebook_source):
         booklore_ebook_id = ebook_source_id
-    elif web.uc().booklore_client.is_configured():
+    elif not watch_review and web.uc().booklore_client.is_configured():
         bl_book = web.uc().booklore_client.find_book_by_filename(original_ebook_filename or resolved_ebook_filename)
         if bl_book:
             booklore_ebook_id = bl_book.get("id")
 
-    if storyteller_uuid:
+    if watch_review:
+        kosync_doc_id = watched_hash
+    elif storyteller_uuid:
         kosync_doc_id = web._compute_storyteller_trilink_kosync_id(
             original_ebook_filename,
             resolved_ebook_filename,
@@ -109,7 +120,9 @@ def _create_or_update_library_audio_mapping(
         )
 
     from src.utils.provider_ebook_files import same_ebook_selection
-    if existing_book and existing_book.kosync_doc_id and same_ebook_selection(
+    from src.web.kosync_ebook_identity import same_pinned_watch_ebook
+    same_selection = same_pinned_watch_ebook if watch_review else same_ebook_selection
+    if existing_book and existing_book.kosync_doc_id and same_selection(
         existing_book, original_ebook_filename, ebook_source, ebook_source_id, ebook_source_file_id,
     ):
         kosync_doc_id = existing_book.kosync_doc_id
@@ -241,6 +254,7 @@ def _create_or_update_library_audio_mapping(
                 ebook_source=saved_book.ebook_source,
                 ebook_source_id=saved_book.ebook_source_id,
                 book=saved_book,
+                **({"strict_selection": True} if watch_review else {}),
             )
         except Exception as shelf_err:
             web.logger.warning(f"Failed to shelve matched ebook '{shelf_filename}': {shelf_err}", exc_info=True)
