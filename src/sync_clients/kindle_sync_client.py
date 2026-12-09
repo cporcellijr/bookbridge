@@ -141,11 +141,14 @@ def _binding_of(state: Optional[State]) -> Optional[str]:
 
 
 def _sent_unopened(state: Optional[State], binding: str) -> bool:
-    """A document BookBridge sent less than the grace period ago that has never answered with a position."""
+    """A document BookBridge sent that has never answered with a position.
+
+    Amazon answers "not found" for a sent document until it is first opened on the
+    Kindle, however long that takes, so this has no time limit.
+    """
     metadata = _metadata_of(state)
     return (metadata.get("kindle_doc") == binding and bool(metadata.get(kindle_discovery.SENT_MARKER))
-            and metadata.get("kindle_offset") is None
-            and time.time() - float(getattr(state, "last_updated", 0) or 0) < kindle_discovery.SENT_GRACE_SECONDS)
+            and metadata.get("kindle_offset") is None)
 
 
 class KindleSyncClient(SyncClient):
@@ -188,16 +191,17 @@ class KindleSyncClient(SyncClient):
     def _amazon_error(self, e: KindleError, doc_id: str, action: str, preparing: bool = False) -> None:
         """Log a failed Kindle call once per condition; Amazon's throttling pauses this reader's calls.
 
-        ``preparing``: the document was sent by BookBridge recently, so "not found" means
-        Amazon is still converting it.
+        ``preparing``: the document was sent by BookBridge and never opened, so "not found"
+        means it is waiting to be opened on the Kindle.
         """
         if isinstance(e, KindleRateLimited):
             _throttled_until[self._user_id] = time.monotonic() + e.retry_after
             self._warn("throttled", "📱 Amazon is throttling Kindle calls for user %s; next try in %ds",
                        self._user_id, int(e.retry_after), exc_info=True)
         elif isinstance(e, KindleDocumentNotFound) and preparing:
-            self._warn(f"preparing:{doc_id}", "📱 Kindle document %s is still being prepared by Amazon for user %s",
-                       doc_id, self._user_id, level=logging.INFO)
+            self._warn(f"preparing:{doc_id}", "📱 Kindle document %s sent by BookBridge is waiting to be opened "
+                       "on user %s's Kindle; open it once there to start syncing", doc_id, self._user_id,
+                       level=logging.INFO)
         elif isinstance(e, KindleDocumentNotFound):
             self._warn(f"gone:{doc_id}", "📱 Kindle document %s is no longer in user %s's Kindle library",
                        doc_id, self._user_id, exc_info=True)

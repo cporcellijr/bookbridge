@@ -236,15 +236,19 @@ class KindleReadTest(_Base):
         self.svc.save_state(state)
         return self.svc.get_state("harbor", "kindle", user_id=self.reader.id)
 
-    def test_a_sent_document_is_still_being_prepared_until_the_grace_period_ends(self):
-        self._sent()
+    def test_a_sent_document_waits_to_be_opened_however_long_it_takes(self):
         gone = _Kindle(error=KindleDocumentNotFound(DOC))
-        with self.assertLogs("src.sync_clients.kindle_sync_client", level="INFO") as logs:
-            self.assertIsNone(self._state(gone))
-        self.assertEqual([r.levelname for r in logs.records], ["INFO"])
-        self.assertIn("still being prepared", logs.output[0])
-        # The grace period ends with no position ever read: the first "not found" after it is a warning.
-        self._sent(age=kindle_discovery.SENT_GRACE_SECONDS + 1)
+        # Sent hours or days ago and never opened: Amazon still answers "not found", and that is no warning.
+        for age in (0.0, kindle_discovery.SENT_GRACE_SECONDS + 1, 30 * 86400.0):
+            get_persistent_condition_logger().reset()
+            self._sent(age=age)
+            with self.subTest(age=age), self.assertLogs("src.sync_clients.kindle_sync_client", level="INFO") as logs:
+                self.assertIsNone(self._state(gone))
+            self.assertEqual([r.levelname for r in logs.records], ["INFO"])
+            self.assertIn("waiting to be opened", logs.output[0])
+        # Once a position was read, "not found" means the document left the library.
+        get_persistent_condition_logger().reset()
+        self._sent(offset=_offset_of(PARAS[0]))
         with self.assertLogs("src.sync_clients.kindle_sync_client", level="INFO") as logs:
             self.assertIsNone(self._state(gone))
         self.assertEqual([r.levelname for r in logs.records], ["WARNING"])

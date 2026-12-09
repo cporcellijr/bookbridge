@@ -38,8 +38,8 @@ TEXT_OVERLAP_MIN = 0.5
 TEXT_TOKENS_MIN = 1000
 # Amazon downloads per run; the rest are picked up by the next run.
 MAX_DOWNLOADS_PER_RUN = 20
-# How long a document BookBridge sent may answer "not found" while Amazon converts it, and how
-# long a send whose outcome is unknown blocks sending the same book again.
+# How long a send whose outcome is unknown blocks sending the same book again. (A sent document
+# answers "not found" until its first open, with no time limit: see KindleSyncClient.)
 SENT_GRACE_SECONDS = 3600
 # Kindle state metadata key: this document was sent by BookBridge and its position is still the
 # placeholder it started with (see KindleSyncClient.get_service_state).
