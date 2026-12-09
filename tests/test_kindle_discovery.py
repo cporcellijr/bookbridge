@@ -822,14 +822,17 @@ class KindleDiscoveryRoutesTest(_AppMixin, _Base):
         self.assertIn(dismiss, html)
         self.assertIn("/static/js/next/book.js", html)
         self.assertNotIn("under Integrations", html)
+        self.assertIn("On your Kindle as: Harbor on Kindle", html)
         self.assertEqual(self.client.post("/api/kindle/links/D1/confirm").status_code, 200)
         html = self._page("new")
         self.assertIn(dismiss, html)
         self.assertNotIn(confirm, html)
+        self.assertIn("On your Kindle as: Harbor on Kindle", html)
         self.assertEqual(self.client.post("/api/kindle/links/D1/dismiss").status_code, 200)
         html = self._page("new")
         self.assertIn(confirm, html)
         self.assertIn("Link anyway", html)
+        self.assertNotIn("On your Kindle as", html)
 
     @unittest.skipUnless(shutil.which("node"), "Node required for the book page JavaScript check")
     def test_the_book_window_buttons_call_the_pairing_route_and_reload(self):
