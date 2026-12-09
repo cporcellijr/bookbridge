@@ -203,7 +203,12 @@
                             <button type="button" class="btn btn-secondary" onclick="findKindleBooks()">{{ _('Find my Kindle books') }}</button>
                             <button type="button" class="btn btn-secondary" onclick="sendMissingToKindle()">{{ _('Send my books to Kindle') }}</button>
                         </div>
+                        <div id="kindle_links_summary" class="note" hidden></div>
                         <ul id="kindle_links_list" style="list-style: none; padding: 0; margin: 8px 0 0;"></ul>
+                        <details id="kindle_links_all" hidden style="margin-top: 8px;">
+                            <summary>{{ _('Show every paired book') }}</summary>
+                            <ul id="kindle_links_all_list" style="list-style: none; padding: 0; margin: 8px 0 0;"></ul>
+                        </details>
                     </div>
                     <div id="kindle_connect" {% if creds.get('KINDLE_ADP_TOKEN') %}hidden{% endif %}>
                         <div class="link-actions">
