@@ -39,6 +39,7 @@ from src.services.hardcover_annotation_sync import HardcoverAnnotationSync
 from src.services.bookfusion_annotation_sync import BookFusionAnnotationSync
 from src.services.bookorbit_hash_compatibility import reader_bookorbit_ebook_id
 from src.services.kavita_annotation_sync import KavitaAnnotationSync
+from src.services.kindle_annotation_sync import KindleAnnotationSync
 from src.services.audio_bookmark_sync import AudioBookmarkSync
 from src.services.highlight_audio_bookmark_sync import HighlightAudioBookmarkSync
 from src.services.highlights_export_sync import HighlightsExportSync
@@ -119,6 +120,7 @@ class AnnotationSyncService:
         self._hardcover_sync = HardcoverAnnotationSync(database_service)
         self._bookfusion_sync = BookFusionAnnotationSync(database_service, ebook_parser)
         self._kavita_sync = KavitaAnnotationSync(database_service, ebook_parser)
+        self._kindle_sync = KindleAnnotationSync(database_service, ebook_parser)
         self._audio_bookmark_sync = (
             AudioBookmarkSync(database_service, alignment_service, ebook_parser)
             if alignment_service is not None and ebook_parser is not None else None
@@ -326,6 +328,13 @@ class AnnotationSyncService:
                             synced_this_user = True
                     except Exception as e:
                         logger.error("Kavita annotation sync failed for user %s: %s", user_id, e, exc_info=True)
+
+                if highlights:
+                    try:
+                        if self._kindle_sync.sync_user(user_id, creds):
+                            synced_this_user = True
+                    except Exception as e:
+                        logger.error("Kindle annotation sync failed for user %s: %s", user_id, e, exc_info=True)
 
                 if highlights and self._truthy(resolve_setting(creds, "HARDCOVER_ANNOTATION_SYNC", "false")):
                     try:

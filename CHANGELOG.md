@@ -8,6 +8,8 @@ All notable changes to BookBridge will be documented in this file.
 
 ### Added
 
+- **Import Kindle highlights and notes.** In Account → Integrations, turn on Import Kindle highlights and notes to bring annotations from linked Send to Kindle documents into BookBridge. This first phase also imports Kindle deletions; it does not write annotations back to the Kindle.
+
 - **Stock Kindle support.** Connect a Kindle from Account → Integrations, pair existing Send to Kindle documents, or send a local EPUB from its book page. Open a newly sent book on the Kindle and BookBridge can give it your existing reading position at the next check or when you choose **Sync Now**. To skip the book pages, switch on **Send new matches to my Kindle** (books you add from then on go to the Kindle on their own), or press **Send my books to Kindle** to send the ones already in your library that aren't on it yet, after a preview, up to 20 at a time.
 
 ### Changed

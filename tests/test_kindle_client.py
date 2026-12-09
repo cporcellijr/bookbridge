@@ -266,6 +266,27 @@ class KindlePositionTest(_KeyMixin, unittest.TestCase):
         self.assertEqual(call["url"], "https://cde-ta-g7g.amazon.com" + SIDECAR_PATH)
         self._assert_signed(call, "GET", SIDECAR_PATH, b"")
 
+    def test_annotation_records_keep_every_highlight_and_note(self):
+        records = [
+            {"type": "kindle.highlight", "annotationId": "a1", "startPosition": "10", "endPosition": "20"},
+            {"type": "kindle.highlight", "annotationId": "a2", "startPosition": "30", "endPosition": "40"},
+            {"type": "kindle.note", "annotationId": "n1", "startPosition": "40", "endPosition": "40", "text": "note "},
+        ]
+        client, session = self._client([_Resp(200, _sidecar(*records))])
+        self.assertEqual(client.get_annotation_records(DOC), {"guid": GUID, "records": records})
+        self._assert_signed(session.calls[0], "GET", SIDECAR_PATH, b"")
+
+    def test_annotation_records_distinguish_empty_from_malformed_snapshot(self):
+        client, _ = self._client([_Resp(200, b""), _Resp(200, _sidecar()),
+                                  _Resp(200, b'{"payload":{"guid":"x"}}'),
+                                  _Resp(200, _sidecar(None)),
+                                  _Resp(200, b'{"payload":{"guid":"x","type":"EBOK","records":[]}}')])
+        self.assertIsNone(client.get_annotation_records(DOC))
+        self.assertEqual(client.get_annotation_records(DOC), {"guid": GUID, "records": []})
+        for _ in range(3):
+            with self.assertRaises(KindleError):
+                client.get_annotation_records(DOC)
+
     def test_lpr_only(self):
         client, _ = self._client([_Resp(200, _sidecar(_rec("kindle.lpr", 46401)))])
         self.assertEqual(client.get_position(DOC), {"guid": GUID, "most_recent": None, "furthest": 46401})

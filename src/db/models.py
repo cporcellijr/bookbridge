@@ -1277,6 +1277,12 @@ class KoreaderAnnotation(Base):
     kavita_synced_at = Column(DateTime, nullable=True)
     kavita_binding = Column(String, nullable=True)
     kavita_pending = Column(String, nullable=True)  # 'create'/'update' sent, reply not yet recorded
+    kindle_annotation_id = Column(String, nullable=True, index=True)
+    kindle_note_id = Column(String, nullable=True)
+    kindle_version = Column(BigInteger, nullable=True)
+    kindle_synced_at = Column(DateTime, nullable=True)
+    kindle_binding = Column(String, nullable=True)
+    kindle_pending = Column(String, nullable=True)
     created_at = Column(DateTime, default=utcnow)
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow, index=True)
 

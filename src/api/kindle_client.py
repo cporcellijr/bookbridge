@@ -436,6 +436,29 @@ class KindleClient:
             "furthest": _int_or_none(furthest.get("location")),
         }
 
+    def get_annotation_records(self, doc_id: str) -> Optional[dict]:
+        """Read the complete PDOC sidecar without collapsing repeated record types.
+
+        An unopened document returns None, never an empty annotation snapshot.
+        Reject malformed snapshots so a caller cannot mistake them for deletions.
+        """
+        path = f"/FionaCDEServiceEngine/sidecar?type=PDOC&key={urllib.parse.quote(doc_id, safe='')}"
+        response = self._signed("GET", CDE_URL, path, doc_id=doc_id)
+        if not response.content.strip():
+            return None
+        try:
+            body = response.json()
+        except ValueError:
+            raise KindleError(f"Kindle annotations of {doc_id} are not JSON") from None
+        payload = body.get("payload") if isinstance(body, dict) else None
+        records = payload.get("records") if isinstance(payload, dict) else None
+        if (not isinstance(records, list) or any(
+            not isinstance(record, dict) or not isinstance(record.get("type"), str) for record in records
+        ) or payload.get("type", "PDOC") != "PDOC" or payload.get("key", doc_id) != doc_id):
+            raise KindleError(f"Kindle annotations of {doc_id} have an unexpected shape")
+        guid = payload.get("guid")
+        return {"guid": guid if isinstance(guid, str) and guid else None, "records": records}
+
     def _send_post(self, path: str, payload: dict) -> dict:
         """One Send to Kindle service call; its JSON reply, which must report ``statusCode`` 0."""
         body = json.dumps({"clientInfo": _SEND_CLIENT_INFO, **payload}, indent=4).encode()
