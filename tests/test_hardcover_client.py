@@ -86,6 +86,47 @@ class TestHardcoverClient(unittest.TestCase):
         mock_post.assert_called_once()
         mock_sleep.assert_not_called()
 
+    @patch.object(HardcoverClient, "_cooldowns", {}, create=True)
+    @patch("src.api.hardcover_client.time.monotonic", return_value=100.0)
+    @patch("src.api.hardcover_client.time.sleep")
+    @patch("src.api.hardcover_client.requests.post")
+    def test_long_retry_after_pauses_all_instances_without_sleeping(self, mock_post, mock_sleep, _clock):
+        mock_post.side_effect = [
+            _response(429, text="throttled", headers={"Retry-After": "23143"}),
+            _response(200, payload={"data": {"me": {"id": 1}}}),
+            _response(200, payload={"data": {"me": {"id": 1}}}),
+        ]
+
+        with self.assertRaises(HardcoverRateLimitError):
+            self.client.query("query { me { id } }")
+
+        sibling = HardcoverClient(credentials={
+            "HARDCOVER_TOKEN": "test-token", "HARDCOVER_ENABLED": "true",
+            "__allow_global_fallback__": False,
+        })
+        with self.assertRaises(HardcoverRateLimitError):
+            sibling.query("query { me { id } }")
+        other_user = HardcoverClient(credentials={
+            "HARDCOVER_TOKEN": "other-token", "HARDCOVER_ENABLED": "true",
+            "__allow_global_fallback__": False,
+        })
+        self.assertEqual({"me": {"id": 1}}, other_user.query("query { me { id } }"))
+        with patch("src.api.hardcover_client.time.monotonic", return_value=24000.0):
+            self.assertEqual({"me": {"id": 1}}, self.client.query("query { me { id } }"))
+        self.assertEqual(mock_post.call_count, 3)
+        mock_sleep.assert_not_called()
+
+    @patch.object(HardcoverClient, "_cooldowns", {}, create=True)
+    @patch("src.api.hardcover_client.time.monotonic", return_value=100.0)
+    @patch("src.api.hardcover_client.time.sleep")
+    @patch("src.api.hardcover_client.requests.post")
+    def test_long_5xx_retry_after_pauses_read_requests(self, mock_post, mock_sleep, _clock):
+        mock_post.return_value = _response(503, text="maintenance", headers={"Retry-After": "120"})
+
+        self.assertIsNone(self.client.query("query { me { id } }"))
+        self.assertEqual(mock_post.call_count, 1)
+        mock_sleep.assert_not_called()
+
     def test_is_configured_uses_per_user_enabled_flag(self):
         # A user with Hardcover enabled + token is configured on their own account,
         # without inheriting the admin's. The global gate must be ON for the

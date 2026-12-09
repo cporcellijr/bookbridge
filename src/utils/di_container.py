@@ -522,6 +522,7 @@ class Container(containers.DeclarativeContainer):
         data_dir=data_dir,
         books_dir=books_dir,
         user_client_registry=user_client_registry,
+        defer_network_startup_checks=True,
     )
 
 
