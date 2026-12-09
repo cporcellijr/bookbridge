@@ -4,6 +4,12 @@ For the full history of changes, please refer to the **[GitHub Releases](https:/
 
 ---
 
+## [7.16.1]
+
+### Fixed
+
+- **Hardcover rate limits no longer block startup.** BookBridge opens the admin panel while integration connection checks run in the background. A long Hardcover retry delay pauses requests for the affected token until that delay expires. [#658](https://github.com/cporcellijr/bookbridge/issues/658)
+
 ## [7.16.0]
 
 Audiobook bookmarks and ebook highlights cross over in BookOrbit, Audiobookshelf and Grimmory,

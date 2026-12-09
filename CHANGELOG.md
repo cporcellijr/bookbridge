@@ -6,6 +6,12 @@ All notable changes to BookBridge will be documented in this file.
 
 ## [Unreleased]
 
+## [7.16.1] - 2026-12-09
+
+### Fixed
+
+- **Hardcover rate limits no longer block startup.** BookBridge opens the admin panel while integration connection checks run in the background. A long Hardcover retry delay pauses requests for the affected token until that delay expires. [#658](https://github.com/cporcellijr/bookbridge/issues/658)
+
 ## [7.16.0] - 2026-12-07
 
 ### Added
