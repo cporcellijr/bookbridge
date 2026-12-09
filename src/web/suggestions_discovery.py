@@ -274,7 +274,7 @@ def _invalidate_suggestions_pair_cache(cached_suggestions, cached_no_match, prev
             invalid.update(new.get("candidate_audio_keys") or [])
             if new.get("unknown_reason") == "candidate_search_incomplete":
                 invalid.update(cached_no_match or [])
-    if released or semantic_release:
+    if "paired_ebook_keys" not in previous or released or semantic_release:
         # Ebook-only mappings and secondary files can be absent from inverse discovery.
         # In that case even a cached miss can now be a match.
         return {}, [], len(cached_suggestions or {}) + len(cached_no_match or [])

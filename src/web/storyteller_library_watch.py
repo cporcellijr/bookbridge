@@ -531,6 +531,7 @@ def _upsert_storyteller_mapping(
         storyteller_uuid=selected_storyteller_uuid,
         ebook_source=selected_ebook_source,
         ebook_source_id=identity_source_id,
+        ebook_source_file_id=ebook_source_file_id,
     )
     if access == "join":
         web._persist_bookfusion_link_for_current_user(

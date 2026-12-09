@@ -270,6 +270,7 @@ def _process_batch_queue(queue_items):
             storyteller_uuid=storyteller_uuid or None,
             ebook_source=item.get('ebook_source'),
             ebook_source_id=item.get('ebook_source_id'),
+            ebook_source_file_id=item.get('ebook_source_file_id'),
         )
         if access == "deny":
             continue
@@ -495,6 +496,7 @@ def _process_forge_match_queue(queue_items):
                 storyteller_uuid=storyteller_uuid or None,
                 ebook_source=item.get('ebook_source'),
                 ebook_source_id=item.get('ebook_source_id'),
+                ebook_source_file_id=item.get('ebook_source_file_id'),
             )
             if access == "deny":
                 continue

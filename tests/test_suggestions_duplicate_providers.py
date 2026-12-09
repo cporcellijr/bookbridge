@@ -222,6 +222,55 @@ def test_paired_ebook_is_excluded_in_catalog_and_title_search(search_only):
     )
 
 
+@pytest.mark.parametrize("source", ["Booklore", "BookOrbit"])
+def test_fresh_scan_expands_paired_provider_books_before_scoring(monkeypatch, source):
+    from src import web_server as web
+
+    audio = _ab("ABS", "unpaired", "Same Book", "Author X")
+    svc = _build_service([audio])
+    svc.get_searchable_ebooks = web.get_searchable_ebooks
+    svc.database_service.get_all_books.return_value = [
+        SimpleNamespace(abs_id="other", sync_mode="audiobook", ebook_source=source,
+                        ebook_source_id="42", ebook_filename="Same Book.epub"),
+    ]
+    svc.database_service.get_pair_ebook_id_overrides.return_value = {}
+    book = dict(id=42, title="Same Book", authors="Author X", fileName="Same Book.epub", sourceFileId=10)
+    unrelated = dict(id=43, title="Unrelated", authors="Other Author", fileName="Unrelated.epub")
+    provider = MagicMock(catalog_complete=True)
+    if source == "Booklore":
+        book["_needs_detail"] = True
+        provider.get_all_books.return_value = [book, unrelated]
+        provider._fetch_and_cache_detail.return_value = dict(
+            book, primaryFile={"id": 10, "fileName": "Same Book.epub"},
+            alternativeFormats=[{"id": 20, "fileName": "OtherEdition.epub"}],
+        )
+        detail_lookup, search = provider._fetch_and_cache_detail, provider.search_books
+        clients = SimpleNamespace(booklore_client=provider)
+    else:
+        provider.get_all_ebooks.return_value = [book, unrelated]
+        provider.get_book_detail.return_value = dict(files=[
+            dict(id=10, filename="Same Book.epub", format="epub", role="primary"),
+            dict(id=20, filename="Same Book.epub", format="epub"),
+        ])
+        detail_lookup, search = provider.get_book_detail, provider.search_ebooks
+        clients = SimpleNamespace(bookorbit_client=provider)
+
+    monkeypatch.setattr(web, "_get_suggestions_service", lambda: svc)
+    monkeypatch.setattr(web, "_load_persisted_suggestions_cache", lambda: {})
+    monkeypatch.setattr(web, "get_current_user_id", lambda: 7)
+    monkeypatch.setattr(web, "get_suggestion_audiobooks", lambda **kwargs: [audio])
+    monkeypatch.setattr(web, "_scan_user_clients", lambda: clients)
+    monkeypatch.setattr(web, "uc", lambda: clients)
+    monkeypatch.setattr(web, "acting_user_is_regular", lambda db: True)
+    monkeypatch.setattr(web, "database_service", svc.database_service, raising=False)
+
+    suggestion, = web.scan_library_suggestions()["suggestions"]
+    match, = suggestion["matches"]
+    assert match["ebook_source_file_id"] == "20"
+    detail_lookup.assert_called_once_with(42)
+    search.assert_not_called()
+
+
 def test_two_pathless_bookorbit_records_are_never_collapsed_in_scan():
     # Full no-op requirement #1: BookOrbit-only installs have audio_path == "" for
     # every record, so two distinct BookOrbit audiobooks must both stay unmatched.

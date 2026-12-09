@@ -12,7 +12,7 @@ import unicodedata
 import uuid
 from collections import defaultdict
 from datetime import datetime
-from typing import Any, Iterable, Optional
+from typing import TYPE_CHECKING, Any, Iterable, Optional
 from urllib.parse import quote
 
 from rapidfuzz.distance import Indel
@@ -26,6 +26,9 @@ from src.utils.series_metadata import (
     extract_series_from_library_detail,
     normalize_series_key,
 )
+
+if TYPE_CHECKING:
+    from src.db.database_service import DatabaseService
 
 
 def _string_or_none(value):
@@ -327,7 +330,10 @@ def _legacy_basename(value):
 class PairedEbooks:
     """Exact ebook identities claimed by this reader's audiobook pairs."""
 
-    def __init__(self, mapped_books=(), database=None, user_id=None):
+    def __init__(
+        self, mapped_books: Iterable[Any] = (), database: Optional["DatabaseService"] = None,
+        user_id: int | None = None,
+    ) -> None:
         books = [b for b in mapped_books if _get(b, "sync_mode") in (None, "audiobook")]
         if database is not None and user_id is not None:
             private = {_get(b, "abs_id"): _get(b, "ebook_source") for b in books
@@ -349,7 +355,8 @@ class PairedEbooks:
                 names = {_get(book, field) for field in ("ebook_filename", "original_ebook_filename")}
                 self.editions[key].append((_string_or_none(_get(book, "ebook_source_file_id")), names - {None}))
 
-    def contains(self, candidate):
+    def contains(self, candidate: Any) -> bool:
+        """Return whether the candidate identifies a paired ebook."""
         if not self.keys and not self.editions:
             return False
         keys = ebook_identity_keys(candidate)
@@ -372,7 +379,7 @@ class PairedEbooks:
                     return True
         return False
 
-    def filter_suggestion(self, suggestion):
+    def filter_suggestion(self, suggestion: dict) -> dict | None:
         """Filter before picking or scoring the top cached match, preserving the raw cache."""
         matches = suggestion.get("matches") or []
         eligible = []
@@ -387,7 +394,8 @@ class PairedEbooks:
             eligible.append(match)
         return dict(suggestion, matches=eligible) if eligible or not matches else None
 
-    def cache_keys(self):
+    def cache_keys(self) -> list[str]:
+        """Return the paired identities recorded in the scan snapshot."""
         editions = {json.dumps([key, file_id]) if file_id is not None else key
                     for key, files in self.editions.items() for file_id, _names in files}
         return sorted(self.keys | editions)

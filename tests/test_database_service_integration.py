@@ -126,6 +126,30 @@ class TestDatabaseServiceIntegration(unittest.TestCase):
         self.assertIsNone(self.db_service.get_book("ebook-1111111111111111"))
         self.assertIsNotNone(self.db_service.get_book("bookorbit:1001"))
 
+    def test_absorb_duplicate_preserves_sibling_provider_files(self):
+        for source in ("BookOrbit", "Booklore"):
+            for file_id in ("10", None):
+                with self.subTest(source=source, file_id=file_id):
+                    ebook_id = f"{source}-{file_id}"
+                    standalone = self.db_service.save_book(self.Book(
+                        abs_id=f"ebook-{ebook_id}", sync_mode="ebook_only",
+                        ebook_source=source, ebook_source_id=ebook_id, ebook_source_file_id=file_id,
+                        ebook_filename="book.epub", original_ebook_filename="edition-one.epub",
+                    ))
+                    pair = self.db_service.save_book(self.Book(
+                        abs_id=f"audio-{ebook_id}", sync_mode="audiobook",
+                        ebook_source=source, ebook_source_id=ebook_id, ebook_source_file_id="20",
+                        ebook_filename="book.epub",
+                        original_ebook_filename="edition-one.epub" if file_id else "edition-two.epub",
+                    ))
+
+                    self.assertIsNone(self.db_service.absorb_duplicate_mapping(pair))
+                    self.assertIsNotNone(self.db_service.get_book(standalone.abs_id))
+
+                    pair.ebook_source_file_id = file_id
+                    pair.original_ebook_filename = "edition-one.epub"
+                    self.assertEqual(self.db_service.absorb_duplicate_mapping(pair), standalone.abs_id)
+
     def test_absorb_duplicate_never_merges_two_audiobooks(self):
         """Two audiobook mappings sharing one source ebook is a mis-match, not a
         duplicate -- two distinct books were linked to the same ebook. Observed

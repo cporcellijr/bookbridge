@@ -430,6 +430,7 @@ def match():
             storyteller_uuid=storyteller_uuid,
             ebook_source=ebook_source,
             ebook_source_id=ebook_source_id,
+            ebook_source_file_id=ebook_source_file_id,
         )
         if access == "deny":
             return web._FOREIGN_MAPPING_MESSAGE, 403

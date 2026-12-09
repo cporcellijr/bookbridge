@@ -34,6 +34,9 @@ def scan_library_suggestions(
     inventory_candidates = []
     local_metadata = {}
     service = web._get_suggestions_service()
+    user_id = web.get_current_user_id()
+    mapped_books = list(service.database_service.get_all_books(user_id=user_id) or [])
+    paired_ebooks = PairedEbooks(mapped_books, service.database_service, user_id)
     try:
         clients = web._scan_user_clients()
         abs_client = getattr(clients, "abs_client", None)
@@ -58,6 +61,7 @@ def scan_library_suggestions(
         ebook_candidates = web.get_searchable_ebooks(
             "", inventory_candidates=inventory_candidates, source_states=source_states,
             full_refresh=full_refresh, local_metadata=local_metadata, abs_catalog=abs_catalog,
+            paired_ebooks=paired_ebooks,
         )
     except Exception as exc:
         web._record_suggestions_source_state(
@@ -94,8 +98,6 @@ def scan_library_suggestions(
             "scanned_at": persisted.get("scanned_at", 0.0),
         }
 
-    user_id = web.get_current_user_id()
-    mapped_books = list(service.database_service.get_all_books(user_id=user_id) or [])
     service.get_audiobooks_conditionally = lambda: audio_candidates
     original_ebook_loader = service.get_searchable_ebooks
     service.get_searchable_ebooks = lambda term: ebook_candidates if not term else original_ebook_loader(term)
@@ -130,7 +132,6 @@ def scan_library_suggestions(
         now=attempted_at,
     )
     snapshot["source_states"] = source_states
-    paired_ebooks = PairedEbooks(mapped_books, service.database_service, user_id)
     snapshot["paired_ebook_keys"] = paired_ebooks.cache_keys()
     cached_suggestions = deepcopy(cached_suggestions_by_abs or {})
     cached_no_match = list(cached_no_match_abs_ids or [])

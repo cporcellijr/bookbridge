@@ -167,6 +167,7 @@ def test_forward_review_candidate_is_excluded_from_ebook_only_by_identity():
 
 def test_changed_ebook_invalidates_only_related_pair_anchors_including_review_shortlist():
     previous = {
+        "paired_ebook_keys": [],
         "audio_fingerprints_by_key": {"a": "same", "b": "same"},
         "entries": {"ebook": {"fingerprint": "old", "audio_keys": ["a"]}},
     }
@@ -180,6 +181,16 @@ def test_changed_ebook_invalidates_only_related_pair_anchors_including_review_sh
     assert set(cache) == {"b"}
     assert no_match == ["b"]
     assert count == 1
+
+
+def test_pair_cache_without_paired_ebook_keys_is_discarded_once():
+    old_cache = {"audio": {"matches": [{"source": "BookOrbit", "source_id": "42",
+                                        "ebook_filename": "sibling.epub"}]}}
+    current = {"paired_ebook_keys": [], "audio_fingerprints_by_key": {"audio": "same"}}
+    previous = {"audio_fingerprints_by_key": {"audio": "same"}}
+
+    assert web._invalidate_suggestions_pair_cache(old_cache, ["miss"], previous, current) == ({}, [], 2)
+    assert web._invalidate_suggestions_pair_cache(old_cache, ["miss"], current, current) == (old_cache, ["miss"], 0)
 
 
 def test_persistence_is_user_scoped_and_a_scan_cannot_undo_a_concurrent_ignore(tmp_path):

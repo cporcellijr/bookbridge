@@ -5,6 +5,9 @@ import os
 from pathlib import Path
 from typing import Optional
 
+from src.services.ebook_discovery import PairedEbooks, ebook_key
+from src.utils.provider_ebook_files import ebook_files
+
 _WEB_MODULE = None
 
 def _web_server():
@@ -178,9 +181,23 @@ def _build_local_ebook_title_index(scan_metadata=None):
     return index
 
 
+def _expand_ebook_choices(book: dict, detail: dict | None, source: str) -> list[dict]:
+    files = ebook_files(detail, source, include_path=True)
+    if not files:
+        return [book]
+    return [
+        dict(book, fileName=file["filename"], sourceFileId=file["id"], ebookFileId=file["id"],
+             filePath=file["path"] or (book.get("filePath") or book.get("filepath") or book.get("path")
+                                       if file["primary"] else None),
+             filepath=None, path=None, primaryEbook=file["primary"])
+        for file in files
+    ]
+
+
 def get_searchable_ebooks(
     search_term, inventory_candidates=None, source_states=None,
     full_refresh=False, local_metadata=None, abs_catalog=None, fuzzy=False,
+    paired_ebooks: PairedEbooks | None = None,
 ):
     """Get ebook candidates, optionally collecting undeduped scan inventory."""
     web = _web_server()
@@ -194,6 +211,7 @@ def get_searchable_ebooks(
     found_filenames = set()
     found_stems = set()  # To dedupe by title stem
     bookorbit_filenames = set()
+    paired_editions = paired_ebooks.editions if paired_ebooks is not None else {}
     try:
         clients = web._scan_user_clients()
     except Exception as exc:
@@ -273,20 +291,27 @@ def get_searchable_ebooks(
                             ebook_file_id=book.get('ebookFileId'),
                         ))
                     books = booklore_client.get_all_books()
+                    if paired_editions:
+                        candidate_ids = {book.get("id") for book in books}
+                        books = books + [
+                            book for book in all_id_books
+                            if book.get("id") not in candidate_ids
+                            and ebook_key("Booklore", book.get("id")) in paired_editions
+                        ]
                 else:
                     books = booklore_client.get_all_books()
             if books:
-                if search_term:
-                    from src.utils.provider_ebook_files import ebook_files
+                if search_term or paired_editions:
                     expanded = []
                     for book in books:
-                        files = ebook_files(book, "Booklore")
-                        # Older Grimmory servers expose only a legacy primary filename.
-                        if not files:
+                        book_id = book.get("id")
+                        if search_term or ebook_key("Booklore", book_id) in paired_editions:
+                            detail = book
+                            if not search_term and book.get("_needs_detail"):
+                                detail = booklore_client._fetch_and_cache_detail(book_id) or book
+                            expanded.extend(_expand_ebook_choices(book, detail, "Booklore"))
+                        else:
                             expanded.append(book)
-                        for file in files:
-                            expanded.append(dict(book, fileName=file["filename"], sourceFileId=file["id"],
-                                                 primaryEbook=file["primary"]))
                     books = expanded
                 for b in books:
                     fname = b.get('fileName', '')
@@ -306,7 +331,7 @@ def get_searchable_ebooks(
                             series_name=series_name,
                             series_sequence=series_sequence,
                             source_file_id=b.get('sourceFileId'),
-                            primary_ebook=True if not search_term else b.get('primaryEbook'),
+                            primary_ebook=b.get('primaryEbook', True if not search_term else None),
                             ebook_file_id=b.get('ebookFileId'),
                         ))
         except Exception as e:
@@ -365,6 +390,17 @@ def get_searchable_ebooks(
                             ebook_file_id=book.get("ebookFileId"),
                             edition_audio_ids=book.get("editionAudioIds"),
                         ))
+                if paired_editions:
+                    expanded = []
+                    for book in bo_books or []:
+                        book_id = book.get("id")
+                        if ebook_key("BookOrbit", book_id) in paired_editions:
+                            expanded.extend(_expand_ebook_choices(
+                                book, bookorbit_client.get_book_detail(book_id), "BookOrbit",
+                            ))
+                        else:
+                            expanded.append(book)
+                    bo_books = expanded
             for b in bo_books or []:
                 # The list response already contains all file names. Keep its
                 # non-primary editions behind the provider card, not as local
@@ -382,7 +418,11 @@ def get_searchable_ebooks(
                     fname = (bookorbit_client._enrich_ebook(b.get('id'), b) or {}).get('fileName') or ''
                 if not web.is_linkable_ebook_filename(fname):
                     continue
-                if fname.lower() in found_filenames:
+                expanded_pair = (
+                    b.get('primaryEbook') is not None
+                    and ebook_key("BookOrbit", b.get("id")) in paired_editions
+                )
+                if fname.lower() in found_filenames and not expanded_pair:
                     continue
                 found_filenames.add(fname.lower())
                 found_stems.add(web.Path(fname).stem.lower())
@@ -399,7 +439,7 @@ def get_searchable_ebooks(
                     series_name=series_name,
                     series_sequence=series_sequence,
                     source_file_id=b.get('sourceFileId'),
-                    primary_ebook=True if not search_term else b.get('primaryEbook'),
+                    primary_ebook=b.get('primaryEbook', True if not search_term else None),
                     ebook_file_id=b.get('ebookFileId'),
                     edition_audio_ids=b.get('editionAudioIds'),
                 ))

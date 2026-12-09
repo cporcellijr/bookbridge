@@ -40,6 +40,25 @@ def test_enriched_search_keeps_non_primary_names():
         assert client._enrich_ebook(7, {})['ebookFilenames'] == ['plain.epub', 'readaloud.epub']
 
 
+def test_bookorbit_search_marks_the_read_fallback_ebook_as_primary():
+    from src.services.ebook_discovery import PairedEbooks
+
+    client = BookOrbitClient()
+    detail = orbit_detail()
+    detail["files"][0].pop("role")
+    detail["files"][-1]["role"] = "primary"
+    with patch.object(client, "_search_raw", return_value=[{"id": 7, "formats": ["epub"]}]), \
+         patch.object(client, "get_book_detail", return_value=detail):
+        results = client.search_ebooks("Book", include_files=True)
+
+    paired = PairedEbooks([dict(ebook_source="BookOrbit", ebook_source_id="7",
+                              ebook_filename="old-name.epub")])
+    assert [item["sourceFileId"] for item in results if paired.contains(dict(
+        source="BookOrbit", source_id=item["id"], source_file_id=item["sourceFileId"],
+        name=item["fileName"], primary_ebook=item["primaryEbook"],
+    ))] == [client._primary_file(detail, kind="ebook")["id"]]
+
+
 @pytest.mark.parametrize('query', ['', 'Story'])
 @pytest.mark.parametrize('confirmed', [False, True])
 def test_bookorbit_non_primary_files_are_not_local_choices(tmp_path, monkeypatch, query, confirmed):
@@ -81,6 +100,28 @@ def grimmory_detail():
     return {"id": 7, "primaryFile": {"id": 10, "fileName": "plain.epub", "bookType": "EPUB"},
             "alternativeFormats": [{"id": 20, "fileName": "readaloud.epub", "bookType": "EPUB"}],
             "supplementaryFiles": [{"id": 30, "fileName": "cover.jpg"}]}
+
+
+@pytest.mark.parametrize("sibling_path", ["/books/readaloud.epub", None])
+def test_grimmory_search_uses_the_siblings_own_path(monkeypatch, sibling_path):
+    from src import web_server as web
+    from src.services.ebook_discovery import PairedEbooks
+
+    detail = dict(grimmory_detail(), title="Story", filePath="/books/plain.epub")
+    detail["alternativeFormats"][0]["filePath"] = sibling_path
+    provider = MagicMock()
+    provider.search_books.return_value = [detail]
+    clients = SimpleNamespace(booklore_client=provider,
+                              bookfusion_client=SimpleNamespace(is_configured=lambda: False))
+    monkeypatch.setattr(web, "_scan_user_clients", lambda: clients)
+    monkeypatch.setattr(web, "acting_user_is_regular", lambda db: True)
+    monkeypatch.setattr(web, "database_service", None, raising=False)
+
+    primary, sibling = web.get_searchable_ebooks("Story")
+    paired = PairedEbooks([dict(ebook_filename="/books/plain.epub")])
+    assert paired.contains(primary)
+    assert sibling.path == sibling_path
+    assert not paired.contains(sibling)
 
 
 def response(body=None, status=200):

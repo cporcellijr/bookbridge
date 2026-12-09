@@ -256,6 +256,30 @@ class TestMatchPathsRegression(unittest.TestCase):
                 if expected == "active":
                     self.assertEqual(saved.transcript_file, "DB_MANAGED")
 
+    @patch("src.web_server.get_kosync_id_for_ebook", return_value="queued-file-hash")
+    def test_batch_queue_checks_the_file_pin_before_joining_a_foreign_mapping(self, _mock_hash):
+        self._as_user()
+        db = self.mock_container.mock_database_service
+        db.get_user.return_value.is_admin = False
+        db.is_user_linked.return_value = False
+        item = dict(abs_id="ab-1", audio_source="ABS", ebook_source="Booklore",
+                    ebook_source_id="42", ebook_source_file_id="20", ebook_filename="book.epub",
+                    abs_title="Example", duration=42)
+        for existing_pin, may_join in (("10", False), ("20", True), (None, True)):
+            with self.subTest(existing_pin=existing_pin):
+                db.get_book.return_value = Book(
+                    abs_id="ab-1", audio_source="ABS", audio_source_id="ab-1", ebook_source="Booklore",
+                    ebook_source_id="42", ebook_source_file_id=existing_pin, ebook_filename="book.epub",
+                    kosync_doc_id="existing-file-hash",
+                )
+                with patch.object(web_server, "_claim_book_for_user_id") as claim:
+                    web_server._process_batch_queue([item])
+                if may_join:
+                    claim.assert_called_once_with(7, "ab-1")
+                else:
+                    claim.assert_not_called()
+                db.save_book.assert_not_called()
+
     @patch("src.web_server.get_kosync_id_for_ebook", return_value="hash-match-1")
     def test_match_route_creates_mapping(self, _mock_kosync):
         response = self.client.post(

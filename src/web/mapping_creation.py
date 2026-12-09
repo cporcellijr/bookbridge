@@ -140,6 +140,7 @@ def _create_or_update_library_audio_mapping(
         storyteller_uuid=storyteller_uuid,
         ebook_source=ebook_source,
         ebook_source_id=ebook_source_id,
+        ebook_source_file_id=ebook_source_file_id,
     )
     if access == "join":
         _set_bookorbit_link_for_current_user(existing_book, audio_source)

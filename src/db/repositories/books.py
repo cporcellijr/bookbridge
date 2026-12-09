@@ -28,6 +28,7 @@ from ..models import (
     KosyncUserProgress,
 )
 from src.services.map_quality import ALIGNMENT_QUALITY_REALIGN_THRESHOLD, quality_detail_json, score_map
+from src.utils.ebook_sources import normalize_ebook_source
 from src.utils.time_utils import utcnow
 from ._common import MANIFEST_RELEVANT_BOOK_FIELDS, _SQL_IN_CHUNK, _manifest_signature
 import logging
@@ -554,12 +555,14 @@ class BooksMixin:
                 session.expunge(book)
             return books
 
-    def get_pair_ebook_id_overrides(self, user_id, private_books):
+    def get_pair_ebook_id_overrides(
+        self, user_id: int, private_books: dict[str, str],
+    ) -> dict[str, str | None]:
         """Reader-local IDs for paired BookOrbit and BookFusion books, including missing links."""
+        overrides = {key: None for key, source in private_books.items() if source == "BookFusion"}
         with self.get_session() as session:
-            others = session.query(UserBook.abs_id).filter(UserBook.user_id != user_id)
-            shared = session.query(UserBook.abs_id).filter(UserBook.user_id == user_id, UserBook.abs_id.in_(others))
-            overrides = {abs_id: None for abs_id, in shared if abs_id in private_books}
+            others = session.query(UserBook.abs_id).filter(UserBook.user_id != user_id).distinct()
+            overrides.update({abs_id: None for abs_id, in others if private_books.get(abs_id) == "BookOrbit"})
         for source, load, field in (
             ("BookOrbit", self.get_user_bookorbit_links_for_books, "ebook_id"),
             ("BookFusion", self.get_user_bookfusion_links_for_books, "bookfusion_id"),
@@ -873,7 +876,7 @@ class BooksMixin:
         different hashes (a library that re-stamps metadata on download gives a
         stored hash and a served hash, which the bridge already records as
         siblings), so an exact-hash check misses the pair. The source ebook id is
-        the stable identity.
+        the stable identity, qualified by the file for multi-file providers.
 
         Restricted to ``ebook_only`` rows on purpose. Two *audiobook* mappings
         sharing one source ebook is a mis-match, not a duplicate -- two distinct
@@ -889,13 +892,29 @@ class BooksMixin:
             return None
 
         with self.get_session() as session:
-            row = session.query(Book.abs_id).filter(
+            candidates = session.query(
+                Book.abs_id, Book.ebook_source_file_id, Book.ebook_filename, Book.original_ebook_filename,
+            ).filter(
                 func.lower(Book.ebook_source) == source.lower(),
                 Book.ebook_source_id == source_id,
                 Book.abs_id != keep_abs_id,
                 Book.sync_mode == "ebook_only",
-            ).first()
-            return row[0] if row else None
+            )
+            if normalize_ebook_source(source) not in {"BookOrbit", "Booklore"}:
+                row = candidates.first()
+                return row[0] if row else None
+
+            keep_file_id = getattr(keep_book, "ebook_source_file_id", None)
+            keep_name = getattr(keep_book, "original_ebook_filename", None) or getattr(keep_book, "ebook_filename", None)
+            for abs_id, file_id, filename, original_filename in candidates:
+                if keep_file_id and file_id:
+                    if str(keep_file_id) == str(file_id):
+                        return abs_id
+                    continue
+                name = original_filename or filename
+                if not keep_name or not name or keep_name == name:
+                    return abs_id
+            return None
 
     def find_duplicate_mapping(self, keep_book) -> Optional[str]:
         """The abs_id that absorb_duplicate_mapping would fold into ``keep_book``, or None.

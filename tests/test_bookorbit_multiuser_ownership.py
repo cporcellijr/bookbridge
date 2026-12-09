@@ -152,6 +152,19 @@ class TestUserBookOrbitLinkCRUD(unittest.TestCase):
         self.assertFalse(paired().contains(alice))
         self.assertEqual(self.db.get_book(book.abs_id).ebook_source_id, "alice-id")
 
+    def test_pairs_use_bookfusion_links_even_for_a_sole_claimant(self):
+        from src.services.ebook_discovery import PairedEbooks
+
+        book = self.db.save_book(Book(abs_id="bf-pair", ebook_source="BookFusion", ebook_source_id="legacy"))
+        self.db.link_user_book(self.user_a.id, book.abs_id)
+        legacy = dict(source="BookFusion", source_id="legacy")
+
+        self.assertFalse(PairedEbooks([book], self.db, self.user_a.id).contains(legacy))
+        self.db.set_user_bookfusion_link(self.user_a.id, book.abs_id, "reader-id")
+        paired = PairedEbooks([book], self.db, self.user_a.id)
+        self.assertTrue(paired.contains(dict(legacy, source_id="reader-id")))
+        self.assertFalse(paired.contains(legacy))
+
     def test_resolve_bookorbit_audio_id_prefers_user_link(self):
         """resolve_bookorbit_audio_id prefers the per-user link over legacy fields."""
         self.db.set_user_bookorbit_link(
