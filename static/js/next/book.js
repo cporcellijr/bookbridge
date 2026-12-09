@@ -155,6 +155,24 @@
             }
         });
     });
+    // Pair or unpair one Kindle document with this book (the same calls as Account → My Integrations).
+    document.querySelectorAll('[data-kindle-link]').forEach(function (button) {
+        button.addEventListener('click', async function () {
+            const action = button.dataset.kindleLink;
+            if (action === 'dismiss' && !confirm(bbT('Stop treating this Kindle document as this book? It stops syncing with it.'))) return;
+            button.disabled = true;
+            try {
+                const response = await fetch('/api/kindle/links/' + encodeURIComponent(button.dataset.docId) + '/' + action,
+                    {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
+                const data = await response.json().catch(() => ({}));
+                if (!response.ok || !data.ok) throw new Error(data.message || bbT('Could not change that Kindle book.'));
+                location.reload();
+            } catch (error) {
+                alert(error.message);
+                button.disabled = false;
+            }
+        });
+    });
     // P3 can use ordinary book links: failure keeps their full-page destination.
     // The frame loads the fragment by URL (not srcdoc) so the shared actions' location.reload() refetches fresh state.
     window.openBookDrawer = function (url, trigger) {

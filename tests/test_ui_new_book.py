@@ -308,6 +308,8 @@ class TestBookScriptsMatchClassic(unittest.TestCase):
                 "window.BB_STRINGS['Your recap is still being written.']",
                 "window.BB_STRINGS['Your recap is temporarily unavailable.']",
                 "window.BB_STRINGS['Could not save. Try again.']",
+                "window.BB_STRINGS['Stop treating this Kindle document as this book?",
+                "window.BB_STRINGS['Could not change that Kindle book.']",
                 '<script src="/static/js/reading-position-preview.js"></script>',
                 '<script src="/static/js/next/book.js"></script>',
                 '<script src="/static/js/next/current-chapter.js"></script>')

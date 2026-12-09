@@ -813,6 +813,119 @@ class KindleDiscoveryRoutesTest(_AppMixin, _Base):
                 self.assertNotIn('sendToKindle("harbor", this)', html)
                 self.assertIn(linked_marker, html)
 
+    def test_the_book_window_pairs_and_unpairs_its_kindle_document(self):
+        self._show_kindle()
+        self.svc.save_kindle_link(self.reader.id, "D1", "harbor", SERIAL, "suggested", title="Harbor on Kindle")
+        confirm, dismiss = ('data-kindle-link="%s" data-doc-id="D1"' % action for action in ("confirm", "dismiss"))
+        html = self._page("new")
+        self.assertIn(confirm, html)
+        self.assertIn(dismiss, html)
+        self.assertIn("/static/js/next/book.js", html)
+        self.assertNotIn("under Integrations", html)
+        self.assertEqual(self.client.post("/api/kindle/links/D1/confirm").status_code, 200)
+        html = self._page("new")
+        self.assertIn(dismiss, html)
+        self.assertNotIn(confirm, html)
+        self.assertEqual(self.client.post("/api/kindle/links/D1/dismiss").status_code, 200)
+        html = self._page("new")
+        self.assertIn(confirm, html)
+        self.assertIn("Link anyway", html)
+
+    @unittest.skipUnless(shutil.which("node"), "Node required for the book page JavaScript check")
+    def test_the_book_window_buttons_call_the_pairing_route_and_reload(self):
+        import subprocess
+        script = (ROOT / "static/js/next/book.js").read_text(encoding="utf-8")
+        harness = """
+const assert = require('node:assert/strict');
+function button(action) {
+    return {dataset: {kindleLink: action, docId: 'D 1'}, disabled: false, listeners: {},
+            addEventListener(type, fn) { this.listeners[type] = fn; }};
+}
+const buttons = [button('confirm'), button('dismiss')];
+const document = {querySelector: () => null,
+                  querySelectorAll: selector => selector === '[data-kindle-link]' ? buttons : []};
+const window = {};
+const calls = [];
+let reloads = 0, answer = true, reply = {ok: true, body: {ok: true}};
+const location = {reload() { reloads += 1; }};
+const confirm = () => answer;
+const alerts = [];
+const alert = message => alerts.push(message);
+const bbT = text => text;
+async function fetch(url, options) {
+    calls.push([url, options.method]);
+    return {ok: reply.ok, json: async () => reply.body};
+}
+"""
+        checks = """
+(async () => {
+    await buttons[0].listeners.click();
+    assert.deepEqual(calls, [['/api/kindle/links/D%201/confirm', 'POST']]);
+    assert.equal(reloads, 1);
+    answer = false;
+    await buttons[1].listeners.click();
+    assert.equal(calls.length, 1);
+    answer = true;
+    reply = {ok: false, body: {ok: false, message: 'That book already syncs with another Kindle document'}};
+    await buttons[1].listeners.click();
+    assert.deepEqual(alerts, ['That book already syncs with another Kindle document']);
+    assert.equal(buttons[1].disabled, false);
+    assert.equal(reloads, 1);
+})().catch(error => { console.error(error); process.exit(1); });
+"""
+        result = subprocess.run([shutil.which("node"), "-e", harness + script + checks],
+                                capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipUnless(shutil.which("node"), "Node required for the Integrations page JavaScript check")
+    def test_integrations_lists_only_the_books_waiting_for_a_decision(self):
+        import subprocess
+        for mode, book_links in (("new", True), ("classic", False)):
+            with self.subTest(mode):
+                self.svc.set_user_credentials(self.reader.id, {"UI_MODE": mode})
+                html = self.client.get("/account/integrations").get_data(as_text=True)
+                self.assertIn('id="kindle_links_summary"', html)
+                self.assertIn('id="kindle_links_all"', html)
+                js = html[html.index("        const kindleStatusLabels"):html.index("        // Each load chain gets a number")]
+                harness = """
+const assert = require('node:assert/strict');
+function el(tag) {
+    return {tag, children: [], dataset: {}, style: {}, hidden: false, textContent: '',
+            appendChild(child) { this.children.push(child); }, replaceChildren(...kids) { this.children = kids; },
+            addEventListener() {}};
+}
+const els = {kindle_links_list: el('ul'), kindle_links_summary: el('div'), kindle_links_all: el('details'),
+             kindle_links_all_list: el('ul')};
+if (BOOK_LINKS) els.kindle_links_list.dataset.bookLinks = '1';
+const document = {createElement: el, getElementById: id => els[id]};
+function bbFormat(text, values) { return text.replace(/\\{(\\w+)\\}/g, (m, key) => values[key]); }
+function kindleLinkAction() {}
+""".replace("BOOK_LINKS", "true" if book_links else "false")
+                checks = """
+const link = (doc_id, abs_id, status) => ({doc_id, abs_id, status, title: doc_id, book_title: abs_id});
+renderKindleLinks([link('A', 'a', 'linked'), link('B', 'b', 'linked'), link('C', 'c', 'suggested'),
+                   link('D', 'd', 'dismissed')]);
+assert.equal(els.kindle_links_summary.hidden, false);
+assert.equal(els.kindle_links_summary.textContent,
+             'Books paired with your Kindle: 2 · Waiting for your confirmation: 1');
+assert.equal(els.kindle_links_list.children.length, 1);
+const book = els.kindle_links_list.children[0].children[1];
+assert.equal(book.textContent, 'c');
+assert.equal(book.tag, BOOK_LINKS ? 'a' : 'span');
+if (BOOK_LINKS) assert.equal(book.href, '/book/c');
+assert.equal(els.kindle_links_all.hidden, false);
+assert.equal(els.kindle_links_all_list.children.length, 4);
+renderKindleLinks([link('A', 'a', 'linked')]);
+assert.equal(els.kindle_links_summary.textContent, 'Books paired with your Kindle: 1');
+assert.equal(els.kindle_links_list.children.length, 0);
+renderKindleLinks([]);
+assert.equal(els.kindle_links_summary.hidden, true);
+assert.equal(els.kindle_links_all.hidden, true);
+""".replace("BOOK_LINKS", "true" if book_links else "false")
+                result = subprocess.run([shutil.which("node"), "-e", harness + js + checks],
+                                        capture_output=True, text=True, encoding="utf-8")
+                self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_book_pages_hide_kindle_without_a_connected_kindle(self):
         for mode in ("new", "classic"):
             with self.subTest(mode):

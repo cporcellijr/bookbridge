@@ -271,29 +271,54 @@
             return {{ _('Kindle is not connected.')|tojson }};
         }
 
+        function kindleLinkRow(link, bookLinks) {
+            const row = document.createElement('li');
+            row.style.margin = '6px 0';
+            const label = document.createElement('span');
+            label.textContent = (link.title || link.doc_id) + ' → ';
+            row.appendChild(label);
+            // The New interface has a book page with the same buttons; link to it.
+            const book = document.createElement(bookLinks ? 'a' : 'span');
+            if (bookLinks) book.href = '/book/' + encodeURIComponent(link.abs_id);
+            book.textContent = link.book_title;
+            row.appendChild(book);
+            const state = document.createElement('span');
+            state.textContent = ' (' + (kindleStatusLabels[link.status] || link.status) + ') ';
+            row.appendChild(state);
+            const actions = link.status === 'suggested' ? [['confirm', {{ _('Confirm')|tojson }}], ['dismiss', {{ _('Not this book')|tojson }}]]
+                : link.status === 'linked' ? [['dismiss', {{ _('Not this book')|tojson }}]]
+                : [['confirm', {{ _('Link anyway')|tojson }}]];
+            actions.forEach(function (action) {
+                const button = document.createElement('button');
+                button.type = 'button';
+                button.className = 'btn btn-secondary';
+                button.textContent = action[1];
+                button.addEventListener('click', function () { kindleLinkAction(link.doc_id, action[0]); });
+                row.appendChild(button);
+            });
+            return row;
+        }
+
+        // A count of paired books, the ones waiting for a decision, and everything else folded away.
         function renderKindleLinks(links) {
             const list = document.getElementById('kindle_links_list');
             if (!list) return;
-            list.replaceChildren();
-            links.forEach(function (link) {
-                const row = document.createElement('li');
-                row.style.margin = '6px 0';
-                const label = document.createElement('span');
-                label.textContent = (link.title || link.doc_id) + ' → ' + link.book_title + ' (' + (kindleStatusLabels[link.status] || link.status) + ') ';
-                row.appendChild(label);
-                const actions = link.status === 'suggested' ? [['confirm', {{ _('Confirm')|tojson }}], ['dismiss', {{ _('Not this book')|tojson }}]]
-                    : link.status === 'linked' ? [['dismiss', {{ _('Not this book')|tojson }}]]
-                    : [['confirm', {{ _('Link anyway')|tojson }}]];
-                actions.forEach(function (action) {
-                    const button = document.createElement('button');
-                    button.type = 'button';
-                    button.className = 'btn btn-secondary';
-                    button.textContent = action[1];
-                    button.addEventListener('click', function () { kindleLinkAction(link.doc_id, action[0]); });
-                    row.appendChild(button);
-                });
-                list.appendChild(row);
-            });
+            const bookLinks = list.dataset.bookLinks === '1';
+            const waiting = links.filter(function (link) { return link.status === 'suggested'; });
+            const paired = links.filter(function (link) { return link.status === 'linked'; }).length;
+            list.replaceChildren.apply(list, waiting.map(function (link) { return kindleLinkRow(link, bookLinks); }));
+            const summary = document.getElementById('kindle_links_summary');
+            if (summary) {
+                summary.hidden = !links.length;
+                summary.textContent = bbFormat({{ _('Books paired with your Kindle: {paired}')|tojson }}, { paired: paired })
+                    + (waiting.length ? ' · ' + bbFormat({{ _('Waiting for your confirmation: {waiting}')|tojson }}, { waiting: waiting.length }) : '');
+            }
+            const all = document.getElementById('kindle_links_all');
+            const allList = document.getElementById('kindle_links_all_list');
+            if (all && allList) {
+                all.hidden = !links.length;
+                allList.replaceChildren.apply(allList, links.map(function (link) { return kindleLinkRow(link, bookLinks); }));
+            }
         }
 
         // Each load chain gets a number; a newer chain (or a disconnect) makes older replies and timers no-ops.
