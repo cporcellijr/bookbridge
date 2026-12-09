@@ -185,6 +185,26 @@ def test_openai_reasoning_model_recap_adapts_to_rejected_parameters(caplog):
         assert (other["max_tokens"], other["temperature"]) == (200, 0), "other models keep their parameters"
 
 
+def test_openai_compatible_recap_retries_when_reasoning_used_the_whole_budget(caplog):
+    """A model that thinks anyway can spend all 2000 recap tokens reasoning and return no answer."""
+    thought_too_long = Mock(status_code=200)
+    thought_too_long.json.return_value = {
+        "choices": [{"finish_reason": "length", "message": {"content": None}}],
+        "usage": {"completion_tokens": 2000, "completion_tokens_details": {"reasoning_tokens": 2000}},
+    }
+    replies = [thought_too_long, _openai_response('{"summary": "Ada left."}')]
+    with patch.dict(os.environ, {"LLM_BASE_URL": "http://llm:8080/v1"}):
+        client = OpenAICompatibleClient(provider="openai_compatible")
+        with caplog.at_level("INFO"), patch.object(client, "_request", side_effect=replies) as post:
+            assert client.recap_json("One part of the book.", "thinker") == {"summary": "Ada left."}
+    first, second = (call.kwargs["json"] for call in post.call_args_list)
+    assert first["reasoning_effort"] == "none"
+    assert (first["max_tokens"], second["max_tokens"]) == (2000, 8192)
+    assert second["response_format"] == {"type": "json_object"}
+    assert "used its response length on reasoning" in caplog.text
+    assert "reached its response length limit" not in caplog.text
+
+
 def test_openai_compatible_400_logs_the_servers_reason(caplog):
     with patch.dict(os.environ, {"LLM_BASE_URL": "http://llm:8080/v1"}):
         client = OpenAICompatibleClient(provider="openai_compatible")

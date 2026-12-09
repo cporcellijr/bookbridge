@@ -109,6 +109,63 @@ class TestOpenAICompatibleClient(_EnvGuard):
         payload = client.session.request.call_args.kwargs["json"]
         self.assertEqual(payload["response_format"]["type"], "json_object")
 
+    def test_chat_turns_reasoning_off(self):
+        client = self._local_client()
+        payload = client._chat_payload("JSON please", None, True)
+        self.assertEqual(payload["reasoning_effort"], "none")
+        self.assertEqual(payload["max_tokens"], 200)
+
+    def test_rejected_reasoning_effort_is_dropped_for_that_model_only(self):
+        """OpenAI names the param; LiteLLM without drop_params names it only in the message."""
+        for error in (
+            {"param": "reasoning_effort",
+             "message": "Unsupported parameter: 'reasoning_effort' is not supported with this model."},
+            {"param": None,
+             "message": "litellm.UnsupportedParamsError: openai does not support parameters: "
+                        "['reasoning_effort'], for model=chat."},
+        ):
+            with self.subTest(message=error["message"]):
+                client = self._local_client()
+                client.session = MagicMock()
+                client.session.request.side_effect = [
+                    _FakeResp(400, {"error": error}),
+                    _FakeResp(200, {"choices": [{"message": {"content": '{"choice": 3}'}}]}),
+                ]
+                self.assertEqual(client.judge("JSON please", schema={"type": "object"}), {"choice": 3})
+                payload = client.session.request.call_args.kwargs["json"]
+                self.assertNotIn("reasoning_effort", payload)
+                self.assertEqual(payload["response_format"]["type"], "json_schema",
+                                 "a reasoning_effort 400 is not mistaken for a schema rejection")
+                self.assertFalse(client._schema_format_unsupported)
+                other = client._chat_payload("Same book?", None, True, model="other")
+                self.assertEqual(other["reasoning_effort"], "none")
+
+    def test_judge_retries_once_with_a_larger_budget_when_reasoning_used_it_up(self):
+        client = self._local_client()
+        client.session = MagicMock()
+        client.session.request.side_effect = [
+            _FakeResp(200, {
+                "choices": [{"finish_reason": "length", "message": {"content": "", "reasoning_content": "Hmm"}}],
+                "usage": {"completion_tokens": 200},
+            }),
+            _FakeResp(200, {"choices": [{"finish_reason": "stop", "message": {"content": '{"choice": 1}'}}]}),
+        ]
+        self.assertEqual(client.judge("JSON please"), {"choice": 1})
+        self.assertEqual(client.session.request.call_count, 2)
+        self.assertEqual(client.session.request.call_args.kwargs["json"]["max_tokens"], 8192)
+        self.assertEqual(client._chat_payload("Next", None, True)["max_tokens"], 8192,
+                         "the model keeps the larger budget")
+
+    def test_length_without_reasoning_is_not_retried(self):
+        client = self._local_client()
+        client.session = MagicMock()
+        client.session.request.return_value = _FakeResp(200, {
+            "choices": [{"finish_reason": "length", "message": {"content": '{"choice": 1'}}],
+            "usage": {"completion_tokens_details": {"reasoning_tokens": 0}},
+        })
+        self.assertIsNone(client.judge("JSON please"))
+        self.assertEqual(client.session.request.call_count, 1)
+
     def test_bad_payload_and_network_errors_return_none(self):
         client = self._local_client()
         client.session = MagicMock()
