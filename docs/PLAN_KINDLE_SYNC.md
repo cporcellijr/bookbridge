@@ -278,7 +278,7 @@ Ten blockers, each with a test that fails without its fix (`KindleWholeFeatureRe
 
 **Deploy:** migration + restart.
 
-### Phase 9: Highlights and notes (probed 2026-12-09; 9.1 built, not deployed)
+### Phase 9: Highlights and notes (probed 2026-12-09; 9.1 merged/deployed, 9.2 built in worktree)
 
 **Goal.** Highlights and notes made on the stock Kindle, in a linked Send-to-Kindle document, show up on the reader's other apps through the annotation hub. Highlights made elsewhere show up on the Kindle. Deletes travel both ways.
 
@@ -374,7 +374,7 @@ Each step is live-verified on a linked book with a throwaway highlight, and clea
 
 **Deploy:** migration + restart.
 
-**As built — 9.1 pull only (2026-12-09; uncommitted, not live).**
+**As built — 9.1 pull only (2026-12-09; merged as `8870d679`, deployed with migration).**
 
 - New `KindleAnnotationSync` in the annotation cycle, gated by the explicit per-reader
   `KINDLE_ANNOTATION_SYNC` setting (default false, no admin environment inheritance).
@@ -434,10 +434,83 @@ New tests (20 in `tests/test_kindle_annotation_sync.py`, two in
 - `test_annotation_records_distinguish_empty_from_malformed_snapshot`
 
 
-**Gate:** 9.1 awaits owner-approved integration, migration + restart and live verification
-on a disposable annotation. The real linked EPUB/MOBI mapping, device colour/note/delete
-behavior and cleanup are not yet verified by this implementation. Keep 9.2 unstarted until
-that gate passes, and 9.3 unstarted until the modify probe is complete.
+**9.1 gate update:** The live branch status records the merge and a healthy migration/restart
+at 10:10 on 2026-12-09, but the spoke was still off for every reader and not itself live-exercised.
+The 9.2 implementation was requested separately against this merged base; neither phase's
+end-to-end spoke validation is claimed here.
+
+**As built — 9.2 push create + delete (2026-12-09; isolated worktree, uncommitted).**
+
+- The existing per-reader setting is now labelled "Sync Kindle highlights and notes". No
+  migration or position/client-cycle logic change. The validated sidecar snapshot supplies
+  the current GUID, record IDs, occupied ranges and exact raw note text.
+- The reverse projection requires single-spine xpointers and corroborating hub quote,
+  normalizes text and uses the same 40-character context and guarded percentage tie-break
+  as pull. Convert the winning plain-text range to inclusive MOBI bytes and round-trip it
+  before writing. A note is anchored on the first through last byte of the final character,
+  including UTF-8 sequences and encoded entities.
+- POST compact signed XML with no key query parameter; one highlight and optional note per
+  request, no colour attribute, no modify action. Record `kindle_pending=create:A:B` and
+  the current binding before submission. No acknowledgement based on HTTP 200 alone.
+  A later snapshot binds a unique matching highlight by exact range, records both IDs and
+  acknowledges the observed hub version only if its note matches. Local colour is retained.
+- An ambiguous or absent read-back leaves the durable reservation in place, including a
+  lost response or throttle error. Never blindly resend; if an operation never landed,
+  recovery requires explicit inspection/reset of the pending marker. A definite 401/403
+  auth refusal clears that marker; the next attempt still starts with a fresh snapshot.
+  A partially created highlight without its intended note can bind, but the missing note
+  stays unacknowledged for 9.3. Overlapping existing/pending ranges are deferred because
+  Kindle overlap/merge semantics are not established.
+- For a local tombstone, select the actual remote IDs in the current snapshot and delete
+  the highlight plus any uniquely paired note using its raw, untrimmed text. A standalone
+  note sends only its note operation. If the next read still shows the note alone, suppress
+  the orphan import and retry only the note. Ack the tombstone only when both records
+  are absent. Ambiguous same-end/range groups are deferred rather than deleting a stranger's
+  annotation. If a pending create arrives after local deletion, bind the tombstone and
+  remove the late-created remote records.
+- Recheck the reader, claim, device, link, setting, mapping and throttle before writes,
+  and re-read hub row version/deletion state before a POST. No new audio-bookmark, point
+  or unbound Kindle-origin exports. Cap 50 attempted POSTs per book per cycle. Local note
+  edits on bound records wait unacknowledged for 9.3; an unsupported style-only difference
+  is acknowledged without sending a colour change. Existing remote edits still follow
+  the 9.1 pull semantics.
+- Repeat conditions use the persistent-condition logger; POST-attempt counts are distinct
+  from read-back-confirmed creations/deletions.
+
+**Automated coverage:** 17 new tests (14 spoke/placement, 3 client); focused 91 passed,
+60 subtests passed, 1 warning. Full isolated-worktree suite: **9609 passed / 16 skipped / 17 warnings**,
+exit 0 (231.75 s), +17 versus the 9592-test worktree baseline (57 ignored Omni
+tests are present only in the live checkout).
+
+In `tests/test_kindle_annotation_sync.py`:
+- `test_inverse_byte_placement_includes_utf8_and_entity_last_character`
+- `test_push_create_reserves_before_post_then_binds_on_next_snapshot`
+- `test_lost_create_reply_does_not_resend_and_late_read_binds`
+- `test_push_delete_uses_raw_note_and_waits_for_readback`
+- `test_partial_delete_retries_only_remaining_note_without_import`
+- `test_delete_already_absent_is_acked_without_post`
+- `test_delete_pending_create_binds_late_then_removes_it`
+- `test_standalone_note_delete_has_no_highlight_operation`
+- `test_note_edits_on_bound_row_are_not_pushed_or_acked`
+- `test_audio_highlights_and_page_bookmarks_are_not_pushed`
+- `test_unplaceable_and_overlapping_hub_ranges_are_skipped`
+- `test_per_book_post_cap`
+- `test_disconnect_after_mapping_stops_push`
+- `test_push_throttle_blocks_further_requests_and_keeps_uncertain_create`
+
+In `tests/test_kindle_client.py`:
+- `test_annotation_create_delete_xml_exact_and_escaped`
+- `test_annotation_post_uses_signed_pdoc_url_and_no_readback_claim`
+- `test_annotation_write_rejects_empty_note_delete_and_modify`
+
+**Live gate:** No multi-highlight POST probe, actual Kindle write or device verification
+was performed in this worktree. Use the conservative one-highlight-plus-note fallback
+until the multi-element probe proves otherwise. After owner-approved merge and restart,
+verify the 9.1 import and 9.2 create/bind/delete/cleanup sequence on the designated
+throwaway range in A Psalm for the Wild-Built, preserving the owner's pink highlight
+and note. Do not begin 9.3 until its modify probe.
+
+**9.2 deploy:** restart (no new migration).
 
 ### Later
 

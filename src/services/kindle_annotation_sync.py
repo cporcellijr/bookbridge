@@ -1,4 +1,4 @@
-"""Pull linked Send-to-Kindle annotations into the annotation hub (Phase 9.1).
+"""Sync linked Send-to-Kindle annotations with the hub (Phase 9.2).
 
 The sidecar is an authoritative snapshot only after a successful, validated read.
 MOBI offsets are inclusive byte ranges, while hub ranges use EPUB xpointers.
@@ -13,10 +13,11 @@ from pathlib import Path
 import re
 from typing import Optional
 
-from src.api.kindle_client import KindleClient, KindleError
+from src.api.kindle_client import AnnotationWrite, KindleAuthError, KindleClient, KindleError, annotation_write_body
+from src.utils.audio_bookmark_sources import AUDIO_BOOKMARK_SOURCES
 from src.services import kindle_discovery
 from src.sync_clients.kindle_sync_client import KindleSyncClient, _map_file
-from src.utils.bookfusion_offsets import BookFusionOffsetMapper, utf16_len
+from src.utils.bookfusion_offsets import BookFusionOffsetMapper, codeunit_to_py_index, utf16_len
 from src.utils.logging_utils import get_persistent_condition_logger
 from src.utils.user_config import _ALLOW_GLOBAL_FALLBACK_KEY, resolve_setting
 
@@ -33,6 +34,7 @@ _CONTEXT = 40
 _PUNCTUATION = str.maketrans("‘’“”–—−", "''\"\"---")
 _COLORS = {"yellow", "pink", "blue", "orange", "green", "red", "purple", "cyan", "gray", "white"}
 _NOTE_PREFIX = "note:"
+_MAX_PUSH_PER_BOOK = 50
 _BLOCKS = frozenset({"p", "div", "blockquote", "li", "dt", "dd", "pre", "h1", "h2", "h3",
                      "h4", "h5", "h6", "td", "th", "section", "article", "body"})
 
@@ -86,17 +88,38 @@ def mobi_span(document: tuple, begin: int, end: int) -> Optional[tuple[int, int]
     last = offsets[stop - 1]
     if markup[begin:begin + 1] == b"<" or markup[last:last + 1] == b"<":
         return None
-    if markup[last:last + 1] == b"&":
-        entity = re.match(rb"&#?[0-9A-Za-z]+;", markup[last:])
-        if entity and html.unescape(entity.group().decode("ascii")) != entity.group().decode("ascii"):
-            last_end = last + len(entity.group()) - 1
-        else:
-            last_end = last
-    else:
-        last_end = last + len(text[stop - 1].encode("utf-8")) - 1
-    if last_end != end:
+    if _character_end(markup, last, text[stop - 1]) != end:
         return None
     return start, stop
+
+
+def _character_end(markup: bytes, offset: int, char: str) -> int:
+    if markup[offset:offset + 1] == b"&":
+        entity = re.match(rb"&#?[0-9A-Za-z]+;", markup[offset:])
+        if entity and html.unescape(entity.group().decode("ascii")) != entity.group().decode("ascii"):
+            return offset + len(entity.group()) - 1
+    return offset + len(char.encode("utf-8")) - 1
+
+
+def mobi_byte_range(document: tuple, start: int, stop: int) -> Optional[tuple[int, int, int]]:
+    """Return (begin, inclusive end, last-character begin), or None if not exact."""
+    markup, text, offsets = document
+    if not 0 <= start < stop <= len(text):
+        return None
+    begin, last = int(offsets[start]), int(offsets[stop - 1])
+    end = _character_end(markup, last, text[stop - 1])
+    if mobi_span(document, begin, end) != (start, stop):
+        return None
+    return begin, end, last
+
+
+def _pending_range(value: Optional[str]) -> Optional[tuple[int, int]]:
+    match = re.fullmatch(r"create:(\d+):(\d+)", value or "")
+    return (int(match[1]), int(match[2])) if match else None
+
+
+def _note_text(note: Optional[dict]) -> Optional[str]:
+    return (note["text"].rstrip() or None) if note is not None else None
 
 
 def _context_score(left: str, right: str, candidate_left: str, candidate_right: str) -> int:
@@ -194,6 +217,67 @@ class _EpubPassages:
             return None
         return {"pos0": pos0, "pos1": pos1, "text": mapper.text_between(lo, hi)}
 
+    def to_mobi(self, entry: dict, document: tuple,
+                target: tuple[str, list[tuple[int, int]]]) -> Optional[tuple[int, int, int]]:
+        """Project a hub selection onto an exact MOBI range using EPUB context."""
+        pos0, pos1 = entry.get("pos0"), entry.get("pos1")
+        if not pos0 or not pos1 or entry.get("posFormat", "xpointer") != "xpointer":
+            return None
+        first = re.search(r"DocFragment\[(\d+)\]", pos0)
+        last = re.search(r"DocFragment\[(\d+)\]", pos1)
+        if not first or not last or first[1] != last[1]:
+            return None
+        for mapper, original, normalized, indexes, base in self.chapters:
+            if mapper.docfragment_index != int(first[1]):
+                continue
+            start, end = mapper.xpointer_to_offset(pos0), mapper.xpointer_to_offset(pos1)
+            if start is None or end is None or not 0 <= start < end <= mapper.total_units:
+                return None
+            lo, hi = codeunit_to_py_index(original, start), codeunit_to_py_index(original, end)
+            if utf16_len(original[:lo]) != start or utf16_len(original[:hi]) != end:
+                return None
+            inside = [i for i, (a, b) in enumerate(indexes)
+                      if (a < hi and b > lo) or (a == b and lo < a < hi)]
+            if not inside:
+                return None
+            a, b = inside[0], inside[-1] + 1
+            while a < b and normalized[a].isspace():
+                a += 1
+            while a < b and normalized[b - 1].isspace():
+                b -= 1
+            needle = normalized[a:b]
+            if not needle:
+                return None
+            # The recorded quote corroborates the pointers, including clamped
+            # or fallback offsets from the shared mapper.
+            quote = _normalized(str(entry.get("text") or ""))[0].strip()
+            raw = _normalized(original[lo:hi])[0].strip()
+            if quote not in {needle, raw}:
+                return None
+            source_start, source_end = base + a, base + b
+            left = self.full[max(0, source_start - _CONTEXT):source_start]
+            right = self.full[source_end:source_end + _CONTEXT]
+            pct = source_start / max(1, len(self.full))
+            text, mapped = target
+            candidates = []
+            found = text.find(needle)
+            while found >= 0:
+                stop = found + len(needle)
+                score = _context_score(left, right, text[max(0, found - _CONTEXT):found],
+                                       text[stop:stop + _CONTEXT])
+                if len(needle) >= 8 or score >= 12:
+                    candidates.append((score, abs(found / max(1, len(text)) - pct), found, stop))
+                found = text.find(needle, found + 1)
+            if not candidates:
+                return None
+            candidates.sort(key=lambda item: (-item[0], item[1]))
+            best = candidates[0]
+            if len(candidates) > 1 and best[0] == candidates[1][0]:
+                if best[1] > 0.05 or candidates[1][1] - best[1] < 0.001:
+                    return None
+            return mobi_byte_range(document, mapped[best[2]][0], mapped[best[3] - 1][1])
+        return None
+
 
 def pair_records(records: list[dict]) -> dict[str, tuple[dict, Optional[dict]]]:
     """Pair unique end anchors; keep unpaired notes as independent annotations.
@@ -227,7 +311,7 @@ def pair_records(records: list[dict]) -> dict[str, tuple[dict, Optional[dict]]]:
 
 
 class KindleAnnotationSync:
-    """Reader-scoped, pull-only Kindle spoke."""
+    """Reader-scoped Kindle pull and highlight create/delete spoke."""
 
     def __init__(self, database_service, ebook_parser=None) -> None:
         self._db = database_service
@@ -239,7 +323,7 @@ class KindleAnnotationSync:
         return str(resolve_setting(scoped, SETTING_KEY, "false") or "").strip().lower() in {"true", "1", "yes", "on"}
 
     def sync_user(self, user_id: int, creds: dict) -> bool:
-        """Pull this reader's linked PDOC annotations; return whether the hub changed."""
+        """Sync this reader's linked PDOC annotations; return whether either side changed."""
         if self._parser is None or not self._enabled(creds):
             return False
         progress = KindleSyncClient(self._parser, self._db, user_id)
@@ -302,6 +386,18 @@ class KindleAnnotationSync:
         doc_md5 = str(book.kosync_doc_id).strip().lower()
         rows = self._db.get_user_annotations_for_book(user_id, doc_md5, include_deleted=True)
         stale = [row.id for row in rows if row.kindle_binding is not None and row.kindle_binding != binding]
+        if stale:
+            self._db.reset_annotation_spoke_rows(user_id, stale, SPOKE_KEY, _LINK_COLUMNS)
+            rows = self._db.get_user_annotations_for_book(user_id, doc_md5, include_deleted=True)
+        recovered, held = self._bind_pending(user_id, doc_id, binding, rows, pairs)
+        if recovered:
+            logger.info("Kindle annotation push: %d pending creates confirmed (user=%s doc=%s)",
+                        recovered, user_id, doc_id)
+            rows = self._db.get_user_annotations_for_book(user_id, doc_md5, include_deleted=True)
+        # A half-completed delete can leave the note behind as a standalone
+        # record. Do not import it as a new row while its tombstone owns it.
+        deleting_notes = {row.kindle_note_id for row in rows if row.deleted
+                          and row.kindle_binding == binding and row.kindle_note_id}
         bound = {row.kindle_annotation_id: row for row in rows
                  if row.kindle_binding == binding and row.kindle_annotation_id is not None}
         taken = {row.ann_key for row in rows} | {row.datetime for row in rows}
@@ -309,13 +405,16 @@ class KindleAnnotationSync:
         adds, edits = [], []
         passages = document = None
         for remote_id, (record, note) in pairs.items():
+            if remote_id in held or (remote_id.startswith(_NOTE_PREFIX)
+                    and record["annotationId"] in deleting_notes):
+                continue
             version = _version(record, note)
             created = _utc(record.get("creationTime"))
             note_id = note["annotationId"] if note is not None else None
             row = bound.get(remote_id)
             if version is None or created is None or (row and row.deleted):
                 continue
-            note_text = (note["text"].rstrip() or None) if note is not None else None
+            note_text = _note_text(note)
             metadata = record.get("metadata")
             color = str(metadata.get("mchl_color", "yellow")).lower() if isinstance(metadata, dict) else "yellow"
             color = color if color in _COLORS else "yellow"
@@ -323,7 +422,8 @@ class KindleAnnotationSync:
                 # The two records have independent clocks. If one changed below
                 # the maximum timestamp, compare content only while no local
                 # edit is awaiting this spoke; don't undo an unsent hub note.
-                if row.id in unacked or (row.note == note_text and row.color == color):
+                if row.id in unacked or (row.note == note_text
+                        and (row.color == color or row.source_device != SPOKE_KEY)):
                     continue
             if row:
                 # A bound annotation's range is immutable in the hub. Note
@@ -374,8 +474,6 @@ class KindleAnnotationSync:
                 if not row.deleted and remote_id not in pairs]
         if not self._current(progress, device, book, link, user_id):
             return False
-        if stale:
-            self._db.reset_annotation_spoke_rows(user_id, stale, SPOKE_KEY, _LINK_COLUMNS)
         if adds or edits or gone:
             self._db.apply_spoke_annotations(
                 user_id, doc_md5, SPOKE_KEY, adds, edits, gone,
@@ -384,4 +482,284 @@ class KindleAnnotationSync:
                 content_fallback=False, scope_to_book=True, extra_spoke_fields=_EXTRA_FIELDS)
             logger.info("Kindle annotation sync: %d added, %d edited, %d removed (user=%s book=%s)",
                         len(adds), len(edits), len(gone), user_id, book.abs_id)
-        return bool(adds or edits or gone or stale)
+        pushed = self._push(user_id, progress, device, book, link, client, snapshot, pairs,
+                            doc_md5, binding, passages, document)
+        return bool(adds or edits or gone or stale or recovered or pushed)
+
+    def _bind_pending(self, user_id: int, doc_id: str, binding: str, rows: list,
+                      pairs: dict) -> tuple[int, set[str]]:
+        """Recover unique pending creates by the exact range, including deleted hub rows."""
+        pending = defaultdict(list)
+        for row in rows:
+            span = _pending_range(row.kindle_pending)
+            if (span is not None and row.kindle_binding == binding
+                    and row.kindle_annotation_id is None):
+                pending[span].append(row)
+        if not pending:
+            return 0, set()
+        candidates = defaultdict(list)
+        for remote_id, (record, note) in pairs.items():
+            if record["type"] == "kindle.highlight":
+                candidates[_range(record)].append((remote_id, record, note))
+        bound_ids = {row.kindle_annotation_id for row in rows if row.kindle_binding == binding}
+        recovered, held = 0, set()
+        for span, local in pending.items():
+            matches = candidates.get(span, [])
+            if len(local) != 1 or len(matches) != 1 or matches[0][0] in bound_ids:
+                held.update(match[0] for match in matches if match[0] not in bound_ids)
+                # A note-only partial create is not an independent reader note.
+                if not matches:
+                    for remote_id, (record, _) in pairs.items():
+                        if (remote_id.startswith(_NOTE_PREFIX) and _range(record)[1] == span[1]
+                                and any(_note_text(record) == (r.note or "").rstrip() for r in local)):
+                            held.add(remote_id)
+                continue
+            row = local[0]
+            remote_id, record, note = matches[0]
+            version = _version(record, note)
+            if version is None:
+                held.add(remote_id)
+                continue
+            # Store all identities together before acking. A crash between
+            # these transactions cannot cause another create: the id is bound.
+            self._db.set_annotation_spoke_fields(user_id, {row.id: {
+                _SERVER_ID_FIELD: remote_id, _VERSION_FIELD: version,
+                "kindle_note_id": note["annotationId"] if note else None,
+                "kindle_pending": None,
+            }})
+            if not row.deleted and (row.note or "").rstrip() == (_note_text(note) or ""):
+                self._ack(user_id, row.id, row.version)
+            recovered += 1
+            bound_ids.add(remote_id)
+            held.add(remote_id)
+            get_persistent_condition_logger().resolve(
+                logger, f"kindle-pending:{user_id}:{doc_id}:{row.id}",
+                "Kindle highlight create confirmed (user=%s doc=%s row=%s)", user_id, doc_id, row.id)
+        return recovered, held
+
+    def _ack(self, user_id: int, row_id: int, version: int) -> None:
+        self._db.mark_spoke_annotations_uploaded(
+            user_id, SPOKE_KEY, [row_id], server_id_field=_SERVER_ID_FIELD,
+            version_field=_VERSION_FIELD, synced_at_field=_SYNCED_AT_FIELD,
+            acked_versions_by_annotation_id={row_id: version})
+
+    @staticmethod
+    def _deletion_writes(row, records: dict, pairs: dict) -> Optional[list[AnnotationWrite]]:
+        """Build exact, unambiguous deletes from the current snapshot, never cached text.
+
+        None means ambiguous/unusable; [] means every owned record is already absent.
+        """
+        remote_id = row.kindle_annotation_id
+        standalone = remote_id.startswith(_NOTE_PREFIX)
+        raw_id = remote_id[len(_NOTE_PREFIX):] if standalone else remote_id
+        highlight = None if standalone else records.get(raw_id)
+        if highlight is not None and highlight["type"] != "kindle.highlight":
+            return None
+        note_id = raw_id if standalone else row.kindle_note_id
+        note = records.get(note_id)
+        paired = pairs.get(remote_id)
+        if not standalone and paired and paired[1] is not None:
+            # If the reader added a note before the hub saw it, delete the
+            # current, uniquely paired note too. Never steal another note.
+            if note is not None and note["annotationId"] != paired[1]["annotationId"]:
+                return None
+            note = paired[1]
+        if note is not None and note["type"] != "kindle.note":
+            return None
+        writes = []
+        for record, kind in ((highlight, "highlight"), (note, "note")):
+            if record is None:
+                continue
+            span = _range(record)
+            if span is None:
+                return None
+            if kind == "note":
+                # An orphan from a partial delete is safe only if no other
+                # highlight now owns its end anchor.
+                if any(r["type"] == "kindle.highlight" and _range(r)[1] == span[1]
+                       and r["annotationId"] != raw_id for r in records.values()):
+                    return None
+                text = record["text"]
+                if not text:
+                    return None
+            else:
+                text = None
+                # An ambiguous same-end note might be ours, but deleting it
+                # could remove the reader's unrelated note. Defer everything.
+                at_end = [r for r in records.values()
+                          if r["type"] == "kindle.note" and _range(r)[1] == span[1]]
+                if at_end and (len(at_end) != 1 or note is None
+                               or at_end[0]["annotationId"] != note["annotationId"]):
+                    return None
+            if sum(r["type"] == record["type"] and _range(r) == span
+                   for r in records.values()) != 1:
+                return None
+            writes.append((kind, "delete", span[0], span[1], text))
+        return writes
+
+    def _push(self, user_id: int, progress: KindleSyncClient, device: dict, book, link: dict,
+              client: KindleClient, snapshot: dict, pairs: dict, doc_md5: str,
+              binding: str, passages: Optional[_EpubPassages], document: Optional[tuple]) -> bool:
+        """Submit at most one highlight plus note per POST; confirm on the next cycle."""
+        doc_id, guid = link["doc_id"], snapshot["guid"]
+        state = self._db.get_annotation_spoke_state(
+            user_id, doc_md5, SPOKE_KEY, server_id_field=_SERVER_ID_FIELD, version_field=_VERSION_FIELD)
+        rows = {row.id: row for row in self._db.get_user_annotations_for_book(
+            user_id, doc_md5, include_deleted=True)}
+        records = {record["annotationId"]: record for record in snapshot["records"]
+                   if record["type"] in {"kindle.highlight", "kindle.note"}}
+        occupied = [_range(record) for record in records.values()]
+        occupied.extend(span for row in rows.values() if row.kindle_binding == binding
+                        and (span := _pending_range(row.kindle_pending)) is not None)
+        submitted_creates = submitted_deletes = skipped = confirmed = 0
+        target = None
+        def current() -> bool:
+            return not progress._throttled() and self._current(progress, device, book, link, user_id)
+
+        def defer(row_id: int, reason: str, message: str) -> None:
+            nonlocal skipped
+            skipped += 1
+            get_persistent_condition_logger().warn(
+                logger, f"kindle-{reason}:{user_id}:{doc_id}:{row_id}",
+                message, user_id, doc_id, row_id, level=logging.INFO)
+
+        def fresh(row):
+            return next((candidate for candidate in self._db.get_user_annotations_for_book(
+                user_id, doc_md5, include_deleted=True) if candidate.id == row.id), None)
+
+        def send(writes: list[AnnotationWrite], pending_row_id: Optional[int] = None) -> bool:
+            try:
+                client.write_annotations(doc_id, guid, writes)
+                return True
+            except KindleError as exc:
+                # Authentication rejection is definite. Rate-limit errors may
+                # include an ambiguous 503, so retain its reservation too.
+                if pending_row_id is not None and isinstance(exc, KindleAuthError):
+                    self._db.set_annotation_spoke_fields(user_id, {pending_row_id: {"kindle_pending": None}})
+                progress._amazon_error(exc, doc_id, "annotation write")
+                return False
+
+        for item in state["pending_deletes"]:
+            if submitted_creates + submitted_deletes >= _MAX_PUSH_PER_BOOK or not current():
+                break
+            row = rows.get(item["_id"])
+            if (row is None or not row.deleted or row.kindle_binding != binding
+                    or not row.kindle_annotation_id or row.source_device in AUDIO_BOOKMARK_SOURCES
+                    or not (row.pos1 or row.drawer)):
+                continue
+            writes = self._deletion_writes(row, records, pairs)
+            if writes is None:
+                defer(row.id, "delete", "Kindle annotation delete deferred: ambiguous remote range (user=%s doc=%s row=%s)")
+                continue
+            latest = fresh(row)
+            if latest is None or not latest.deleted or latest.version != row.version:
+                continue
+            if not writes:
+                self._db.mark_spoke_annotations_uploaded(user_id, SPOKE_KEY, [], tombstone_ids=[row.id])
+                confirmed += 1
+                continue
+            try:
+                annotation_write_body(doc_id, guid, writes)
+            except ValueError:
+                defer(row.id, "delete", "Kindle annotation delete deferred: invalid XML (user=%s doc=%s row=%s)")
+                continue
+            # Persist a newly observed paired note ID before deleting either
+            # element, so a partial delete cannot re-import the orphan.
+            paired = pairs.get(row.kindle_annotation_id)
+            if paired and paired[1] is not None:
+                self._db.set_annotation_spoke_fields(
+                    user_id, {row.id: {"kindle_note_id": paired[1]["annotationId"]}})
+            if not current():
+                break
+            latest = fresh(row)
+            if latest is None or not latest.deleted or latest.version != row.version:
+                continue
+            submitted_deletes += 1
+            if not send(writes):
+                break
+        else:
+            for entry in state["changes"]:
+                if submitted_creates + submitted_deletes >= _MAX_PUSH_PER_BOOK or not current():
+                    break
+                row = rows.get(entry["_id"])
+                if (row is None or row.deleted or row.source_device in AUDIO_BOOKMARK_SOURCES
+                        or not row.pos1 or entry.get("kind") == "point"
+                        or row.version != entry["version"]
+                        or row.kindle_binding not in (None, binding)):
+                    continue
+                if row.kindle_annotation_id is not None:
+                    paired = pairs.get(row.kindle_annotation_id)
+                    if paired is not None and (row.note or "").rstrip() == (_note_text(paired[1]) or ""):
+                        # Style/colour cannot be written in v1. Preserve hub
+                        # style and ack only the local version we inspected.
+                        self._ack(user_id, row.id, entry["version"])
+                        get_persistent_condition_logger().resolve(
+                            logger, f"kindle-note-edit:{user_id}:{doc_id}:{row.id}",
+                            "Kindle annotation note matches again (user=%s doc=%s row=%s)", user_id, doc_id, row.id)
+                    else:
+                        defer(row.id, "note-edit", "Kindle annotation note edit deferred until Phase 9.3 (user=%s doc=%s row=%s)")
+                    continue
+                if row.source_device == SPOKE_KEY:
+                    continue
+                if row.kindle_pending is not None:
+                    # A 200 or a lost reply can arrive late. A missing record
+                    # is not proof the create failed; do not resend blindly.
+                    defer(row.id, "pending", "Kindle highlight create awaiting read-back; not resent (user=%s doc=%s row=%s)")
+                    continue
+                if passages is None or document is None:
+                    try:
+                        document = self._document(user_id, device, doc_id, client)
+                        filename = book.original_ebook_filename or book.ebook_filename
+                        _, spine = self._parser.extract_text_and_map(self._parser.resolve_book_path(filename))
+                        passages = _EpubPassages(spine)
+                    except KindleError as exc:
+                        progress._amazon_error(exc, doc_id, "annotation map")
+                        break
+                    except (OSError, ValueError, TypeError) as exc:
+                        get_persistent_condition_logger().warn(
+                            logger, f"kindle-map:{user_id}:{doc_id}",
+                            "Kindle annotation sync: document map unavailable (user=%s doc=%s): %s",
+                            user_id, doc_id, exc, exc_info=True)
+                        break
+                if target is None:
+                    target = _normalized(document[1])
+                span = passages.to_mobi(entry, document, target)
+                if span is None:
+                    defer(row.id, "push-anchor", "Kindle highlight push skipped: anchor unavailable (user=%s doc=%s row=%s)")
+                    continue
+                begin, end, last = span
+                # Amazon's handling of overlapping highlights is unverified.
+                # Avoid merging, replacing or stealing another reader annotation.
+                if any(a <= end and begin <= b for a, b in occupied):
+                    defer(row.id, "overlap", "Kindle highlight push skipped: overlapping remote or pending annotation (user=%s doc=%s row=%s)")
+                    continue
+                writes = [("highlight", "create", begin, end, None)]
+                if (row.note or "").strip():
+                    writes.append(("note", "create", last, end, row.note))
+                try:
+                    annotation_write_body(doc_id, guid, writes)
+                except ValueError:
+                    defer(row.id, "push-xml", "Kindle highlight push skipped: invalid XML (user=%s doc=%s row=%s)")
+                    continue
+                if not current():
+                    break
+                latest = fresh(row)
+                if (latest is None or latest.deleted or latest.version != row.version
+                        or latest.kindle_annotation_id or latest.kindle_pending):
+                    continue
+                self._db.set_annotation_spoke_fields(user_id, {row.id: {
+                    "kindle_pending": f"create:{begin}:{end}", "kindle_binding": binding}})
+                latest = fresh(row)
+                if (not current() or latest is None or latest.deleted
+                        or latest.version != row.version):
+                    # Never sent; safe to clear our marker.
+                    self._db.set_annotation_spoke_fields(user_id, {row.id: {"kindle_pending": None}})
+                    break
+                occupied.append((begin, end))
+                submitted_creates += 1
+                if not send(writes, row.id):
+                    break
+        if submitted_creates or submitted_deletes or confirmed:
+            logger.info("Kindle annotation push: %d create POSTs, %d delete POSTs, %d confirmed deletes, %d skipped (user=%s doc=%s)",
+                        submitted_creates, submitted_deletes, confirmed, skipped, user_id, doc_id)
+        return bool(submitted_creates or submitted_deletes or confirmed)

@@ -22,6 +22,7 @@ from src.api.kindle_client import (
     KindleError,
     KindleRateLimited,
     KindleSendUncertain,
+    annotation_write_body,
     build_login,
     last_read_body,
     register,
@@ -334,6 +335,42 @@ class KindleWriteTest(_KeyMixin, unittest.TestCase):
             b'<book key="184926846E504E009C3A1C33F5B6EAA5" type="PDOC" guid="CR!N1GV6Q34S92WHEDS7JPJ3GV4T2EB:D6CE39B3">'
             b'<last_read begin="93792" pos="93792" timestamp="2026-12-08T13:08:00-0600"/></book></annotations>',
         )
+
+    def test_annotation_create_delete_xml_exact_and_escaped(self):
+        now = datetime(2026, 12, 9, 13, 8, 0, tzinfo=timezone(timedelta(hours=-6)))
+        prefix = (b'<annotations version="1.0" timestamp="2026-12-09T13:08:00-0600">'
+                  b'<book key="D&amp;&quot;" type="PDOC" guid="G&lt;&quot;">')
+        for action in ("create", "delete"):
+            with self.subTest(action=action):
+                body = annotation_write_body('D&"', 'G<"', [
+                    ("highlight", action, 10, 27, None),
+                    ("note", action, 25, 27, 'A < B & "quoted" '),
+                ], now=now)
+                suffix = (f'<highlight action="{action}" begin="10" end="27" timestamp="2026-12-09T13:08:00-0600"/>'
+                          f'<note action="{action}" begin="25" end="27" timestamp="2026-12-09T13:08:00-0600">'
+                          'A &lt; B &amp; "quoted" </note></book></annotations>').encode()
+                self.assertEqual(body, prefix + suffix)
+                self.assertNotIn(b"color", body)
+
+    def test_annotation_post_uses_signed_pdoc_url_and_no_readback_claim(self):
+        client, session = self._client([_Resp(200, b"")])
+        self.assertIsNone(client.write_annotations(DOC, GUID, [("note", "delete", 5, 7, "raw ")]))
+        self.assertEqual(len(session.calls), 1)
+        post = session.calls[0]
+        self.assertEqual(post["url"], "https://cde-ta-g7g.amazon.com/FionaCDEServiceEngine/sidecar?type=PDOC")
+        self.assertEqual(post["headers"]["Content-Type"], "application/xml")
+        self.assertIn(b">raw </note>", post["data"])
+        self._assert_signed(post, "POST", "/FionaCDEServiceEngine/sidecar?type=PDOC", post["data"])
+
+    def test_annotation_write_rejects_empty_note_delete_and_modify(self):
+        client, session = self._client([])
+        for writes in ([("note", "delete", 2, 2, "")],
+                       [("note", "modify", 2, 2, "x")],
+                       [("highlight", "create", 3, 2, None)],
+                       [("note", "create", 2, 2, "\x00")]):
+            with self.subTest(writes=writes), self.assertRaises(ValueError):
+                client.write_annotations(DOC, GUID, writes)
+        self.assertEqual(session.calls, [])
 
     def test_naive_write_time_still_gets_an_offset(self):
         self.assertRegex(last_read_body(DOC, GUID, 1, now=datetime(2026, 12, 8, 13, 8, 0)),

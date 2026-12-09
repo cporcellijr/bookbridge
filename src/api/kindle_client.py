@@ -269,6 +269,45 @@ def last_read_body(doc_id: str, guid: str, pos: int, now: Optional[datetime] = N
             f'<last_read begin="{pos}" pos="{pos}" timestamp="{q(stamp)}"/></book></annotations>').encode()
 
 
+# (element, action, first byte, inclusive last byte, note text)
+AnnotationWrite = tuple[str, str, int, int, Optional[str]]
+
+
+def annotation_write_body(doc_id: str, guid: str, writes: list[AnnotationWrite],
+                          now: Optional[datetime] = None) -> bytes:
+    """Build a compact PDOC highlight/note create or delete request.
+
+    A note delete must carry its exact current text; an empty note is not a
+    supported operation. Never emit a colour or a modify action.
+    """
+    if not doc_id or not guid or not writes:
+        raise ValueError("Kindle annotation write requires a document, guid and operation")
+    when = now if now is not None and now.tzinfo is not None else (now or datetime.now()).astimezone()
+    stamp = when.strftime("%Y-%m-%dT%H:%M:%S%z")
+    def q(value: str) -> str:
+        return escape(value, {'"': "&quot;", "\t": "&#9;", "\n": "&#10;", "\r": "&#13;"})
+
+    children = []
+    for kind, action, begin, end, note in writes:
+        if (kind not in {"highlight", "note"} or action not in {"create", "delete"}
+                or type(begin) is not int or type(end) is not int or not 0 <= begin <= end):
+            raise ValueError("Invalid Kindle annotation operation")
+        head = f'<{kind} action="{action}" begin="{begin}" end="{end}" timestamp="{stamp}"'
+        if kind == "highlight":
+            if note is not None:
+                raise ValueError("Kindle highlights cannot contain note text")
+            children.append(head + "/>")
+        else:
+            if not isinstance(note, str) or not note:
+                raise ValueError("Kindle note writes require text")
+            if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]", note):
+                raise ValueError("Kindle note contains invalid XML characters")
+            children.append(head + ">" + escape(note, {"\r": "&#13;"}) + "</note>")
+    return (f'<annotations version="1.0" timestamp="{stamp}">'
+            f'<book key="{q(doc_id)}" type="PDOC" guid="{q(guid)}">'
+            + "".join(children) + "</book></annotations>").encode("utf-8")
+
+
 def _local_tag(element) -> str:
     return element.tag.rsplit("}", 1)[-1]
 
@@ -458,6 +497,11 @@ class KindleClient:
             raise KindleError(f"Kindle annotations of {doc_id} have an unexpected shape")
         guid = payload.get("guid")
         return {"guid": guid if isinstance(guid, str) and guid else None, "records": records}
+
+    def write_annotations(self, doc_id: str, guid: str, writes: list[AnnotationWrite]) -> None:
+        """Submit one annotation operation; only a later sidecar read confirms it."""
+        self._signed("POST", CDE_URL, "/FionaCDEServiceEngine/sidecar?type=PDOC",
+                     annotation_write_body(doc_id, guid, writes), content_type="application/xml")
 
     def _send_post(self, path: str, payload: dict) -> dict:
         """One Send to Kindle service call; its JSON reply, which must report ``statusCode`` 0."""

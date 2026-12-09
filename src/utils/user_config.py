@@ -235,7 +235,7 @@ PER_USER_FIELD_GROUPS = [
     ]),
     (N_("Kindle"), [
         ("KINDLE_ENABLED", N_("Enabled"), "bool"),
-        ("KINDLE_ANNOTATION_SYNC", N_("Import Kindle highlights and notes"), "bool"),
+        ("KINDLE_ANNOTATION_SYNC", N_("Sync Kindle highlights and notes"), "bool"),
         ("KINDLE_SEND_ON_MATCH", N_("Send new matches to my Kindle (books you add from now on)"), "bool"),
     ]),
     (N_("BookOrbit"), [
