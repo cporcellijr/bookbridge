@@ -4,7 +4,7 @@ from unittest.mock import MagicMock
 
 from src.api.llm_client import create_llm_client
 from src.api.ollama_client import OllamaClient
-from src.api.openai_compatible_client import OpenAICompatibleClient
+from src.api.openai_compatible_client import OpenAICompatibleClient, forget_model_quirks
 
 
 class _FakeResp:
@@ -125,6 +125,7 @@ class TestOpenAICompatibleClient(_EnvGuard):
                         "['reasoning_effort'], for model=chat."},
         ):
             with self.subTest(message=error["message"]):
+                forget_model_quirks()
                 client = self._local_client()
                 client.session = MagicMock()
                 client.session.request.side_effect = [

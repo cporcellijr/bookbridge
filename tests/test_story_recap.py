@@ -205,6 +205,34 @@ def test_openai_compatible_recap_retries_when_reasoning_used_the_whole_budget(ca
     assert "reached its response length limit" not in caplog.text
 
 
+def test_openai_compatible_model_quirks_outlive_the_client_that_learned_them():
+    """Story so far makes a new client per build, so what one build learns must reach the next."""
+    rejected = _openai_error(None, "litellm.UnsupportedParamsError: does not support parameters: "
+                                   "['reasoning_effort'], for model=gemma.")
+    thought_too_long = Mock(status_code=200)
+    thought_too_long.json.return_value = {
+        "choices": [{"finish_reason": "length", "message": {"content": None, "reasoning": "Hmm"}}]}
+    with patch.dict(os.environ, {"LLM_BASE_URL": "http://llm:8080/v1"}):
+        first_build = OpenAICompatibleClient(provider="openai_compatible")
+        replies = [rejected, thought_too_long, _openai_response('{"summary": "Ada left."}')]
+        with patch.object(first_build, "_request", side_effect=replies) as post:
+            assert first_build.recap_json("One part of the book.", "bookbridge-chat") == {"summary": "Ada left."}
+        assert post.call_count == 3
+
+        next_build = OpenAICompatibleClient(provider="openai_compatible")
+        with patch.object(next_build, "_request",
+                          return_value=_openai_response('{"summary": "Bo came."}')) as post:
+            assert next_build.recap_json("Next part.", "bookbridge-chat") == {"summary": "Bo came."}
+        assert post.call_count == 1, "no repeat of the rejected request or the short budget"
+        payload = post.call_args.kwargs["json"]
+        assert "reasoning_effort" not in payload and payload["max_tokens"] == 8192
+
+    with patch.dict(os.environ, {"LLM_BASE_URL": "http://other:8080/v1"}):
+        other_server = OpenAICompatibleClient(provider="openai_compatible")
+        payload = other_server._chat_payload("Part.", None, True, model="bookbridge-chat", max_tokens=2000)
+    assert (payload["reasoning_effort"], payload["max_tokens"]) == ("none", 2000), "quirks are per server"
+
+
 def test_openai_compatible_400_logs_the_servers_reason(caplog):
     with patch.dict(os.environ, {"LLM_BASE_URL": "http://llm:8080/v1"}):
         client = OpenAICompatibleClient(provider="openai_compatible")
