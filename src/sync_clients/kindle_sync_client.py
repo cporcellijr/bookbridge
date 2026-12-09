@@ -41,6 +41,9 @@ logger = logging.getLogger(__name__)
 # Characters of plain text handed to the sync cycle from the Kindle's position onwards.
 TEXT_WINDOW = 800
 _ANCHOR_WORDS = 10
+# The Kindle saves its own page position a little past the block it was sent to; within this
+# many characters past the target it is already there and is not written again.
+_ALREADY_THERE_CHARS = 300
 _BLOCK_TAGS = frozenset(b"p div h1 h2 h3 h4 h5 h6 blockquote li dd dt pre table tr td".split())
 # Real markup only: comments, then tags whose quoted attribute values may hold '<' or '>'.
 _MARKUP_TAG = re.compile(rb"""<!--.*?-->|<(?:[^>"']|"[^"]*"|'[^']*')*>""", re.DOTALL)
@@ -324,6 +327,11 @@ class KindleSyncClient(SyncClient):
             return SyncResult(None, False)
         target = block_start(markup, offsets[index])
         pct = char_index_at(offsets, target) / len(text)
+        before = current.get("most_recent")
+        seen = _pct_at(document, before)
+        if seen is not None and 0 <= char_index_at(offsets, before) - char_index_at(offsets, target) <= _ALREADY_THERE_CHARS:
+            logger.debug("📱 '%s' Kindle already at the target passage in %s; not written again", book.abs_id, doc_id)
+            return SyncResult(seen, True, {"pct": seen, "kindle_offset": before, "kindle_doc": binding}, skipped=True)
         if self._link(book, self._device()) != link:
             logger.info("📱 '%s' Kindle write dropped: the Kindle link changed during the sync", book.abs_id)
             return SyncResult(None, False)
@@ -337,7 +345,6 @@ class KindleSyncClient(SyncClient):
         from src.services.write_tracker import record_write
         marker = f"{binding}:{target}"
         record_write("Kindle", book.abs_id, pct, user_id=self._user_id, marker=marker)
-        before = current.get("most_recent")
         if before is not None and target < before:
             logger.info("📱 '%s' Kindle moved back to %.2f%%; the Kindle does not prompt for a backward move",
                         book.abs_id, pct * 100)

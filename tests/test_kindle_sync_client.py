@@ -338,6 +338,27 @@ class KindleWriteTest(_Base):
         self.assertEqual(kindle.writes, [(DOC, GUID, HTML.index(b'<p class="c0">'))])
         self.assertLess(abs(self._write(kindle, None, 0.5).location - 0.5), 0.05)
 
+    def test_a_kindle_already_at_the_passage_is_not_written_again(self):
+        self._cache()
+        phrase = " ".join(PARAS[25].split()[20:40])
+        block = HTML.rindex(b"<p", 0, _offset_of(phrase))
+        text, offsets = plain_text_map(mobi_html(_mobi_bytes()))
+        start = text.index(PARAS[25])
+        for label, at, written in (
+            ("exactly there", block, False),
+            ("its own page position a few words on", offsets[start + 40], False),
+            ("a page further on", offsets[start + 400], True),
+            ("just before", block - 5, True),
+        ):
+            with self.subTest(label):
+                kindle = _Kindle([{"guid": GUID, "most_recent": at, "furthest": at}])
+                result = self._write(kindle, phrase, 0.6)
+                self.assertTrue(result.success)
+                self.assertEqual(bool(kindle.writes), written)
+                if not written:
+                    self.assertTrue(result.skipped)
+                    self.assertEqual(result.updated_state["kindle_offset"], at)
+
     def test_a_document_never_opened_on_the_kindle_is_not_written(self):
         self._cache()
         for label, positions in (("no record", [None]), ("no guid", [{"guid": None, "most_recent": 1, "furthest": 1}])):
