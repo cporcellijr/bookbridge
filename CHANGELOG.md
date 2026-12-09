@@ -10,6 +10,10 @@ All notable changes to BookBridge will be documented in this file.
 
 - **Stock Kindle support.** Connect a Kindle from Account → Integrations, pair existing Send to Kindle documents, or send a local EPUB from its book page. Open a newly sent book on the Kindle and BookBridge can give it your existing reading position at the next check or when you choose **Sync Now**. To skip the book pages, switch on **Send new matches to my Kindle** (books you add from then on go to the Kindle on their own), or press **Send my books to Kindle** to send the ones already in your library that aren't on it yet, after a preview, up to 20 at a time.
 
+### Changed
+
+- **Hardcover editions are easier to tell apart.** The picker shows the edition title, language, and publisher when Hardcover supplies them and lists the most tracked editions first. Your linked edition stays selected in that order. If it is unavailable, choose an edition before saving. Contributed by [@tejassharma96](https://github.com/tejassharma96) in #656.
+
 ## [7.16.0] - 2026-12-07
 
 ### Added

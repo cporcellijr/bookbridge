@@ -120,6 +120,7 @@ function createSvgIcon(type) {
 function displayBookWithEditions(data) {
     hardcoverModalState.bookData = data;
     hardcoverModalState.linkedEditionId = data.linked_edition_id || null;
+    hardcoverModalState.selectedEditionId = null;
     document.getElementById('hc-title').textContent = data.title || bbT('Unknown Title');
     document.getElementById('hc-author').textContent = data.author || bbT('Unknown Author');
 
@@ -127,11 +128,10 @@ function displayBookWithEditions(data) {
     container.replaceChildren();
 
     var hasEditions = data.editions && data.editions.length > 0;
+    var linkedId = data.linked_edition_id ? String(data.linked_edition_id) : null;
 
     if (hasEditions) {
-        var linkedId = data.linked_edition_id ? String(data.linked_edition_id) : null;
-        var linkedEdition = data.editions.find(ed => String(ed.id) === linkedId);
-        var preSelectId = String((linkedEdition || data.editions[0]).id);
+        var preSelectId = linkedId || String(data.editions[0].id);
 
         data.editions.forEach(function(ed) {
             var edId = String(ed.id);
@@ -216,7 +216,7 @@ function displayBookWithEditions(data) {
 
     // "No specific edition" option — always appended at the end
     var noneDiv = document.createElement('div');
-    noneDiv.className = 'hc-edition-option hc-edition-none' + (!hasEditions ? ' selected' : '');
+    noneDiv.className = 'hc-edition-option hc-edition-none' + (!hasEditions && !linkedId ? ' selected' : '');
     noneDiv.dataset.editionId = '';
     noneDiv.dataset.pages = '';
     noneDiv.dataset.audioSeconds = '';
@@ -243,12 +243,9 @@ function displayBookWithEditions(data) {
     noneDiv.appendChild(noneMain);
     container.appendChild(noneDiv);
 
-    if (!hasEditions) {
-        hardcoverModalState.selectedEditionId = null;
-    }
-
-    document.getElementById('hc-link-btn').disabled = false;
     showHcState('found');
+    document.getElementById('hc-link-btn').disabled =
+        linkedId !== null && hardcoverModalState.selectedEditionId === null;
 }
 
 function selectEdition(div) {
@@ -257,6 +254,7 @@ function selectEdition(div) {
     });
     div.classList.add('selected');
     hardcoverModalState.selectedEditionId = div.dataset.editionId || null;
+    document.getElementById('hc-link-btn').disabled = false;
 }
 
 async function linkSelectedEdition() {
