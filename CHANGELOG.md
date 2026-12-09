@@ -20,6 +20,8 @@ All notable changes to BookBridge will be documented in this file.
 
 ### Fixed
 
+- **Discover stops suggesting ebooks you already paired.** Once you pair an ebook with an audiobook, Pairs no longer offers that same ebook for other audiobooks, while ebook-only entries and other editions of the book stay available. **Add all exact** queues the edition each card shows. Pairing one file of a multi-file BookOrbit or Grimmory book no longer removes your ebook-only entry for its other file. Your first scan after updating rebuilds the Pairs list. Contributed by [@tejassharma96](https://github.com/tejassharma96) in #661.
+
 - **OpenAI-compatible recaps and match judges handle reasoning models.** BookBridge asks providers to turn reasoning off when supported. If reasoning still cuts a reply short, it can retry with a larger budget and remember what worked for that server and model. Contributed by [@jeffhammett](https://github.com/jeffhammett) in #657.
 
 ## [7.16.1] - 2026-12-09
