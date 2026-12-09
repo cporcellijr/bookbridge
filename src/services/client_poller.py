@@ -541,6 +541,26 @@ class ClientPoller:
                 current_marker = self._state_fingerprint(current_state.current)
                 last_marker = self._last_known.get(cache_key)
                 last_pct = self._cached_pct(last_marker, fallback=current_pct)
+                last_binding = None
+                if isinstance(last_marker, tuple) and len(last_marker) == 3 and last_marker[0] == "state":
+                    last_binding = dict(last_marker[2]).get("kindle_doc")
+                current_binding = current_state.current.get("kindle_doc")
+                if (client_name == "Kindle" and current_state.follower_only
+                        and current_state.current.get("kindle_sent")
+                        and (last_marker is None or last_binding != current_binding)):
+                    # First readable position after opening a document BookBridge sent. This
+                    # schedules a fill-only cycle; it is not a reader movement observation.
+                    self._last_known[cache_key] = current_marker
+                    logger.info(
+                        "📡 Kindle poll: '%s' became readable after being sent; initializing its starting position",
+                        book.abs_title,
+                    )
+                    threading.Thread(
+                        target=self._sync_manager.sync_cycle,
+                        kwargs={'target_abs_id': book.abs_id, 'user_id': user_id},
+                        daemon=True,
+                    ).start()
+                    continue
                 marker_changed = self._state_changed(last_marker, current_marker, last_pct, current_pct)
                 echo_tolerance = self._echo_tolerance
                 if (is_cbz_book(book)

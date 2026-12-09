@@ -574,8 +574,8 @@ class KindleSyncCycleTest(_Base):
         self.assertAlmostEqual(self._saved("kindle"), self.text.index(PARAS[30]) / len(self.text))
 
 
-    def test_a_sent_document_opened_at_its_start_never_rewinds_the_reader(self):
-        """First open of a sent book at 0% while the other app holds BookBridge's own write at 80%."""
+    def test_sent_kindle_is_filled_from_a_quiet_echoed_peer_without_rewriting_it(self):
+        """A tiny peer jitter can initialize only the new Kindle, even when its position is our echo."""
         from src.services import write_tracker as tracker
         from src.sync_clients.sync_client_interface import ServiceState, SyncClient, SyncResult
 
@@ -588,12 +588,15 @@ class KindleSyncCycleTest(_Base):
                 return True
 
             def get_service_state(self, book, prev_state, title_snip="", bulk_context=None):
-                return ServiceState(current={"pct": 0.8}, previous_pct=0.8, delta=0.0, threshold=0.01,
+                return ServiceState(current={"pct": 0.091}, previous_pct=0.0909, delta=0.0001, threshold=0.01,
                                     is_configured=True, display=("Reader", "{prev:.4%} -> {curr:.4%}"),
                                     value_formatter=str)
 
             def get_text_from_current_state(self, book, state):
-                return None
+                return " ".join(PARAS[4].split()[:30])
+
+            def get_locator_from_text(self, txt, epub, pct):
+                return LocatorResult(percentage=0.091, xpath="/body/DocFragment[1]/p[5]")
 
             def update_progress(self, book, request):
                 self.requests.append(request.locator_result.percentage)
@@ -601,16 +604,18 @@ class KindleSyncCycleTest(_Base):
 
         reader = _Reader()
         self.manager.sync_clients = {"Reader": reader, "Kindle": self.client}
-        self.parser.find_text_location.return_value = LocatorResult(percentage=0.0, xpath="/body/DocFragment[1]/p[1]")
-        self.svc.save_state(State(abs_id="harbor", client_name="reader", percentage=0.8, last_updated=1.0))
-        tracker.record_write("Reader", "harbor", 0.8, user_id=self.reader.id)
+        self.svc.save_state(State(abs_id="harbor", client_name="reader", percentage=0.0909, last_updated=1.0))
+        tracker.record_write("Reader", "harbor", 0.0909, user_id=self.reader.id)
         self.svc.save_state(State(abs_id="harbor", client_name="kindle", percentage=0.0, last_updated=time.time(),
                                   user_id=self.reader.id,
                                   locator_json=json.dumps({"kindle_doc": BINDING, kindle_discovery.SENT_MARKER: True})))
         opened = _offset_of(PARAS[0])
-        self._cycle(_Kindle([{"guid": GUID, "most_recent": opened, "furthest": opened}]))
+        kindle = _Kindle([{"guid": GUID, "most_recent": opened, "furthest": opened}])
+        self._cycle(kindle)
+        self.assertEqual(len(kindle.writes), 1)
+        self.assertGreater(kindle.writes[0][2], opened)
         self.assertEqual(reader.requests, [])
-        self.assertEqual(self._saved("reader"), 0.8)
+        self.assertAlmostEqual(self._saved("reader"), 0.0909)
 
 class KindlePollerTest(_Base):
     """The Kindle is checked on its own timer; our own write does not bounce a sync back."""
@@ -644,6 +649,27 @@ class KindlePollerTest(_Base):
         # Under the poller's 0.1% percentage threshold: only the offset shows the move.
         nudged = _Kindle([{"guid": GUID, "most_recent": here + 10, "furthest": 0}])
         self.assertEqual(self._poll(nudged, poller), [{"target_abs_id": "harbor", "user_id": self.reader.id}])
+
+    def test_first_readable_sent_binding_schedules_fill_without_observation(self):
+        from src.services.client_poller import ClientPoller
+        self._cache()
+        self.svc.save_state(State(abs_id="harbor", client_name="kindle", percentage=0.0, last_updated=time.time(),
+                                  user_id=self.reader.id,
+                                  locator_json=json.dumps({"kindle_doc": BINDING, kindle_discovery.SENT_MARKER: True})))
+        poller = ClientPoller(self.svc, Mock(), {})
+        # A previous document was cached before this Send-to-Kindle document became readable.
+        poller._last_known[(self.reader.id, "Kindle", "harbor")] = (
+            "state", 0.0, (("kindle_doc", f"{SERIAL}:previous-document"),)
+        )
+        kindle = _Kindle([{"guid": GUID, "most_recent": _offset_of(PARAS[0]), "furthest": 0}])
+        with patch.object(ksc, "KindleClient", kindle), \
+                patch("src.services.client_poller.threading.Thread") as thread, \
+                patch("src.services.client_poller.observation_trail.record_observation") as observe:
+            poller._poll_client_for_user("Kindle", self.client, self.reader.id, [self.book], False)
+        thread.assert_called_once()
+        self.assertEqual(thread.call_args.kwargs["kwargs"],
+                         {"target_abs_id": "harbor", "user_id": self.reader.id})
+        observe.assert_not_called()
 
     def test_the_kindle_is_never_checked_more_than_once_a_minute(self):
         from src.services.client_poller import ClientPoller

@@ -4752,7 +4752,7 @@ class SyncManager:
         except Exception as e:
             logger.warning(f"⚠️ '{getattr(book, 'abs_id', '?')}' {client_key} cooldown handler failed: {e}", exc_info=True)
 
-    def _determine_leader(self, config, book, abs_id, title_snip):
+    def _determine_leader(self, config, book, abs_id, title_snip, *, allow_echo_fallback=False):
         """
         Determines which client should be the leader based on:
         1. Most recent change (delta > threshold)
@@ -4920,7 +4920,8 @@ class SyncManager:
             # text position through the audio timeline and rewound the reader (#416).
             # When nothing has genuinely moved and every candidate lands on the same
             # point of the normalized timeline, there is no disagreement to resolve.
-            if not clients_with_delta and normalized_positions and len(normalized_positions) > 1:
+            if (not allow_echo_fallback and not clients_with_delta
+                    and normalized_positions and len(normalized_positions) > 1):
                 candidate_ts = [
                     ts for name, ts in normalized_positions.items()
                     if name in vals and ts is not None
@@ -5139,11 +5140,15 @@ class SyncManager:
                         )
                     candidates = genuine_candidates
                 else:
+                    if not allow_echo_fallback:
+                        logger.info(
+                            f"🪞 '{abs_id}' '{title_snip}' No leader: every candidate holds "
+                            f"BookBridge's own write-back, not user movement - nothing to sync"
+                        )
+                        return None, None
                     logger.info(
-                        f"🪞 '{abs_id}' '{title_snip}' No leader: every candidate holds "
-                        f"BookBridge's own write-back, not user movement - nothing to sync"
+                        f"🪞 '{abs_id}' '{title_snip}' Using an echoed peer only to initialize the sent Kindle"
                     )
-                    return None, None
             
             # For cross-format sync (audiobook vs ebook), use normalized timestamps
             if normalized_positions and len(normalized_positions) > 1:
@@ -6084,28 +6089,12 @@ class SyncManager:
                 decision_config = {k: v for k, v in config.items() if not v.follower_only}
                 if not decision_config:
                     continue
+                sent_kindle_waiting = any(
+                    name == 'Kindle' and state.follower_only and state.current.get('kindle_sent')
+                    for name, state in config.items()
+                )
                 init_followers_only = False
-
-                # Write-only trackers are driven by an idle cooldown rather than the
-                # per-cycle dispatch. Evaluate them for every active book each cycle
-                # (including idle books that early-skip below) so the trailing-edge post
-                # can fire.
-                tracker_followup = bool(target_abs_id) or any(
-                    self._state_percentage_delta(state) > 0
-                    for state in decision_config.values()
-                )
-                self._handle_storygraph_cooldown(
-                    book, decision_config, time.time(), schedule_followup=tracker_followup
-                )
-                self._handle_hardcover_cooldown(
-                    book, decision_config, time.time(), schedule_followup=tracker_followup
-                )
-                self._handle_goodreads_cooldown(
-                    book, decision_config, time.time(), schedule_followup=tracker_followup
-                )
-                self._handle_fable_cooldown(
-                    book, decision_config, time.time(), schedule_followup=tracker_followup
-                )
+                kindle_fill_only = False
 
                 # The primary may be offline while companions or ebook readers are available.
                 if not (hasattr(book, 'sync_mode') and book.sync_mode == 'ebook_only'):
@@ -6211,6 +6200,34 @@ class SyncManager:
                     self._has_significant_delta(k, decision_config, book) 
                     for k in decision_config.keys()
                 )
+                kindle_fill_only = (
+                    sent_kindle_waiting and not any_significant_delta
+                    and not page_delta_triggered and not char_delta_triggered
+                )
+                if kindle_fill_only:
+                    kindle_fill_only = self._should_initialize_followers(config, abs_id, title_snip)
+                init_followers_only = kindle_fill_only
+
+                # Write-only trackers are driven by an idle cooldown rather than the
+                # per-cycle dispatch. Evaluate them for every active book each cycle
+                # except the fill-only Kindle bootstrap, which must not fan out writes.
+                if not kindle_fill_only:
+                    tracker_followup = bool(target_abs_id) or any(
+                        self._state_percentage_delta(state) > 0
+                        for state in decision_config.values()
+                    )
+                    self._handle_storygraph_cooldown(
+                        book, decision_config, time.time(), schedule_followup=tracker_followup
+                    )
+                    self._handle_hardcover_cooldown(
+                        book, decision_config, time.time(), schedule_followup=tracker_followup
+                    )
+                    self._handle_goodreads_cooldown(
+                        book, decision_config, time.time(), schedule_followup=tracker_followup
+                    )
+                    self._handle_fable_cooldown(
+                        book, decision_config, time.time(), schedule_followup=tracker_followup
+                    )
 
                 # If nothing changed AND clients are effectively in sync, skip
                 if deltas_zero and not significant_diff:
@@ -6220,8 +6237,9 @@ class SyncManager:
                     # delta, so gating this on movement would mean it only ever
                     # got a status the next time you happened to open it.
                     # only_if_absent makes this a one-time fill, not per-cycle work.
-                    self._maybe_mark_koreader_reading_from_config(book, decision_config, abs_id, title_snip)
-                    if not self._should_initialize_followers(config, abs_id, title_snip):
+                    if not kindle_fill_only:
+                        self._maybe_mark_koreader_reading_from_config(book, decision_config, abs_id, title_snip)
+                    if not init_followers_only and not self._should_initialize_followers(config, abs_id, title_snip):
                         logger.debug(f"'{abs_id}' '{title_snip}' No changes and clients in sync, skipping")
                         continue
                     init_followers_only = True
@@ -6250,6 +6268,7 @@ class SyncManager:
                 force_write_retry = False
                 if (significant_diff and not any_significant_delta and not char_delta_triggered and not page_delta_triggered
                         and not new_client_in_config and not is_instant_target
+                        and not kindle_fill_only
                         and retry_key in self._write_retry_state()):
                     spent = self._write_retry_state()[retry_key]["spent"]
                     if spent < _MAX_WRITE_RETRIES:
@@ -6264,7 +6283,8 @@ class SyncManager:
                             self._write_retry_state()[retry_key].get("failed") or "unknown",
                         )
                 if (significant_diff and not any_significant_delta and not char_delta_triggered and not page_delta_triggered
-                        and not new_client_in_config and not is_instant_target and not force_write_retry):
+                        and not new_client_in_config and not is_instant_target and not force_write_retry
+                        and not kindle_fill_only and not init_followers_only):
                     logger.debug(f"'{abs_id}' '{title_snip}' Discrepancy exists ({max_progress*100:.1f}% vs {min_progress*100:.1f}%) but no recent client activity detected. Waiting for a new read event to determine true leader")
                     continue
                 if (is_instant_target and significant_diff and not any_significant_delta
@@ -6289,7 +6309,8 @@ class SyncManager:
                         delta_str = cfg.value_seconds_formatter(delta) if cfg.value_seconds_formatter else cfg.value_formatter(delta)
                         small_changes.append(f"✋ [{abs_id}] [{title_snip}] {label} delta {delta_str} (Below threshold)")
 
-                if small_changes and not any(cfg.delta >= cfg.threshold for cfg in decision_config.values()):
+                if (small_changes and not any(cfg.delta >= cfg.threshold for cfg in decision_config.values())
+                        and not init_followers_only):
                     # If we have significant discrepancies between clients, we MUST NOT skip,
                     # even if individual deltas are small (e.g. from DB pre-update).
                     if significant_diff:
@@ -6317,10 +6338,13 @@ class SyncManager:
                     logger.info(line)
 
                 # Determine leader
-                leader, leader_pct = self._determine_leader(decision_config, book, abs_id, title_snip)
+                leader, leader_pct = self._determine_leader(
+                    decision_config, book, abs_id, title_snip, allow_echo_fallback=kindle_fill_only
+                )
                 if not leader:
                     continue
-                retry_leader = self._write_retry_state().get(retry_key, {}).get("leader") if force_write_retry else None
+                retry_leader = (self._write_retry_state().get(retry_key, {}).get("leader")
+                                if force_write_retry and not kindle_fill_only else None)
                 if (retry_leader and leader != retry_leader
                         and not self._same_timeline_position(decision_config, leader, retry_leader)):
                     # Idle cycles fall back to furthest-wins; re-pushing from another client
@@ -6556,6 +6580,8 @@ class SyncManager:
                             getattr(client_state, "previous_pct", None)
                             if client_name == "KoSync" else None
                         )
+                        if kindle_fill_only and client_name != "Kindle":
+                            continue
                         if init_followers_only and not is_follower:
                             continue
                         if is_follower:
