@@ -608,12 +608,17 @@ def test_phase5_review_api_returns_saved_evidence_and_legacy_rows(monkeypatch):
     for reason in ("same_volume", None):
         row = PendingSuggestion(
             source_id="watch:bookorbit:2680", title="Esoterica", status="pending",
-            matches_json=json.dumps([dict(match, match_reason=reason) if reason else match]),
+            matches_json=json.dumps([dict(match, match_reason=reason,
+                                          ai_pick={"confidence": 90, "reason": "Same work"}) if reason else match]),
             origin_metadata_json=json.dumps(dict(metadata, volume_conflicts_excluded=3) if reason else metadata))
         db.get_watch_suggestion.return_value = row
         with app.test_request_context("/api/suggestions/search?review=watch:bookorbit:2680"):
             body = suggestions_redesign.suggestions_search().get_json()
         assert body["audiobooks"][0]["match_reason"] == reason
+        if reason:
+            assert body["audiobooks"][0]["ai_pick"] == {"confidence": 90, "reason": "Same work"}
+        else:
+            assert "ai_pick" not in body["audiobooks"][0]
         assert body["audiobooks"][0]["score"] == 89.0
         assert body.get("volume_conflicts_excluded") == (3 if reason else None)
         assert body["ebooks"][0]["source_file_id"] == 26801
@@ -664,3 +669,346 @@ def test_phase5_below_floor_does_not_compute_edition_reason():
                                             "Completely Unrelated", AUTHOR, evidence=evidence)
     assert score is not None and score < 60
     assert evidence == {}
+
+
+@pytest.fixture
+def watch_judge(monkeypatch):
+    """Real matching/judge prompt, mocked transport and persistence."""
+    for key in ("JUDGE_SUGGESTIONS", "JUDGE_MARGIN", "JUDGE_CONFIDENCE_MIN"):
+        for prefix in ("OLLAMA_", "LLM_"):
+            monkeypatch.delenv(prefix + key, raising=False)
+    monkeypatch.setenv("OLLAMA_JUDGE_SUGGESTIONS", "on")
+    monkeypatch.setenv("BOOKORBIT_SHELF_WATCH_THRESHOLD", "95")
+    scanner = service()
+    scanner.ollama_client = MagicMock()
+    scanner.ollama_client.is_configured.return_value = True
+    scanner.ollama_client.judge.return_value = {"choice": 1, "confidence": 85, "reason": "x" * 150}
+    client, db = MagicMock(), MagicMock()
+    db.get_watch_suggestion.return_value = None
+    db.save_watch_suggestion.return_value = True
+    db.promote_watch_suggestion.return_value = False
+    shelf = ShelfWatchService(client, db, MagicMock(), lambda: scanner,
+                              source_name="BookOrbit", env_prefix="BOOKORBIT")
+    shelf._same_entry_audio_match = MagicMock(return_value=None)
+    shelf._is_already_mapped = MagicMock(return_value=False)
+    shelf._is_throttled = MagicMock(return_value=False)
+    shelf._create_audio_mapping_and_move = MagicMock()
+    shelf._create_ebook_only_and_move = MagicMock()
+    shelf._create_ebook_only_for_reading = MagicMock()
+    return scanner, shelf, db
+
+
+def judge_matches():
+    return [dict(m, score=score) for m, score in zip(ESOTERICA[:4], (94, 89, 88, 87))]
+
+
+def save_judged(shelf, db, matches, **kwargs):
+    assert shelf._create_pending_suggestion(
+        {"title": "Esoterica 2", "authors": AUTHOR, "seriesName": "Esoterica Chronicles",
+         "seriesIndex": 2}, "Esoterica 2.epub", "2681", matches, **kwargs)
+    return db.save_watch_suggestion.call_args.args[0].matches
+
+
+@pytest.mark.parametrize("origin,request_id", [("shelf_watch", None), ("reading_watch", None),
+                                                ("reading_watch", 12)])
+def test_watch_judge_records_only_chosen_candidate(watch_judge, origin, request_id):
+    scanner, shelf, db = watch_judge
+    matches = judge_matches()
+    saved = save_judged(shelf, db, matches, origin=origin, acquisition_request_id=request_id)
+    assert saved == [dict(matches[1], ai_pick={"confidence": 85, "reason": "x" * 120}),
+                     matches[0], matches[2], matches[3]]
+    assert all("ai_pick" not in m for m in matches)
+    scanner.ollama_client.judge.assert_called_once()
+    prompt = scanner.ollama_client.judge.call_args.args[0]
+    assert "Ebook: title: Esoterica 2" in prompt
+    assert "series: Esoterica Chronicles | series index: 2" in prompt
+    assert "Part 2: Esoterica Chronicles" in prompt
+    assert "author: Virgil Knightley" in prompt
+    assert "Part 4:" not in prompt
+    from src.services.llm_matching import JUDGE_SCHEMA
+    assert scanner.ollama_client.judge.call_args.kwargs == {"schema": JUDGE_SCHEMA}
+
+
+@pytest.mark.parametrize("mode", ["off", "absent", "clear_top", "single", "pending",
+                                  "arrival_merge", "unconfigured", "missing_client"])
+def test_watch_judge_gate(watch_judge, monkeypatch, mode):
+    scanner, shelf, db = watch_judge
+    client = scanner.ollama_client
+    matches, kwargs = judge_matches(), {}
+    if mode == "off":
+        monkeypatch.setenv("OLLAMA_JUDGE_SUGGESTIONS", "false")
+    elif mode == "absent":
+        monkeypatch.delenv("OLLAMA_JUDGE_SUGGESTIONS")
+    elif mode == "clear_top":
+        matches[0]["score"] = 95
+    elif mode == "single":
+        matches = matches[:1]
+    elif mode in ("pending", "arrival_merge"):
+        db.get_watch_suggestion.return_value = SimpleNamespace(status="pending", approval_consumed=False)
+        if mode == "arrival_merge":
+            kwargs["acquisition_request_id"] = 12
+    elif mode == "unconfigured":
+        client.is_configured.return_value = False
+    elif mode == "missing_client":
+        scanner.ollama_client = None
+    assert save_judged(shelf, db, matches, **kwargs) == matches
+    client.judge.assert_not_called()
+
+
+@pytest.mark.parametrize("result", [
+    None, {"choice": None, "confidence": 99}, {"choice": 3, "confidence": 99},
+    {"choice": -1, "confidence": 99}, {"choice": True, "confidence": 99},
+    {"choice": 0, "confidence": 84}, {"choice": 0, "confidence": 101},
+    {"choice": 0, "confidence": "bad"}, {"choice": 0, "confidence": True},
+    RuntimeError("provider unavailable"),
+])
+def test_watch_judge_unusable_verdict_still_saves(watch_judge, result):
+    scanner, shelf, db = watch_judge
+    if isinstance(result, Exception):
+        scanner.ollama_client.judge.side_effect = result
+    else:
+        scanner.ollama_client.judge.return_value = result
+    matches = judge_matches()
+    assert save_judged(shelf, db, matches) == matches
+    scanner.ollama_client.judge.assert_called_once()
+
+
+def test_watch_judge_reads_thresholds_per_call(watch_judge, monkeypatch):
+    scanner, shelf, db = watch_judge
+    matches = judge_matches()
+    monkeypatch.setenv("OLLAMA_JUDGE_MARGIN", "4")
+    assert save_judged(shelf, db, matches) == matches
+    scanner.ollama_client.judge.assert_not_called()
+    monkeypatch.setenv("OLLAMA_JUDGE_MARGIN", "5")
+    monkeypatch.setenv("OLLAMA_JUDGE_CONFIDENCE_MIN", "86")
+    assert save_judged(shelf, db, matches) == matches
+    monkeypatch.setenv("OLLAMA_JUDGE_CONFIDENCE_MIN", "85")
+    assert save_judged(shelf, db, matches)[0]["ai_pick"]["confidence"] == 85
+
+
+def test_watch_judge_does_not_annotate_concurrent_acquisition_merge(watch_judge):
+    scanner, shelf, db = watch_judge
+    db.get_watch_suggestion.side_effect = [None, None, SimpleNamespace(status="pending")]
+    matches = judge_matches()
+    assert save_judged(shelf, db, matches, acquisition_request_id=12) == matches
+    scanner.ollama_client.judge.assert_called_once()
+
+
+@pytest.mark.parametrize("reading", [False, True])
+@pytest.mark.parametrize("case", CASES)
+def test_watch_judge_does_not_change_matching(watch_judge, reading, case):
+    scanner, shelf, db = watch_judge
+    title, author, candidates = CASES[case]
+    pool = scanner._build_audiobook_candidate_pool(candidates)
+    book = {"title": title, "authors": author}
+    if reading:
+        outcome = shelf._process_one_reading_book(book, title + ".epub", "2680", pool)
+    else:
+        outcome = shelf._process_one_book(book, title + ".epub", "2680", pool, 95, "Up Next", "Kobo")
+    assert outcome == ("auto_matched" if case == "single" else "suggested")
+    if outcome == "auto_matched":
+        scanner.ollama_client.judge.assert_not_called()
+        db.save_watch_suggestion.assert_not_called()
+        shelf._create_audio_mapping_and_move.assert_called_once()
+    else:
+        shelf._create_audio_mapping_and_move.assert_not_called()
+        saved = db.save_watch_suggestion.call_args.args[0].matches
+        expected = list(EXPECTED_WATCH[case].items())
+        if case in ("edition", "unnumbered"):
+            scanner.ollama_client.judge.assert_called_once()
+            assert saved[0]["ai_pick"]["confidence"] == 85
+            # The pick moves first; every score stays as scored.
+            expected = [expected[1], expected[0], *expected[2:]]
+        else:
+            scanner.ollama_client.judge.assert_not_called()
+        assert [(m["audio_source_id"], m["score"]) for m in saved] == expected
+
+
+@pytest.mark.parametrize("reading", [False, True])
+def test_watch_judge_budget_resets_per_pass(watch_judge, monkeypatch, reading):
+    scanner, shelf, db = watch_judge
+    monkeypatch.setenv("BOOKORBIT_SHELF_WATCH_ENABLED", "true")
+    monkeypatch.setenv("BOOKORBIT_READING_WATCH_ENABLED", "true")
+    monkeypatch.setenv("BOOKORBIT_SHELF_WATCH_NAME", "Up Next")
+    books = [{"id": i, "title": "Esoterica", "authors": AUTHOR, "fileName": f"{i}.epub"}
+             for i in range(1, 5)]
+    shelf.booklore_client.list_books_on_shelf.return_value = books
+    shelf.booklore_client.list_continue_reading_books.return_value = books
+    shelf._build_candidate_pool = MagicMock(return_value=scanner._build_audiobook_candidate_pool(ESOTERICA[:4]))
+    run = shelf._process_reading_watch if reading else shelf._process_watch_shelf
+    for _ in range(2):
+        scanner.ollama_client.judge.reset_mock()
+        db.save_watch_suggestion.reset_mock()
+        assert run()["suggested"] == 4
+        assert scanner.ollama_client.judge.call_count == 3
+        saved = [call.args[0].matches for call in db.save_watch_suggestion.call_args_list]
+        assert [any("ai_pick" in m for m in matches) for matches in saved] == [True, True, True, False]
+
+
+def test_discover_judge_prompt_byte_identical(watch_judge):
+    scanner, _, _ = watch_judge
+    candidates = [{"display_name": "Book One", "author": "A. Writer"},
+                  {"display_name": "Book Two", "author": "B. Writer"}]
+    assert scanner._run_judge("A Book", "A. Writer", candidates) == (1, 85.0)
+    prompt = scanner.ollama_client.judge.call_args.args[0]
+    expected = (
+        "You are matching an audiobook to its ebook edition. Decide which candidate "
+        "ebook is the SAME WORK as the audiobook (same book, any edition or translation), "
+        "or none of them.\n"
+        "Audiobook: title: A Book | author: A. Writer\n"
+        "Candidate ebooks:\n0. title: Book One | author: A. Writer\n"
+        "1. title: Book Two | author: B. Writer\n"
+        'Respond ONLY with JSON: {"choice": <candidate number or null>, '
+        '"confidence": <integer 0-100>, "reason": "<short>"}'
+    )
+    assert prompt.encode("utf-8") == expected.encode("utf-8")
+
+
+@pytest.mark.parametrize("template", ["suggestions.html", "next/_discover_scripts.html"])
+def test_watch_judge_chip_in_both_interfaces(template):
+    import shutil
+    import subprocess
+    from jinja2 import Environment
+    from discover_template_source import discover_template_source
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node.js required")
+    source = discover_template_source(template)
+    start = source.index("    function searchRowHtml(")
+    end = source.index("    function searchGhostRowHtml()", start)
+    # Render the real shared row function, using the same identity translation
+    # and percent unescaping as the English template tests.
+    env = Environment()
+    env.globals["_"] = lambda value: value.replace("%%", "%")
+    rendered = env.from_string(source[start:end]).render()
+    script = r"""
+const assert = require('node:assert/strict');
+const AUDIO_BADGES = {BookOrbit: ['BookOrbit', 'bookorbit']};
+const views = {search: {mode: 'review'}};
+const T = {};
+const WATCH_REASON_LABELS = {};
+let selectedSearchIndex = null;
+const esc = value => String(value ?? '');
+const bbFormat = (s, vals) => s.replace(/\{(\w+)\}/g, (_, key) => vals[key]);
+""" + rendered + """
+const book = {source: 'BookOrbit', source_id: '1', title: 'Esoterica', score: 89};
+assert.ok(!searchRowHtml(book, 0).includes('AI pick'), 'legacy row');
+const advised = {...book, ai_pick: {confidence: 85, reason: 'Same volume'}};
+const html = searchRowHtml(advised, 0);
+assert.ok(html.includes('AI pick · 85%'), html);
+assert.ok(html.includes("AI's suggestion, not a confirmed match."), html);
+assert.ok(!searchRowHtml({...book, ai_pick: null}, 0).includes('AI pick'));
+views.search.mode = 'search';
+assert.ok(!searchRowHtml(advised, 0).includes('AI pick'), 'ordinary search');
+"""
+    result = subprocess.run([node, "-"], input=script, encoding="utf-8",
+                            capture_output=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+def test_watch_judge_real_scan_keeps_prompt_metadata_but_not_snapshot(watch_judge):
+    scanner, shelf, db = watch_judge
+    anchor = {"title": "Esoterica", "authors": AUTHOR}
+    pool = scanner._build_audiobook_candidate_pool(ESOTERICA[:4])
+    baseline = scanner.scan_ebook_candidates(anchor, pool)["matches"]
+    matches = scanner._scan_single_ebook(anchor, pool)["matches"]
+    scanner.ollama_client.judge.return_value = None
+    assert save_judged(shelf, db, matches) == baseline
+    prompt = scanner.ollama_client.judge.call_args.args[0]
+    assert "subtitle: Part 2: Esoterica Chronicles" in prompt
+    assert "series: Esoterica Chronicles | series index: 2" in prompt
+    assert "Part 4:" not in prompt
+    scanner.ollama_client.judge.return_value = {"choice": 1, "confidence": 90, "reason": "Same volume"}
+    assert save_judged(shelf, db, matches) == [
+        dict(baseline[1], ai_pick={"confidence": 90, "reason": "Same volume"}), baseline[0],
+        *baseline[2:]]
+
+
+@pytest.mark.parametrize("request_context", [False, True])
+def test_acquisition_watch_judge_refresh_budget_and_anchor(watch_judge, request_context):
+    """Real hand-off inside a refresh; never hold up the request page."""
+    from contextlib import nullcontext
+    from flask import Flask
+
+    scanner, shelf, db = watch_judge
+    pool = scanner._build_audiobook_candidate_pool([
+        audio(5388, "Esoterica", AUTHOR, "Part 2: Esoterica Chronicles", "Esoterica Chronicles", 2),
+        audio(7000, "Esoterica", AUTHOR, "Book 2", "Esoterica Chronicles", 2),
+    ])
+    shelf._build_candidate_pool = lambda _client: pool
+    acquisition = AcquisitionService(db, MagicMock(), shelf)
+    acquisition._auto_pair = MagicMock()
+    acquisition._claim_adoption = MagicMock(return_value=False)
+    rows = [
+        {"id": n, "media_kind": "audiobook", "title": "Esoterica", "authors": AUTHOR,
+         "partner_source": "BookOrbit", "partner_source_id": str(2681+n),
+         "partner_filename": "Esoterica.epub", "series_name": "Esoterica Chronicles",
+         "series_index": 2, "service": "BookOrbit", "last_checked_at": None}
+        for n in (1, 2)
+    ]
+    acquisition._refreshable = MagicMock(return_value=rows)
+    def refresh_row(uid, row, client, resolved):
+        assert acquisition._hand_off(uid, row, client, [{"id":5388}, {"id":7000}]) == "review"
+    acquisition._refresh_row = MagicMock(side_effect=refresh_row)
+    acquisition._pair_groups = MagicMock()
+    acquisition._reconcile_jobs = MagicMock()
+    app = Flask(__name__)
+    for _ in range(2):
+        scanner.ollama_client.judge.reset_mock()
+        db.save_watch_suggestion.reset_mock()
+        with app.test_request_context("/api/acquisition/mine") if request_context else nullcontext():
+            acquisition.refresh_user(1, MagicMock())
+        assert scanner.ollama_client.judge.call_count == (0 if request_context else 1)
+        assert db.save_watch_suggestion.call_count == 2
+        acquisition._auto_pair.assert_not_called()
+        snapshots = [c.args[0].matches for c in db.save_watch_suggestion.call_args_list]
+        assert [any("ai_pick" in m for m in matches) for matches in snapshots] == [not request_context, False]
+        if not request_context:
+            prompt = scanner.ollama_client.judge.call_args.args[0]
+            assert "Ebook: title: Esoterica | subtitle:  | author: Virgil Knightley | series: Esoterica Chronicles | series index: 2" in prompt
+
+
+def test_watch_judge_generic_setting_precedence(watch_judge, monkeypatch):
+    scanner, shelf, db = watch_judge
+    matches = judge_matches()
+    monkeypatch.setenv("OLLAMA_JUDGE_SUGGESTIONS", "true")
+    monkeypatch.setenv("LLM_JUDGE_SUGGESTIONS", "false")
+    assert save_judged(shelf, db, matches) == matches
+    scanner.ollama_client.judge.assert_not_called()
+    monkeypatch.setenv("OLLAMA_JUDGE_SUGGESTIONS", "false")
+    monkeypatch.setenv("LLM_JUDGE_SUGGESTIONS", "on")
+    assert "ai_pick" in save_judged(shelf, db, matches)[0]
+
+
+def test_watch_judge_budget_counts_failed_calls_not_skipped_records(watch_judge):
+    scanner, shelf, db = watch_judge
+    matches = judge_matches()
+    budget = [1]
+    db.get_watch_suggestion.return_value = SimpleNamespace(status="pending")
+    assert save_judged(shelf, db, matches, judge_budget=budget) == matches
+    assert budget == [1]
+    db.get_watch_suggestion.return_value = None
+    scanner.ollama_client.judge.side_effect = RuntimeError("offline")
+    assert save_judged(shelf, db, matches, judge_budget=budget) == matches
+    assert budget == [0]
+    assert save_judged(shelf, db, matches, judge_budget=budget) == matches
+    scanner.ollama_client.judge.assert_called_once()
+
+
+def test_watch_judge_recheck_failure_saves_plain_snapshot_under_lock(watch_judge):
+    scanner, shelf, db = watch_judge
+    matches = judge_matches()
+    lock = db.watch_approval_lock.return_value
+    def recheck():
+        lock.__enter__.assert_called_once()
+        raise RuntimeError("read failed")
+    reads = iter([None, None])
+    def get_record(*args, **kwargs):
+        try:
+            return next(reads)
+        except StopIteration:
+            return recheck()
+    db.get_watch_suggestion.side_effect = get_record
+    assert save_judged(shelf, db, matches, acquisition_request_id=12) == matches
+    scanner.ollama_client.judge.assert_called_once()
+    lock.__exit__.assert_called_once()

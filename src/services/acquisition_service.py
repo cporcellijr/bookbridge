@@ -42,6 +42,8 @@ PAIR_ABS_SETTING = "BOOKORBIT_PAIR_ABS_COPY"
 ABS_COPY_WAIT = timedelta(minutes=15)
 # The reader's client bundle for the refresh in progress; a context variable keeps concurrent readers apart.
 _READER_CLIENTS: ContextVar[Any] = ContextVar("acquisition_reader_clients", default=None)
+# Request refreshes must not block on the LLM; background refreshes may advise once.
+_ACQUISITION_JUDGE_BUDGET: ContextVar[list[int] | None] = ContextVar("acquisition_judge_budget", default=None)
 STALLED_AFTER = timedelta(minutes=30)
 OPEN_STATUSES = ("waiting", "in_progress", "needs_look")
 STATUS_MAP = {
@@ -174,7 +176,9 @@ class AcquisitionService:
             if client is not None and not client.is_configured():
                 client = None
         now = utcnow()
+        from flask import has_request_context
         clients_token = _READER_CLIENTS.set(library_clients)
+        judge_token = _ACQUISITION_JUDGE_BUDGET.set([0 if has_request_context() else 1])
         claimed = client is not None and self._claim_adoption(user_id, force=force)
         try:
             if claimed:
@@ -213,6 +217,7 @@ class AcquisitionService:
                 logger.warning("📥 Acquisition: user %s job reconciliation failed", user_id, exc_info=True)
             return self.database_service.get_acquisition_requests(user_id)
         finally:
+            _ACQUISITION_JUDGE_BUDGET.reset(judge_token)
             _READER_CLIENTS.reset(clients_token)
             if claimed:
                 with self._adoption_claim_lock:
@@ -1668,6 +1673,10 @@ class AcquisitionService:
             return None
         scanner = shelf._get_suggestions_service()
         earlier_legacy_match = False
+        judge_budget = _ACQUISITION_JUDGE_BUDGET.get()
+        if judge_budget is None:
+            from flask import has_request_context
+            judge_budget = [0 if has_request_context() else 1]
         for filename, title, authors, source_id, metadata in anchors:
             series_name, series_sequence = extract_series_from_library_detail(metadata)
             anchor = {"filename": filename, "title": title, "authors": authors, "grimmory_id": source_id, "path": "",
@@ -1700,9 +1709,11 @@ class AcquisitionService:
                             and (legacy is scanned or shelf._unique_top(legacy, filename, "Acquisition"))):
                         return self._auto_pair(user_id, row, client, scanned[0], filename, source_id, score)
             if shelf._create_pending_suggestion(
-                {"title": title, "authors": authors}, filename, source_id, matches,
+                {"title": title, "authors": authors, "series_name": series_name,
+                 "series_sequence": series_sequence}, filename, source_id, matches,
                 origin="reading_watch", user_id=user_id, acquisition_request_id=row["id"],
                 volume_conflicts_excluded=scan_result.get("volume_conflicts_excluded", 0),
+                judge_budget=judge_budget,
             ):
                 return "review"
             # A changed, dismissed suggestion must not bypass an earlier legacy match.

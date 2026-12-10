@@ -1664,6 +1664,10 @@ class SuggestionsService:
         from src.services.llm_matching import JUDGE_SCHEMA
 
         result = self.ollama_client.judge(prompt, schema=JUDGE_SCHEMA)
+        return self._parse_judge_result(result, len(candidates))
+
+    @staticmethod
+    def _parse_judge_result(result: Any, candidate_count: int) -> tuple[Optional[int], float]:
         if not isinstance(result, dict):
             return None, 0.0
         choice = result.get("choice")
@@ -1671,9 +1675,46 @@ class SuggestionsService:
             confidence = float(result.get("confidence", 0))
         except (TypeError, ValueError):
             confidence = 0.0
-        if isinstance(choice, int) and 0 <= choice < len(candidates):
+        if isinstance(choice, int) and 0 <= choice < candidate_count:
             return choice, confidence
         return None, confidence
+
+    def _run_watch_judge(self, ebook: dict, candidates: List[dict]) -> tuple[Optional[int], float, str]:
+        """Ask the shared judge for advice only, without normalizing away volume credits."""
+        from src.services.llm_matching import JUDGE_SCHEMA
+
+        def metadata(title: str, subtitle: str, author: str, series: Optional[str],
+                     sequence: Any) -> str:
+            index = "" if sequence is None else str(sequence)
+            return (f"title: {title} | subtitle: {subtitle} | author: {author}"
+                    f" | series: {series or ''} | series index: {index}")
+
+        anchor = self._ebook_anchor_fields(ebook)
+        target = metadata(anchor["title"], ebook.get("subtitle") or "", anchor["author"],
+                          anchor["series_name"], anchor["series_sequence"])
+        lines = []
+        for i, match in enumerate(candidates):
+            extra = match.get("_watch_judge_metadata", match)
+            lines.append(f"{i}. " + metadata(
+                match.get("audio_title") or "", extra.get("audio_subtitle") or "",
+                match.get("audio_author") or "", extra.get("audio_series_name"),
+                extra.get("audio_series_sequence")))
+        prompt = (
+            "You are matching an ebook to its audiobook edition. Decide which candidate "
+            "audiobook is the SAME WORK as the ebook (same book, any edition or translation), "
+            "or none of them. Different volumes in a series are different works.\n"
+            f"Ebook: {target}\n"
+            "Candidate audiobooks:\n" + "\n".join(lines) + "\n"
+            'Respond ONLY with JSON: {"choice": <candidate number or null>, '
+            '"confidence": <integer 0-100>, "reason": "<short>"}'
+        )
+        result = self.ollama_client.judge(prompt, schema=JUDGE_SCHEMA)
+        choice, confidence = self._parse_judge_result(result, len(candidates))
+        if (not isinstance(result, dict) or type(result.get("choice")) is not int
+                or type(result.get("confidence")) is not int or not 0 <= confidence <= 100):
+            choice = None
+        reason = result.get("reason") if isinstance(result, dict) else None
+        return choice, confidence, reason.strip()[:120] if isinstance(reason, str) else ""
 
     def _resolve_real_file(self, audio_title: str, chosen: dict) -> None:
         """Stage 3: targeted search to fill in the authoritative file the light pool omitted."""
@@ -2217,8 +2258,20 @@ class SuggestionsService:
 
     def _scan_single_ebook(self, ebook: dict, candidate_pool: List[dict],
                            *, structured_volume: bool = True) -> Optional[dict]:
-        """Compatibility wrapper used by shelf-watch callers."""
-        return self.scan_ebook_candidates(ebook, candidate_pool, structured_volume=structured_volume)
+        """Score Watch candidates, carrying transient metadata for advisory review."""
+        result = self.scan_ebook_candidates(ebook, candidate_pool, structured_volume=structured_volume)
+        # The scorer's saved match shape omits volume credits. Retain these only
+        # for the judge; Discover and the persisted Watch snapshot stay unchanged.
+        if structured_volume and result and len(result["matches"]) > 1:
+            by_key = {c["bridge_key"]: c for c in candidate_pool if c.get("bridge_key")}
+            for match in result["matches"]:
+                candidate = by_key.get(match.get("bridge_key"))
+                if candidate is not None:
+                    match["_watch_judge_metadata"] = {
+                        key: candidate.get(key) for key in
+                        ("audio_subtitle", "audio_series_name", "audio_series_sequence")
+                    }
+        return result
 
     def _collapse_duplicate_physical_audio(
         self, unmatched_audiobooks: List[tuple[str, dict]],

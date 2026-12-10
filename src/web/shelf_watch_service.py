@@ -1,8 +1,17 @@
 """C20 helpers extracted from web_server with no behavior change."""
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from importlib import import_module
 from typing import Any
+
+from src.services.audio_source_adapters import AudioResult
+
+
+@dataclass
+class _WatchAudioResult(AudioResult):
+    ai_pick: dict | None = None
+
 
 _WEB_MODULE = None
 
@@ -95,7 +104,7 @@ def _watch_suggestion_review(source_id: str, *, enrich: bool = True,
         if audio_source not in ('ABS', 'BookLore', 'BookOrbit') or not audio_id:
             return None
         title = match.get('audio_title') or (pending.title if index == 0 else None) or str(audio_id)
-        audio = web.AudioResult(
+        audio = _WatchAudioResult(
             source=audio_source,
             source_id=str(audio_id),
             title=title,
@@ -112,6 +121,7 @@ def _watch_suggestion_review(source_id: str, *, enrich: bool = True,
             provider_file_id=match.get('audio_provider_file_id') or None,
             score=match.get('score'),
             match_reason=match.get('match_reason'),
+            ai_pick=match.get('ai_pick'),
         )
         if enrich:
             _enrich_watch_audio_result(audio)

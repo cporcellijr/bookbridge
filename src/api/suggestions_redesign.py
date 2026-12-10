@@ -146,6 +146,7 @@ def suggestions_search() -> Any:
                 "provider_book_id": ab.provider_book_id or ab.source_id or "",
                 "provider_file_id": ab.provider_file_id or "",
                 **({"score": ab.score, "match_reason": ab.match_reason} if mode == "review" else {}),
+                **({"ai_pick": ab.ai_pick} if mode == "review" and getattr(ab, "ai_pick", None) else {}),
             }
             for ab in audiobooks
         ],

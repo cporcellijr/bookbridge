@@ -447,6 +447,7 @@ class ShelfWatchService:
 
         candidate_pool = None  # Lazy-built on first non-skipped book
         pool_empty = False
+        judge_budget = [3]
 
         for book in books:
             stats['scanned'] += 1
@@ -492,6 +493,7 @@ class ShelfWatchService:
                     book, filename, grimmory_id, candidate_pool, threshold,
                     shelf_name, kobo_shelf, user_id=user_id,
                     active_client=active_client, same_entry_only=bool(pool_empty),
+                    judge_budget=judge_budget,
                 )
             except Exception as e:
                 logger.exception(f"Shelf-watch: unexpected error processing '{filename}': {e}")
@@ -532,7 +534,8 @@ class ShelfWatchService:
                          candidate_pool: list, threshold: float,
                          watch_shelf: str, kobo_shelf: str,
                          user_id: int = None, active_client=None,
-                         same_entry_only: bool = False) -> Optional[str]:
+                         same_entry_only: bool = False,
+                         judge_budget: Optional[list[int]] = None) -> Optional[str]:
         """Return the outcome key, or None when deferred (same_entry_only and no
         same-entry audio match)."""
         series_name, series_sequence = extract_series_from_library_detail(grimmory_book)
@@ -602,6 +605,7 @@ class ShelfWatchService:
                 grimmory_book, filename, grimmory_id, matches, user_id=user_id,
                 watch_shelf=watch_shelf, destination_shelf=kobo_shelf,
                 volume_conflicts_excluded=scan_result.get("volume_conflicts_excluded", 0),
+                judge_budget=judge_budget,
             ):
                 outcome_status = 'skipped_existing'
             # No shelf move — book stays on Up Next.
@@ -819,6 +823,7 @@ class ShelfWatchService:
         now = utcnow()
 
         candidate_pool = None  # Lazy-built on first non-skipped book
+        judge_budget = [3]
 
         for book in books:
             stats['scanned'] += 1
@@ -861,6 +866,7 @@ class ShelfWatchService:
             try:
                 outcome = self._process_one_reading_book(
                     book, filename, source_id, candidate_pool, user_id=user_id,
+                    judge_budget=judge_budget,
                 )
             except Exception as e:
                 logger.exception(f"Reading-watch: unexpected error processing '{filename}': {e}")
@@ -883,7 +889,8 @@ class ShelfWatchService:
         return stats
 
     def _process_one_reading_book(self, book: dict, filename: str, source_id: str,
-                                  candidate_pool: list, user_id: int = None) -> str:
+                                  candidate_pool: list, user_id: int = None,
+                                  judge_budget: Optional[list[int]] = None) -> str:
         """Scan one Continue Reading book and route it.
 
         Mirrors `_process_one_book`'s scan + routing (auto-map at the shelf-watch
@@ -936,6 +943,7 @@ class ShelfWatchService:
             saved = self._create_pending_suggestion(
                 book, filename, source_id, matches, origin='reading_watch', user_id=user_id,
                 volume_conflicts_excluded=scan_result.get('volume_conflicts_excluded', 0),
+                judge_budget=judge_budget,
             )
             outcome_status = 'suggested' if saved else 'skipped_dismissed'
 
@@ -967,6 +975,49 @@ class ShelfWatchService:
                 pass
         logger.info(f"Reading-watch: created ebook-only mapping for '{filename}' (abs_id={saved.abs_id})")
 
+    def _watch_judge_advice(self, ebook: dict, matches: list, filename: str,
+                            watch_key: str, user_id: Optional[int],
+                            judge_budget: Optional[list[int]]) -> list:
+        """Annotate a copy of the chosen candidate; never alter matching or routing."""
+        def skipped(reason: str) -> list:
+            logger.info("Watch AI judge: skipped for '%s' (%s)", filename, reason)
+            return matches
+
+        try:
+            from src.services.suggestions_service import SuggestionsService
+            if not SuggestionsService._env_true("OLLAMA_JUDGE_SUGGESTIONS"):
+                return skipped("disabled")
+            if len(matches) < 2:
+                return skipped("fewer than two candidates")
+            if judge_budget is not None and judge_budget[0] <= 0:
+                return skipped("pass budget exhausted")
+            margin = SuggestionsService._env_float("OLLAMA_JUDGE_MARGIN", 5.0)
+            if not (float(matches[0]["score"]) - float(matches[1]["score"]) <= margin):
+                return skipped("clear top candidate")
+            existing = self.database_service.get_watch_suggestion(watch_key, user_id=user_id)
+            if existing is not None:
+                return skipped("existing watch record")
+            scanner = self._get_suggestions_service()
+            if not scanner._ollama_ready():
+                return skipped("LLM not configured")
+            if judge_budget is not None:
+                judge_budget[0] -= 1
+            choice, confidence, reason = scanner._run_watch_judge(ebook, matches[:3])
+            minimum = SuggestionsService._env_float("OLLAMA_JUDGE_CONFIDENCE_MIN", 85.0)
+            if choice is None:
+                return skipped("no usable choice")
+            if not confidence >= minimum:
+                return skipped(f"confidence {confidence:g} below minimum {minimum:g}")
+            # The pick is shown first, as Discover's judge does; scores stay as scored.
+            advised = [dict(matches[choice], ai_pick={"confidence": int(confidence), "reason": reason})]
+            advised += [match for index, match in enumerate(matches) if index != choice]
+            logger.info("Watch AI judge: picked %s for '%s' (confidence %d)",
+                        matches[choice].get("bridge_key"), filename, int(confidence))
+            return advised
+        except Exception:
+            logger.warning("Watch AI judge: advisory call failed for '%s'", filename, exc_info=True)
+            return skipped("judge error")
+
     def _create_pending_suggestion(self, grimmory_book: dict, filename: str,
                                   grimmory_id: str, matches: list,
                                   origin: str = 'shelf_watch',
@@ -974,7 +1025,8 @@ class ShelfWatchService:
                                   acquisition_request_id: Optional[int] = None,
                                   watch_shelf: str | None = None,
                                   destination_shelf: str | None = None,
-                                  volume_conflicts_excluded: int = 0) -> bool:
+                                  volume_conflicts_excluded: int = 0,
+                                  judge_budget: Optional[list[int]] = None) -> bool:
         """Save the candidate snapshot against the reader's exact watched book."""
         top = matches[0]
         bridge_key = top.get('bridge_key') or top.get('audio_source_id') or ''
@@ -1022,21 +1074,49 @@ class ShelfWatchService:
                     match.get('bridge_key') or match.get('audio_source_id') for match in matches
                 ],
             }
+        original_matches = matches
+        pending_before = None
+        if acquisition_request_id is not None:
+            pending_before = self.database_service.get_watch_suggestion(watch_key, user_id=user_id)
+        if pending_before is not None and pending_before.status == 'pending':
+            logger.info("Watch AI judge: skipped for '%s' (acquisition merge)", filename)
+        else:
+            matches = self._watch_judge_advice(
+                grimmory_book, matches, filename, watch_key, user_id, judge_budget,
+            )
+        # Transient scoring metadata is for the prompt only, not the saved
+        # candidate schema. An accepted verdict adds just its ai_pick field.
+        def snapshot(candidates: list) -> str:
+            return json.dumps([{key: value for key, value in match.items()
+                                if key != "_watch_judge_metadata"} for match in candidates])
+
         suggestion = PendingSuggestion(
             source_id=watch_key,
             title=top.get('audio_title') or grimmory_book.get('title') or '',
             author=top.get('audio_author') or self._extract_author(grimmory_book),
             cover_url=top.get('audio_cover_url') or '',
-            matches_json=json.dumps(matches),
+            matches_json=snapshot(matches),
             status='pending',
             source=(top.get('audio_source') or 'ABS').lower(),
             origin=origin,
             origin_metadata_json=json.dumps(origin_payload),
         )
-        pending_before = None
-        if acquisition_request_id is not None:
-            pending_before = self.database_service.get_watch_suggestion(watch_key, user_id=user_id)
-        if not self.database_service.save_watch_suggestion(suggestion, user_id=user_id):
+        if acquisition_request_id is not None and matches is not original_matches:
+            # Do not hold the global watch lock while waiting on a remote LLM.
+            # If another writer created a row meanwhile, preserve its snapshot
+            # and append arrivals without a second AI recommendation.
+            with self.database_service.watch_approval_lock():
+                try:
+                    pending_before = self.database_service.get_watch_suggestion(watch_key, user_id=user_id)
+                    if pending_before is not None:
+                        suggestion.matches_json = snapshot(original_matches)
+                except Exception:
+                    logger.warning("Watch AI judge: could not recheck '%s'", filename, exc_info=True)
+                    suggestion.matches_json = snapshot(original_matches)
+                saved = self.database_service.save_watch_suggestion(suggestion, user_id=user_id)
+        else:
+            saved = self.database_service.save_watch_suggestion(suggestion, user_id=user_id)
+        if not saved:
             logger.info(
                 "%s: suggestion for '%s' was dismissed earlier; not re-suggesting (bridge_key=%s)",
                 log_prefix, filename, bridge_key,

@@ -14,6 +14,8 @@ All notable changes to BookBridge will be documented in this file.
 
 ### Changed
 
+- Watch review marks the AI judge's pick on close calls when enabled and lists it first; its score is unchanged and it never pairs books by itself.
+
 - **Watch reviews explain audiobook candidates.** Shelf Watch and Continue Reading show why each candidate was offered, identify tied matches, and say when other volumes were ruled out. Similarity scores are not a confirmed match.
 
 - **StoryGraph editions are easier to find and tell apart.** The picker shows edition titles and available publisher, publication date and ISBN/UID details, and loads more editions without changing your selection. If your saved edition is not visible, load it or choose explicitly before linking.
