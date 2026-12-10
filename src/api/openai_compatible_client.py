@@ -76,6 +76,8 @@ _MAX_COMPLETION_TOKENS = "max_completion_tokens"
 _DEFAULT_TEMPERATURE = "default_temperature"
 _NO_REASONING_EFFORT = "no_reasoning_effort"
 _REASONING_BUDGET = "reasoning_budget"
+_NO_JSON_SCHEMA = "no_json_schema"
+_NO_JSON_OBJECT = "no_json_object"
 _model_quirks: dict[tuple[str, str], set[str]] = {}
 _model_quirks_lock = threading.Lock()
 
@@ -96,8 +98,6 @@ class OpenAICompatibleClient:
     def __init__(self, provider: str = None):
         self.session = requests.Session()
         self.provider = (provider or _provider()).strip().lower()
-        self._schema_format_unsupported = False
-        self._json_object_unsupported = False
 
     @property
     def base_url(self) -> str:
@@ -225,7 +225,7 @@ class OpenAICompatibleClient:
             payload["max_completion_tokens"] = max(max_tokens, _REASONING_TOKEN_FLOOR)
         else:
             payload["max_tokens"] = max_tokens
-        if schema and not self._schema_format_unsupported:
+        if schema:
             payload["response_format"] = {
                 "type": "json_schema",
                 "json_schema": {
@@ -234,7 +234,7 @@ class OpenAICompatibleClient:
                     "strict": False,
                 },
             }
-        elif use_json_object and not self._json_object_unsupported:
+        elif use_json_object:
             payload["response_format"] = {"type": "json_object"}
         return payload
 
@@ -274,6 +274,37 @@ class OpenAICompatibleClient:
             else:
                 return r, sent_budget
         return r, sent_budget
+
+    def _post_chat_with_json_fallback(self, prompt: str, schema: Optional[dict], *, base_url: str,
+                                      headers: dict, **payload_options: Any
+                                      ) -> tuple[requests.Response, int, Optional[dict], bool]:
+        """Post a chat request, stepping down from JSON schema to JSON object mode to prompt-only JSON on a 400.
+
+        A rejected mode is skipped for that model on that server, by every client, but only once a
+        plainer request succeeds: a 400 about something else (a prompt too long, say) fails every
+        step and must not turn structured output off. Returns the response, its token budget, and
+        the schema and JSON-mode flag of the request that produced it.
+        """
+        model = payload_options.get("model") or self.chat_model
+        steps: list[tuple[Optional[dict], bool, Optional[str]]] = []
+        if schema and not self._has_quirk(model, _NO_JSON_SCHEMA, base_url):
+            steps.append((schema, False, _NO_JSON_SCHEMA))
+        if not self._has_quirk(model, _NO_JSON_OBJECT, base_url):
+            steps.append((None, True, _NO_JSON_OBJECT))
+        steps.append((None, False, None))
+        rejected = []
+        for step_schema, use_json_object, quirk in steps:
+            r, sent_budget = self._post_chat(prompt, step_schema, use_json_object,
+                                             base_url=base_url, headers=headers, **payload_options)
+            if r.status_code != 400 or quirk is None:
+                break
+            rejected.append(quirk)
+            mode = "JSON schema" if quirk == _NO_JSON_SCHEMA else "JSON object mode"
+            logger.info(f"OpenAI-compatible model {model} rejected {mode}; trying a plainer JSON request")
+        if r.status_code == 200:
+            for quirk in rejected:
+                self._learn_quirk(model, quirk, base_url)
+        return r, sent_budget, step_schema, use_json_object
 
     def _retry_if_reasoning_used_the_budget(self, r: requests.Response, prompt: str, schema: Optional[dict],
                                             use_json_object: bool, sent_budget: int,
@@ -324,12 +355,9 @@ class OpenAICompatibleClient:
             return None
         options = {"model": model, "max_tokens": num_predict, "temperature": 0.2, "timeout": 900}
         try:
-            r, sent_budget = self._post_chat(prompt, None, True, base_url=base_url, headers=headers, **options)
-            if r.status_code == 400 and not self._json_object_unsupported:
-                self._json_object_unsupported = True
-                logger.info("OpenAI-compatible server rejected JSON object mode; falling back to prompt-only JSON")
-                r, sent_budget = self._post_chat(prompt, None, False, base_url=base_url, headers=headers, **options)
-            r = self._retry_if_reasoning_used_the_budget(r, prompt, None, not self._json_object_unsupported,
+            r, sent_budget, _schema, use_json_object = self._post_chat_with_json_fallback(
+                prompt, None, base_url=base_url, headers=headers, **options)
+            r = self._retry_if_reasoning_used_the_budget(r, prompt, None, use_json_object,
                                                          sent_budget, base_url, headers, **options)
             if r.status_code != 200:
                 logger.warning(f"OpenAI-compatible recap /chat/completions returned {r.status_code}: {_error_detail(r)[1]}")
@@ -351,18 +379,10 @@ class OpenAICompatibleClient:
         headers = self._headers()
         model = self.chat_model
         try:
-            r, sent_budget = self._post_chat(prompt, schema, True, base_url=base_url, headers=headers, model=model)
-            if r.status_code == 400 and schema and not self._schema_format_unsupported:
-                self._schema_format_unsupported = True
-                logger.info("OpenAI-compatible server rejected JSON schema; falling back to JSON object mode")
-                r, sent_budget = self._post_chat(prompt, None, True, base_url=base_url, headers=headers, model=model)
-            if r.status_code == 400 and not self._json_object_unsupported:
-                self._json_object_unsupported = True
-                logger.info("OpenAI-compatible server rejected JSON object mode; falling back to prompt-only JSON")
-                r, sent_budget = self._post_chat(prompt, None, False, base_url=base_url, headers=headers, model=model)
+            r, sent_budget, sent_schema, use_json_object = self._post_chat_with_json_fallback(
+                prompt, schema, base_url=base_url, headers=headers, model=model)
             r = self._retry_if_reasoning_used_the_budget(
-                r, prompt, None if self._schema_format_unsupported else schema,
-                not self._json_object_unsupported, sent_budget, base_url, headers, model=model)
+                r, prompt, sent_schema, use_json_object, sent_budget, base_url, headers, model=model)
             if r.status_code != 200:
                 logger.warning(f"OpenAI-compatible /chat/completions returned {r.status_code}: {_error_detail(r)[1]}")
                 return None
