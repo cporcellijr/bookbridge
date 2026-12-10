@@ -38,6 +38,11 @@ class _EnvGuard(unittest.TestCase):
 
 
 class TestOpenAICompatibleClient(_EnvGuard):
+    def setUp(self):
+        super().setUp()
+        forget_model_quirks()
+        self.addCleanup(forget_model_quirks)
+
     def _local_client(self):
         os.environ["LLM_PROVIDER"] = "openai_compatible"
         os.environ["OLLAMA_ENABLED"] = "true"
@@ -100,7 +105,10 @@ class TestOpenAICompatibleClient(_EnvGuard):
         client = self._local_client()
         client.session = MagicMock()
         client.session.request.side_effect = [
-            _FakeResp(400),
+            _FakeResp(400, {"error": {
+                "param": "response_format",
+                "message": "Invalid parameter: 'response_format' of type 'json_schema' is not supported with this model.",
+            }}),
             _FakeResp(200, {"choices": [{"message": {"content": '{"choice": 2}'}}]}),
         ]
         result = client.judge("JSON please", schema={"type": "object"})
@@ -362,7 +370,7 @@ class TestOpenAICompatibleClient(_EnvGuard):
         client = self._local_client()
         client.session = MagicMock()
         client.session.request.side_effect = [
-            _FakeResp(400),
+            _FakeResp(400, {"error": {"message": "response_format json_schema is not supported"}}),
             _FakeResp(200, {"choices": [{"message": {"content": '{"choice": 2}'}}]}),
             _FakeResp(200, {"choices": [{"message": {"content": '{"choice": 3}'}}]}),
         ]
@@ -373,6 +381,43 @@ class TestOpenAICompatibleClient(_EnvGuard):
         self.assertEqual(client.session.request.call_count, 3, "the later client skips JSON schema")
         self.assertEqual(client.session.request.call_args.kwargs["json"]["response_format"],
                          {"type": "json_object"})
+
+    def test_schema_validation_error_does_not_disable_other_schemas(self):
+        from src.services.llm_matching import CRAFT_SCHEMA, JUDGE_SCHEMA
+
+        client = self._local_client()
+        client.session = MagicMock()
+        client.session.request.side_effect = [
+            _FakeResp(400, {"error": {
+                "param": "response_format",
+                "message": "Invalid schema for response_format 'bookbridge_judge': minimum is not supported.",
+            }}),
+            _FakeResp(200, {"choices": [{"message": {"content": '{"choice": 1}'}}]}),
+            _FakeResp(200, {"choices": [{"message": {"content": '{"title": "Dune"}'}}]}),
+        ]
+        self.assertEqual(client.judge("Choose a match using JSON", schema=JUDGE_SCHEMA), {"choice": 1})
+        self.assertEqual(client.session.request.call_args.kwargs["json"]["response_format"]["type"], "json_object")
+
+        later = self._local_client()
+        later.session = client.session
+        self.assertEqual(later.judge("Clean the title using JSON", schema=CRAFT_SCHEMA), {"title": "Dune"})
+        self.assertEqual(later.session.request.call_args.kwargs["json"]["response_format"]["type"], "json_schema")
+
+    def test_request_validation_error_does_not_disable_json_object_mode(self):
+        client = self._local_client()
+        client.session = MagicMock()
+        client.session.request.side_effect = [
+            _FakeResp(400, {"error": {"param": "messages", "message": "Invalid request for JSON mode"}}),
+            _FakeResp(200, {"choices": [{"message": {"content": '{"summary": "Ada left."}'}}]}),
+            _FakeResp(200, {"choices": [{"message": {"content": '{"choice": 1}'}}]}),
+        ]
+        self.assertEqual(client.recap_json("Write a recap in JSON", "chat"), {"summary": "Ada left."})
+        self.assertNotIn("response_format", client.session.request.call_args.kwargs["json"])
+
+        later = self._local_client()
+        later.session = client.session
+        self.assertEqual(later.judge("Choose a match using JSON"), {"choice": 1})
+        self.assertEqual(later.session.request.call_args.kwargs["json"]["response_format"]["type"], "json_object")
 
     def test_a_400_that_every_json_mode_gets_does_not_turn_json_mode_off(self):
         """A prompt the server refuses for another reason fails each step; that proves nothing about JSON mode."""

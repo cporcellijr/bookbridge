@@ -60,6 +60,25 @@ def _rejects_reasoning_effort(param: str, message: str) -> bool:
     )
 
 
+def _rejects_json_mode(response: requests.Response, mode: str) -> bool:
+    """Recognize errors about response mode support, excluding schema and request validation."""
+    param, message = _error_detail(response)
+    if param.lower() not in ("", "response_format", "response_format.type"):
+        return False
+    message = message.lower().translate(str.maketrans("", "", "'\"`")).strip().rstrip(".")
+    message = message.removeprefix("invalid parameter: ")
+    for suffix in (" by this model", " for this model", " with this model"):
+        message = message.removesuffix(suffix)
+    return message in (
+        "unsupported parameter: response_format",
+        "response_format is not supported",
+        f"response_format {mode} is not supported",
+        f"response_format of type {mode} is not supported",
+        f"unsupported response_format type: {mode}",
+        f"{mode} is not supported",
+    ) or (bool(param) and message == f"unsupported value: {mode}")
+
+
 def _spent_on_reasoning(body: dict, choice: dict) -> bool:
     """Whether a reply that hit its length limit used tokens on reasoning."""
     details = ((body.get("usage") or {}).get("completion_tokens_details") or {})
@@ -280,9 +299,8 @@ class OpenAICompatibleClient:
                                       ) -> tuple[requests.Response, int, Optional[dict], bool]:
         """Post a chat request, stepping down from JSON schema to JSON object mode to prompt-only JSON on a 400.
 
-        A rejected mode is skipped for that model on that server, by every client, but only once a
-        plainer request succeeds: a 400 about something else (a prompt too long, say) fails every
-        step and must not turn structured output off. Returns the response, its token budget, and
+        A mode is skipped for that model on that server once a plainer request succeeds and the
+        error identifies the mode as unsupported. Returns the response, its token budget, and
         the schema and JSON-mode flag of the request that produced it.
         """
         model = payload_options.get("model") or self.chat_model
@@ -298,7 +316,9 @@ class OpenAICompatibleClient:
                                              base_url=base_url, headers=headers, **payload_options)
             if r.status_code != 400 or quirk is None:
                 break
-            rejected.append(quirk)
+            response_type = "json_schema" if quirk == _NO_JSON_SCHEMA else "json_object"
+            if _rejects_json_mode(r, response_type):
+                rejected.append(quirk)
             mode = "JSON schema" if quirk == _NO_JSON_SCHEMA else "JSON object mode"
             logger.info(f"OpenAI-compatible model {model} rejected {mode}; trying a plainer JSON request")
         if r.status_code == 200:
