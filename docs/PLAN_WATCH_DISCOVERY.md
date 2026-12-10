@@ -381,6 +381,45 @@ neighboring markers. No other container/provider commands. No agents,
 Alembic, commit, push, restart, source or test edits. No test suite run
 because documentation-only and explicit read-only phase.
 
+## Phase 4B — Retain BookOrbit subtitles and series
+
+Worktree based on `89fed5c4`, uncommitted. Implemented only Phase 4A
+candidate fix #1: preserve cached audio subtitles and forward the series
+name/index from the detail already fetched for both Watch card lists.
+No new production requests, settings, migrations, or thresholds.
+
+- Saved fixtures: Watch scores unchanged; Warlock loses its competing
+  volume. Discover ebook-to-audio scores unchanged. Audio-to-ebook uses
+  existing subtitle scoring: Sorcerer 89→92.2, wrong volume excluded;
+  Esoterica two wrong candidates excluded; Warlock 100→89 due to its
+  unconfirmed ebook volume. All eight Watch outcomes unchanged. Subtitle
+  fingerprints change, so Discover may classify once again.
+- Read-only worktree-code probe (17 verified active pairs, one client):
+  complete catalog 2,475 books, 829 audio candidates; subtitles 0→367.
+  Real shelf-card projection, before/after on same snapshot: rank one
+  17/17→17/17, correct auto-eligible 14→14, wrong winners/auto pairs 0→0,
+  reviews 3→3. Esoterica/Warlock/Nevermore remain reviews. 13 listing
+  POSTs and 17 detail GETs; no writes. This probe preceded the review fix.
+- Reviewer `agt_1ac97a0a` found conflicting subtitle/structured series
+  numbers could exclude the correct audio. Second read-only probe (13
+  listing POSTs, zero detail GETs, one client): 411/829 have structured
+  series, 148 have both structured and parsed subtitle numbers, 3 disagree
+  (BookOrbit IDs 5150, 5658, 6333). The narrow Watch correction prefers
+  known same-series indices over BookOrbit subtitle numbers, but preserves
+  explicit title-number conflicts and the automatic-pairing gate. New
+  adversarial tests fail before the correction in both Watch modes; the
+  legacy tie remains a suggestion with the correct candidate retained.
+  All eight original fixtures pass after the correction. Final full suite:
+  9,738 passed / 16 skipped (exit 0, +17 vs baseline). The one permitted
+  reviewer re-check returned no verdict despite being given the probe count.
+  Independent sign-off is outstanding. The two-process
+  live probe limit precludes a third live run of the corrected code.
+- Known limitations: provider metadata can still be incorrect (one
+  structured zero index in the audio catalog); the live 17-pair sample
+  is not a false-positive audit of every possible pairing. The reverse
+  Discover score changes may change judge routing. No live Discover scan
+  or persistent suggestion writes were performed. Fixes #2–#4 deferred.
+
 ## Phase 5 — Improved review interface and match explanations
 
 Improve candidate differentiation and explanations using structured evidence,

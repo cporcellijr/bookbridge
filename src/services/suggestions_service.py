@@ -1967,11 +1967,10 @@ class SuggestionsService:
         ebook_normalized = self._normalize_title_for_match(ebook_title).casefold()
         audio_normalized = self._normalize_title_for_match(audio_title).casefold()
         ebook_number = self._title_number(ebook_title, ebook_normalized)
-        audio_number = self._title_number(audio_title, audio_normalized)
+        audio_title_number = self._title_number(audio_title, audio_normalized)
+        audio_number = audio_title_number
         if audio_number is None:
             audio_number = self._audio_volume(audio_title, self._audio_subtitle(audio))
-        if ebook_number is not None and audio_number is not None:
-            return ebook_number != audio_number
 
         ebook_series = self._series_key(
             anchor.get("series_name"), _coerce_sequence(anchor.get("series_sequence")))
@@ -1982,6 +1981,15 @@ class SuggestionsService:
             audio.get("audio_series_name") or audio.get("series_name"),
             _coerce_sequence(audio_sequence),
         ) or self._audio_series(audio)
+        # BookOrbit subtitles can number a subseries rather than the catalog series.
+        # Prefer explicit same-series indices to a subtitle, not to a numbered title.
+        if (audio.get("audio_source") == "BookOrbit" and audio_title_number is None
+                and audio_number is not None and ebook_series and audio_series
+                and ebook_series[0] == audio_series[0]
+                and None not in (ebook_series[1], audio_series[1])):
+            audio_number = audio_series[1]
+        if ebook_number is not None and audio_number is not None:
+            return ebook_number != audio_number
         if ebook_series and audio_series and ebook_series[0] != audio_series[0]:
             return False
         # An index from a different series is not a volume credit for this title.

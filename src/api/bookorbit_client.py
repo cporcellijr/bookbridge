@@ -756,6 +756,7 @@ class BookOrbitClient:
             return [
                 {"id": info.get("id"), "title": info.get("title") or "",
                  "authors": info.get("authors") or "",
+                 "subtitle": info.get("subtitle") or "",
                  "language": info.get("language") or "",
                  "seriesName": info.get("seriesName"),
                  "seriesIndex": info.get("seriesIndex"),
@@ -2881,7 +2882,7 @@ class BookOrbitClient:
     def list_books_on_shelf(self, shelf_name: str) -> list:
         """List books on a collection, enriched with the primary ebook filename.
 
-        Returns dicts shaped for ShelfWatchService: ``{id, title, author, fileName, language, editionAudioIds}``.
+        Returns dicts shaped for ShelfWatchService: ``{id, title, author, fileName, language, editionAudioIds, seriesName, seriesIndex}``.
         Resolving the filename per book also seeds the filename→id index so a
         subsequent ``move_between_shelves(filename, ...)`` can map back to the id.
         """
@@ -2912,6 +2913,8 @@ class BookOrbitClient:
                 **({"sourceFileId": pf["id"]} if pf and pf.get("id") is not None else {}),
                 "language": self._card_language(raw, detail),
                 "editionAudioIds": self._cached_edition_audio_ids(raw),
+                "seriesName": (detail or {}).get("seriesName"),
+                "seriesIndex": (detail or {}).get("seriesIndex"),
             })
         return out
 
@@ -2926,7 +2929,7 @@ class BookOrbitClient:
         its detail — the same lookup ``list_books_on_shelf`` uses.
 
         Returns dicts shaped for ShelfWatchService's reading-watch pass:
-        ``{id, title, author, fileName, progress, language, editionAudioIds}``.
+        ``{id, title, author, fileName, progress, language, editionAudioIds, seriesName, seriesIndex}``.
         """
         resp = self._make_request(
             "GET", f"/api/v1/dashboard/scrollers/continue-reading?limit={limit}"
@@ -2961,6 +2964,8 @@ class BookOrbitClient:
                 "progress": progress,
                 "language": self._card_language(raw, detail),
                 "editionAudioIds": self._cached_edition_audio_ids(raw),
+                "seriesName": (detail or {}).get("seriesName"),
+                "seriesIndex": (detail or {}).get("seriesIndex"),
             })
         return out
 

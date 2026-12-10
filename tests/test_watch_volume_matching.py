@@ -1,6 +1,7 @@
-"""Saved Phase 3 evidence; no provider requests or live data."""
+"""Saved Phase 3 and 4B evidence; no provider requests or live data."""
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -8,6 +9,10 @@ import src.web_server  # noqa: F401
 from src.services.suggestions_service import SuggestionsService
 from src.services.acquisition_service import AcquisitionService
 from src.services.shelf_watch_service import ShelfWatchService
+from src.api.bookorbit_client import BookOrbitClient
+from src.services.audio_source_adapters import BookOrbitAudioSourceAdapter
+from src.services.ebook_discovery import _audio_pool_fingerprint
+from src.web import suggestions_audio_catalog
 
 
 def service():
@@ -291,3 +296,233 @@ def test_equal_or_missing_structured_sequence_is_not_a_conflict(sequence):
     }, pool)
     assert result["matches"][0]["score"] == 100
 
+
+
+# Phase 4B: use the actual client projections, not pre-enriched audio dictionaries.
+
+
+def _phase4b_raw_audio(id_, title, author, subtitle="", series="", sequence=None):
+    return {"id": id_, "title": title, "authors": [{"name": author}],
+            "subtitle": subtitle, "seriesName": series, "seriesIndex": sequence,
+            "files": [{"id": id_ + 10000, "format": "m4b", "role": "primary"}]}
+
+
+def _phase4b_audio_records(client, rows):
+    response = MagicMock(status_code=201)
+    response.json.return_value = {"items": rows, "total": len(rows)}
+    adapter = BookOrbitAudioSourceAdapter(client, Path("."))
+    with patch.object(client, "is_configured", return_value=True), \
+         patch.object(client, "_make_request", return_value=response) as request, \
+         patch.object(client, "get_book_detail", side_effect=AssertionError("detail request")) as detail:
+        listing = client.search_audiobooks("")
+        results = adapter.search("")
+        with patch.object(suggestions_audio_catalog, "get_searchable_audiobooks", return_value=results):
+            records = suggestions_audio_catalog.get_suggestion_audiobooks()
+        request.assert_called_once_with("POST", "/api/v1/books/query",
+                                        {"pagination": {"page": 0, "size": 200}})
+        detail.assert_not_called()
+    return listing, records
+
+
+def _phase4b_card(client, title, author, series=None, sequence=None, *, reading=False):
+    raw = {"id": 2680, "title": title, "authors": [{"name": author}], "readingProgress": 10}
+    detail = {**raw, "seriesName": series, "seriesIndex": sequence,
+              "files": [{"id": 99, "format": "epub", "filename": "book.epub", "role": "primary"}]}
+    response = MagicMock(status_code=200)
+    response.json.return_value = {"books" if reading else "items": [raw]}
+    with patch.object(client, "_get_collection_id", return_value=1), \
+         patch.object(client, "_make_request", return_value=response) as request, \
+         patch.object(client, "get_book_detail", return_value=detail) as get_detail:
+        cards = (client.list_continue_reading_books() if reading
+                 else client.list_books_on_shelf("Up Next"))
+        get_detail.assert_called_once_with(2680)
+        assert request.call_count == 1
+    return cards[0]
+
+
+PHASE4B_CASES = {
+    "volume": ("Sorcerer 1", "D. Kensington", "Sorcerer", 1, [
+        _phase4b_raw_audio(1, "Sorcerer", "D. Kensington", "Book 1", "Sorcerer", 1),
+        _phase4b_raw_audio(2, "Sorcerer", "D. Kensington", "Book 2", "Sorcerer", 2),
+    ]),
+    "tagline": ("A Long Journey", "A. Author", None, None, [
+        _phase4b_raw_audio(1, "A Long Journey", "A. Author", "A Novel of Hope"),
+    ]),
+    "edition_subtitle": ("A Long Journey", "A. Author", None, None, [
+        _phase4b_raw_audio(1, "A Long Journey", "A. Author", "(Unabridged)"),
+    ]),
+    "single": ("Dear Edward", "Ann Napolitano", None, None, [
+        _phase4b_raw_audio(1, "Dear Edward", "Ann Napolitano"),
+    ]),
+    "esoterica": ("Esoterica 1", AUTHOR, "Esoterica Chronicles", 1, [
+        _phase4b_raw_audio(int(a["audio_source_id"]), a["audio_title"], AUTHOR,
+                           a["audio_subtitle"], a["audio_series_name"], a["audio_series_sequence"])
+        for a in ESOTERICA[:4]
+    ]),
+    "warlock": ("Warlock", "Daniel Kensington", "Warlock", 1, [
+        _phase4b_raw_audio(1, "Warlock", "Daniel Kensington", "Book One", "Warlock", 1),
+        _phase4b_raw_audio(2, "Warlock", "Daniel Kensington", "Book Two", "Warlock", 2),
+    ]),
+    "nevermore": ("Nevermore", "A. Author", "Echoes", 1, [
+        _phase4b_raw_audio(1, "Nevermore: Echoes, Book 1 (Unabridged)", "A. Author",
+                           "Echoes, Book 1", "Echoes", 1),
+    ]),
+    "unnumbered": ("Esoterica", AUTHOR, None, None, [
+        _phase4b_raw_audio(int(a["audio_source_id"]), a["audio_title"], AUTHOR,
+                           a["audio_subtitle"], a["audio_series_name"], a["audio_series_sequence"])
+        for a in ESOTERICA[:4]
+    ]),
+}
+
+
+def _phase4b_scores(case):
+    title, author, series, sequence, rows = PHASE4B_CASES[case]
+    client = BookOrbitClient()
+    _, records = _phase4b_audio_records(client, rows)
+    card = _phase4b_card(client, title, author, series, sequence)
+    svc = service()
+    pool = svc._build_audiobook_candidate_pool(records)
+    shelf = ShelfWatchService(MagicMock(), MagicMock(), MagicMock(),
+                              source_name="BookOrbit", env_prefix="BOOKORBIT")
+    shelf._same_entry_audio_match = MagicMock(return_value=None)
+    shelf._get_suggestions_service = lambda: svc
+    shelf._create_pending_suggestion = MagicMock(return_value=True)
+    shelf._create_audio_mapping_and_move = MagicMock()
+    shelf._create_ebook_only_and_move = MagicMock()
+    with patch.object(svc, "_scan_single_ebook", wraps=svc._scan_single_ebook) as scan:
+        outcome = shelf._process_one_book(card, card["fileName"], "2680", pool, 95, "Up Next", "Kobo")
+    anchor = scan.call_args.args[0]
+    watch = svc.scan_ebook_candidates(anchor, pool) or {}
+    # Discover Pairs classifies in the ebook->audio direction without the Phase 3 filter.
+    discover = svc.scan_ebook_candidates(anchor, pool, structured_volume=False) or {}
+    ebooks = svc._prepare_candidate_pool([SimpleNamespace(
+        title=title, authors=author, name=f"{title}.epub", source="BookOrbit",
+        source_id="2680", path=None,
+    )])
+    reverse = {}
+    for ab in records:
+        matches = (svc._scan_single_audiobook(ab, ebooks) or {}).get("matches", [])
+        reverse[ab["audio_source_id"]] = matches[0]["score"] if matches else None
+    old_pool = [dict(candidate, audio_subtitle="") for candidate in pool]
+    return ({m["audio_source_id"]: m["score"] for m in watch.get("matches", [])},
+            {m["audio_source_id"]: m["score"] for m in discover.get("matches", [])},
+            reverse, outcome, _audio_pool_fingerprint(pool) != _audio_pool_fingerprint(old_pool))
+
+
+# Captured on 89fed5c4, before either projection changed.
+_ONE = {"1": 100.0}
+_FOUR = dict.fromkeys(("5387", "5388", "5391", "5389"), 100.0)
+_ESOTERICA_LEGACY = dict.fromkeys(_FOUR, 89.0)
+PHASE4B_BASELINE = {
+    "volume": ({"1": 89.0}, {"1": 89.0, "2": 89.0}, {"1": 89.0, "2": 89.0}, "suggested"),
+    "tagline": (_ONE, _ONE, _ONE, "auto_matched"),
+    "edition_subtitle": (_ONE, _ONE, _ONE, "auto_matched"),
+    "single": (_ONE, _ONE, _ONE, "auto_matched"),
+    "esoterica": ({"5387": 89.0}, _ESOTERICA_LEGACY,
+                  {**_ESOTERICA_LEGACY, "5387": 93.0}, "suggested"),
+    "warlock": ({"1": 100.0, "2": 100.0}, {"1": 100.0, "2": 100.0},
+                {"1": 100.0, "2": 100.0}, "suggested"),
+    "nevermore": ({"1": 89.0}, {"1": 89.0}, {"1": 89.0}, "suggested"),
+    "unnumbered": (_FOUR, _FOUR, _FOUR, "suggested"),
+}
+
+
+@pytest.mark.parametrize("case", PHASE4B_CASES)
+def test_phase4b_score_snapshot(case):
+    watch, discover, reverse, outcome, fingerprint_changed = _phase4b_scores(case)
+    old_watch, old_discover, old_reverse, old_outcome = PHASE4B_BASELINE[case]
+    assert watch == ({"1": 100.0} if case == "warlock" else old_watch)
+    assert discover == old_discover
+    # Existing reverse matcher now sees Book N credits: reject known conflicts,
+    # improve the matching numbered title, and cap unconfirmed volumes.
+    assert reverse == {
+        "volume": {"1": 92.2, "2": None},
+        "esoterica": {"5387": 93.0, "5388": 89.0, "5391": None, "5389": None},
+        "warlock": {"1": 89.0, "2": 89.0},
+    }.get(case, old_reverse)
+    assert outcome == old_outcome
+    assert fingerprint_changed == (case != "single")
+
+
+def test_phase4b_cached_subtitle_reaches_audio_pool_without_more_requests():
+    rows = [
+        _phase4b_raw_audio(1, "Sorcerer", "D. Kensington", "Book 1"),
+        _phase4b_raw_audio(2, "Single", "D. Kensington"),
+    ]
+    listing, records = _phase4b_audio_records(BookOrbitClient(), rows)
+    assert [row["subtitle"] for row in listing] == ["Book 1", ""]
+    pool = service()._build_audiobook_candidate_pool(records)
+    assert [row["audio_subtitle"] for row in pool] == ["Book 1", ""]
+
+
+@pytest.mark.parametrize("reading", [False, True])
+@pytest.mark.parametrize("sequence", [0, 1, None])
+def test_phase4b_card_series_reaches_watch_anchor(reading, sequence):
+    client = BookOrbitClient()
+    series = "Esoterica Chronicles" if sequence is not None else None
+    card = _phase4b_card(client, "Esoterica", AUTHOR, series, sequence, reading=reading)
+    assert card["seriesName"] == series
+    assert card["seriesIndex"] == sequence
+    shelf = ShelfWatchService(MagicMock(), MagicMock(), MagicMock(),
+                              source_name="BookOrbit", env_prefix="BOOKORBIT")
+    svc = service()
+    shelf._get_suggestions_service = lambda: svc
+    shelf._same_entry_audio_match = MagicMock(return_value=None)
+    shelf._create_pending_suggestion = MagicMock(return_value=True)
+    shelf._create_audio_mapping_and_move = MagicMock()
+    shelf._create_ebook_only_and_move = MagicMock()
+    _, records = _phase4b_audio_records(client, PHASE4B_CASES["esoterica"][4])
+    pool = svc._build_audiobook_candidate_pool(records)
+    with patch.object(svc, "_scan_single_ebook", wraps=svc._scan_single_ebook) as scan:
+        if reading:
+            outcome = shelf._process_one_reading_book(card, card["fileName"], "2680", pool)
+        else:
+            outcome = shelf._process_one_book(card, card["fileName"], "2680", pool, 95, "Up Next", "Kobo")
+    anchor = scan.call_args.args[0]
+    assert anchor["series_name"] == series
+    assert anchor["series_sequence"] == sequence
+    shelf._create_audio_mapping_and_move.assert_not_called()
+    if sequence == 0:
+        assert outcome == "ebook_only"
+    else:
+        assert outcome == "suggested"
+        matches = shelf._create_pending_suggestion.call_args.args[3]
+        assert [m["audio_source_id"] for m in matches] == (
+            ["5387"] if sequence == 1 else ["5387", "5388", "5391", "5389"])
+
+
+@pytest.mark.parametrize("reading", [False, True])
+def test_phase4b_same_series_index_takes_precedence_over_subseries_subtitle(reading):
+    client = BookOrbitClient()
+    card = _phase4b_card(client, "Shadow Arc", AUTHOR, "Big Saga", 8, reading=reading)
+    _, records = _phase4b_audio_records(client, [
+        _phase4b_raw_audio(1, "Shadow Arc", AUTHOR, "Shadow Arc, Book 1", "Big Saga", 8),
+        _phase4b_raw_audio(2, "Shadow Arc", AUTHOR, "Shadow Arc, Book 8", "Big Saga", 9),
+    ])
+    svc = service()
+    pool = svc._build_audiobook_candidate_pool(records)
+    shelf = ShelfWatchService(MagicMock(), MagicMock(), MagicMock(),
+                              source_name="BookOrbit", env_prefix="BOOKORBIT")
+    shelf._same_entry_audio_match = MagicMock(return_value=None)
+    shelf._get_suggestions_service = lambda: svc
+    shelf._create_pending_suggestion = MagicMock(return_value=True)
+    shelf._create_audio_mapping_and_move = MagicMock()
+    shelf._create_ebook_only_and_move = MagicMock()
+    with patch.object(svc, "_scan_single_ebook", wraps=svc._scan_single_ebook) as scan:
+        if reading:
+            outcome = shelf._process_one_reading_book(card, card["fileName"], "2680", pool)
+        else:
+            outcome = shelf._process_one_book(card, card["fileName"], "2680", pool, 95, "Up Next", "Kobo")
+    assert outcome == "suggested"
+    assert [m["audio_source_id"] for m in shelf._create_pending_suggestion.call_args.args[3]] == ["1"]
+    shelf._create_audio_mapping_and_move.assert_not_called()
+    anchor = scan.call_args.args[0]
+    legacy = svc.scan_ebook_candidates({**anchor, "series_name": None, "series_sequence": None},
+                                       [dict(c, audio_subtitle="") for c in pool])
+    assert [m["audio_source_id"] for m in legacy["matches"]] == ["1", "2"]
+    assert not shelf._unique_top(legacy["matches"], card["fileName"], "test")
+    # Preserve explicit title volume conflicts and the unfiltered Discover ranking.
+    assert svc._watch_volume_conflict({**anchor, "title": "Shadow Arc 8"},
+                                      dict(pool[0], audio_title="Shadow Arc 9"))
+    assert [m["audio_source_id"] for m in svc.scan_ebook_candidates(
+        anchor, pool, structured_volume=False)["matches"]] == ["1", "2"]
