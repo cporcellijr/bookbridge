@@ -105,7 +105,8 @@ class TestOpenAICompatibleClient(_EnvGuard):
         ]
         result = client.judge("JSON please", schema={"type": "object"})
         self.assertEqual(result, {"choice": 2})
-        self.assertTrue(client._schema_format_unsupported)
+        self.assertTrue(client._has_quirk("chat", "no_json_schema"))
+        self.assertFalse(client._has_quirk("chat", "no_json_object"))
         payload = client.session.request.call_args.kwargs["json"]
         self.assertEqual(payload["response_format"]["type"], "json_object")
 
@@ -137,7 +138,7 @@ class TestOpenAICompatibleClient(_EnvGuard):
                 self.assertNotIn("reasoning_effort", payload)
                 self.assertEqual(payload["response_format"]["type"], "json_schema",
                                  "a reasoning_effort 400 is not mistaken for a schema rejection")
-                self.assertFalse(client._schema_format_unsupported)
+                self.assertFalse(client._has_quirk("chat", "no_json_schema"))
                 other = client._chat_payload("Same book?", None, True, model="other")
                 self.assertEqual(other["reasoning_effort"], "none")
 
@@ -241,14 +242,14 @@ class TestOpenAICompatibleClient(_EnvGuard):
             _FakeResp(200, {"choices": [{"finish_reason": "stop", "message": {"content": '{"choice": 2}'}}]}),
         ]
         self.assertIsNone(client.judge("JSON please"))
-        self.assertFalse(client._json_object_unsupported, "a retry cap error is not JSON-mode rejection")
+        self.assertFalse(client._has_quirk("chat", "no_json_object"), "a retry cap error is not JSON-mode rejection")
         self.assertEqual(client.recap_json("JSON", "chat"), {"choice": 2})
         self.assertEqual(client.session.request.call_count, 3)
         self.assertEqual(client.session.request.call_args_list[1].kwargs["json"]["max_tokens"], 8192)
         self.assertEqual(client.session.request.call_args_list[2].kwargs["json"]["max_tokens"], 2000)
         self.assertFalse(client._has_quirk("chat", "reasoning_budget"))
         self.assertFalse(client._has_quirk("chat", _MAX_COMPLETION_TOKENS))
-        self.assertFalse(client._json_object_unsupported)
+        self.assertFalse(client._has_quirk("chat", "no_json_object"))
 
         forget_model_quirks()
         client = self._local_client()
@@ -323,6 +324,74 @@ class TestOpenAICompatibleClient(_EnvGuard):
         self.assertEqual(payloads[0]["reasoning_effort"], "none")
         self.assertNotIn("reasoning_effort", payloads[1])
         self.assertEqual(payloads[2]["reasoning_effort"], "none")
+
+    def test_rejected_json_modes_are_shared_by_every_client_for_that_model(self):
+        """Story so far makes a new client per build; a server without JSON mode is asked once."""
+        forget_model_quirks()
+        client = self._local_client()
+        client.session = MagicMock()
+        client.session.request.side_effect = [
+            _FakeResp(400, {"error": {"message": "response_format json_schema is not supported"}}),
+            _FakeResp(400, {"error": {"message": "response_format json_object is not supported"}}),
+            _FakeResp(200, {"choices": [{"message": {"content": '{"choice": 1}'}}]}),
+        ]
+        self.assertEqual(client.judge("JSON please", schema={"type": "object"}), {"choice": 1})
+        formats = [c.kwargs["json"].get("response_format", {}).get("type")
+                   for c in client.session.request.call_args_list]
+        self.assertEqual(formats, ["json_schema", "json_object", None])
+
+        later = self._local_client()
+        later.session = MagicMock()
+        later.session.request.return_value = _FakeResp(
+            200, {"choices": [{"message": {"content": '{"summary": "Ada left."}'}}]})
+        self.assertEqual(later.recap_json("JSON please", "chat"), {"summary": "Ada left."})
+        self.assertEqual(later.judge("JSON please", schema={"type": "object"}), {"summary": "Ada left."})
+        self.assertEqual(later.session.request.call_count, 2, "no rejected request is repeated")
+        for call in later.session.request.call_args_list:
+            self.assertNotIn("response_format", call.kwargs["json"])
+
+        other = self._local_client()
+        other.session = MagicMock()
+        other.session.request.return_value = _FakeResp(200, {"choices": [{"message": {"content": "{}"}}]})
+        other.recap_json("JSON please", "other-model")
+        self.assertEqual(other.session.request.call_args.kwargs["json"]["response_format"],
+                         {"type": "json_object"}, "other models keep JSON mode")
+
+    def test_json_schema_rejection_alone_keeps_json_object_mode(self):
+        forget_model_quirks()
+        client = self._local_client()
+        client.session = MagicMock()
+        client.session.request.side_effect = [
+            _FakeResp(400),
+            _FakeResp(200, {"choices": [{"message": {"content": '{"choice": 2}'}}]}),
+            _FakeResp(200, {"choices": [{"message": {"content": '{"choice": 3}'}}]}),
+        ]
+        self.assertEqual(client.judge("JSON please", schema={"type": "object"}), {"choice": 2})
+        later = self._local_client()
+        later.session = client.session
+        self.assertEqual(later.judge("JSON please", schema={"type": "object"}), {"choice": 3})
+        self.assertEqual(client.session.request.call_count, 3, "the later client skips JSON schema")
+        self.assertEqual(client.session.request.call_args.kwargs["json"]["response_format"],
+                         {"type": "json_object"})
+
+    def test_a_400_that_every_json_mode_gets_does_not_turn_json_mode_off(self):
+        """A prompt the server refuses for another reason fails each step; that proves nothing about JSON mode."""
+        forget_model_quirks()
+        too_long = _FakeResp(400, {"error": {"message": "This model's maximum context length is 8192 tokens."}})
+        client = self._local_client()
+        client.session = MagicMock()
+        client.session.request.return_value = too_long
+        self.assertIsNone(client.judge("A very long prompt", schema={"type": "object"}))
+        self.assertIsNone(client.recap_json("A very long prompt", "chat"))
+        self.assertEqual(client.session.request.call_count, 5)
+        self.assertFalse(client._has_quirk("chat", "no_json_schema"))
+        self.assertFalse(client._has_quirk("chat", "no_json_object"))
+
+        client.session.request.return_value = _FakeResp(
+            200, {"choices": [{"message": {"content": '{"choice": 1}'}}]})
+        self.assertEqual(client.judge("Short", schema={"type": "object"}), {"choice": 1})
+        self.assertEqual(client.session.request.call_args.kwargs["json"]["response_format"]["type"],
+                         "json_schema")
 
     def test_bad_payload_and_network_errors_return_none(self):
         client = self._local_client()
