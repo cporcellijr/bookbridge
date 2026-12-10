@@ -611,7 +611,8 @@ def build_discovery_snapshot(
                 if index is None:
                     index = AudioCandidateIndex(service, audio_candidates)
                 shortlist = index.shortlist(record)
-                decision = service.scan_ebook_candidates(record, shortlist)
+                # Phase 3 changes watch suggestions, not Discover's ebook classification.
+                decision = service.scan_ebook_candidates(record, shortlist, structured_volume=False)
                 matches = decision.get("matches", []) if decision else []
                 complete = shortlist["complete"]
                 confirmed_matches = [match for match in matches if str(match.get("bridge_key")) not in unknown_audio_keys]

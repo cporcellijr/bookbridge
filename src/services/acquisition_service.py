@@ -17,6 +17,7 @@ from src.services.acquisition_library_catalog import (
 )
 from src.services.suggestions_service import SuggestionsService
 from src.utils.config_loader import env_truthy
+from src.utils.series_metadata import extract_series_from_library_detail
 from src.utils.time_utils import utcnow
 from src.utils.user_config import (
     _ALLOW_GLOBAL_FALLBACK_KEY,
@@ -1332,7 +1333,6 @@ class AcquisitionService:
                     user_id, job["id"], kind, "needs_review", reason, candidates=[],
                 )
             return
-        from src.utils.series_metadata import extract_series_from_library_detail
 
         series_name, series_index = extract_series_from_library_detail(detail)
         identity = {"source": "BookOrbit", "source_id": str(matched)}
@@ -1647,47 +1647,66 @@ class AcquisitionService:
         if row["media_kind"] == "audiobook":
             if str(row["partner_source"]).lower() != "bookorbit" or not row["partner_filename"]:
                 return None
-            anchors = [(row["partner_filename"], row["title"], row["authors"] or "", row["partner_source_id"])]
+            anchors = [(row["partner_filename"], row["title"], row["authors"] or "", row["partner_source_id"], row)]
+            intended_source = "BookOrbit"
+            intended_ids = {str(hit["id"]) for hit in candidates if hit.get("id") is not None}
         else:
             anchors = [
-                (hit.get("fileName"), hit.get("title") or row["title"], hit.get("authors") or "", str(hit["id"]))
+                (hit.get("fileName"), hit.get("title") or row["title"], hit.get("authors") or "", str(hit["id"]), hit)
                 for hit in candidates[:3] if hit.get("fileName")
             ]
+            intended_source = _audio_source(row["partner_source"])
+            intended_ids = review_audio_ids if review_audio_ids is not None else {str(row["partner_source_id"])}
+
+        def intended(match: dict) -> bool:
+            return (intended_source is not None
+                    and _audio_source(match.get("audio_source")) == intended_source
+                    and str(match.get("audio_source_id")) in intended_ids)
+
         pool = shelf._build_candidate_pool(client)
         if not pool:
             return None
         scanner = shelf._get_suggestions_service()
-        for filename, title, authors, source_id in anchors:
-            anchor = {"filename": filename, "title": title, "authors": authors, "grimmory_id": source_id, "path": ""}
-            scanned = (scanner._scan_single_ebook(anchor, pool) or {}).get("matches") or []
-            if row["media_kind"] == "ebook":
-                intended_source = _audio_source(row["partner_source"])
-                matches = [
-                    m for m in scanned
-                    if intended_source is not None
-                    and _audio_source(m.get("audio_source")) == intended_source
-                    and (str(m.get("audio_source_id")) in review_audio_ids if review_audio_ids is not None
-                         else str(m.get("audio_source_id")) == str(row["partner_source_id"]))
-                ]
-                top_fits = bool(scanned) and scanned[0] in matches
-            else:
-                candidate_ids = {str(hit["id"]) for hit in candidates if hit.get("id") is not None}
-                matches = [
-                    m for m in scanned
-                    if _audio_source(m.get("audio_source")) == "BookOrbit"
-                    and str(m.get("audio_source_id")) in candidate_ids
-                ]
-                top_fits = bool(scanned) and scanned[0] in matches
+        earlier_legacy_match = False
+        for filename, title, authors, source_id, metadata in anchors:
+            series_name, series_sequence = extract_series_from_library_detail(metadata)
+            anchor = {"filename": filename, "title": title, "authors": authors, "grimmory_id": source_id, "path": "",
+                      "series_name": series_name, "series_sequence": series_sequence}
+            scan_result = scanner._scan_single_ebook(anchor, pool) or {}
+            scanned = scan_result.get("matches") or []
+            matches = [m for m in scanned if intended(m)]
+            top_fits = bool(scanned) and intended(scanned[0])
+            legacy = []
+            if auto_pair and not earlier_legacy_match:
+                # The volume filter only removes candidates; unchanged rankings need no second scan.
+                if scanned and "volume_conflict_top_score" not in scan_result:
+                    legacy = scanned
+                else:
+                    legacy = (scanner._scan_single_ebook(
+                        anchor, pool, structured_volume=False) or {}).get("matches") or []
+            legacy_blocked = earlier_legacy_match
             if not matches:
+                # An emptied earlier anchor may previously have stopped the search for review.
+                earlier_legacy_match = earlier_legacy_match or any(intended(m) for m in legacy)
                 continue
             score = float(scanned[0].get("score") or 0.0)
-            if auto_pair and top_fits and score >= shelf._threshold() and shelf._unique_top(scanned, filename, "Acquisition"):
-                return self._auto_pair(user_id, row, client, scanned[0], filename, source_id, score)
+            if auto_pair and top_fits and not legacy_blocked:
+                threshold = shelf._threshold()
+                if score >= threshold and shelf._unique_top(scanned, filename, "Acquisition"):
+                    # The new volume filter can break an old tie. Keep the old auto-pair gate.
+                    if (legacy and intended(legacy[0])
+                            and legacy[0].get("bridge_key") == scanned[0].get("bridge_key")
+                            and float(legacy[0].get("score") or 0.0) >= threshold
+                            and (legacy is scanned or shelf._unique_top(legacy, filename, "Acquisition"))):
+                        return self._auto_pair(user_id, row, client, scanned[0], filename, source_id, score)
             if shelf._create_pending_suggestion(
                 {"title": title, "authors": authors}, filename, source_id, matches,
                 origin="reading_watch", user_id=user_id, acquisition_request_id=row["id"],
             ):
                 return "review"
+            # A changed, dismissed suggestion must not bypass an earlier legacy match.
+            if legacy != scanned and any(intended(m) for m in legacy):
+                earlier_legacy_match = True
         return None
 
     def _auto_pair(self, user_id: int, row: dict, client: Any, winner: dict, ebook_filename: str,

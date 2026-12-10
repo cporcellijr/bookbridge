@@ -11,6 +11,7 @@ from src.utils.config_loader import env_truthy
 from src.utils.local_file_scope import suggestions_exclude_local_files
 from src.utils.local_ebook_metadata import read_local_ebook_metadata, read_local_ebook_series
 from src.utils.series_metadata import (
+    _coerce_sequence,
     extract_series_from_abs_metadata,
     extract_series_from_library_detail,
     normalize_series_key,
@@ -1768,6 +1769,8 @@ class SuggestionsService:
                 "audio_provider_book_id": str(ab.get("audio_provider_book_id") or audio_source_id or ""),
                 "audio_provider_file_id": str(ab.get("audio_provider_file_id") or ""),
                 **self._audio_series_projection(ab),
+                "audio_subtitle": self._audio_subtitle(ab),
+                "audio_series": ab.get("audio_series") or "",
                 "search_text": f"{audio_title} {audio_author}".strip(),
             })
         self.logger.info(
@@ -1957,8 +1960,48 @@ class SuggestionsService:
             score = min(score, cls._SUBTITLE_STRIPPED_SCORE_CAP)
         return score
 
-    def scan_ebook_candidates(self, ebook: dict, pool) -> Optional[dict]:
-        """Score a provider-neutral ebook against audio candidates, reporting incomplete discovery."""
+    def _watch_volume_conflict(self, anchor: dict, audio: dict) -> bool:
+        """Reject conflicting known volumes using the Discover title and series parsers."""
+        ebook_title = anchor["title"]
+        audio_title = audio.get("audio_title") or ""
+        ebook_normalized = self._normalize_title_for_match(ebook_title).casefold()
+        audio_normalized = self._normalize_title_for_match(audio_title).casefold()
+        ebook_number = self._title_number(ebook_title, ebook_normalized)
+        audio_number = self._title_number(audio_title, audio_normalized)
+        if audio_number is None:
+            audio_number = self._audio_volume(audio_title, self._audio_subtitle(audio))
+        if ebook_number is not None and audio_number is not None:
+            return ebook_number != audio_number
+
+        ebook_series = self._series_key(
+            anchor.get("series_name"), _coerce_sequence(anchor.get("series_sequence")))
+        audio_sequence = audio.get("audio_series_sequence")
+        if audio_sequence is None:
+            audio_sequence = audio.get("series_sequence")
+        audio_series = self._series_key(
+            audio.get("audio_series_name") or audio.get("series_name"),
+            _coerce_sequence(audio_sequence),
+        ) or self._audio_series(audio)
+        if ebook_series and audio_series and ebook_series[0] != audio_series[0]:
+            return False
+        # An index from a different series is not a volume credit for this title.
+        # With only one series name, require the other title's stem to name it.
+        if ebook_number is None and ebook_series:
+            audio_stem = self._TRAILING_NUMBER_RE.sub("", audio_normalized).strip()
+            if audio_series or (audio_stem and f" {audio_stem} " in f" {ebook_series[0]} "):
+                ebook_number = ebook_series[1]
+        if audio_number is None and audio_series:
+            ebook_stem = self._TRAILING_NUMBER_RE.sub("", ebook_normalized).strip()
+            if ebook_series or (ebook_stem and f" {ebook_stem} " in f" {audio_series[0]} "):
+                audio_number = audio_series[1]
+        return (ebook_number is not None and audio_number is not None
+                and ebook_number != audio_number)
+
+    def scan_ebook_candidates(
+        self, ebook: dict, pool: AudioCandidateIndex | dict | List[dict] | None,
+        *, structured_volume: bool = True,
+    ) -> Optional[dict]:
+        """Score an ebook against audio; acquisition may also check the legacy ranking."""
         discovery = None
         if isinstance(pool, AudioCandidateIndex):
             discovery = pool.shortlist(ebook)
@@ -2000,6 +2043,7 @@ class SuggestionsService:
         ebook_names = self._author_names(ebook_author)
 
         matches = []
+        conflicting_scores: list[float] = []
         best_overall = None  # Track the highest-scoring candidate even if below the floor.
         same_folder_count = sum(
             1 for cand in candidate_pool
@@ -2019,6 +2063,10 @@ class SuggestionsService:
             if same_folder:
                 title_score = float(fuzz.token_sort_ratio(ebook_title, cand_title))
                 score, match_reason = self._same_folder_tier(same_folder_count, title_score)
+                if structured_volume and self._watch_volume_conflict(anchor, cand):
+                    conflicting_scores.append(score)
+                    self.logger.info("Shelf-watch scan: '%s' — conflicting volume for %s", ebook_title, cand.get("bridge_key"))
+                    continue
                 matches.append({
                     "audio_source": cand.get("audio_source", ""),
                     "audio_source_id": cand.get("audio_source_id", ""),
@@ -2039,6 +2087,10 @@ class SuggestionsService:
 
             score = self._ebook_audio_pair_score(ebook_title, ebook_names, cand_title, cand_author)
             if score is None:
+                continue
+            if score >= 60 and structured_volume and self._watch_volume_conflict(anchor, cand):
+                conflicting_scores.append(round(score, 1))
+                self.logger.info("Shelf-watch scan: '%s' — conflicting volume for %s", ebook_title, cand.get("bridge_key"))
                 continue
 
             if best_overall is None or score > best_overall[0]:
@@ -2075,7 +2127,12 @@ class SuggestionsService:
             return self._ebook_scan_status(anchor, [], discovery) if discovery["unknown"] else None
 
         matches.sort(key=lambda m: m.get("score", 0), reverse=True)
-        return self._ebook_scan_status(anchor, matches, discovery)
+        result = self._ebook_scan_status(anchor, matches, discovery)
+        if conflicting_scores:
+            # Scores are unchanged: a removed candidate at or above the surviving
+            # winner's score means the old ranking would not auto-pair that winner.
+            result["volume_conflict_top_score"] = max(conflicting_scores)
+        return result
 
     @staticmethod
     def _ebook_scan_status(anchor: dict, matches: list[dict], discovery: dict) -> dict:
@@ -2120,9 +2177,10 @@ class SuggestionsService:
                      match_reason="authoritative", authority="bookorbit_edition")
         return match
 
-    def _scan_single_ebook(self, ebook: dict, candidate_pool: List[dict]) -> Optional[dict]:
+    def _scan_single_ebook(self, ebook: dict, candidate_pool: List[dict],
+                           *, structured_volume: bool = True) -> Optional[dict]:
         """Compatibility wrapper used by shelf-watch callers."""
-        return self.scan_ebook_candidates(ebook, candidate_pool)
+        return self.scan_ebook_candidates(ebook, candidate_pool, structured_volume=structured_volume)
 
     def _collapse_duplicate_physical_audio(
         self, unmatched_audiobooks: List[tuple[str, dict]],

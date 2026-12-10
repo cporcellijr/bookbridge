@@ -20,6 +20,8 @@ All notable changes to BookBridge will be documented in this file.
 
 ### Fixed
 
+- **Watch suggestions distinguish series volumes.** Shelf Watch and Continue Reading use audiobook subtitles and series numbers to rule out conflicting volumes, rather than suggesting several books with the same title as equally good matches. Books without enough volume information still need the same matching checks.
+
 - **Watch suggestions show the saved matches.** Review from Shelf Watch or Continue Reading now shows every saved audiobook candidate in ranked order, with its score and provider identity, and keeps the original ebook selected. Multiple candidates require a choice. You can approve any saved audiobook candidate, and the match stays tied to your watched ebook. Candidates with the same title show their subtitle and series number so you can tell them apart. Approving a match clears only the suggestion it came from. Missing suggestions and unavailable ebooks show an error instead of silently starting another search.
 
 - **Discover stops suggesting ebooks you already paired.** Once you pair an ebook with an audiobook, Pairs no longer offers that same ebook for other audiobooks, while ebook-only entries and other editions of the book stay available. **Add all exact** queues the edition each card shows. Pairing one file of a multi-file BookOrbit or Grimmory book no longer removes your ebook-only entry for its other file. Your first scan after updating rebuilds the Pairs list. Contributed by [@tejassharma96](https://github.com/tejassharma96) in #661.

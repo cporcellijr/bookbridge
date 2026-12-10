@@ -28,6 +28,7 @@ from src.utils.language_key import language_key
 from src.services.aligned_shelf import defer_shelf_add
 from src.utils.config_loader import env_truthy
 from src.utils.logging_utils import get_persistent_condition_logger
+from src.utils.series_metadata import extract_series_from_library_detail
 from src.utils.time_utils import utcnow
 
 logger = logging.getLogger(__name__)
@@ -534,8 +535,11 @@ class ShelfWatchService:
                          same_entry_only: bool = False) -> Optional[str]:
         """Return the outcome key, or None when deferred (same_entry_only and no
         same-entry audio match)."""
+        series_name, series_sequence = extract_series_from_library_detail(grimmory_book)
         ebook_anchor = {
             'filename': filename,
+            'series_name': series_name,
+            'series_sequence': series_sequence,
             'title': (grimmory_book.get('title') or '').strip(),
             'authors': self._extract_author(grimmory_book),
             'grimmory_id': grimmory_id,
@@ -585,7 +589,8 @@ class ShelfWatchService:
         top = matches[0]
         top_score = float(top.get('score') or 0.0)
 
-        if top_score >= threshold and self._unique_top(matches, filename, 'Shelf-watch'):
+        if (top_score >= threshold and self._unique_top(matches, filename, 'Shelf-watch')
+                and self._volume_filter_allows_auto_pair(scan_result, top_score, filename, 'Shelf-watch')):
             outcome_status = 'auto_matched'
             self._create_audio_mapping_and_move(
                 grimmory_book, filename, grimmory_id, top, watch_shelf, kobo_shelf,
@@ -684,6 +689,17 @@ class ShelfWatchService:
                 log_prefix, filename, top_score,
                 matches[0].get('bridge_key'), matches[1].get('bridge_key'),
             )
+            return False
+        return True
+
+    @staticmethod
+    def _volume_filter_allows_auto_pair(scan_result: dict, top_score: float,
+                                        filename: str, log_prefix: str) -> bool:
+        """A newly unique winner must not expand automatic pairing eligibility."""
+        removed_score = scan_result.get("volume_conflict_top_score")
+        if removed_score is not None and removed_score >= top_score:
+            logger.info("%s: '%s' had an equal or higher scoring conflicting volume; suggesting instead of auto-matching",
+                        log_prefix, filename)
             return False
         return True
 
@@ -872,8 +888,11 @@ class ShelfWatchService:
         Mirrors `_process_one_book`'s scan + routing (auto-map at the shelf-watch
         threshold, else a suggestion), except there is no shelf move.
         """
+        series_name, series_sequence = extract_series_from_library_detail(book)
         ebook_anchor = {
             'filename': filename,
+            'series_name': series_name,
+            'series_sequence': series_sequence,
             'title': (book.get('title') or '').strip(),
             'authors': self._extract_author(book),
             'grimmory_id': source_id,
@@ -905,7 +924,8 @@ class ShelfWatchService:
 
         top = matches[0]
         top_score = float(top.get('score') or 0.0)
-        if top_score >= self._threshold() and self._unique_top(matches, filename, 'Reading-watch'):
+        if (top_score >= self._threshold() and self._unique_top(matches, filename, 'Reading-watch')
+                and self._volume_filter_allows_auto_pair(scan_result, top_score, filename, 'Reading-watch')):
             # No watch shelf: the book is being read, so it stays where it is.
             self._create_audio_mapping_and_move(
                 book, filename, source_id, top, None, None, user_id=user_id,

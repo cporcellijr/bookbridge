@@ -44,6 +44,19 @@ def _audio(title, source_id, author="Author", **extra):
     }
 
 
+def test_snapshot_preserves_legacy_volume_classification():
+    service = _service()
+    inventory = _inventory(
+        {"source": "BookOrbit", "source_id": 2680, "title": "Esoterica 2", "author": "Author"},
+    )
+    pool = _audio_pool(_audio("Esoterica", "audio-1", audio_series="Esoterica Chronicles #1"))
+    assert service.scan_ebook_candidates(next(iter(inventory.values())), pool) is None
+    snapshot = build_discovery_snapshot(service, inventory, pool, now=100)
+    entry = next(iter(snapshot["entries"].values()))
+    assert entry["classification"] == "has_audio"
+    assert entry["audio_keys"] == ["audio-1"]
+
+
 def test_snapshot_classifies_empty_pool_and_audio_match_and_is_json_ready():
     service = _service()
     inventory = _inventory(
@@ -386,7 +399,7 @@ def test_non_abs_audio_with_same_id_is_not_an_authoritative_match():
         "audio_title": "Unrelated Audiobook",
         "audio_author": "Another Author",
     }]
-    service.scan_ebook_candidates = lambda _ebook, shortlist: {"matches": []}
+    service.scan_ebook_candidates = lambda _ebook, shortlist, **_kwargs: {"matches": []}
 
     snapshot = build_discovery_snapshot(service, inventory, pool, now=118)
     entry = next(iter(snapshot["entries"].values()))
