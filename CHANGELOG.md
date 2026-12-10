@@ -14,6 +14,8 @@ All notable changes to BookBridge will be documented in this file.
 
 ### Changed
 
+- **Watch reviews explain audiobook candidates.** Shelf Watch and Continue Reading show why each candidate was offered, identify tied matches, and say when other volumes were ruled out. Similarity scores are not a confirmed match.
+
 - **StoryGraph editions are easier to find and tell apart.** The picker shows edition titles and available publisher, publication date and ISBN/UID details, and loads more editions without changing your selection. If your saved edition is not visible, load it or choose explicitly before linking.
 
 - **Hardcover editions are easier to tell apart.** The picker shows the edition title, language, and publisher when Hardcover supplies them and lists the most tracked editions first. Your linked edition stays selected in that order. If it is unavailable, choose an edition before saving. Contributed by [@tejassharma96](https://github.com/tejassharma96) in #656.

@@ -1702,6 +1702,7 @@ class AcquisitionService:
             if shelf._create_pending_suggestion(
                 {"title": title, "authors": authors}, filename, source_id, matches,
                 origin="reading_watch", user_id=user_id, acquisition_request_id=row["id"],
+                volume_conflicts_excluded=scan_result.get("volume_conflicts_excluded", 0),
             ):
                 return "review"
             # A changed, dismissed suggestion must not bypass an earlier legacy match.

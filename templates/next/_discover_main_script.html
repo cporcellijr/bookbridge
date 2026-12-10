@@ -101,6 +101,14 @@
         author_missing: {{ _('Author missing, title only')|tojson }},
         author_conflict: {{ _('Different credited author')|tojson }},
     };
+    const WATCH_REASON_LABELS = {
+        ...REASON_LABELS,
+        same_folder: {{ _('Same folder')|tojson }},
+        same_folder_ambiguous: {{ _('Same folder?')|tojson }},
+        same_series: {{ _('Same series')|tojson }},
+        same_volume: {{ _('Same volume number')|tojson }},
+        title_author: {{ _('Title and author similarity')|tojson }},
+    };
     const MANUAL_LABELS = {
         tie: {{ _('Two ebooks match equally')|tojson }},
         local_file: {{ _('A file on disk, not a library entry')|tojson }},
@@ -140,6 +148,7 @@
         selected: {% call(n) plural_forms() %}{{ ngettext('%(num)s selected', '%(num)s selected', n, num='{count}') }}{% endcall %},
         hidden: {% call(n) plural_forms() %}{{ ngettext('%(num)s hidden for now', '%(num)s hidden for now', n, num='{count}') }}{% endcall %},
         seriesSelected: {% call(n) plural_forms() %}{{ ngettext('%(num)s eligible book selected in %(series)s', '%(num)s eligible books selected in %(series)s', n, num='{count}', series='{series}') }}{% endcall %},
+        volumesExcluded: {% call(n) plural_forms() %}{{ ngettext('%(num)s other volume ruled out', '%(num)s other volumes ruled out', n, num='{count}') }}{% endcall %},
         unknown: {% call(n) plural_forms() %}{{ ngettext('%(num)s ebook could not be checked reliably and is not listed.', '%(num)s ebooks could not be checked reliably and are not listed.', n, num='{count}') }}{% endcall %},
     };
 
@@ -1645,8 +1654,11 @@
         const [label, cls] = AUDIO_BADGES[book.source] || [book.source || '', 'unknown'];
         const watchReview = views.search?.mode === 'review';
         const identity = watchReview ? [book.provider_book_id || book.source_id, book.provider_file_id].filter(Boolean).join(' / ') : '';
-        const score = watchReview && book.score != null ? bbFormat({{ _('Saved score: {score}%%')|tojson }}, {score: book.score}) : '';
-        const sub = [book.authors, book.subtitle || book.series_label, identity, score].filter(Boolean).map(esc).join(' · ');
+        const score = watchReview && book.score != null ? bbFormat({{ _('Similarity {score}%%')|tojson }}, {score: book.score}) : '';
+        const reason = watchReview && (book.match_reason === 'authoritative' ? 'bookorbit_edition' : book.match_reason);
+        const reasonLabel = reason && Object.prototype.hasOwnProperty.call(WATCH_REASON_LABELS, reason) ? WATCH_REASON_LABELS[reason] : '';
+        const sub = [book.authors, book.subtitle || book.series_label, identity].filter(Boolean).map(esc).join(' · ');
+        const scoreHtml = score ? `<span title="${esc({{ _('Similarity is based on title and author or other matching evidence, not a confirmed match.')|tojson }})}">${esc(score)}</span>` : '';
         return `<div class="sugg-row pair-row search-row${selectedSearchIndex === index ? ' reviewing' : ''}" role="listitem" data-index="${index}">
             <span class="row-seq"></span>
             <img class="row-cover" src="${esc(book.cover_url)}" alt="" loading="lazy" onerror="this.style.opacity='0.25';">
@@ -1654,8 +1666,9 @@
                 <div class="row-title"><span class="row-title-text">${esc(book.title)}</span>
                     <span class="source-badge ${esc(cls)}" title="${esc(T.audioSource)}">${esc(label)}</span>
                     ${book.language ? `<span class="source-badge language" title="${esc(T.language)}">${esc(book.language)}</span>` : ''}
+                    ${reasonLabel ? `<span class="source-badge reason">${esc(reasonLabel)}</span>` : ''}
                 </div>
-                <div class="row-sub">${sub}</div>
+                <div class="row-sub">${[sub, scoreHtml].filter(Boolean).join(' · ')}</div>
             </div>
             <div class="row-actions">
                 <button type="button" class="btn btn-small btn-muted" data-act="review-search" title="${esc(T.reviewTitle)}">${esc(T.review)}</button>
@@ -1694,7 +1707,17 @@
             const rows = view.audiobooks.map((book, index) => searchRowHtml(book, index));
             const watchReview = view.mode === 'review';
             if (view.ebooks.length && !watchReview) rows.unshift(searchGhostRowHtml());
-            const pinned = watchReview && view.ebooks.length ? `<div class="empty"><p>${esc({{ _('Watched ebook')|tojson }})}: ${esc(view.ebooks[0].display_name || view.ebooks[0].name)} · ${esc(view.ebooks[0].source_id)}</p><p>${esc({{ _('Choose an audiobook to review the saved pairing.')|tojson }})}</p></div>` : '';
+            // Acquisition arrivals can append candidates to the original saved order.
+            const scores = watchReview ? view.audiobooks.filter(book => book.score != null)
+                .map(book => Number(book.score)).filter(Number.isFinite) : [];
+            const topScore = scores.reduce((best, score) => Math.max(best, score), -Infinity);
+            const tied = scores.filter(score => score === topScore).length > 1;
+            const stateLines = watchReview ? [
+                tied ? {{ _('Several close matches: pick one')|tojson }} : '',
+                view.volume_conflicts_excluded > 0
+                    ? bbPlural(P.volumesExcluded, view.volume_conflicts_excluded) : '',
+            ].filter(Boolean).map(line => `<p>${esc(line)}</p>`).join('') : '';
+            const pinned = watchReview && view.ebooks.length ? `<div class="empty"><p>${esc({{ _('Watched ebook')|tojson }})}: ${esc(view.ebooks[0].display_name || view.ebooks[0].name)} · ${esc(view.ebooks[0].source_id)}</p><p>${esc({{ _('Choose an audiobook to review the saved pairing.')|tojson }})}</p>${stateLines}</div>` : '';
             const empty = view.audiobooks.length ? ''
                 : `<div class="empty"><p>${esc(view.ebooks.length ? T.noAudioFound : T.noResults)}</p></div>`;
 {% if discover_next %}

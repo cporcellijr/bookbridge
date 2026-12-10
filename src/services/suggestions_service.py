@@ -1933,7 +1933,8 @@ class SuggestionsService:
 
     @classmethod
     def _ebook_audio_pair_score(cls, ebook_title: str, ebook_names: List[str],
-                                audio_title: str, audio_author: str) -> Optional[float]:
+                                audio_title: str, audio_author: str,
+                                *, evidence: Optional[dict] = None) -> Optional[float]:
         """Score a shelf-watch ebook against one audiobook; None rules the pair out.
 
         Titles compare normalized, so "(Unabridged)" and letter case don't count. A
@@ -1951,16 +1952,23 @@ class SuggestionsService:
             return None
         title_score, subtitle_stripped = cls._title_score(norm_ebook, "", norm_audio)
         exact_title = cls._same_words_in_order(norm_ebook, norm_audio)
-        score, _note = cls._author_weighted_score(
+        score, note = cls._author_weighted_score(
             title_score, exact_title, ebook_names, cls._author_names(audio_author))
         if score is None:
             return None
-        if (subtitle_stripped or cls._reordered_title(title_score, exact_title)
+        reordered_title = cls._reordered_title(title_score, exact_title)
+        if (subtitle_stripped or reordered_title
                 or (ebook_number is None) != (audio_number is None)):
             score = min(score, cls._SUBTITLE_STRIPPED_SCORE_CAP)
+        if evidence is not None and score >= 60:
+            evidence["match_reason"] = (note or
+                ("edition" if cls._has_edition_credit(ebook_title) or cls._has_edition_credit(audio_title)
+                 else "subtitle_only" if subtitle_stripped or reordered_title
+                 else "title_author"))
         return score
 
-    def _watch_volume_conflict(self, anchor: dict, audio: dict) -> bool:
+    def _watch_volume_conflict(self, anchor: dict, audio: dict,
+                               *, evidence: Optional[dict] = None) -> bool:
         """Reject conflicting known volumes using the Discover title and series parsers."""
         ebook_title = anchor["title"]
         audio_title = audio.get("audio_title") or ""
@@ -1988,7 +1996,20 @@ class SuggestionsService:
                 and ebook_series[0] == audio_series[0]
                 and None not in (ebook_series[1], audio_series[1])):
             audio_number = audio_series[1]
+
+        def record_agreement() -> None:
+            if evidence is None or ebook_number is None or ebook_number != audio_number:
+                return
+            if ebook_series and ebook_series == audio_series and ebook_series[1] == ebook_number:
+                evidence["volume_reason"] = "same_series"
+            elif self._same_words_in_order(
+                self._TRAILING_NUMBER_RE.sub("", ebook_normalized).strip(),
+                self._TRAILING_NUMBER_RE.sub("", audio_normalized).strip(),
+            ):
+                evidence["volume_reason"] = "same_volume"
+
         if ebook_number is not None and audio_number is not None:
+            record_agreement()
             return ebook_number != audio_number
         if ebook_series and audio_series and ebook_series[0] != audio_series[0]:
             return False
@@ -2002,6 +2023,7 @@ class SuggestionsService:
             ebook_stem = self._TRAILING_NUMBER_RE.sub("", ebook_normalized).strip()
             if ebook_series or (ebook_stem and f" {ebook_stem} " in f" {audio_series[0]} "):
                 audio_number = audio_series[1]
+        record_agreement()
         return (ebook_number is not None and audio_number is not None
                 and ebook_number != audio_number)
 
@@ -2093,10 +2115,13 @@ class SuggestionsService:
                     best_overall = (score, cand_title, cand_author)
                 continue
 
-            score = self._ebook_audio_pair_score(ebook_title, ebook_names, cand_title, cand_author)
+            evidence: dict = {}
+            score = self._ebook_audio_pair_score(
+                ebook_title, ebook_names, cand_title, cand_author,
+                evidence=evidence if structured_volume else None)
             if score is None:
                 continue
-            if score >= 60 and structured_volume and self._watch_volume_conflict(anchor, cand):
+            if score >= 60 and structured_volume and self._watch_volume_conflict(anchor, cand, evidence=evidence):
                 conflicting_scores.append(round(score, 1))
                 self.logger.info("Shelf-watch scan: '%s' — conflicting volume for %s", ebook_title, cand.get("bridge_key"))
                 continue
@@ -2107,6 +2132,9 @@ class SuggestionsService:
             if score < 60:
                 continue
 
+            reason = evidence.get("match_reason")
+            if reason == "title_author":
+                reason = evidence.get("volume_reason") or reason
             matches.append({
                 "audio_source": cand.get("audio_source", ""),
                 "audio_source_id": cand.get("audio_source_id", ""),
@@ -2119,6 +2147,7 @@ class SuggestionsService:
                 "audio_provider_book_id": cand.get("audio_provider_book_id", ""),
                 "audio_provider_file_id": cand.get("audio_provider_file_id", ""),
                 "score": round(score, 1),
+                **({"match_reason": reason} if structured_volume else {}),
             })
 
         if not matches:
@@ -2140,6 +2169,7 @@ class SuggestionsService:
             # Scores are unchanged: a removed candidate at or above the surviving
             # winner's score means the old ranking would not auto-pair that winner.
             result["volume_conflict_top_score"] = max(conflicting_scores)
+            result["volume_conflicts_excluded"] = len(conflicting_scores)
         return result
 
     @staticmethod

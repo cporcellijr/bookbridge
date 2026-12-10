@@ -225,6 +225,7 @@ def test_acquisition_conflicting_arrival_never_auto_pairs():
     assert acquisition._hand_off(1, row, MagicMock(), candidates) == "review"
     acquisition._auto_pair.assert_not_called()
     assert [m["audio_source_id"] for m in shelf._create_pending_suggestion.call_args.args[3]] == ["5387"]
+    assert shelf._create_pending_suggestion.call_args.kwargs["volume_conflicts_excluded"] == 1
     # If only the wrong arrival is eligible, never pair it.
     assert acquisition._hand_off(1, row, MagicMock(), [{"id": 5388}]) is None
     acquisition._auto_pair.assert_not_called()
@@ -526,3 +527,140 @@ def test_phase4b_same_series_index_takes_precedence_over_subseries_subtitle(read
                                       dict(pool[0], audio_title="Shadow Arc 9"))
     assert [m["audio_source_id"] for m in svc.scan_ebook_candidates(
         anchor, pool, structured_volume=False)["matches"]] == ["1", "2"]
+
+
+@pytest.mark.parametrize("reading", [False, True])
+def test_phase5_saves_evidence_for_both_watch_modes(reading):
+    svc = service()
+    shelf = ShelfWatchService(MagicMock(), MagicMock(), MagicMock(),
+                              source_name="BookOrbit", env_prefix="BOOKORBIT")
+    shelf._same_entry_audio_match = MagicMock(return_value=None)
+    shelf._get_suggestions_service = lambda: svc
+    shelf._create_audio_mapping_and_move = MagicMock()
+    shelf.database_service.save_watch_suggestion.return_value = True
+    card = {"title": "Esoterica", "authors": AUTHOR, "seriesName": "Esoterica Chronicles",
+            "seriesIndex": 1, "sourceFileId": 26801}
+    pool = svc._build_audiobook_candidate_pool(ESOTERICA[:4])
+    if reading:
+        outcome = shelf._process_one_reading_book(card, "Esoterica.epub", "2680", pool)
+    else:
+        outcome = shelf._process_one_book(card, "Esoterica.epub", "2680", pool, 95, "Up Next", "Kobo")
+    assert outcome == "suggested"
+    shelf._create_audio_mapping_and_move.assert_not_called()
+    saved = shelf.database_service.save_watch_suggestion.call_args.args[0]
+    assert [(m["audio_source_id"], m["score"], m["match_reason"]) for m in saved.matches] == [
+        ("5387", 100.0, "same_series")]
+    assert saved.origin_metadata["volume_conflicts_excluded"] == 3
+
+
+@pytest.mark.parametrize("case, reasons", [
+    ("esoterica", ["same_volume", "title_author", "title_author"]),
+    ("single", ["title_author"]),
+    ("other_author", ["author_conflict"]),
+    ("edition", ["same_volume", "edition"]),
+    ("missing_volume", ["title_author"]),
+    ("unrelated_series", ["title_author"]),
+    ("subtitle_only", ["same_volume"]),
+    ("series_only", ["same_volume"]),
+])
+def test_phase5_saved_reasons_without_score_changes(case, reasons):
+    svc = service()
+    title, author, candidates = CASES[case]
+    result = svc.scan_ebook_candidates({"title": title, "author": author},
+                                       svc._build_audiobook_candidate_pool(candidates))
+    assert [(m["audio_source_id"], m["score"]) for m in result["matches"]] == list(EXPECTED_WATCH[case].items())
+    assert [m["match_reason"] for m in result["matches"]] == reasons
+    assert result.get("volume_conflicts_excluded", 0) == len(BASELINE[case][0]) - len(EXPECTED_WATCH[case])
+    legacy = svc.scan_ebook_candidates({"title": title, "author": author},
+                                       svc._build_audiobook_candidate_pool(candidates), structured_volume=False)
+    assert all("match_reason" not in m for m in legacy["matches"])
+    assert "volume_conflicts_excluded" not in legacy
+
+
+def test_phase5_review_api_returns_saved_evidence_and_legacy_rows(monkeypatch):
+    from flask import Flask
+    from src.api import suggestions_redesign
+    from src.db.models import PendingSuggestion
+    from src.web import shelf_watch_service as review_service
+    from src.web import suggestions_discovery
+    import src.web_server as web
+
+    db = MagicMock()
+    bo = MagicMock()
+    bo.get_book_detail.side_effect = lambda book_id, **kw: (
+        {"id": 2680, "title": "Esoterica 1", "authors": [AUTHOR],
+         "files": [{"id": 26801, "filename": "Esoterica 1.epub", "role": "primary"}]}
+        if str(book_id) == "2680" else {"id": int(book_id)})
+    clients = SimpleNamespace(bookorbit_client=bo, storyteller_client=MagicMock())
+    clients.storyteller_client.is_configured.return_value = False
+    monkeypatch.setattr(web, "database_service", db)
+    monkeypatch.setattr(web, "_scan_user_clients", lambda: clients)
+    monkeypatch.setattr(web, "_browser_cover_url", lambda *a, **kw: "")
+    monkeypatch.setattr(web, "get_current_user_id", lambda: 7)
+    for module in (suggestions_redesign, suggestions_discovery, review_service):
+        monkeypatch.setattr(module, "_WEB_MODULE", web)
+    import json
+    app = Flask(__name__)
+    match = {**audio(5387, "Esoterica", AUTHOR), "score": 89.0}
+    metadata = {"source_name": "BookOrbit", "grimmory_id": "2680",
+                "grimmory_title": "Esoterica 1", "grimmory_filename": "Esoterica 1.epub",
+                "ebook_file_id": 26801}
+    for reason in ("same_volume", None):
+        row = PendingSuggestion(
+            source_id="watch:bookorbit:2680", title="Esoterica", status="pending",
+            matches_json=json.dumps([dict(match, match_reason=reason) if reason else match]),
+            origin_metadata_json=json.dumps(dict(metadata, volume_conflicts_excluded=3) if reason else metadata))
+        db.get_watch_suggestion.return_value = row
+        with app.test_request_context("/api/suggestions/search?review=watch:bookorbit:2680"):
+            body = suggestions_redesign.suggestions_search().get_json()
+        assert body["audiobooks"][0]["match_reason"] == reason
+        assert body["audiobooks"][0]["score"] == 89.0
+        assert body.get("volume_conflicts_excluded") == (3 if reason else None)
+        assert body["ebooks"][0]["source_file_id"] == 26801
+
+
+@pytest.mark.parametrize("title, author, candidate, expected", [
+    ("Dear Edward", "Ann Napolitano", audio(1, "Dear Edward", ""), "author_missing"),
+    ("Dear Edward", "Ann Napolitano", audio(1, "Edward Dear", "Ann Napolitano"), "subtitle_only"),
+    ("Dear Edward", "Ann Napolitano",
+     {**audio(1, "Dear Edward", "Ann Napolitano"), "audio_path": "/books/same/a.m4b"}, "same_folder"),
+    ("Dear Edward", "Ann Napolitano",
+     {**audio(1, "Something Else", "Jane Doe"), "audio_path": "/books/same/a.m4b"}, "same_folder_ambiguous"),
+])
+def test_phase5_existing_reason_vocabulary(title, author, candidate, expected):
+    svc = service()
+    result = svc.scan_ebook_candidates(
+        {"title": title, "author": author, "path": "/books/same/b.epub"},
+        svc._build_audiobook_candidate_pool([candidate]))
+    assert result["matches"][0]["match_reason"] == expected
+
+
+def test_phase5_authoritative_reason_is_unchanged():
+    svc = service()
+    svc.database_service.get_book.return_value = None
+    svc.database_service.get_book_by_audio_source.return_value = None
+    result = svc.scan_ebook_candidates(
+        {"title": "Dear Edward", "author": "Ann Napolitano", "edition_audio_ids": ["1"]},
+        svc._build_audiobook_candidate_pool([audio(1, "Dear Edward", "Ann Napolitano")]))
+    assert result["matches"][0]["match_reason"] == "authoritative"
+    assert result["matches"][0]["score"] == 100.0
+
+
+def test_phase5_partial_title_reason_retained_despite_series_agreement():
+    svc = service()
+    anchor = {"title": "Shadow Arc", "author": AUTHOR, "series_name": "Big Saga", "series_sequence": 1}
+    pool = svc._build_audiobook_candidate_pool([
+        audio(1, "Arc Shadow", AUTHOR, series="Big Saga", sequence=1)])
+    result = svc.scan_ebook_candidates(anchor, pool)
+    assert result["matches"][0]["score"] == 89.0
+    assert result["matches"][0]["match_reason"] == "subtitle_only"
+
+
+def test_phase5_below_floor_does_not_compute_edition_reason():
+    svc = service()
+    evidence = {}
+    with patch.object(svc.__class__, "_has_edition_credit", side_effect=AssertionError("below floor")):
+        score = svc._ebook_audio_pair_score("Dear Edward", svc._author_names(AUTHOR),
+                                            "Completely Unrelated", AUTHOR, evidence=evidence)
+    assert score is not None and score < 60
+    assert evidence == {}

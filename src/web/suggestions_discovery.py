@@ -16,6 +16,7 @@ def _web_server():
 
 def _suggestions_search_results(
     search: str, review: str, ebook_key: str, generation: str,
+    *, review_metadata: dict | None = None,
 ) -> tuple[list, list, list, bool, str, str]:
     """Run the Suggestions Search tab lookup.
 
@@ -31,7 +32,7 @@ def _suggestions_search_results(
     audiobooks, ebooks, storyteller_books = [], [], []
     storyteller_search_failed = False
     mode = "search"
-    review_pair = web._watch_suggestion_review(review) if review else None
+    review_pair = web._watch_suggestion_review(review, review_metadata=review_metadata) if review else None
     if review:
         if not review_pair:
             web.abort(404)

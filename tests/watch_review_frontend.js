@@ -50,7 +50,7 @@ const ctx = {
     selectedKeys: new Set(), renderQueueCount: noop, loadView: noop,
     inflight: {}, scrollPos: {}, selectedSearchIndex: null, editionSelectionPending: false,
     document: {getElementById: element, querySelectorAll: () => [], createElement: () => new Element()},
-    $: element, T: {}, ITEM_COUNT: {}, bbPlural: (_, n) => String(n),
+    $: element, T: {}, ITEM_COUNT: {}, bbPlural: (forms, n) => forms?.[n === 1 ? 'one' : 'other']?.replace('{count}', n) || String(n),
     bbFormat: (s, vals) => s.replace(/\{(\w+)\}/g, (_, key) => vals[key]),
     AUDIO_BADGES: {BookOrbit: ['BookOrbit', 'bookorbit']}, esc: v => String(v ?? ''),
     fetch: async url => {
@@ -78,6 +78,10 @@ const ctx = {
     selectEbookCard(card, ...args) { ctx.setSelectedEbook(...args); },
 };
 vm.createContext(ctx);
+vm.runInContext(part('    const REASON_LABELS = {', '    const MANUAL_LABELS = {'), ctx);
+vm.runInContext(part('    const SEARCH_ERRORS = {', '    // Same msgids'), ctx);
+vm.runInContext(part('    const P = {', '    function showSuggestionSubmitFeedback'), ctx);
+vm.runInContext(part('    function searchErrorText(', '    // Live provider search'), ctx);
 vm.runInContext(part('    async function runSearch() {', '    async function loadView(tab) {')
     .split('    window.clearSuggestionsSearch')[0], ctx);
 vm.runInContext(part('    function searchRowHtml(', '    function renderList('), ctx);
@@ -94,7 +98,52 @@ vm.runInContext(part('    function updateAddButton()', '    function clearSelect
         assert.ok(html.includes(row.provider_book_id + ' / ' + row.provider_file_id));
         if (row.subtitle) assert.ok(html.includes(row.subtitle));
     }
-    assert.ok(html.includes('Saved score: 89%'));
+    assert.ok(html.includes('Similarity 89%'));
+    assert.ok(html.includes('not a confirmed match'));
+    assert.ok(!html.includes('source-badge reason'), 'legacy rows have no empty or invented chips');
+    assert.ok(html.includes('Several close matches: pick one'));
+    assert.ok(!html.includes('other volumes ruled out'));
+    const reasons = {
+        same_folder: 'Same folder', same_folder_ambiguous: 'Same folder?',
+        same_series: 'Same series', same_volume: 'Same volume number',
+        title_author: 'Title and author similarity', edition: 'Different edition',
+        subtitle_only: 'Title only partly matches', author_missing: 'Author missing, title only',
+        author_conflict: 'Different credited author', authoritative: 'BookOrbit edition',
+    };
+    for (const [reason, label] of Object.entries(reasons)) {
+        const candidate = ctx.searchRowHtml({...rows[0], match_reason: reason}, 0);
+        assert.ok(candidate.includes('class="source-badge reason">' + label + '</span>'), reason);
+    }
+    for (const reason of [null, 'unknown', 'constructor', '__proto__']) {
+        assert.ok(!ctx.searchRowHtml({...rows[0], match_reason: reason}, 0).includes('source-badge reason'));
+    }
+    ctx.views.search = {...review, volume_conflicts_excluded: 3,
+        audiobooks: [{...rows[0], match_reason: 'same_volume'}, rows[4]]};
+    ctx.renderSearchList();
+    assert.ok(element('resultsList').innerHTML.includes('3 other volumes ruled out'));
+    assert.ok(!element('resultsList').innerHTML.includes('Several close matches'));
+    // Acquisition candidates append after the saved snapshot; display order stays saved order.
+    ctx.views.search = {...review, audiobooks: [rows[4], rows[0]]};
+    ctx.renderSearchList();
+    assert.ok(!element('resultsList').innerHTML.includes('Several close matches'),
+        'a higher-scoring arrival is not a tie');
+    ctx.views.search = {...review, audiobooks: [rows[0], rows[4], rows[1]]};
+    ctx.renderSearchList();
+    const appended = element('resultsList').innerHTML;
+    assert.ok(appended.includes('Several close matches: pick one'), 'nonadjacent top tie');
+    assert.ok(appended.indexOf('5387 / 53870') < appended.indexOf('6001 / 60010'));
+    assert.ok(appended.indexOf('6001 / 60010') < appended.indexOf('5388 / 53880'));
+    ctx.views.search.volume_conflicts_excluded = 1;
+    ctx.renderSearchList();
+    assert.ok(element('resultsList').innerHTML.includes('1 other volume ruled out'));
+    ctx.views.search = {...review, mode: 'search', volume_conflicts_excluded: 3,
+        audiobooks: [{...rows[0], match_reason: 'same_volume'}, rows[1]]};
+    ctx.renderSearchList();
+    assert.ok(!element('resultsList').innerHTML.includes('Similarity'));
+    assert.ok(!element('resultsList').innerHTML.includes('source-badge reason'));
+    assert.ok(!element('resultsList').innerHTML.includes('Several close matches'));
+    assert.ok(!element('resultsList').innerHTML.includes('other volumes ruled out'));
+    ctx.views.search = review;
     assert.ok(html.includes('61.1%'));
     assert.ok(html.includes('Watched ebook'));
     assert.ok(!html.includes('ghost-row'));
@@ -104,6 +153,13 @@ vm.runInContext(part('    function updateAddButton()', '    function clearSelect
     body = {error: 'watch_ebook_unavailable'};
     await ctx.runSearch();
     assert.equal(ctx.loadErrors.search, 'watch_ebook_unavailable');
+    ctx.renderSearchList();
+    assert.ok(element('resultsList').innerHTML.includes('The watched ebook could not be read.'));
+    status = 404;
+    body = {error: 'watch_review_unavailable'};
+    await ctx.runSearch();
+    ctx.renderSearchList();
+    assert.ok(element('resultsList').innerHTML.includes('This watch suggestion is no longer available.'));
     await ctx.runSearch();
     assert.ok(requested.every(url => new URL(url, 'http://localhost').searchParams.get('review') === 'watch:bookorbit:2680'));
     status = 200;

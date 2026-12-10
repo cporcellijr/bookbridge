@@ -72,7 +72,8 @@ def _enrich_watch_audio_result(audio: object) -> None:
         web.logger.warning('Watch review: could not enrich audiobook %s:%s', audio.source, book_id, exc_info=True)
 
 
-def _watch_suggestion_review(source_id: str, *, enrich: bool = True) -> "tuple[list, list, str] | None":
+def _watch_suggestion_review(source_id: str, *, enrich: bool = True,
+                             review_metadata: dict | None = None) -> "tuple[list, list, str] | None":
     """Return the acting reader's saved candidates and exact watched ebook."""
     web = _web_server()
     from src.utils.provider_ebook_files import ebook_files, provider_book_detail, select_ebook_file
@@ -170,6 +171,10 @@ def _watch_suggestion_review(source_id: str, *, enrich: bool = True) -> "tuple[l
                     source=source, source_id=book_id, source_file_id=selected.get('file_id'),
                     watch_only_ebook=True,
                 ))
+    if review_metadata is not None:
+        count = metadata.get("volume_conflicts_excluded")
+        if type(count) is int and count > 0:
+            review_metadata["volume_conflicts_excluded"] = count
     return audiobooks, ebooks, title.lower()
 
 

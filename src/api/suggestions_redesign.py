@@ -98,7 +98,7 @@ def _series_index_value(value: Any) -> Optional[int | float]:
     return int(number) if number.is_integer() else number
 
 
-def suggestions_search():
+def suggestions_search() -> Any:
     """Search audiobooks, ebooks and Storyteller for the Suggestions Search tab."""
     web = _web_server()
     query = request.args.get("q", "").strip()
@@ -106,9 +106,10 @@ def suggestions_search():
     ebook_key = request.args.get("ebook_key", "").strip()
     if not (query or review or ebook_key):
         return _api_error("query_required", 400)
+    review_metadata: dict = {}
     try:
         audiobooks, ebooks, storyteller, st_failed, effective, mode = web._suggestions_search_results(
-            query, review, ebook_key, request.args.get("generation"),
+            query, review, ebook_key, request.args.get("generation"), review_metadata=review_metadata,
         )
         storyteller_enabled = bool(web._scan_user_clients().storyteller_client.is_configured())
     except PermissionError:
@@ -126,7 +127,7 @@ def suggestions_search():
     return jsonify({
         "query": effective,
         "mode": mode,
-        **({"review_source_id": review} if mode == "review" else {}),
+        **({"review_source_id": review, **review_metadata} if mode == "review" else {}),
         "audiobooks": [
             {
                 "source": ab.source or "",

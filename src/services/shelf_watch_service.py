@@ -601,6 +601,7 @@ class ShelfWatchService:
             if not self._create_pending_suggestion(
                 grimmory_book, filename, grimmory_id, matches, user_id=user_id,
                 watch_shelf=watch_shelf, destination_shelf=kobo_shelf,
+                volume_conflicts_excluded=scan_result.get("volume_conflicts_excluded", 0),
             ):
                 outcome_status = 'skipped_existing'
             # No shelf move — book stays on Up Next.
@@ -934,6 +935,7 @@ class ShelfWatchService:
         else:
             saved = self._create_pending_suggestion(
                 book, filename, source_id, matches, origin='reading_watch', user_id=user_id,
+                volume_conflicts_excluded=scan_result.get('volume_conflicts_excluded', 0),
             )
             outcome_status = 'suggested' if saved else 'skipped_dismissed'
 
@@ -971,7 +973,8 @@ class ShelfWatchService:
                                   user_id: Optional[int] = None,
                                   acquisition_request_id: Optional[int] = None,
                                   watch_shelf: str | None = None,
-                                  destination_shelf: str | None = None) -> bool:
+                                  destination_shelf: str | None = None,
+                                  volume_conflicts_excluded: int = 0) -> bool:
         """Save the candidate snapshot against the reader's exact watched book."""
         top = matches[0]
         bridge_key = top.get('bridge_key') or top.get('audio_source_id') or ''
@@ -995,6 +998,8 @@ class ShelfWatchService:
             'grimmory_title': grimmory_book.get('title') or '',
             'source_name': self._source_name,
         }
+        if volume_conflicts_excluded > 0:
+            origin_payload['volume_conflicts_excluded'] = volume_conflicts_excluded
         if watch_shelf:
             origin_payload.update(watch_shelf=watch_shelf, destination_shelf=destination_shelf)
         file_id = grimmory_book.get('sourceFileId')

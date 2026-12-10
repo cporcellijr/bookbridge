@@ -426,3 +426,41 @@ Improve candidate differentiation and explanations using structured evidence,
 explicit ambiguity and availability state, and consistent Classic/New UX.
 Show why a candidate was accepted, rejected or requires manual review without
 misrepresenting a score as an authoritative match.
+
+### Phase 5 done (2026-12-10)
+
+Implemented in the isolated worktree based on `8e8d5b58`. Watch scans
+record a reason without changing scores, order, thresholds or auto-pair gates.
+New shelf/reading/acquisition watch snapshots keep the number of volumes
+excluded by the existing structured filter. Both Discover shells share the
+reason chips, tie/excluded-volume messages, and similarity wording; legacy
+candidates do not acquire fabricated reasons. Existing 404/410 messages
+are preserved. No extra production provider requests, settings or migration.
+
+- Final focused run: 113 passed, 6 subtests passed. All twelve revert checks
+  failed as intended, including a Classic-only omission (New passed),
+  unsorted acquisition ties, partial-title priority, below-floor work and
+  unfiltered legacy scan isolation; restored.
+- Babel extract: exit 0, all new strings present, temporary POT only.
+- Initial suite: 9,754 passed / 16 skipped / 17 warnings in 212.50s, exit 0.
+  Final suite after review fixes: 9,756 passed / 16 skipped / 17 warnings
+  in 202.08s, exit 0 (+18 passing tests vs Phase 4B).
+- Single read-only worktree-code probe: ebook 2680, 829 audio candidates;
+  5387 = 89.0 (same_series), 5407 = 61.1 (title_author),
+  5861 = 60.4 (title_author); three conflicting volumes excluded, highest
+  removed score 89.0, auto-eligible false. 13 BookOrbit listing queries and
+  one detail GET; also one import-time GitHub version-check GET. SQLite
+  mode=ro/query_only; no saved suggestions or provider writes.
+- Independent reviewer agt_85d4f341: fix first, no blockers; fixed the
+  tie message for appended acquisition candidates (highest saved scores,
+  no reordering), preserved partial-title explanations and skipped extra
+  edition work below the existing score floor. Final offline Esoterica
+  fixture reproduced the live probe scores/reasons/count. The single live
+  probe preceded these fixes; not repeated. Final re-check (same reviewer
+  agt_85d4f341): ready, no blockers or should-fix findings. Nonblocking
+  translation-placeholder style nit left unchanged. Status and diff hash
+  identical before and after each review.
+- Original pending snapshots keep their original metadata on acquisition
+  merges, including the original excluded-volume count; no backfill of
+  legacy rows or per-rejected-candidate records. No commit, push, restart
+  or Alembic command.
