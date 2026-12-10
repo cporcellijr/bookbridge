@@ -247,14 +247,13 @@ def _create_or_update_library_audio_mapping(
             web.logger.warning(f"Failed to add Storyteller UUID to collection: {st_err}", exc_info=True)
 
     shelf_filename = saved_book.original_ebook_filename or saved_book.ebook_filename
-    if shelf_filename and not web._is_storyteller_artifact_filename(shelf_filename):
+    if not watch_review and shelf_filename and not web._is_storyteller_artifact_filename(shelf_filename):
         try:
             web._shelve_matched_ebook(
                 shelf_filename,
                 ebook_source=saved_book.ebook_source,
                 ebook_source_id=saved_book.ebook_source_id,
                 book=saved_book,
-                **({"strict_selection": True} if watch_review else {}),
             )
         except Exception as shelf_err:
             web.logger.warning(f"Failed to shelve matched ebook '{shelf_filename}': {shelf_err}", exc_info=True)

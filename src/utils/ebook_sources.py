@@ -42,6 +42,18 @@ def is_grimmory_source(value) -> bool:
     return normalize_ebook_source(value) == "Booklore"
 
 
+WATCH_SUGGESTION_ORIGINS = ("shelf_watch", "reading_watch")
+
+
+def watch_suggestion_key(source: str, book_id: str | int | None) -> str | None:
+    """Identify a watched provider book within one reader's suggestions."""
+    provider = normalize_ebook_source(source)
+    book_id = str(book_id or "").strip()
+    if provider not in ("Booklore", "BookOrbit", "Kavita") or not book_id:
+        return None
+    return f"watch:{provider.lower()}:{book_id}"
+
+
 def is_storyteller_filename(value) -> bool:
     return str(value or "").lower().startswith("storyteller_")
 

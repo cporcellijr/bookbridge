@@ -24,7 +24,7 @@ class SearchTabBase(unittest.TestCase):
         self._orig_template_dir = os.environ.get('TEMPLATE_DIR')
         os.environ['TEMPLATE_DIR'] = _TEMPLATES
         self.svc = DatabaseService(os.path.join(self.tmp, "st.db"))
-        self.svc.create_user("admin", "secret", role="admin")
+        self.admin = self.svc.create_user("admin", "secret", role="admin")
         self.reg = self.svc.create_user("reg", "pw", role="user")
         self.mock_container = MockContainer()
         self.mock_container.mock_database_service = self.svc
@@ -239,9 +239,22 @@ class TestSearchApi(SearchTabBase):
         clients.bookorbit_client = MagicMock()
         clients.bookorbit_client.get_book_detail.return_value = {
             "id": 2680, "title": "Esoterica 1", "authors": ["Virgil Knightley"],
+            "seriesName": "Esoterica Chronicles", "seriesIndex": 1,
             "files": [{"id": 26801, "filename": "Esoterica 1.epub", "role": "primary"},
                       {"id": 26802, "filename": "Another edition.epub"}],
         }
+        def detail(book_id, **kwargs):
+            if str(book_id) == "2680":
+                return clients.bookorbit_client.get_book_detail.return_value
+            part = {"5387": 1, "5388": 2, "5391": 3, "5389": 4}.get(str(book_id))
+            if part:
+                return {"id": int(book_id), "subtitle": f"Part {part}: subtitle",
+                        "seriesName": "Esoterica Chronicles", "seriesIndex": part, "language": "eng"}
+            return {"id": int(book_id)}
+        clients.bookorbit_client.get_book_detail.side_effect = detail
+        clients.bookorbit_client._shelf_key.side_effect = lambda name: name.casefold()
+        clients.bookorbit_client.add_book_id_to_shelf.return_value = True
+        clients.bookorbit_client.remove_book_id_from_shelf.return_value = True
         return clients
 
     def test_watch_review_returns_all_six_saved_esoterica_candidates(self):
@@ -266,7 +279,16 @@ class TestSearchApi(SearchTabBase):
                 self.assertEqual(len(body["ebooks"]), 1)
                 self.assertEqual((body["ebooks"][0]["source_id"], body["ebooks"][0]["source_file_id"]),
                                  ("2680", 26801))
-                clients.bookorbit_client.get_book_detail.assert_called_once_with("2680", force=True, fresh_only=True)
+                clients.bookorbit_client.get_book_detail.assert_any_call("2680", force=True, fresh_only=True)
+                self.assertEqual([a["subtitle"] for a in body["audiobooks"][:4]],
+                                 [f"Part {n}: subtitle" for n in (1, 2, 4, 3)])
+                self.assertEqual([a["series_label"] for a in body["audiobooks"][:4]],
+                                 [f"Esoterica Chronicles #{n}" for n in (1, 2, 4, 3)])
+                self.assertEqual([a["series_index"] for a in body["audiobooks"][:4]], [1, 2, 4, 3])
+                self.assertEqual(body["ebooks"][0]["series_name"], "Esoterica Chronicles")
+                self.assertEqual(body["ebooks"][0]["series_index"], 1)
+                self.assertEqual([m.get("audio_subtitle") for m in self.svc.get_watch_suggestion(
+                    "watch:bookorbit:2680", user_id=self.reg.id).matches[:4]], [None] * 4)
                 audio_search.assert_not_called()
                 ebook_search.assert_not_called()
 
@@ -287,7 +309,7 @@ class TestSearchApi(SearchTabBase):
     def test_watch_review_dismissed_or_missing_cannot_fall_back(self):
         self.login()
         clients = self._esoterica_watch()
-        self.svc.dismiss_suggestion("bookorbit:5387", user_id=self.reg.id)
+        self.svc.set_watch_suggestion_status("watch:bookorbit:2680", "dismissed", user_id=self.reg.id)
         with patch("src.web_server.uc", return_value=clients),                 patch("src.web_server._search_audiobooks_with_fallback") as audio_search,                 patch("src.web_server._search_ebooks_with_fallback") as ebook_search:
             for key in ("bookorbit:5387", "missing"):
                 response = self.client.get(f"/api/suggestions/search?q=Esoterica&review={key}")
@@ -306,14 +328,14 @@ class TestSearchApi(SearchTabBase):
                      "ebook_filename": "Esoterica 1.epub", "ebook_source_file_id": "26801"},
                     **overrides)
 
-    def test_watch_review_queue_refuses_alternative_candidate(self):
+    def test_watch_review_queue_allows_saved_alternative_only(self):
         self.login()
         clients = self._esoterica_watch()
         # A single primary normally loses its explicit pin in ordinary Discover.
         clients.bookorbit_client.get_book_detail.return_value["files"].pop()
         with patch("src.web_server.uc", return_value=clients), patch("src.web_server.DATA_DIR", Path(self.tmp)):
             for overrides in (
-                {"audio_source_id": "5388", "audio_provider_file_id": "53880"},
+                {"audio_source_id": "99999", "audio_provider_file_id": "999990"},
                 {"audio_provider_file_id": "53880"},
                 {"audio_provider_book_id": "99999"},
                 {"ebook_source": "Booklore"},
@@ -327,12 +349,268 @@ class TestSearchApi(SearchTabBase):
                 response = self.client.post("/suggestions", data=self._watch_form(**overrides))
                 self.assertEqual(response.status_code, 409)
                 self.assertEqual(self.web._read_match_queue_unlocked(), [])
+            self.assertEqual(self.client.post("/suggestions", data=self._watch_form(
+                audio_source_id="5388", audio_provider_file_id="53880")).status_code, 302)
+            item, = self.web._read_match_queue_unlocked()
+            self.assertEqual(item["bridge_key"], "bookorbit:5388")
+            self.assertEqual(item["watch_review_id"], self.svc.get_watch_suggestion(
+                "watch:bookorbit:2680", user_id=self.reg.id).id)
+            self.assertEqual(item["ebook_source_file_id"], "26801")
+            self.assertEqual(item["watch_review_source_id"], "watch:bookorbit:2680")
+            self.assertEqual(item["user_id"], self.reg.id)
+
+    def test_watch_processing_only_consumes_original_after_success_and_is_retryable(self):
+        from src.db.models import Book, PendingSuggestion
+        self.login()
+        clients = self._esoterica_watch()
+        key = "watch:bookorbit:2680"
+        original = self.svc.get_watch_suggestion(key, user_id=self.reg.id)
+        # Another watched ebook with the same first candidate is independent.
+        self.svc.save_watch_suggestion(PendingSuggestion(
+            source_id="watch:bookorbit:2681", title=original.title, origin="reading_watch",
+            matches_json=original.matches_json, origin_metadata_json=json.dumps({
+                **original.origin_metadata, "grimmory_id": "2681",
+            }),
+        ), user_id=self.reg.id)
+        form = self._watch_form(audio_source_id="5388", audio_provider_file_id="53880")
+        with patch("src.web_server.uc", return_value=clients), patch("src.web_server.DATA_DIR", Path(self.tmp)):
+            self.assertEqual(self.client.post("/suggestions", data=form).status_code, 302)
+            item, = self.web._read_match_queue_unlocked()
+
+        def save_pair(**kwargs):
+            return self.svc.save_book(Book(
+                abs_id="bookorbit:5388", abs_title="Esoterica", user_id=self.reg.id,
+                audio_source=kwargs["audio_source"], audio_source_id=kwargs["audio_source_id"],
+                audio_provider_book_id=kwargs["audio_provider_book_id"],
+                audio_provider_file_id=kwargs["audio_provider_file_id"],
+                ebook_source=kwargs["ebook_source"], ebook_source_id=kwargs["ebook_source_id"],
+                ebook_source_file_id=kwargs["ebook_source_file_id"],
+                ebook_filename=kwargs["ebook_filename"], original_ebook_filename=kwargs["ebook_filename"],
+                kosync_doc_id="verified-hash", status="pending",
+            )), None, None
+
+        with self.app.test_request_context(), patch.object(self.web, "uc", return_value=clients), \
+                patch.object(self.web, "get_current_user_id", return_value=self.reg.id), \
+                patch.object(self.web, "_create_or_update_library_audio_mapping") as mapper:
+            # Reprocessing a stale or foreign queue item cannot save a mapping.
+            self.web._process_batch_queue([dict(item, user_id=self.reg.id + 100)])
+            self.web._process_batch_queue([dict(item, watch_review_id=original.id + 100)])
+            self.web._process_batch_queue([dict(item, audio_provider_file_id="99999")])
+            self.web._process_batch_queue([dict(item, ebook_source_file_id="99999")])
+            detail = clients.bookorbit_client.get_book_detail.return_value
+            files = detail["files"]
+            detail["files"] = files[1:]
+            self.web._process_batch_queue([item])
+            detail["files"] = files
+            mapper.assert_not_called()
+            mapper.return_value = (None, "failed", 500)
+            self.web._process_batch_queue([item])
+            self.assertEqual(self.svc.get_watch_suggestion(key, user_id=self.reg.id).status, "pending")
+            clients.bookorbit_client.remove_book_id_from_shelf.assert_not_called()
+            mapper.side_effect = save_pair
+            clients.bookorbit_client.add_book_id_to_shelf.return_value = False
+            self.web._process_batch_queue([item])
+            self.assertEqual(self.svc.get_watch_suggestion(key, user_id=self.reg.id).status, "pending")
+            clients.bookorbit_client.remove_book_id_from_shelf.assert_not_called()
+            mapper.reset_mock()
+            self.web._process_batch_queue([dict(item, abs_id="bookorbit:5387", bridge_key="bookorbit:5387",
+                audio_source_id="5387", audio_provider_book_id="5387", audio_provider_file_id="53870")])
+            mapper.assert_not_called()
+            self.assertEqual(self.svc.get_watch_suggestion(key, user_id=self.reg.id).status, "pending")
+            clients.bookorbit_client.add_book_id_to_shelf.return_value = True
+            self.web._process_batch_queue([item, item])
+            mapper.assert_not_called()
+            clients.bookorbit_client.remove_book_id_from_shelf.assert_called_once_with("2680", "Up Next")
+        completed = self.svc.get_watch_suggestion(key, user_id=self.reg.id)
+        self.assertEqual(completed.status, "dismissed")
+        self.assertEqual(completed.origin_metadata["watch_approval"]["audio_source_id"], "5388")
+        self.assertEqual(self.svc.get_watch_suggestion("watch:bookorbit:2681", user_id=self.reg.id).status, "pending")
+        self.assertEqual([b.abs_id for b in self.svc.get_all_books(user_id=self.reg.id)], ["bookorbit:5388"])
+
+    def test_reading_watch_approval_shelves_the_matched_ebook_without_moving_a_watch_shelf(self):
+        from src.db.models import Book
+        self.login()
+        clients = self._esoterica_watch(origin="reading_watch")
+        key = "watch:bookorbit:2680"
+        with patch("src.web_server.uc", return_value=clients), patch("src.web_server.DATA_DIR", Path(self.tmp)):
             self.assertEqual(self.client.post("/suggestions", data=self._watch_form()).status_code, 302)
             item, = self.web._read_match_queue_unlocked()
-            self.assertEqual(item["bridge_key"], "bookorbit:5387")
-            self.assertEqual(item["ebook_source_file_id"], "26801")
-            self.assertEqual(item["watch_review_source_id"], "bookorbit:5387")
-            self.assertEqual(item["user_id"], self.reg.id)
+        self.svc.save_book(Book(
+            abs_id="bookorbit:5387", abs_title="Esoterica", user_id=self.reg.id,
+            audio_source="BookOrbit", audio_source_id="5387", audio_provider_book_id="5387",
+            audio_provider_file_id="53870", ebook_source="BookOrbit", ebook_source_id="2680",
+            ebook_source_file_id="26801", ebook_filename="Esoterica 1.epub", kosync_doc_id="verified-hash", status="active",
+        ))
+        with self.app.test_request_context(), patch.object(self.web, "uc", return_value=clients), \
+                patch.object(self.web, "get_current_user_id", return_value=self.reg.id):
+            self.web._process_batch_queue([item])
+        self.assertEqual(self.svc.get_watch_suggestion(key, user_id=self.reg.id).status, "dismissed")
+        clients.bookorbit_client.remove_book_id_from_shelf.assert_not_called()
+        clients.bookorbit_client.add_book_id_to_shelf.assert_called_once_with("2680", "Kobo")
+
+    def test_watch_approval_lock_is_free_during_onboarding(self):
+        import threading
+        from src.db.models import Book
+        self.login()
+        clients = self._esoterica_watch()
+        key = "watch:bookorbit:2680"
+        form = self._watch_form(audio_source_id="5388", audio_provider_file_id="53880")
+        with patch("src.web_server.uc", return_value=clients), patch("src.web_server.DATA_DIR", Path(self.tmp)):
+            self.assertEqual(self.client.post("/suggestions", data=form).status_code, 302)
+            item, = self.web._read_match_queue_unlocked()
+        seen = {}
+
+        def slow_onboarding(**kwargs):
+            def other_reader():
+                got = self.svc.watch_approval_lock().acquire(timeout=2)
+                seen["free"] = got
+                if got:
+                    self.svc.set_watch_suggestion_status(key, "ignored", user_id=self.reg.id)
+                    self.svc.watch_approval_lock().release()
+            worker = threading.Thread(target=other_reader)
+            worker.start()
+            worker.join()
+            return self.svc.save_book(Book(
+                abs_id="bookorbit:5388", abs_title="Esoterica", user_id=self.reg.id,
+                audio_source="BookOrbit", audio_source_id="5388", audio_provider_book_id="5388",
+                audio_provider_file_id="53880", ebook_source="BookOrbit", ebook_source_id="2680",
+                ebook_source_file_id="26801", ebook_filename="Esoterica 1.epub",
+                original_ebook_filename="Esoterica 1.epub", kosync_doc_id="verified-hash", status="pending",
+            )), None, None
+
+        with self.app.test_request_context(), patch.object(self.web, "uc", return_value=clients), \
+                patch.object(self.web, "get_current_user_id", return_value=self.reg.id), \
+                patch.object(self.web, "_create_or_update_library_audio_mapping", side_effect=slow_onboarding):
+            self.web._process_batch_queue([item])
+        self.assertTrue(seen.get("free"))
+        # The dismissal that ran during onboarding wins: the approval does not consume it.
+        self.assertEqual(self.svc.get_watch_suggestion(key, user_id=self.reg.id).status, "ignored")
+
+    def test_ordinary_forge_without_job_is_not_a_watch_approval(self):
+        from src.db.models import Book, Job
+        from src.services.forge_service import ForgeService
+        self.login()
+        clients = self._esoterica_watch()
+        key = "watch:bookorbit:2680"
+        with patch("src.web_server.uc", return_value=clients), patch("src.web_server.DATA_DIR", Path(self.tmp)):
+            self.assertEqual(self.client.post("/suggestions", data=self._watch_form()).status_code, 302)
+            item, = self.web._read_match_queue_unlocked()
+        book = self.svc.save_book(Book(
+            abs_id="bookorbit:5387", abs_title="Esoterica", user_id=self.reg.id,
+            audio_source="BookOrbit", audio_source_id="5387", audio_provider_book_id="5387",
+            audio_provider_file_id="53870", ebook_source="BookOrbit", ebook_source_id="2680",
+            ebook_source_file_id="26801", ebook_filename="Esoterica 1.epub",
+            kosync_doc_id="verified-hash", status="active",
+        ))
+        job = self.svc.save_job(Job(abs_id=book.abs_id, last_attempt=1))
+        self.assertTrue(self.svc.record_watch_forge(key, dict(item, watch_job_id=job.id), user_id=self.reg.id))
+        worker = ForgeService.__new__(ForgeService)
+        worker.database_service = self.svc
+        self.assertFalse(worker._finish_watch_forge_approval(book.abs_id, book, None, "Esoterica 1.epub"))
+
+    def test_reading_watch_forge_completion_shelves_the_ebook(self):
+        from src.db.models import Book, Job
+        from src.services.forge_service import ForgeService
+        self.login()
+        clients = self._esoterica_watch(origin="reading_watch")
+        key = "watch:bookorbit:2680"
+        with patch("src.web_server.uc", return_value=clients), patch("src.web_server.DATA_DIR", Path(self.tmp)):
+            self.assertEqual(self.client.post("/suggestions", data=self._watch_form()).status_code, 302)
+            item, = self.web._read_match_queue_unlocked()
+        book = self.svc.save_book(Book(
+            abs_id="bookorbit:5387", abs_title="Esoterica", user_id=self.reg.id,
+            audio_source="BookOrbit", audio_source_id="5387", audio_provider_book_id="5387",
+            audio_provider_file_id="53870", ebook_source="BookOrbit", ebook_source_id="2680",
+            ebook_source_file_id="26801", ebook_filename="Esoterica 1.epub",
+            kosync_doc_id="verified-hash", status="active",
+        ))
+        job = self.svc.save_job(Job(abs_id=book.abs_id, last_attempt=1))
+        self.assertTrue(self.svc.record_watch_forge(key, dict(item, watch_job_id=job.id), user_id=self.reg.id))
+        worker = ForgeService.__new__(ForgeService)
+        worker.database_service = self.svc
+        worker.bookorbit_client = clients.bookorbit_client
+        worker._watch_user_id = self.reg.id
+        with patch.object(worker, "_shelve_forged_ebook") as shelve:
+            self.assertTrue(worker._finish_watch_forge_approval(book.abs_id, book, job.id, "Esoterica 1.epub"))
+        shelve.assert_called_once()
+        self.assertEqual(shelve.call_args.args[1], "Esoterica 1.epub")
+        self.assertEqual(self.svc.get_watch_suggestion(key, user_id=self.reg.id).status, "dismissed")
+        clients.bookorbit_client.remove_book_id_from_shelf.assert_not_called()
+
+    def test_dismissed_watch_queue_cannot_map_even_after_enqueue(self):
+        self.login()
+        clients = self._esoterica_watch()
+        key = "watch:bookorbit:2680"
+        with patch("src.web_server.uc", return_value=clients), patch("src.web_server.DATA_DIR", Path(self.tmp)):
+            self.assertEqual(self.client.post("/suggestions", data=self._watch_form()).status_code, 302)
+            item, = self.web._read_match_queue_unlocked()
+        self.svc.set_watch_suggestion_status(key, "ignored", user_id=self.reg.id)
+        with self.app.test_request_context(), patch.object(self.web, "uc", return_value=clients), \
+                patch.object(self.web, "get_current_user_id", return_value=self.reg.id), \
+                patch.object(self.web, "_create_or_update_library_audio_mapping") as mapper:
+            self.web._process_batch_queue([item])
+            mapper.assert_not_called()
+        self.assertEqual(self.svc.get_watch_suggestion(key, user_id=self.reg.id).status, "ignored")
+        self.assertEqual(self.svc.get_all_books(user_id=self.reg.id), [])
+        clients.bookorbit_client.remove_book_id_from_shelf.assert_not_called()
+
+    def test_watch_forge_completion_is_job_and_reader_scoped(self):
+        from src.db.models import Book, Job
+        from src.services.forge_service import ForgeService
+        self.login()
+        clients = self._esoterica_watch()
+        key = "watch:bookorbit:2680"
+        with patch("src.web_server.uc", return_value=clients), patch("src.web_server.DATA_DIR", Path(self.tmp)):
+            self.assertEqual(self.client.post("/suggestions", data=self._watch_form()).status_code, 302)
+            item, = self.web._read_match_queue_unlocked()
+        book = self.svc.save_book(Book(
+            abs_id="bookorbit:5387", abs_title="Esoterica", user_id=self.reg.id,
+            audio_source="BookOrbit", audio_source_id="5387", audio_provider_book_id="5387",
+            audio_provider_file_id="53870", ebook_source="BookOrbit", ebook_source_id="2680",
+            ebook_source_file_id="26801", ebook_filename="Esoterica 1.epub",
+            kosync_doc_id="verified-hash", status="forging",
+        ))
+        job = self.svc.save_job(Job(abs_id=book.abs_id, last_attempt=1))
+        self.assertTrue(self.svc.record_watch_forge(key, dict(item, watch_job_id=job.id), user_id=self.reg.id))
+        worker = ForgeService.__new__(ForgeService)
+        worker.database_service = self.svc
+        worker.bookorbit_client = clients.bookorbit_client
+        worker._watch_user_id = self.reg.id
+        with patch.dict(os.environ, {"BOOKORBIT_SHELF_WATCH_NAME": "Reading Next"}):
+            self.assertTrue(worker._finish_watch_forge_approval(book.abs_id, book, job.id, "Esoterica 1.epub"))
+            self.assertEqual(self.svc.get_watch_suggestion(key, user_id=self.reg.id).status, "pending")
+            clients.bookorbit_client.remove_book_id_from_shelf.assert_not_called()
+            book.status = "active"
+            saved = self.svc.save_book(book)
+            worker._watch_user_id = self.admin.id
+            self.assertTrue(worker._finish_watch_forge_approval(book.abs_id, saved, job.id, "Esoterica 1.epub"))
+            self.assertEqual(self.svc.get_watch_suggestion(key, user_id=self.reg.id).status, "pending")
+            worker._watch_user_id = self.reg.id
+            later_job = self.svc.save_job(Job(abs_id=book.abs_id, last_attempt=2))
+            self.assertTrue(worker._finish_watch_forge_approval(book.abs_id, saved, job.id, "Esoterica 1.epub"))
+            self.assertFalse(worker._finish_watch_forge_approval(book.abs_id, saved, later_job.id, "Esoterica 1.epub"))
+            self.assertEqual(self.svc.get_watch_suggestion(key, user_id=self.reg.id).status, "pending")
+            self.assertTrue(self.svc.record_watch_forge(key, dict(item, watch_job_id=later_job.id), user_id=self.reg.id))
+            self.assertTrue(worker._finish_watch_forge_approval(book.abs_id, saved, later_job.id, "Esoterica 1.epub"))
+            self.assertTrue(worker._finish_watch_forge_approval(book.abs_id, saved, later_job.id, "Esoterica 1.epub"))
+            clients.bookorbit_client.remove_book_id_from_shelf.assert_called_once_with("2680", "Reading Next")
+        self.assertEqual(self.svc.get_watch_suggestion(key, user_id=self.reg.id).status, "dismissed")
+
+    def test_watch_enrichment_failure_keeps_saved_snapshot(self):
+        self.login()
+        clients = self._esoterica_watch()
+        detail = clients.bookorbit_client.get_book_detail.side_effect
+        def unavailable(book_id, **kwargs):
+            if str(book_id) == "5387":
+                raise RuntimeError("detail unavailable")
+            return detail(book_id, **kwargs)
+        clients.bookorbit_client.get_book_detail.side_effect = unavailable
+        with patch("src.web_server.uc", return_value=clients), self.assertLogs(self.web.logger.name, level="WARNING") as logs:
+            response = self.client.get("/api/suggestions/search?review=watch:bookorbit:2680")
+        self.assertEqual(response.status_code, 200)
+        first = response.get_json()["audiobooks"][0]
+        self.assertEqual((first["source_id"], first["score"], first["subtitle"]), ("5387", 89.0, ""))
+        self.assertTrue(any("5387" in record.getMessage() and record.exc_info for record in logs.records))
 
     def test_watch_review_queue_conflict_and_idempotence(self):
         self.login()
@@ -373,7 +651,7 @@ class TestSearchApi(SearchTabBase):
             self.assertEqual(self.client.post("/suggestions", data=form).status_code, 302)
             upgraded, = self.web._read_match_queue_unlocked()
             self.assertEqual(upgraded["ebook_source_file_id"], "26801")
-            self.assertEqual(upgraded["watch_review_source_id"], "bookorbit:5387")
+            self.assertEqual(upgraded["watch_review_source_id"], "watch:bookorbit:2680")
             self.assertEqual(self.client.post("/suggestions", data=form).status_code, 302)
             self.assertEqual(self.web._read_match_queue_unlocked(), [upgraded])
 
@@ -391,7 +669,7 @@ class TestSearchApi(SearchTabBase):
         clients = self._esoterica_watch()
         with patch("src.web_server.uc", return_value=clients), patch("src.web_server.DATA_DIR", Path(self.tmp)):
             self.assertEqual(self.client.get("/api/suggestions/search?review=bookorbit:5387").status_code, 200)
-            self.svc.dismiss_suggestion("bookorbit:5387", user_id=self.reg.id)
+            self.svc.set_watch_suggestion_status("watch:bookorbit:2680", "dismissed", user_id=self.reg.id)
             response = self.client.post("/suggestions", data=self._watch_form())
             self.assertEqual(response.status_code, 409)
             self.assertEqual(self.web._read_match_queue_unlocked(), [])
@@ -439,7 +717,7 @@ class TestSearchApi(SearchTabBase):
             self.assertEqual((item["ebook_source"], item["ebook_source_id"], item["ebook_source_file_id"]),
                              ("Kavita", "2680", "26801"))
             self.assertEqual(kavita.get_chapter.call_count, 2)
-            clients.bookorbit_client.get_book_detail.assert_not_called()
+            self.assertNotIn("2680", [c.args[0] for c in clients.bookorbit_client.get_book_detail.call_args_list])
 
     def test_clients_unavailable_maps_to_503(self):
         self.login()

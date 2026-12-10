@@ -140,8 +140,9 @@ def _build_service(*, suggestions_result, reading_books=None,
     db.get_book_by_ebook_filename.return_value = None
     db.get_book_by_ebook_source.return_value = None
     db.get_shelf_watch_scan.return_value = throttled_scan
-    db.suggestion_exists.return_value = suggestion_exists
-    db.get_pending_suggestion.return_value = pending_suggestion
+    db.get_watch_suggestion.return_value = (pending_suggestion if pending_suggestion is not None else
+        MagicMock(status="dismissed", approval_consumed=False) if suggestion_exists else None)
+    db.save_watch_suggestion.return_value = not suggestion_exists or pending_suggestion is not None
 
     book_mapping_service = MagicMock()
     book_mapping_service.create_ebook_only_mapping.return_value = MagicMock(
@@ -256,7 +257,7 @@ class TestReadingWatchOutcomes(unittest.TestCase):
         self.assertEqual(kwargs['ebook_source_id'], '5')
         client.move_between_shelves.assert_not_called()
         client.add_book_id_to_shelf.assert_not_called()
-        db.save_pending_suggestion.assert_not_called()
+        db.save_watch_suggestion.assert_not_called()
 
         _args, kwargs = db.upsert_shelf_watch_scan.call_args
         self.assertEqual(kwargs.get('status'), 'auto_matched')
@@ -272,8 +273,8 @@ class TestReadingWatchOutcomes(unittest.TestCase):
         bms.create_audio_mapping_from_match.assert_not_called()
         client.move_between_shelves.assert_not_called()
 
-        db.save_pending_suggestion.assert_called_once()
-        saved = db.save_pending_suggestion.call_args.args[0]
+        db.save_watch_suggestion.assert_called_once()
+        saved = db.save_watch_suggestion.call_args.args[0]
         self.assertEqual(saved.origin, 'reading_watch')
         self.assertEqual(saved.status, 'pending')
 
@@ -292,7 +293,7 @@ class TestReadingWatchOutcomes(unittest.TestCase):
 
         self.assertEqual(stats['suggested'], 1)
         bms.create_audio_mapping_from_match.assert_not_called()
-        db.save_pending_suggestion.assert_called_once()
+        db.save_watch_suggestion.assert_called_once()
 
     def test_already_mapped_book_is_skipped_no_scan(self):
         svc, _client, db, bms, ss = _build_service(
@@ -305,7 +306,7 @@ class TestReadingWatchOutcomes(unittest.TestCase):
         self.assertEqual(stats['skipped_existing'], 1)
         ss._build_audiobook_candidate_pool.assert_not_called()
         bms.create_ebook_only_mapping.assert_not_called()
-        db.save_pending_suggestion.assert_not_called()
+        db.save_watch_suggestion.assert_not_called()
 
     def test_throttled_book_is_skipped_no_scan(self):
         recent = MagicMock()
@@ -331,7 +332,7 @@ class TestReadingWatchOutcomes(unittest.TestCase):
 
         self.assertEqual(stats['errors'], 1)
         bms.create_ebook_only_mapping.assert_not_called()
-        db.save_pending_suggestion.assert_not_called()
+        db.save_watch_suggestion.assert_not_called()
 
 
 class TestReadingWatchDismissedGuard(unittest.TestCase):
@@ -343,31 +344,28 @@ class TestReadingWatchDismissedGuard(unittest.TestCase):
         with patch.dict(os.environ, READING_WATCH_ON, clear=False):
             stats = svc._process_reading_watch(user_id=None)
 
-        db.save_pending_suggestion.assert_not_called()
+        db.save_watch_suggestion.assert_not_called()
         self.assertEqual(stats['skipped_dismissed'], 1)
-        _args, kwargs = db.upsert_shelf_watch_scan.call_args
-        self.assertEqual(kwargs.get('status'), 'skipped_dismissed')
+        db.upsert_shelf_watch_scan.assert_not_called()
 
     def test_not_dismissed_when_a_pending_row_already_exists(self):
-        """suggestion_exists True + an actual pending row (a re-scan of an
-        already-pending suggestion) must still save/update normally."""
+        """A pending snapshot remains unchanged on rescan."""
         svc, _client, db, _bms, _ss = _build_service(
             suggestions_result={"matches": [_make_audio_match(score=80.0)]},
-            suggestion_exists=True, pending_suggestion=MagicMock(),
+            suggestion_exists=True, pending_suggestion=MagicMock(status="pending"),
         )
         with patch.dict(os.environ, READING_WATCH_ON, clear=False):
             stats = svc._process_reading_watch(user_id=None)
 
-        db.save_pending_suggestion.assert_called_once()
-        self.assertEqual(stats['suggested'], 1)
+        db.save_watch_suggestion.assert_not_called()
+        self.assertEqual(stats['skipped_existing'], 1)
 
     def test_dismissed_guard_also_applies_to_the_shelf_watch_path(self):
         """A dismissed Up Next suggestion must not come back on the periodic
         24h shelf re-scan either -- the guard lives in the shared
         _create_pending_suggestion() both flows call through."""
         db = MagicMock()
-        db.suggestion_exists.return_value = True
-        db.get_pending_suggestion.return_value = None
+        db.save_watch_suggestion.return_value = False
         svc = ShelfWatchService(
             booklore_client=MagicMock(), database_service=db,
             book_mapping_service=MagicMock(),
@@ -379,12 +377,11 @@ class TestReadingWatchDismissedGuard(unittest.TestCase):
         )
 
         self.assertFalse(saved)
-        db.save_pending_suggestion.assert_not_called()
+        db.save_watch_suggestion.assert_called_once()
 
     def test_dismissed_guard_message_prefix_differs_by_origin(self):
         db = MagicMock()
-        db.suggestion_exists.return_value = True
-        db.get_pending_suggestion.return_value = None
+        db.save_watch_suggestion.return_value = False
         svc = ShelfWatchService(
             booklore_client=MagicMock(), database_service=db,
             book_mapping_service=MagicMock(), source_name='BookOrbit', env_prefix='BOOKORBIT',

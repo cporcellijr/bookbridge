@@ -1599,14 +1599,16 @@ class CleanFlaskIntegrationTest(unittest.TestCase):
         self.mock_database_service.get_all_hardcover_details.return_value = []
         self.mock_database_service.get_all_pending_suggestions.return_value = [
             PendingSuggestion(source_id="bookorbit:5512", title="Little Eve", matches_json=match,
-                              origin="shelf_watch"),
+                              origin="shelf_watch", origin_metadata_json=json.dumps({
+                                  "source_name": "BookOrbit", "grimmory_id": "6367",
+                                  "grimmory_filename": "Little Eyes.epub"})),
             PendingSuggestion(source_id="ab-9", title="Plain Suggestion", matches_json=match),
         ]
         self.mock_booklore_client.is_configured.return_value = False
         self._set_dashboard_integrations(storyteller=False)
 
         html = self._render_index_template_source()
-        self.assertIn("/suggestions?tab=search&amp;q=Little+Eve&amp;review=bookorbit:5512", html)
+        self.assertIn("/suggestions?tab=search&amp;q=Little+Eve&amp;review=watch:bookorbit:6367", html)
         self.assertIn('/suggestions?tab=search&amp;q=Plain+Suggestion"', html)
 
     def test_index_endpoint_uses_cached_storygraph_and_goodreads_ratings(self):

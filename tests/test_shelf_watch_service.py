@@ -75,6 +75,8 @@ def _build_service(*, suggestions_result, list_books_return=None,
     db.get_book_by_ebook_filename.return_value = None
     db.get_book_by_ebook_source.return_value = None
     db.get_shelf_watch_scan.return_value = throttled_scan
+    db.promote_watch_suggestion.return_value = False
+    db.save_watch_suggestion.return_value = True
 
     book_mapping_service = MagicMock()
     book_mapping_service.create_audio_mapping_from_match.return_value = MagicMock(
@@ -171,8 +173,8 @@ def test_below_threshold_creates_suggestion_no_shelf_move():
     bms.create_audio_mapping_from_match.assert_not_called()
     bl.move_between_shelves.assert_not_called()
 
-    db.save_pending_suggestion.assert_called_once()
-    saved = db.save_pending_suggestion.call_args.args[0]
+    db.save_watch_suggestion.assert_called_once()
+    saved = db.save_watch_suggestion.call_args.args[0]
     assert saved.origin == 'shelf_watch'
     meta = json.loads(saved.origin_metadata_json)
     assert meta['grimmory_id'] == '111'

@@ -2914,6 +2914,8 @@ class SyncManager:
             # Dismiss existing pending suggestions for books now >70% complete
             existing_suggestions = self.database_service.get_all_pending_suggestions(user_id=owner_id)
             for suggestion in existing_suggestions:
+                if getattr(suggestion, 'origin', None) in ('shelf_watch', 'reading_watch'):
+                    continue
                 item_data = abs_progress_map.get(suggestion.source_id)
                 if not item_data:
                     continue

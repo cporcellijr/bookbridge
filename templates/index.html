@@ -2402,7 +2402,7 @@
                     <div class="suggestions-grid"
                         style="display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 16px;">
                         {% for suggestion in suggestions %}
-                        <div class="suggestion-card" id="suggestion-{{ suggestion.source_id }}"
+                        <div class="suggestion-card" id="suggestion-{{ suggestion.action_source_id }}"
                             style="background: rgba(0, 0, 0, 0.2); border-radius: 8px; padding: 12px; transition: transform 0.2s; border: 1px solid rgba(255,255,255,0.05);">
                             <div class="suggestion-details">
                                 <h3 style="font-size: 0.95rem; margin: 0 0 4px 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;"
@@ -2417,10 +2417,10 @@
                                 </div>
 
                                 <div class="suggestion-actions" style="display: flex; gap: 8px;">
-                                    <a href="{{ url_for('suggestions', tab='search', q=suggestion.title, review=suggestion.source_id) if suggestion.origin in ('shelf_watch', 'reading_watch') else url_for('suggestions', tab='search', q=suggestion.title) }}"
+                                    <a href="{{ url_for('suggestions', tab='search', q=suggestion.title, review=suggestion.action_source_id) if suggestion.origin in ('shelf_watch', 'reading_watch') else url_for('suggestions', tab='search', q=suggestion.title) }}"
                                         class="btn btn-sm btn-primary"
                                         style="padding: 4px 10px; font-size: 0.8rem; text-decoration: none;">{{ _('Review') }}</a>
-                                    <button onclick="dismissSuggestion(event, {{ suggestion.source_id|tojson|forceescape }})"
+                                    <button onclick="dismissSuggestion(event, {{ suggestion.action_source_id|tojson|forceescape }})"
                                         class="btn btn-sm"
                                         style="padding: 4px 10px; font-size: 0.8rem; background: rgba(255,255,255,0.1); border: none; cursor: pointer; color: #fff;">{{ _('Dismiss') }}</button>
                                 </div>

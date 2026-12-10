@@ -12,11 +12,11 @@ const part = (start, end) => {
 const rows = [5387, 5388, 5389, 5391, 6001, 6002].map((id, i) => ({
     source: 'BookOrbit', source_id: String(id), provider_book_id: String(id),
     provider_file_id: String(id * 10), title: i < 4 ? 'Esoterica' : ['Fertile Valley 1', 'Coven King 1'][i - 4],
-    authors: 'Virgil Knightley', score: [89, 89, 89, 89, 61.1, 60.4][i], cover_url: ''
+    subtitle: i < 4 ? 'Part ' + (i + 1) : '', authors: 'Virgil Knightley', score: [89, 89, 89, 89, 61.1, 60.4][i], cover_url: ''
 }));
 const ebook = {source: 'BookOrbit', source_id: '2680', source_file_id: 26801,
-    name: 'Esoterica 1.epub', display_name: 'Esoterica 1'};
-const review = {mode: 'review', review_source_id: 'bookorbit:5387',
+    name: 'Esoterica 1.epub', display_name: 'Esoterica 1', series_name: 'Esoterica Chronicles', series_index: 1};
+const review = {mode: 'review', review_source_id: 'watch:bookorbit:2680',
     query: 'esoterica 1', audiobooks: rows, ebooks: [ebook]};
 const fields = new Map();
 class Element {
@@ -49,7 +49,7 @@ const ctx = {
     TABS: ['pairs', 'ebook_only', 'search'], selectedStorytellerUuid: '',
     selectedKeys: new Set(), renderQueueCount: noop, loadView: noop,
     inflight: {}, scrollPos: {}, selectedSearchIndex: null, editionSelectionPending: false,
-    document: {getElementById: element, querySelectorAll: () => []},
+    document: {getElementById: element, querySelectorAll: () => [], createElement: () => new Element()},
     $: element, T: {}, ITEM_COUNT: {}, bbPlural: (_, n) => String(n),
     bbFormat: (s, vals) => s.replace(/\{(\w+)\}/g, (_, key) => vals[key]),
     AUDIO_BADGES: {BookOrbit: ['BookOrbit', 'bookorbit']}, esc: v => String(v ?? ''),
@@ -90,7 +90,10 @@ vm.runInContext(part('    function updateAddButton()', '    function clearSelect
     assert.equal(pinned.at(-1)[5], 26801);
     ctx.renderSearchList();
     const html = element('resultsList').innerHTML;
-    for (const row of rows) assert.ok(html.includes(row.provider_book_id + ' / ' + row.provider_file_id));
+    for (const row of rows) {
+        assert.ok(html.includes(row.provider_book_id + ' / ' + row.provider_file_id));
+        if (row.subtitle) assert.ok(html.includes(row.subtitle));
+    }
     assert.ok(html.includes('Saved score: 89%'));
     assert.ok(html.includes('61.1%'));
     assert.ok(html.includes('Watched ebook'));
@@ -102,7 +105,7 @@ vm.runInContext(part('    function updateAddButton()', '    function clearSelect
     await ctx.runSearch();
     assert.equal(ctx.loadErrors.search, 'watch_ebook_unavailable');
     await ctx.runSearch();
-    assert.ok(requested.every(url => new URL(url, 'http://localhost').searchParams.get('review') === 'bookorbit:5387'));
+    assert.ok(requested.every(url => new URL(url, 'http://localhost').searchParams.get('review') === 'watch:bookorbit:2680'));
     status = 200;
     body = {...review, audiobooks: rows.slice(0, 1)};
     await ctx.runSearch();
@@ -114,8 +117,10 @@ vm.runInContext(part('    function updateAddButton()', '    function clearSelect
     assert.equal(element('selected_ebook_source_id').value, '2680');
     assert.equal(element('selected_ebook_source_file_id').value, 26801);
     assert.equal(element('selected_watch_review_source_id').value, review.review_source_id);
-    assert.equal(element('addToQueueBtn').disabled, true);
-    assert.ok(feedback.at(-1).includes('Alternative audiobook approval'));
+    assert.equal(element('addToQueueBtn').disabled, false);
+    assert.equal(element('selected_audio_source_id').value, '5388');
+    assert.equal(element('selected_audio_provider_file_id').value, '53880');
+    assert.equal(element('ebookCardGrid').children[0].children[0].textContent, 'Esoterica Chronicles #1');
     ctx.selectSearchResult(0);
     assert.equal(element('selected_ebook_source_id').value, '2680');
     assert.equal(element('addToQueueBtn').disabled, false);

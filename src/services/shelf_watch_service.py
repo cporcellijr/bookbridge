@@ -23,6 +23,7 @@ from datetime import datetime, timedelta
 from typing import Optional
 
 from src.db.models import PendingSuggestion
+from src.utils.ebook_sources import is_grimmory_source, watch_suggestion_key
 from src.utils.language_key import language_key
 from src.services.aligned_shelf import defer_shelf_add
 from src.utils.config_loader import env_truthy
@@ -45,7 +46,7 @@ def shelf_watch_scan_key(source_name: str, source_book_id: str) -> str:
     """
     if not source_name:
         return f"{source_name}:{source_book_id}".lower()
-    if source_name == 'BookLore':
+    if is_grimmory_source(source_name):
         return str(source_book_id)
     return f"{source_name.lower()}:{source_book_id}"
 
@@ -462,7 +463,12 @@ class ShelfWatchService:
                 stats['skipped_existing'] += 1
                 continue
 
-            if self._is_throttled(grimmory_id, now, rescan_window):
+            watch_key = watch_suggestion_key(self._source_name, grimmory_id)
+            if self.database_service.promote_watch_suggestion(watch_key, shelf_name, kobo_shelf, user_id=user_id):
+                stats['skipped_existing'] += 1
+                continue
+
+            if self._is_throttled(grimmory_id, now, rescan_window, user_id=user_id):
                 stats['skipped_throttled'] += 1
                 continue
 
@@ -545,7 +551,7 @@ class ShelfWatchService:
                 user_id=user_id, active_client=active_client,
             )
             self.database_service.upsert_shelf_watch_scan(
-                self._scan_key(grimmory_id), filename, top_score=100.0, status='auto_matched',
+                self._scan_key(grimmory_id), filename, top_score=100.0, status='auto_matched', user_id=user_id,
             )
             return 'auto_matched'
 
@@ -572,7 +578,7 @@ class ShelfWatchService:
                 user_id=user_id, active_client=active_client,
             )
             self.database_service.upsert_shelf_watch_scan(
-                self._scan_key(grimmory_id), filename, top_score=None, status=outcome_status,
+                self._scan_key(grimmory_id), filename, top_score=None, status=outcome_status, user_id=user_id,
             )
             return outcome_status
 
@@ -587,11 +593,15 @@ class ShelfWatchService:
             )
         else:
             outcome_status = 'suggested'
-            self._create_pending_suggestion(grimmory_book, filename, grimmory_id, matches, user_id=user_id)
+            if not self._create_pending_suggestion(
+                grimmory_book, filename, grimmory_id, matches, user_id=user_id,
+                watch_shelf=watch_shelf, destination_shelf=kobo_shelf,
+            ):
+                outcome_status = 'skipped_existing'
             # No shelf move — book stays on Up Next.
 
         self.database_service.upsert_shelf_watch_scan(
-            self._scan_key(grimmory_id), filename, top_score=top_score, status=outcome_status,
+            self._scan_key(grimmory_id), filename, top_score=top_score, status=outcome_status, user_id=user_id,
         )
         return outcome_status
 
@@ -806,8 +816,15 @@ class ShelfWatchService:
                 stats['skipped_existing'] += 1
                 continue
 
-            if self._is_throttled(source_id, now, rescan_window):
+            if self._is_throttled(source_id, now, rescan_window, user_id=user_id):
                 stats['skipped_throttled'] += 1
+                continue
+
+            watch = self.database_service.get_watch_suggestion(
+                watch_suggestion_key(self._source_name, source_id), user_id=user_id,
+            )
+            if watch and (watch.status == 'pending' or not watch.approval_consumed):
+                stats['skipped_existing' if watch.status == 'pending' else 'skipped_dismissed'] += 1
                 continue
 
             if candidate_pool is None:
@@ -882,7 +899,7 @@ class ShelfWatchService:
             outcome_status = 'ebook_only'
             self._create_ebook_only_for_reading(book, filename, source_id, user_id=user_id)
             self.database_service.upsert_shelf_watch_scan(
-                self._scan_key(source_id), filename, top_score=None, status=outcome_status,
+                self._scan_key(source_id), filename, top_score=None, status=outcome_status, user_id=user_id,
             )
             return outcome_status
 
@@ -901,7 +918,7 @@ class ShelfWatchService:
             outcome_status = 'suggested' if saved else 'skipped_dismissed'
 
         self.database_service.upsert_shelf_watch_scan(
-            self._scan_key(source_id), filename, top_score=top_score, status=outcome_status,
+            self._scan_key(source_id), filename, top_score=top_score, status=outcome_status, user_id=user_id,
         )
         return outcome_status
 
@@ -932,31 +949,23 @@ class ShelfWatchService:
                                   grimmory_id: str, matches: list,
                                   origin: str = 'shelf_watch',
                                   user_id: Optional[int] = None,
-                                  acquisition_request_id: Optional[int] = None) -> bool:
-        """Save a PendingSuggestion for the top match.
-
-        Returns True if saved, False if there was no bridge key or an
-        earlier suggestion for this same bridge key was already dismissed.
-        """
+                                  acquisition_request_id: Optional[int] = None,
+                                  watch_shelf: str | None = None,
+                                  destination_shelf: str | None = None) -> bool:
+        """Save the candidate snapshot against the reader's exact watched book."""
         top = matches[0]
         bridge_key = top.get('bridge_key') or top.get('audio_source_id') or ''
         log_prefix = 'Reading-watch' if origin == 'reading_watch' else 'Shelf-watch'
+        watch_key = watch_suggestion_key(self._source_name, grimmory_id)
         if not bridge_key:
             logger.warning(
                 f"{log_prefix}: cannot create suggestion for '{filename}' — top match has no bridge key"
             )
             return False
-
-        # save_pending_suggestion() overwrites status on an existing row, which used to
-        # resurrect a suggestion the user had already dismissed on the next periodic
-        # re-scan. A dismissed/ignored row still exists (suggestion_exists) but no
-        # longer comes back from get_pending_suggestion (pending-only) — that
-        # combination is the dismissal signal.
-        if (self.database_service.suggestion_exists(bridge_key, user_id=user_id)
-                and self.database_service.get_pending_suggestion(bridge_key, user_id=user_id) is None):
-            logger.info(
-                "%s: suggestion for '%s' was dismissed earlier; not re-suggesting (bridge_key=%s)",
-                log_prefix, filename, bridge_key,
+        if not watch_key:
+            logger.warning(
+                "%s: cannot create suggestion for '%s' — watched book has no usable %s id (id=%s)",
+                log_prefix, filename, self._source_name, grimmory_id,
             )
             return False
 
@@ -966,6 +975,8 @@ class ShelfWatchService:
             'grimmory_title': grimmory_book.get('title') or '',
             'source_name': self._source_name,
         }
+        if watch_shelf:
+            origin_payload.update(watch_shelf=watch_shelf, destination_shelf=destination_shelf)
         file_id = grimmory_book.get('sourceFileId')
         if file_id is None:
             file_id = grimmory_book.get('ebookFileId')
@@ -981,8 +992,13 @@ class ShelfWatchService:
             origin_payload['ebook_file_id'] = file_id
         if acquisition_request_id is not None:
             origin_payload['acquisition_request_id'] = acquisition_request_id
+            origin_payload['acquisition_review_audio'] = {
+                str(acquisition_request_id): [
+                    match.get('bridge_key') or match.get('audio_source_id') for match in matches
+                ],
+            }
         suggestion = PendingSuggestion(
-            source_id=bridge_key,
+            source_id=watch_key,
             title=top.get('audio_title') or grimmory_book.get('title') or '',
             author=top.get('audio_author') or self._extract_author(grimmory_book),
             cover_url=top.get('audio_cover_url') or '',
@@ -992,7 +1008,21 @@ class ShelfWatchService:
             origin=origin,
             origin_metadata_json=json.dumps(origin_payload),
         )
-        self.database_service.save_pending_suggestion(suggestion, user_id=user_id)
+        pending_before = None
+        if acquisition_request_id is not None:
+            pending_before = self.database_service.get_watch_suggestion(watch_key, user_id=user_id)
+        if not self.database_service.save_watch_suggestion(suggestion, user_id=user_id):
+            logger.info(
+                "%s: suggestion for '%s' was dismissed earlier; not re-suggesting (bridge_key=%s)",
+                log_prefix, filename, bridge_key,
+            )
+            return False
+        if pending_before is not None and pending_before.status == 'pending':
+            logger.info(
+                "%s: arrival added to the pending suggestion for '%s' (bridge_key=%s)",
+                log_prefix, filename, bridge_key,
+            )
+            return True
         logger.info(
             f"{log_prefix}: created suggestion for '{filename}' "
             f"(top_score={top.get('score')}, bridge_key={bridge_key})"
@@ -1044,11 +1074,11 @@ class ShelfWatchService:
             pass
         return False
 
-    def _is_throttled(self, grimmory_id: str, now: datetime, window: timedelta) -> bool:
+    def _is_throttled(self, grimmory_id: str, now: datetime, window: timedelta, user_id: int | None = None) -> bool:
         if window.total_seconds() <= 0:
             return False
         try:
-            scan = self.database_service.get_shelf_watch_scan(self._scan_key(grimmory_id))
+            scan = self.database_service.get_shelf_watch_scan(self._scan_key(grimmory_id), user_id=user_id)
         except Exception:
             return False
         if not scan or not scan.last_scan_at:

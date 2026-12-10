@@ -374,16 +374,10 @@
         const hasStoryteller = !!document.getElementById('selected_storyteller_uuid').value;
         const audioOnly = document.getElementById('selected_audio_only').value === 'true';
         const review = activeTab === 'search' && views.search?.mode === 'review' ? views.search : null;
-        const blockedReview = review && (!watchReviewCanQueue(review, selectedSearchIndex) || !hasEbook || audioOnly);
+        const blockedReview = review && (!review.audiobooks[selectedSearchIndex] || !hasEbook || audioOnly);
         document.getElementById('addToQueueBtn').disabled = editionSelectionPending || blockedReview || !(hasEbook || hasStoryteller || (audioOnly && hasAudio));
     }
 
-
-    function watchReviewCanQueue(view, index) {
-        const originalIndex = view.audiobooks.findIndex(book =>
-            (book.source === 'ABS' ? String(book.source_id) : book.source.toLowerCase() + ':' + book.source_id) === view.review_source_id);
-        return originalIndex >= 0 && index === originalIndex;
-    }
 
     function clearSelectedStorytellerCards() {
         document.querySelectorAll('#storytellerCardGrid .st-card').forEach((card) => card.classList.remove('selected'));
@@ -788,6 +782,12 @@
                 const ebook = view.ebooks[0];
                 const label = card.querySelector('.ebook-edition-label');
                 if (label) label.textContent = ebook.name;
+                if (ebook.series_name) {
+                    const series = document.createElement('div');
+                    series.className = 'ebook-subtitle';
+                    series.textContent = ebook.series_name + (ebook.series_index != null ? ` #${ebook.series_index}` : '');
+                    card.appendChild(series);
+                }
                 card.onclick = () => selectEbookCard(card, ebook.name, ebook.display_name, ebook.source, ebook.source_id, ebook.path, ebook.source_file_id);
             }
             grid.appendChild(card);
@@ -798,10 +798,7 @@
             const only = grid.querySelector('.ebook-card:not(.audio-only-card)');
             if (only) only.click();
         }
-        if (watchReview) {
-            const blocked = !watchReviewCanQueue(view, index);
-            setFeedback(blocked ? {{ _('Alternative audiobook approval is not available in watch review yet. The original suggestion has not been changed.')|tojson }} : '', blocked);
-        }
+        if (watchReview) setFeedback('', false);
         updateAddButton();
     }
 

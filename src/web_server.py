@@ -1291,9 +1291,7 @@ from src.web import shelf_watch_service as _shelf_watch_service
 _shelf_watch_service._WEB_MODULE = sys.modules[__name__]
 from src.web.shelf_watch_service import (
     _shelf_watch_clients_for,
-    _queue_item_shelf_watch_metadata,
     _watch_library_key,
-    _is_other_book_in_watched_library,
     _watch_suggestion_review,
     _complete_shelf_watch_approval,
 )

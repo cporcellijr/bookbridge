@@ -162,7 +162,7 @@ class TestResolution(LinkingBase):
         self.refresh()
         self.assertEqual(self.row(row["id"])["status"], "needs_look")
         self.assertIsNone(self.db.get_pending_suggestion("booklore:42", user_id=self.user.id))
-        suggestion = self.db.get_pending_suggestion("bookorbit:42", user_id=self.user.id)
+        suggestion = self.db.get_watch_suggestion("watch:bookorbit:2167", user_id=self.user.id)
         self.assertIsNotNone(suggestion)
         self.assertEqual(suggestion.source, "bookorbit")
 
@@ -188,9 +188,9 @@ class TestResolution(LinkingBase):
         self.assertEqual(saved["status"], "needs_look")
         self.assertIsNone(saved["linked_abs_id"])
         self.assertIsNone(self.db.get_book("bookorbit:1"))
-        suggestion = self.db.get_pending_suggestion("bookorbit:1", user_id=self.user.id)
+        suggestion = self.db.get_watch_suggestion("watch:bookorbit:2167", user_id=self.user.id)
         self.assertEqual(suggestion.origin, "reading_watch")
-        self.assertIsNone(self.db.get_pending_suggestion("bookorbit:1", user_id=self.admin.id))
+        self.assertIsNone(self.db.get_watch_suggestion("watch:bookorbit:2167", user_id=self.admin.id))
         self.assertTrue(any("sent to Discover review" in line for line in logs.output))
 
     def scan_scores(self, *scores):
@@ -213,7 +213,7 @@ class TestResolution(LinkingBase):
         saved = self.row(row["id"])
         self.assertEqual((saved["status"], saved["linked_abs_id"], saved["arrived_source_id"]),
                          ("paired", "bookorbit:6099", "6099"))
-        self.assertIsNone(self.db.get_pending_suggestion("bookorbit:6099", user_id=self.user.id))
+        self.assertIsNone(self.db.get_watch_suggestion("watch:bookorbit:2167", user_id=self.user.id))
         self.assertTrue(any("paired BookOrbit audiobook 6099 with ebook 2167 (via auto-match score 98" in line
                             for line in logs.output))
 
@@ -223,7 +223,7 @@ class TestResolution(LinkingBase):
         self.refresh()
         self.assertEqual(self.row(row["id"])["status"], "needs_look")
         self.assertIsNone(self.db.get_book("bookorbit:6099"))
-        self.assertIsNotNone(self.db.get_pending_suggestion("bookorbit:6099", user_id=self.user.id))
+        self.assertIsNotNone(self.db.get_watch_suggestion("watch:bookorbit:2167", user_id=self.user.id))
 
     def test_top_below_threshold_goes_to_review(self):
         row = self.add_row()
@@ -231,7 +231,7 @@ class TestResolution(LinkingBase):
         self.refresh()
         self.assertEqual(self.row(row["id"])["status"], "needs_look")
         self.assertIsNone(self.db.get_book("bookorbit:6099"))
-        self.assertIsNotNone(self.db.get_pending_suggestion("bookorbit:6099", user_id=self.user.id))
+        self.assertIsNotNone(self.db.get_watch_suggestion("watch:bookorbit:2167", user_id=self.user.id))
 
     def test_arrived_unpaired_row_is_rechecked_at_most_every_ten_minutes(self):
         waiting = self.add_row(remote_id="11")

@@ -41,6 +41,8 @@ def match():
         return web._legacy_search_redirect()
 
     if web.request.method == 'POST':
+        if (web.request.form.get('watch_review_source_id') or '').strip():
+            return "Submit watch reviews through the match queue", 409
         abs_id = (web.request.form.get('audiobook_id') or '').strip()
         audio_source = (web.request.form.get('audio_source') or ('ABS' if abs_id else '')).strip() or None
         audio_source_id = (web.request.form.get('audio_source_id') or abs_id).strip() or None

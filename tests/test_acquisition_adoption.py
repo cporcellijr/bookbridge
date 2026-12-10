@@ -405,7 +405,8 @@ class TestPairing(AdoptionBase):
             self.refresh()
         row = self.assert_no_pairing()
         self.assertIsNone(row["partner_source_id"])
-        self.assertIsNotNone(self.db.get_pending_suggestion("bookorbit:6099", user_id=self.user.id))
+        self.assertIsNotNone(self.db.get_watch_suggestion("watch:bookorbit:2167", user_id=self.user.id))
+        self.assertIsNone(self.db.get_watch_suggestion("watch:bookorbit:2168", user_id=self.user.id))
         self.assertTrue(any("has no unique ebook match (2 eligible of 2 ebooks" in line and "left for review" in line
                             for line in logs.output))
 
@@ -415,7 +416,7 @@ class TestPairing(AdoptionBase):
         self.serve(_item(31, seriesName="Saga", seriesIndex=2))
         self.refresh()
         self.assert_no_pairing()
-        self.assertIsNotNone(self.db.get_pending_suggestion("bookorbit:6099", user_id=self.user.id))
+        self.assertIsNotNone(self.db.get_watch_suggestion("watch:bookorbit:2167", user_id=self.user.id))
 
     def test_ebook_already_mapped_with_audio_is_excluded(self):
         self.save_mapping(
@@ -476,7 +477,7 @@ class TestPairing(AdoptionBase):
         self.assertEqual(row["status"], "needs_look")
         self.assertIsNone(row["linked_abs_id"])
         self.assertIsNone(self.db.get_pending_suggestion("booklore:42", user_id=self.user.id))
-        suggestion = self.db.get_pending_suggestion("bookorbit:42", user_id=self.user.id)
+        suggestion = self.db.get_watch_suggestion("watch:bookorbit:2167", user_id=self.user.id)
         self.assertIsNotNone(suggestion)
         self.assertEqual([(m["audio_source"], m["audio_source_id"]) for m in json.loads(suggestion.matches_json)],
                          [("BookOrbit", "42")])
@@ -505,18 +506,17 @@ class TestPairing(AdoptionBase):
     def test_ambiguous_unabridged_audio_arrivals_go_to_review(self):
         row = self._ambiguous_audio(audio_title="Example Book (Unabridged)")
         self.assertEqual(row["status"], "needs_look")
-        for book_id in (7001, 7002):
-            self.assertIsNotNone(self.db.get_pending_suggestion(f"bookorbit:{book_id}", user_id=self.user.id))
+        suggestion = self.db.get_watch_suggestion("watch:bookorbit:2167", user_id=self.user.id)
+        self.assertEqual([m["audio_source_id"] for m in suggestion.matches], ["7001", "7002"])
 
     def test_ambiguous_audio_arrivals_offer_each_bookorbit_candidate_for_review(self):
         row = self._ambiguous_audio()
         self.assertEqual(row["status"], "needs_look")
         self.assertIsNone(row["linked_abs_id"])
         self.assertIsNone(row["arrived_source_id"])
-        for book_id in (7001, 7002):
-            suggestion = self.db.get_pending_suggestion(f"bookorbit:{book_id}", user_id=self.user.id)
-            self.assertIsNotNone(suggestion)
-            self.assertEqual(json.loads(suggestion.matches_json)[0]["audio_source_id"], str(book_id))
+        suggestion = self.db.get_watch_suggestion("watch:bookorbit:2167", user_id=self.user.id)
+        self.assertEqual([m["audio_source_id"] for m in suggestion.matches], ["7001", "7002"])
+        self.assertEqual(len(self.db.get_all_pending_suggestions(user_id=self.user.id)), 1)
         self.assertEqual(self.db.get_all_books(), [])
 
     def test_unusable_matched_book_id_still_offers_ambiguous_candidates(self):
@@ -524,20 +524,31 @@ class TestPairing(AdoptionBase):
         row = self._ambiguous_audio(42)
         self.assertEqual(row["status"], "needs_look")
         self.assertIsNone(row["arrived_source_id"])
-        self.assertIsNotNone(self.db.get_pending_suggestion("bookorbit:7001", user_id=self.user.id))
-        self.assertIsNotNone(self.db.get_pending_suggestion("bookorbit:7002", user_id=self.user.id))
-        self.assertIsNone(self.db.get_pending_suggestion("bookorbit:42", user_id=self.user.id))
+        suggestion = self.db.get_watch_suggestion("watch:bookorbit:2167", user_id=self.user.id)
+        self.assertEqual([m["audio_source_id"] for m in suggestion.matches], ["7001", "7002"])
+
+    def _approve_selected(self, user_id=None):
+        uid = user_id if user_id is not None else self.user.id
+        key = "watch:bookorbit:2167"
+        suggestion = self.db.get_watch_suggestion(key, user_id=uid)
+        metadata = suggestion.origin_metadata
+        self.assertTrue(self.db.set_watch_suggestion_status(key, "dismissed", user_id=uid, approved={
+            "bridge_key": "bookorbit:7002", "audio_source": "BookOrbit", "audio_source_id": "7002",
+            "audio_provider_book_id": "7002", "audio_provider_file_id": None,
+            "ebook_source": "BookOrbit", "ebook_source_id": metadata["grimmory_id"],
+            "ebook_source_file_id": metadata.get("ebook_file_id"), "ebook_filename": metadata["grimmory_filename"],
+        }))
 
     def test_ambiguous_adopted_review_approval_reconciles_selected_audio(self):
         row = self._ambiguous_audio()
         self.assertEqual(row["status"], "needs_look")
         self.save_mapping(
             "bookorbit:7002", sync_mode="audiobook", audio_source="BookOrbit", audio_source_id="7002",
-            ebook_filename="Example Book.epub", ebook_source="BookOrbit", ebook_source_id="2167")
+            ebook_filename="2167.epub", ebook_source="BookOrbit", ebook_source_id="2167")
         self.age(row["id"])
         self.refresh()
         self.assertEqual(self.rows()[0]["status"], "needs_look")
-        self.db.dismiss_suggestion("bookorbit:7002", user_id=self.user.id)
+        self._approve_selected()
         self.age(row["id"])
         self.refresh()
         [updated] = self.rows()
@@ -550,7 +561,7 @@ class TestPairing(AdoptionBase):
         self.save_mapping(
             "bookorbit:7002", audio_source="BookOrbit", audio_source_id="7002",
             ebook_filename="2167.epub", ebook_source="BookOrbit", ebook_source_id="2167")
-        self.db.dismiss_suggestion("bookorbit:7002", user_id=self.user.id)
+        self._approve_selected()
         self.bo.search_ebooks.return_value = []
         self.bo.search_audiobooks.return_value = []
         self.bo.search_ebooks.reset_mock()
@@ -566,12 +577,13 @@ class TestPairing(AdoptionBase):
     def test_another_requests_review_cannot_complete_an_ambiguous_arrival(self):
         row = self._ambiguous_audio()
         other = self.add_row(remote_id="other", status="paired", linked_abs_id="bookorbit:7002")
-        suggestion = self.db.get_pending_suggestion("bookorbit:7002", user_id=self.user.id)
+        suggestion = self.db.get_watch_suggestion("watch:bookorbit:2167", user_id=self.user.id)
         metadata = suggestion.origin_metadata
         metadata["acquisition_request_id"] = other["id"]
+        metadata["acquisition_review_audio"] = {str(other["id"]): ["bookorbit:7002"]}
         suggestion.origin_metadata_json = json.dumps(metadata)
         self.db.save_pending_suggestion(suggestion, user_id=self.user.id)
-        self.db.dismiss_suggestion("bookorbit:7002", user_id=self.user.id)
+        self._approve_selected()
         self.save_mapping(
             "bookorbit:7002", audio_source="BookOrbit", audio_source_id="7002",
             ebook_filename="2167.epub", ebook_source="BookOrbit", ebook_source_id="2167")
@@ -581,11 +593,12 @@ class TestPairing(AdoptionBase):
 
     def test_another_users_approval_cannot_complete_an_ambiguous_arrival(self):
         row = self._ambiguous_audio()
-        original = self.db.get_pending_suggestion("bookorbit:7002", user_id=self.user.id)
+        original = self.db.get_watch_suggestion("watch:bookorbit:2167", user_id=self.user.id)
         self.db.save_pending_suggestion(PendingSuggestion(
-            source_id="bookorbit:7002", title=original.title, source="bookorbit", status="dismissed", origin="reading_watch",
+            source_id="watch:bookorbit:2167", title=original.title, source="bookorbit", status="pending", origin="reading_watch",
             matches_json=original.matches_json, origin_metadata_json=original.origin_metadata_json,
         ), user_id=self.admin.id)
+        self._approve_selected(self.admin.id)
         self.save_mapping(
             "bookorbit:7002", audio_source="BookOrbit", audio_source_id="7002",
             ebook_filename="2167.epub", ebook_source="BookOrbit", ebook_source_id="2167")
@@ -598,7 +611,7 @@ class TestPairing(AdoptionBase):
         self.save_mapping(
             "bookorbit:7002", audio_source="BookOrbit", audio_source_id="7002",
             ebook_filename="Other.epub", ebook_source="BookOrbit", ebook_source_id="999")
-        self.db.dismiss_suggestion("bookorbit:7002", user_id=self.user.id)
+        self._approve_selected()
         self.age(row["id"])
         self.refresh()
         self.assertEqual(self.db.get_acquisition_request(self.user.id, row["id"])["status"], "needs_look")
@@ -608,7 +621,7 @@ class TestPairing(AdoptionBase):
         self.save_mapping(
             "bookorbit:7002", sync_mode="audiobook", audio_source="BookOrbit", audio_source_id="7002",
             ebook_filename="Example Book.epub", ebook_source="BookOrbit", ebook_source_id="2167")
-        self.db.ignore_suggestion("bookorbit:7002", user_id=self.user.id)
+        self.db.set_watch_suggestion_status("watch:bookorbit:2167", "ignored", user_id=self.user.id)
         self.age(row["id"])
         self.refresh()
         self.assertEqual(self.rows()[0]["status"], "needs_look")
@@ -639,7 +652,7 @@ class TestPairing(AdoptionBase):
         self.age(row["id"])
         self.refresh()
         self.assertEqual(self.rows()[0]["status"], "needs_look")
-        self.assertIsNotNone(self.db.get_pending_suggestion("bookorbit:7002", user_id=self.user.id))
+        self.assertIsNotNone(self.db.get_watch_suggestion("watch:bookorbit:2167", user_id=self.user.id))
 
     def test_review_approval_completes_an_adopted_row(self):
         twins = [_ebook(2167), _ebook(2168)]

@@ -11,9 +11,13 @@ from src.services.shelf_watch_service import ShelfWatchService
 
 
 def _svc(source_name='BookOrbit', env_prefix='BOOKORBIT'):
+    db = MagicMock()
+    db.promote_watch_suggestion.return_value = False
+    db.get_watch_suggestion.return_value = None
+    db.save_watch_suggestion.return_value = True
     return ShelfWatchService(
         booklore_client=MagicMock(),
-        database_service=MagicMock(),
+        database_service=db,
         book_mapping_service=MagicMock(),
         source_name=source_name,
         env_prefix=env_prefix,
@@ -90,7 +94,7 @@ def test_missing_shelf_warning_names_bookorbit(caplog):
 def test_pending_suggestion_carries_source_name():
     svc = _svc()
     captured = {}
-    svc.database_service.save_pending_suggestion.side_effect = lambda s, **_kw: captured.update(s=s)
+    svc.database_service.save_watch_suggestion.side_effect = lambda s, **_kw: captured.update(s=s) or True
     matches = [{
         "bridge_key": "abs-1", "audio_source": "ABS", "audio_source_id": "abs-1",
         "audio_title": "T", "audio_author": "A", "audio_cover_url": "", "score": 70,
@@ -115,7 +119,7 @@ def test_watch_suggestion_records_provider_file_identity():
             {"title": "Book", **metadata}, "Book.epub", "5",
             [{"bridge_key": "abs-1", "audio_source": "ABS", "audio_source_id": "abs-1", "score": 70}],
         )
-        suggestion = svc.database_service.save_pending_suggestion.call_args.args[0]
+        suggestion = svc.database_service.save_watch_suggestion.call_args.args[0]
         assert json.loads(suggestion.origin_metadata_json)["ebook_file_id"] == 42
 
 
@@ -146,6 +150,10 @@ def _same_entry_svc(source_name='BookOrbit', env_prefix='BOOKORBIT', info=None, 
         book_mapping_service=bms, source_name=source_name, env_prefix=env_prefix,
         suggestions_service_factory=MagicMock(return_value=suggestions),
     )
+    svc.database_service.promote_watch_suggestion.return_value = False
+    svc.database_service.get_watch_suggestion.return_value = None
+    svc.database_service.promote_watch_suggestion.return_value = False
+    svc.database_service.get_watch_suggestion.return_value = None
     client = MagicMock()
     if info_exc:
         client.get_audiobook_info.side_effect = info_exc

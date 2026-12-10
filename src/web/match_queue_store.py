@@ -172,9 +172,26 @@ def _match_queue_add(item: dict, *, idempotent: bool = False, watch_only_ebook: 
         bridge_key = scoped_item.get('bridge_key')
         for index, existing in enumerate(items):
             existing_key = existing.get('bridge_key') or (existing.get('abs_id') if idempotent else None)
-            if not bridge_key or existing_key != bridge_key:
-                continue
             if not _match_queue_item_visible(existing, user_id, include_legacy):
+                continue
+            review_id = scoped_item.get('watch_review_source_id')
+            existing_review = existing.get('watch_review_source_id')
+            if review_id and existing_review:
+                # Legacy queued reviews may still name the old audio-keyed row.
+                def watch_key(item):
+                    from src.utils.ebook_sources import watch_suggestion_key
+                    return watch_suggestion_key(item.get('ebook_source'), item.get('ebook_source_id'))
+
+                if watch_key(existing) == watch_key(scoped_item):
+                    if existing_key == bridge_key and _same_watch_review_pairing(existing, scoped_item):
+                        if existing_review == review_id and existing.get('watch_review_id') == scoped_item.get('watch_review_id'):
+                            return True
+                        items[index] = dict(existing, watch_review_source_id=review_id, watch_review_id=scoped_item.get('watch_review_id'))
+                        return True if _write_match_queue_unlocked(items) else None
+                    return False
+                if existing_key == bridge_key:
+                    return False
+            if not bridge_key or existing_key != bridge_key:
                 continue
             if not idempotent or not _same_watch_review_pairing(existing, scoped_item, watch_only_ebook=watch_only_ebook):
                 return False
@@ -183,6 +200,7 @@ def _match_queue_add(item: dict, *, idempotent: bool = False, watch_only_ebook: 
             if existing.get('watch_review_source_id') == scoped_item.get('watch_review_source_id'):
                 return True
             items[index] = dict(existing, watch_review_source_id=scoped_item['watch_review_source_id'],
+                                watch_review_id=scoped_item.get('watch_review_id'),
                                 ebook_source=scoped_item['ebook_source'], ebook_source_path='',
                                 ebook_source_file_id=scoped_item.get('ebook_source_file_id'))
             return True if _write_match_queue_unlocked(items) else None

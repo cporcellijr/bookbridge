@@ -229,14 +229,16 @@ class TestShelveMatchedEbook(unittest.TestCase):
         self.booklore.remove_from_shelf.assert_not_called()
 
     def test_remove_only_same_shelf_is_a_successful_noop(self):
-        metadata = {"grimmory_filename": "book.epub"}
+        metadata = {"grimmory_id": "23", "grimmory_filename": "book.epub"}
         with patch(
             "src.web.shelf_watch_service._shelf_watch_clients_for", return_value=(self.booklore, "Kobo", "Kobo")
         ):
-            self.assertTrue(web_server._complete_shelf_watch_approval(metadata, remove_only=True))
+            self.assertTrue(web_server._complete_shelf_watch_approval(metadata))
 
         self.booklore.remove_from_shelf.assert_not_called()
         self.booklore.move_between_shelves.assert_not_called()
+        self.booklore.add_book_id_to_shelf.assert_not_called()
+        self.booklore.remove_book_id_from_shelf.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -166,12 +166,77 @@ class TestProducers(OwnerDbBase):
         )
         matches = [{"bridge_key": "abs:1", "audio_title": "T", "audio_source": "ABS"}]
         self.assertTrue(svc._create_pending_suggestion({"title": "T"}, "f.epub", "g1", matches, user_id=self.bob.id))
-        self.assertIsNotNone(self.db.get_pending_suggestion("abs:1", user_id=self.bob.id))
-        self.assertIsNone(self.db.get_pending_suggestion("abs:1", user_id=self.alice.id))
+        self.assertIsNotNone(self.db.get_watch_suggestion("watch:booklore:g1", user_id=self.bob.id))
+        self.assertIsNone(self.db.get_watch_suggestion("watch:booklore:g1", user_id=self.alice.id))
         # A dismissal by bob suppresses re-suggesting for bob only.
-        self.db.dismiss_suggestion("abs:1", user_id=self.bob.id)
+        self.db.set_watch_suggestion_status("watch:booklore:g1", "dismissed", user_id=self.bob.id)
         self.assertFalse(svc._create_pending_suggestion({"title": "T"}, "f.epub", "g1", matches, user_id=self.bob.id))
         self.assertTrue(svc._create_pending_suggestion({"title": "T"}, "f.epub", "g1", matches, user_id=self.alice.id))
+
+
+class TestWatchIdentity(OwnerDbBase):
+    def watch(self, uid, book_id, origin="reading_watch", status="pending", source_id=None):
+        key = f"watch:bookorbit:{book_id}"
+        return self.db.save_watch_suggestion(PendingSuggestion(
+            source_id=source_id or key, title="Same audio", origin=origin, status=status,
+            matches_json=json.dumps([{"bridge_key": "bookorbit:9", "audio_source": "BookOrbit",
+                                      "audio_source_id": "9", "score": 89}]),
+            origin_metadata_json=json.dumps({"source_name": "BookOrbit", "grimmory_id": book_id,
+                                             "grimmory_filename": f"{book_id}.epub"}),
+        ), user_id=uid)
+
+    def test_distinct_ebooks_same_audio_and_same_ebook_two_watchers(self):
+        uid = self.alice.id
+        self.assertTrue(self.watch(uid, "10"))
+        self.assertTrue(self.watch(uid, "11"))
+        first = self.db.get_watch_suggestion("watch:bookorbit:10", user_id=uid)
+        self.assertTrue(self.db.promote_watch_suggestion("watch:bookorbit:10", "Up Next", "Kobo", user_id=uid))
+        self.assertTrue(self.watch(uid, "10", origin="shelf_watch"))
+        rows = self.db.get_all_pending_suggestions(user_id=uid)
+        self.assertEqual({r.watch_key for r in rows}, {"watch:bookorbit:10", "watch:bookorbit:11"})
+        with self.db.get_session() as session:
+            self.assertEqual(session.query(PendingSuggestion).filter_by(user_id=uid).count(), 2)
+        promoted = self.db.get_watch_suggestion("watch:bookorbit:10", user_id=uid)
+        self.assertEqual((promoted.id, promoted.matches, promoted.origin), (first.id, first.matches, "shelf_watch"))
+        self.assertEqual(promoted.origin_metadata["watch_shelf"], "Up Next")
+        self.assertTrue(self.watch(self.bob.id, "10"))
+        self.assertTrue(self.db.set_watch_suggestion_status("watch:bookorbit:10", "ignored", user_id=uid))
+        self.assertFalse(self.watch(uid, "10"))
+        self.assertEqual(self.db.get_watch_suggestion("watch:bookorbit:10", user_id=self.bob.id).status, "pending")
+
+    def test_legacy_dismissed_and_ignored_do_not_resurrect(self):
+        for book_id, status in (("10", "dismissed"), ("11", "ignored")):
+            self.db.save_pending_suggestion(PendingSuggestion(
+                source_id=f"bookorbit:{book_id}", title="Legacy", origin="shelf_watch", status=status,
+                origin_metadata_json=json.dumps({"source_name": "BookOrbit", "grimmory_id": book_id}),
+            ), user_id=self.alice.id)
+            self.assertFalse(self.watch(self.alice.id, book_id))
+            row = self.db.get_watch_suggestion(f"watch:bookorbit:{book_id}", user_id=self.alice.id)
+            self.assertEqual(row.status, status)
+        self.assertEqual(self.db.get_all_pending_suggestions(user_id=self.alice.id), [])
+
+    def test_ordinary_audio_key_does_not_overwrite_or_dismiss_legacy_watch(self):
+        uid = self.alice.id
+        legacy = self.db.save_pending_suggestion(PendingSuggestion(
+            source_id="bookorbit:9", title="Watched", origin="shelf_watch",
+            origin_metadata_json=json.dumps({"source_name": "BookOrbit", "grimmory_id": "10"}),
+        ), user_id=uid)
+        ordinary = self.save(uid, "bookorbit:9", title="Ordinary")
+        self.assertNotEqual(legacy.id, ordinary.id)
+        self.assertEqual(self.db.get_pending_suggestion("bookorbit:9", user_id=uid).id, ordinary.id)
+        self.assertTrue(self.db.dismiss_suggestion("bookorbit:9", user_id=uid))
+        self.assertIsNone(self.db.get_pending_suggestion("bookorbit:9", user_id=uid))
+        self.assertEqual(self.db.get_watch_suggestion("watch:bookorbit:10", user_id=uid).status, "pending")
+        self.assertEqual(self.db.clear_stale_suggestions(user_id=uid), 0)
+        self.assertEqual(self.db.get_watch_suggestion("watch:bookorbit:10", user_id=uid).id, legacy.id)
+
+    def test_throttle_is_reader_scoped(self):
+        self.db.upsert_shelf_watch_scan("bookorbit:10", "10.epub", 89, "suggested", user_id=self.alice.id)
+        self.assertIsNotNone(self.db.get_shelf_watch_scan("bookorbit:10", user_id=self.alice.id))
+        self.assertIsNone(self.db.get_shelf_watch_scan("bookorbit:10", user_id=self.bob.id))
+        self.db.upsert_shelf_watch_scan("bookorbit:10", "10.epub", 80, "suggested", user_id=self.bob.id)
+        self.db.delete_shelf_watch_scan("bookorbit:10", user_id=self.alice.id)
+        self.assertEqual(self.db.get_shelf_watch_scan("bookorbit:10", user_id=self.bob.id).last_top_score, 80)
 
 
 class TestScanScoping(OwnerDbBase):
@@ -219,7 +284,8 @@ class TestWebReaders(OwnerDbBase):
         self.app.config["LOGIN_DISABLED"] = True
         self.save(self.alice.id, "mine", title="Alice's")
         self.save(self.bob.id, "theirs", title="Bob's")
-        self.save(self.bob.id, "shared-key", title="Bob shared", origin="shelf_watch")
+        self.save(self.bob.id, "shared-key", title="Bob shared", origin="shelf_watch",
+                  origin_metadata_json=json.dumps({"source_name": "BookOrbit", "grimmory_id": "25"}))
 
     def test_json_routes_read_and_write_only_the_acting_users_rows(self):
         with self.app.test_request_context(), \
@@ -233,14 +299,14 @@ class TestWebReaders(OwnerDbBase):
         self.assertIsNotNone(self.db.get_pending_suggestion("theirs", user_id=self.bob.id))
 
     def test_watch_review_lookup_ignores_other_readers_rows(self):
-        item = {"bridge_key": "shared-key"}
         with self.app.test_request_context(), \
                 patch.object(self.web, "database_service", self.db):
-            with patch.object(self.web, "get_current_user_id", return_value=self.bob.id):
-                self.assertIsNotNone(self.web._queue_item_shelf_watch_metadata(item))
+            self.assertIsNotNone(self.db.get_watch_suggestion("shared-key", user_id=self.bob.id))
             with patch.object(self.web, "get_current_user_id", return_value=self.alice.id):
-                self.assertIsNone(self.web._queue_item_shelf_watch_metadata(item))
+                self.assertIsNone(self.db.get_watch_suggestion("watch:bookorbit:25", user_id=self.alice.id))
                 self.assertIsNone(self.web._watch_suggestion_review("shared-key"))
+                self.assertEqual(self.web.dismiss_suggestion("watch:bookorbit:25")[1], 404)
+                self.assertEqual(self.web.ignore_suggestion("watch:bookorbit:25")[1], 404)
 
 
 if __name__ == "__main__":

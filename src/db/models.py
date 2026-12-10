@@ -794,6 +794,26 @@ class PendingSuggestion(Base):
             return {}
 
     @property
+    def watch_key(self) -> str | None:
+        from src.utils.ebook_sources import WATCH_SUGGESTION_ORIGINS, watch_suggestion_key
+        if self.origin not in WATCH_SUGGESTION_ORIGINS:
+            return None
+        metadata = self.origin_metadata
+        if isinstance(metadata, dict):
+            return watch_suggestion_key(metadata.get('source_name') or 'BookLore', metadata.get('grimmory_id'))
+        return None
+
+    @property
+    def approval_consumed(self) -> bool:
+        """True for a watch row retired by an approved mapping, as opposed to a user dismissal."""
+        return (self.status == 'dismissed' and self.watch_key is not None
+                and isinstance(self.origin_metadata, dict) and 'watch_approval' in self.origin_metadata)
+
+    @property
+    def action_source_id(self) -> str:
+        return self.watch_key or self.source_id
+
+    @property
     def audiobook_count(self):
         """Count only audiobook matches, excluding ebook entries."""
         return sum(1 for m in self.matches if m.get('source') != 'ebook')

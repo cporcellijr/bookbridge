@@ -160,32 +160,23 @@ def suggestions_page():
         elif action == 'add_to_queue':
             review_id = (web.request.form.get('watch_review_source_id') or '').strip()
             if review_id:
-                # Until watch suggestions have their own approval identity, only the
-                # original audio key can safely finish this suggestion.
-                review = web._watch_suggestion_review(review_id)
-                ebook = review[1][0] if review and review[1] else None
-                audio = next((ab for ab in review[0]
-                              if web._build_bridge_key(ab.source, ab.source_id) == review_id), None) if review else None
-                if not ebook or not audio:
+                from src.web.shelf_watch_service import watch_queue_ebook
+
+                pending = web.database_service.get_watch_suggestion(review_id, user_id=web.get_current_user_id())
+                review = web._watch_suggestion_review(review_id, enrich=False)
+                if not pending or pending.status != 'pending' or not review or not review[1]:
                     return web.jsonify({'error': 'watch_review_queue_unavailable'}), 409
                 # Mismatched providers are a review conflict, not a generic form error.
                 submitted_source = web.request.form.get('ebook_source') or web.request.form.get('source_type')
-                if web.normalize_ebook_source(submitted_source) != ebook.source:
+                if web.normalize_ebook_source(submitted_source) != review[1][0].source:
                     return web.jsonify({'error': 'watch_review_queue_unavailable'}), 409
                 queue_item = web._queue_item_from_match_form(clients, watch_review=True)
-                if (not queue_item
-                        or queue_item['bridge_key'] != review_id
-                        or queue_item['audio_source'] != audio.source
-                        or str(queue_item['audio_source_id']) != str(audio.source_id)
-                        or str(queue_item.get('audio_provider_book_id') or '') != str(audio.provider_book_id or audio.source_id)
-                        or str(queue_item.get('audio_provider_file_id') or '') != str(audio.provider_file_id or '')
-                        or web.normalize_ebook_source(queue_item['ebook_source']) != ebook.source
-                        or str(queue_item['ebook_source_id']) != str(ebook.source_id)
-                        or queue_item['ebook_filename'] != ebook.name
-                        or str(web.request.form.get('ebook_source_file_id') or '') != str(ebook.source_file_id or '')):
+                ebook = watch_queue_ebook(queue_item, review)
+                if not ebook:
                     return web.jsonify({'error': 'watch_review_queue_unavailable'}), 409
                 queue_item.update(
-                    watch_review_source_id=review_id,
+                    watch_review_source_id=pending.action_source_id,
+                    watch_review_id=pending.id,
                     ebook_source=ebook.source,
                     ebook_source_id=str(ebook.source_id),
                     ebook_source_path='',
@@ -575,7 +566,7 @@ def get_suggestions():
     companion_keys = web.database_service.get_companion_suggestion_keys(uid)
     result = []
     for s in suggestions:
-        if isinstance(companion_keys, set) and s.source_id in companion_keys:
+        if not s.watch_key and isinstance(companion_keys, set) and s.source_id in companion_keys:
             continue
         try:
             matches = web.json.loads(s.matches_json) if s.matches_json else []
@@ -584,7 +575,7 @@ def get_suggestions():
 
         result.append({
             "id": s.id,
-            "source_id": s.source_id,
+            "source_id": s.action_source_id,
             "title": s.title,
             "author": s.author,
             "cover_url": s.cover_url,
@@ -596,14 +587,20 @@ def get_suggestions():
 
 def dismiss_suggestion(source_id):
     web = _web_server()
-    if web.database_service.dismiss_suggestion(source_id, user_id=web.get_current_user_id()):
+    uid = web.get_current_user_id()
+    updated = (web.database_service.set_watch_suggestion_status(source_id, 'dismissed', user_id=uid)
+               if source_id.startswith('watch:') else web.database_service.dismiss_suggestion(source_id, user_id=uid))
+    if updated:
         return web.jsonify({"success": True})
     return web.jsonify({"success": False, "error": "Not found"}), 404
 
 
 def ignore_suggestion(source_id):
     web = _web_server()
-    if web.database_service.ignore_suggestion(source_id, user_id=web.get_current_user_id()):
+    uid = web.get_current_user_id()
+    updated = (web.database_service.set_watch_suggestion_status(source_id, 'ignored', user_id=uid)
+               if source_id.startswith('watch:') else web.database_service.ignore_suggestion(source_id, user_id=uid))
+    if updated:
         return web.jsonify({"success": True})
     return web.jsonify({"success": False, "error": "Not found"}), 404
 
