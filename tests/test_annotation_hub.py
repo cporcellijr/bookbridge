@@ -769,6 +769,131 @@ class TestBookOrbitSiblingDiscovery(unittest.TestCase):
         self.assertEqual([len(b["changes"]) for b in books], [30, 20])
 
 
+class TestBookOrbitReadalongDiscovery(unittest.TestCase):
+    """A read-along EPUB sits on the reader's BookOrbit audio entry, under its own hash
+    that nothing links to the book, so its highlights were never asked for (#654)."""
+
+    PRIMARY, READALONG = "1" * 32, "4" * 32
+    ABS_ID = "bookorbit:6374"
+
+    def setUp(self):
+        import time as _time
+        from src.db.database_service import DatabaseService
+        from src.db.models import Book, State
+        self.temp_dir = tempfile.mkdtemp()
+        self.db = DatabaseService(str(Path(self.temp_dir) / "test.db"))
+        self.addCleanup(self.db.db_manager.close)
+        self.reader = self.db.create_user("reader", "pw", role="user")
+        self.db.save_book(Book(abs_id=self.ABS_ID, abs_title="Book", ebook_filename="Book.epub",
+                               original_ebook_filename="Book.epub", ebook_source="BookOrbit",
+                               ebook_source_id="6369", kosync_doc_id=self.PRIMARY, status="active",
+                               audio_source="BookOrbit", audio_source_id="6374"))
+        self.db.link_user_book(self.reader.id, self.ABS_ID)
+        self.db.set_user_bookorbit_link(self.reader.id, self.ABS_ID, ebook_id="6369", audio_id="6374")
+        self.db.save_state(State(abs_id=self.ABS_ID, client_name="abs", user_id=self.reader.id,
+                                 last_updated=_time.time(), percentage=0.5))
+        self.highlight = dict(_entry(datetime="2026-12-11 22:20:00"), serverId=91, version=1)
+        self.offers = {self.READALONG: ("6374", [self.highlight])}
+        self.sent = []
+        self.client = MagicMock()
+        self.client.koreader_exchange_annotations.side_effect = self._exchange
+        self.client.get_book_detail.side_effect = lambda book_id, **_: {"id": book_id, "files": [
+            {"id": 1, "filename": "Book.readalong.epub", "fileHash": self.READALONG},
+            {"id": 2, "filename": "Book.m4b", "fileHash": "5" * 32},
+        ]} if str(book_id) == "6374" else None
+
+    def _exchange(self, _user, _key, books):
+        self.sent.append({b["hash"]: b for b in books})
+        results = [
+            {"hash": h, "bookId": int(self.offers[h][0]),
+             "toApply": {"add": [dict(e) for e in self.offers[h][1]], "edit": [], "delete": []}, "more": False}
+            for h in self.sent[-1] if h in self.offers
+        ]
+        return {"results": results, "unmatched": []}
+
+    def _sync(self):
+        from src.services.annotation_sync_service import AnnotationSyncService
+        AnnotationSyncService(self.db).sync_user(self.reader.id, self.client, "reader", "deadbeef" * 4)
+
+    def _rows(self):
+        return self.db.get_user_annotations_for_md5s(self.reader.id, [self.READALONG], include_deleted=True)
+
+    def test_readalong_highlight_is_pulled_and_its_hash_linked_once_confirmed(self):
+        from src.db.repositories._common import READALONG_DOC_SOURCE
+        from src.services.highlights_markdown import book_document_md5s
+
+        self._sync()
+
+        self.assertIn(self.READALONG, self.sent[0])
+        self.assertNotIn("5" * 32, self.sent[0])
+        self.assertEqual([r.bookorbit_server_id for r in self._rows()], [91])
+        doc = self.db.get_kosync_document(self.READALONG)
+        self.assertEqual((doc.linked_abs_id, doc.user_id, doc.source, doc.filename),
+                         (self.ABS_ID, self.reader.id, READALONG_DOC_SOURCE, "Book.readalong.epub"))
+        self.assertIn(self.READALONG, book_document_md5s(self.db, self.db.get_book(self.ABS_ID)))
+
+    def test_linked_readalong_without_highlights_is_still_asked_against_the_audio_entry(self):
+        # Sibling discovery would expect the ebook entry (6369) and reject BookOrbit's answer.
+        self.db.link_readalong_document(self.READALONG, self.ABS_ID, self.reader.id, "Book.readalong.epub")
+
+        self._sync()
+
+        self.assertEqual([r.bookorbit_server_id for r in self._rows()], [91])
+
+    def test_readalong_resolving_to_another_bookorbit_book_is_neither_pulled_nor_linked(self):
+        self.offers[self.READALONG] = ("9999", [self.highlight])
+
+        self._sync()
+
+        self.assertEqual(self._rows(), [])
+        self.assertIsNone(self.db.get_kosync_document(self.READALONG))
+
+    def test_idle_book_is_not_looked_up_and_its_linked_readalong_is_not_sibling_probed(self):
+        from src.db.models import State
+        self.db.link_readalong_document(self.READALONG, self.ABS_ID, self.reader.id, "Book.readalong.epub")
+        self.db.save_state(State(abs_id=self.ABS_ID, client_name="abs", user_id=self.reader.id,
+                                 last_updated=1.0, percentage=0.5))
+
+        self._sync()
+
+        self.client.get_book_detail.assert_not_called()
+        self.assertNotIn(self.READALONG, self.sent[0])
+
+    def test_hash_linked_to_another_book_is_not_relinked_or_probed(self):
+        from src.db.models import Book, KosyncDocument
+        self.db.save_book(Book(abs_id="other", abs_title="Other", kosync_doc_id="6" * 32, status="active"))
+        self.db.save_kosync_document(KosyncDocument(self.READALONG, linked_abs_id="other",
+                                                    user_id=self.reader.id))
+
+        self._sync()
+
+        self.assertNotIn(self.READALONG, self.sent[0])
+        self.assertEqual(self.db.get_kosync_document(self.READALONG).linked_abs_id, "other")
+
+    def test_combined_entry_leaves_its_epub_to_sibling_discovery(self):
+        self.db.set_user_bookorbit_link(self.reader.id, self.ABS_ID, ebook_id="6374", audio_id="6374")
+
+        self._sync()
+
+        self.client.get_book_detail.assert_not_called()
+        self.assertIsNone(self.db.get_kosync_document(self.READALONG))
+
+    def test_linking_keeps_an_existing_rows_progress_and_respects_its_owner(self):
+        from src.db.models import KosyncDocument
+        other = self.db.create_user("other", "pw", role="user")
+        self.db.save_kosync_document(KosyncDocument(self.READALONG, progress="/body/p[2]", percentage=0.4,
+                                                    device="Kobo", user_id=None))
+        self.assertTrue(self.db.link_readalong_document(self.READALONG, self.ABS_ID, self.reader.id, "x.epub"))
+        doc = self.db.get_kosync_document(self.READALONG)
+        self.assertEqual((doc.linked_abs_id, doc.progress, float(doc.percentage), doc.device, doc.filename),
+                         (self.ABS_ID, "/body/p[2]", 0.4, "Kobo", None))
+
+        theirs = "7" * 32
+        self.db.save_kosync_document(KosyncDocument(theirs, user_id=other.id))
+        self.assertFalse(self.db.link_readalong_document(theirs, self.ABS_ID, self.reader.id, "x.epub"))
+        self.assertIsNone(self.db.get_kosync_document(theirs).linked_abs_id)
+
+
 class TestGrimmoryAnnotationSyncService(unittest.TestCase):
     def _service_with_db(self, db):
         from src.services.annotation_sync_service import AnnotationSyncService

@@ -24,6 +24,8 @@ All notable changes to BookBridge will be documented in this file.
 
 ### Fixed
 
+- **Ebook highlights reach audiobook bookmarks from every copy of a book.** Turn my ebook highlights into audiobook bookmarks skipped highlights saved on another copy of the book, such as a BookOrbit file whose metadata BookOrbit rewrote, even though they showed on the book page. Highlights made on a read-along that BookBridge delivered to your BookOrbit audiobook now sync too, and become bookmarks when their text is found once in the book. A book skipped because its audio has only a rough alignment is now logged.
+
 - **OpenAI-compatible recaps and match judges reuse working JSON modes.** When a server says a JSON mode is unsupported and a simpler request succeeds, BookBridge remembers that for the server and model. Errors specific to one request or schema still allow other requests to use structured output. Contributed by [@jeffhammett](https://github.com/jeffhammett) in #662.
 
 - **Watch suggestions distinguish series volumes.** Shelf Watch and Continue Reading use audiobook subtitles and series numbers to rule out conflicting volumes, rather than suggesting several books with the same title as equally good matches. BookBridge now keeps audiobook subtitles and ebook series details received from BookOrbit without extra library requests, and uses matching series numbers ahead of conflicting subtitle numbers. Books without enough volume information still need the same matching checks. Discover audiobook-to-ebook suggestions also use the restored subtitles, so some match scores may change and the next Discover Pairs scan may reclassify books once.

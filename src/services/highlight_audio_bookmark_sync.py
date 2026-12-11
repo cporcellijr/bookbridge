@@ -22,6 +22,7 @@ from src.services.audio_bookmark_sync import (
     ABS_PROVIDER, GRIMMORY_PROVIDER, PROVIDER, abs_bookmark_id, candidate_audio_books, format_hms,
     grimmory_track_position,
 )
+from src.services.highlights_markdown import book_document_md5s
 from src.services.readalong_segments import _map_fits_epub
 from src.utils.audio_bookmark_sources import AUDIO_NOTE_MARKER, HIGHLIGHT_BOOKMARK_MARKER
 from src.utils.logging_utils import get_persistent_condition_logger
@@ -43,6 +44,9 @@ _GRIMMORY_NOTE_UTF16_BYTES = 4000
 _VERIFY_CHARS = 40
 # KOReader text-node ordinals can resolve to the start of the element, so look ahead for the quote.
 _SEARCH_CHARS = 2000
+# Whole-book fallback for anchors this EPUB cannot resolve (a read-along's spans).
+_UNIQUE_MIN_CHARS = 20
+_UNIQUE_MAX_CHARS = 400
 
 
 def bookmark_title(text: str) -> str:
@@ -86,6 +90,24 @@ def locate_quote(full_text: str, char: int, text: str) -> Optional[int]:
     pattern = re.compile(r"\s*".join(re.escape(c) for c in head))
     match = pattern.search(full_text, max(0, char - 5), char + _SEARCH_CHARS)
     return match.start() if match else None
+
+
+def locate_unique_quote(full_text: str, text: str) -> Optional[int]:
+    """Offset of the whole quote when it occurs exactly once in the book as whole words, else None.
+
+    Quotes under ``_UNIQUE_MIN_CHARS`` non-space characters are refused: too little to identify a passage.
+    """
+    quote = _squash(text)
+    if len(quote) < _UNIQUE_MIN_CHARS:
+        return None
+    body = r"\s*".join(re.escape(c) for c in quote[:_UNIQUE_MAX_CHARS])
+    start = r"(?<!\w)" if re.match(r"\w", quote) else ""
+    end = r"(?!\w)" if len(quote) <= _UNIQUE_MAX_CHARS and re.search(r"\w$", quote) else ""
+    pattern = re.compile(start + body + end)
+    first = pattern.search(full_text)
+    if first is None or pattern.search(full_text, first.start() + 1):
+        return None
+    return first.start()
 
 
 class HighlightAudioBookmarkSync:
@@ -162,12 +184,25 @@ class HighlightAudioBookmarkSync:
 
     def _sync_book(self, user_id: int, client, book, provider: str, remote_id: str,
                    remote_by_id: dict) -> bool:
-        doc_md5 = str(book.kosync_doc_id).strip().lower()
         changed = False
+        # A reader's highlights sit under the hash of the copy they read: the primary, a
+        # rewritten BookOrbit file or a read-along, all linked to this book.
+        md5s = book_document_md5s(self._db, book)
         # Two audiobooks can share one EPUB; each keeps its own links.
-        links = [lk for lk in self._db.list_reverse_links(user_id, doc_md5, provider)
-                 if lk["remote_book_id"] == remote_id]
-        known = {lk["ann_key"] for lk in links}
+        links_by_md5 = {md5: [lk for lk in self._db.list_reverse_links(user_id, md5, provider)
+                              if lk["remote_book_id"] == remote_id] for md5 in md5s}
+        # One highlight carried under two hashes keeps one ann_key: it gets one bookmark, and
+        # its link stays with the hash that made it.
+        claimed = {lk["ann_key"] for links in links_by_md5.values() for lk in links}
+        for doc_md5 in md5s:
+            if self._sync_document(user_id, client, book, provider, remote_id, remote_by_id, doc_md5,
+                                   links_by_md5[doc_md5], claimed):
+                changed = True
+        return changed
+
+    def _sync_document(self, user_id: int, client, book, provider: str, remote_id: str,
+                       remote_by_id: dict, doc_md5: str, links: list, claimed: set) -> bool:
+        changed = False
         for link in links:
             if link["state"] != "active":
                 continue
@@ -199,8 +234,9 @@ class HighlightAudioBookmarkSync:
         since = datetime.now(timezone.utc).replace(tzinfo=None) - _EXPORT_WINDOW
         # A spoke can re-create a generated copy under its own source; its note still says so.
         rows = [r for r in self._db.list_exportable_highlights(user_id, doc_md5, since)
-                if r["ann_key"] not in known and not (r["note"] or "").startswith(AUDIO_NOTE_MARKER)
+                if r["ann_key"] not in claimed and not (r["note"] or "").startswith(AUDIO_NOTE_MARKER)
                 and (self._points or not r["point"])]
+        claimed.update(r["ann_key"] for r in rows)
         if not rows:
             return changed
         filename = book.original_ebook_filename or book.ebook_filename
@@ -233,6 +269,10 @@ class HighlightAudioBookmarkSync:
             text = full_text[char:char + _TITLE_CHARS * 2] if char is not None else ""
         else:
             char = None if char is None else locate_quote(full_text, char, row["text"])
+            if char is None:
+                # A copy built differently (a read-along wraps sentences in spans) has anchors this
+                # file cannot resolve; a quote found once in the whole book still places it.
+                char = locate_unique_quote(full_text, row["text"])
             text = row["text"]
         if char is None:
             self._skip(user_id, book, ann_key, "highlight position not verified")

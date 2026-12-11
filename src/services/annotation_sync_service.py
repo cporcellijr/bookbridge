@@ -33,6 +33,7 @@ from pathlib import Path
 
 from src.api.booklore_client import BookloreClient
 from src.api.bookorbit_client import BookOrbitClient
+from src.db.repositories._common import READALONG_DOC_SOURCE
 from src.utils.logging_utils import get_persistent_condition_logger
 from src.services.readest_annotation_sync import ReadestAnnotationSync
 from src.services.hardcover_annotation_sync import HardcoverAnnotationSync
@@ -40,7 +41,7 @@ from src.services.bookfusion_annotation_sync import BookFusionAnnotationSync
 from src.services.bookorbit_hash_compatibility import reader_bookorbit_ebook_id
 from src.services.kavita_annotation_sync import KavitaAnnotationSync
 from src.services.kindle_annotation_sync import KindleAnnotationSync
-from src.services.audio_bookmark_sync import AudioBookmarkSync
+from src.services.audio_bookmark_sync import _RECENT_SECONDS, AudioBookmarkSync
 from src.services.highlight_audio_bookmark_sync import HighlightAudioBookmarkSync
 from src.services.highlights_export_sync import HighlightsExportSync
 from src.utils.cache_paths import safe_cache_path
@@ -428,7 +429,8 @@ class AnnotationSyncService:
                 if not ebook_id:
                     continue
                 for doc in self.database_service.get_kosync_documents_for_book(book.abs_id) or []:
-                    if doc.user_id in (None, user_id):
+                    # A read-along answers for the audio entry; _readalong_probes asks for it.
+                    if doc.user_id in (None, user_id) and getattr(doc, "source", None) != READALONG_DOC_SOURCE:
                         siblings.setdefault(str(doc.document_hash or ""), ebook_id)
         except Exception as e:
             logger.debug("Annotation sync book enumeration failed for user %s: %s", user_id, e)
@@ -440,19 +442,75 @@ class AnnotationSyncService:
                 result[doc_hash] = expected
         return result
 
+    def _readalong_probes(self, user_id, client: BookOrbitClient) -> dict[str, tuple]:
+        """EPUBs on the reader's BookOrbit audio entries (read-alongs) of recently active books.
+
+        Maps each hash to ``(audio entry id, abs_id, filename)``. Nothing is linked here: the
+        exchange links a hash only once BookOrbit names that audio entry for it.
+        """
+        probes: dict[str, tuple] = {}
+        try:
+            linked = self.database_service.get_linked_abs_ids(user_id)
+            linked = set(linked) if linked is not None else None
+            books = [b for b in self.database_service.get_books_by_status("active") or []
+                     if linked is None or b.abs_id in linked]
+            # The bookmark export's window; each cycle's client starts with an empty detail cache.
+            recent = self.database_service.get_latest_state_activity_epochs(
+                user_id, [b.abs_id for b in books], time.time() - _RECENT_SECONDS)
+        except Exception as e:
+            logger.debug("Annotation sync read-along enumeration failed for user %s: %s", user_id, e)
+            return probes
+        for book in books:
+            if book.abs_id not in recent:
+                continue
+            audio_id = self.database_service.resolve_bookorbit_audio_id(user_id, book)
+            # On a combined entry the EPUB is the ebook itself, which sibling discovery covers.
+            if not audio_id or audio_id == reader_bookorbit_ebook_id(self.database_service, book, user_id):
+                continue
+            detail = client.get_book_detail(audio_id)
+            files = detail.get("files") if isinstance(detail, dict) else None
+            for f in files if isinstance(files, list) else []:
+                if not isinstance(f, dict):
+                    continue
+                doc_hash = str(f.get("fileHash") or "").strip().lower()
+                if not (str(f.get("filename") or "").lower().endswith(".epub") and _MD5_HEX.fullmatch(doc_hash)):
+                    continue
+                doc = self.database_service.get_kosync_document(doc_hash)
+                if doc is not None and doc.linked_abs_id and doc.linked_abs_id != book.abs_id:
+                    continue
+                probes[doc_hash] = (str(audio_id), book.abs_id, f.get("filename"))
+        return probes
+
+    def _link_confirmed_readalong(self, user_id, doc_hash: str, probe: tuple) -> None:
+        audio_id, abs_id, filename = probe
+        if self.database_service.link_readalong_document(doc_hash, abs_id, user_id, filename):
+            logger.info("🔗 Annotation sync: linked read-along %s on BookOrbit audio entry %s to '%s'",
+                        doc_hash, audio_id, abs_id)
+
     def sync_user(self, user_id, client: BookOrbitClient, kosync_user: str, kosync_key: str) -> None:
         candidates = self._candidate_hashes(user_id)
+        try:
+            readalongs = self._readalong_probes(user_id, client)
+        except Exception as e:
+            logger.warning("Annotation sync: read-along discovery failed for user %s: %s", user_id, e, exc_info=True)
+            readalongs = {}
+        for doc_hash, (audio_id, _abs_id, _filename) in readalongs.items():
+            # A hash that already holds highlights (None) accepts any book; a sibling probe for the
+            # ebook entry would reject the audio entry BookOrbit resolves a read-along to.
+            if candidates.get(doc_hash, "") is not None:
+                candidates[doc_hash] = audio_id
         md5s = [m for m in sorted(candidates) if not self._is_unmatched(user_id, m)]
         if not md5s:
             return
 
         for start in range(0, len(md5s), _MAX_BOOKS_PER_CALL):
             chunk = md5s[start:start + _MAX_BOOKS_PER_CALL]
-            self._exchange_chunk(user_id, client, kosync_user, kosync_key, chunk, candidates)
+            self._exchange_chunk(user_id, client, kosync_user, kosync_key, chunk, candidates, readalongs)
 
     def _exchange_chunk(self, user_id, client, kosync_user, kosync_key, md5s: list[str],
-                        expected_book_ids: dict | None = None) -> None:
+                        expected_book_ids: dict | None = None, readalongs: dict | None = None) -> None:
         expected_book_ids = expected_book_ids or {}
+        readalongs = readalongs or {}
         for _round in range(_MAX_PULL_ROUNDS):
             books_payload = []
             uploaded_ids_by_hash = {}
@@ -517,6 +575,9 @@ class AnnotationSyncService:
                     )
                     self._unmatched[(user_id, doc_md5)] = time.time()
                     continue
+                readalong = readalongs.get(doc_md5)
+                if readalong and str(result.get("bookId")) == readalong[0]:
+                    self._link_confirmed_readalong(user_id, doc_md5, readalong)
                 to_apply = result.get("toApply") or {}
                 acks = self.database_service.apply_spoke_annotations(
                     user_id, doc_md5, SPOKE_KEY,

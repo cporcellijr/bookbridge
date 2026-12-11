@@ -4,6 +4,9 @@ import unicodedata
 
 _ANY_USER = object()
 
+# kosync_documents.source of a read-along EPUB linked from a reader's BookOrbit audio entry.
+READALONG_DOC_SOURCE = "bookorbit-readalong"
+
 MANIFEST_RELEVANT_BOOK_FIELDS = (
     "status",
     "abs_title",

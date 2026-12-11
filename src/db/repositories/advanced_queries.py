@@ -13,7 +13,7 @@ from ..models import (
 )
 from src.utils.ebook_sources import source_name_variants
 from src.utils.time_utils import utcnow
-from ._common import _ANY_USER
+from ._common import _ANY_USER, READALONG_DOC_SOURCE
 import logging
 
 logger = logging.getLogger('src.db.database_service')
@@ -227,11 +227,28 @@ class AdvancedQueriesMixin:
                 session, document_hash, book.abs_id, owner_user_id=user_id,
             )
 
+    def link_readalong_document(self, document_hash: str, abs_id: str, user_id: int,
+                                filename: Optional[str]) -> bool:
+        """Link a BookOrbit read-along's hash to its book without touching an existing row's data.
+
+        A new row is stamped with the reader and ``READALONG_DOC_SOURCE``; an existing row is
+        only adopted when unlinked and unowned or owned by this reader.
+        """
+        with self.get_session() as session:
+            return self._adopt_kosync_document_in_session(
+                session, document_hash, abs_id, owner_user_id=user_id,
+                new_row_fields={"user_id": user_id, "filename": filename, "source": READALONG_DOC_SOURCE},
+            )
+
     @staticmethod
     def _adopt_kosync_document_in_session(session, document_hash: str, abs_id: str,
                                           expected_storyteller_uuid: Optional[str] = None,
-                                          owner_user_id: object = _ANY_USER) -> bool:
-        """Execute the guarded adoption inside the caller's transaction."""
+                                          owner_user_id: object = _ANY_USER,
+                                          new_row_fields: Optional[dict] = None) -> bool:
+        """Execute the guarded adoption inside the caller's transaction.
+
+        ``new_row_fields`` are written only when the row is created, never onto an existing row.
+        """
         if not document_hash or not abs_id:
             return False
         from sqlalchemy import exists, literal, or_, select
@@ -247,9 +264,11 @@ class AdvancedQueriesMixin:
                 KosyncDocument.user_id.is_(None), KosyncDocument.user_id == owner_user_id,
             )
         now = utcnow()
+        extra = dict(new_row_fields or {})
         stmt = sqlite_insert(KosyncDocument).from_select(
-            ["document_hash", "linked_abs_id", "first_seen", "last_updated"],
-            select(literal(document_hash), literal(abs_id), literal(now), literal(now)).where(
+            ["document_hash", "linked_abs_id", "first_seen", "last_updated", *extra],
+            select(literal(document_hash), literal(abs_id), literal(now), literal(now),
+                   *(literal(value) for value in extra.values())).where(
                 target.exists(), ~foreign_primary,
             ),
         )
