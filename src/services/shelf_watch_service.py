@@ -320,12 +320,20 @@ class ShelfWatchService:
         if client is None or not client.is_configured() or not hasattr(client, 'list_continue_listening_books'):
             return 0
         mapped = 0
+        allowed_ids = client.discovery_library_ids() if hasattr(client, "discovery_library_ids") else set()
         for audio in client.list_continue_listening_books() or []:
             audio_id = str(audio.get('id') or '').strip()
             ebook_ids = audio.get('editionEbookIds') or []
             if not audio_id or len(ebook_ids) != 1:
                 continue
+            if allowed_ids:
+                audio_detail = (client.get_book_detail(audio_id)
+                                if audio.get('libraryId') is None else None)
+                if not client._discovery_library_allows(audio, allowed_ids, audio_detail):
+                    continue
             ebook_id = str(ebook_ids[0])
+            if allowed_ids and not client.discovery_book_allowed(ebook_id):
+                continue
             if self._audio_mapped_for_reader(audio_id, ebook_id, user_id):
                 continue
             ebook = client._enrich_ebook(ebook_id, {}) or {}

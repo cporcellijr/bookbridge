@@ -125,7 +125,7 @@ def test_watch_suggestion_records_provider_file_identity():
 
 def test_bookorbit_shelf_list_records_selected_file_id():
     from src.api.bookorbit_client import BookOrbitClient
-    client = BookOrbitClient.__new__(BookOrbitClient)
+    client = BookOrbitClient(credentials={"BOOKORBIT_LIBRARY_ID": "", "__allow_global_fallback__": False})
     client._get_collection_id = MagicMock(return_value=1)
     client._make_request = MagicMock(return_value=SimpleNamespace(status_code=200))
     client._parse_json = MagicMock(return_value={"items": [{"id": 5, "title": "Book"}]})

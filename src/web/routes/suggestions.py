@@ -53,6 +53,16 @@ def suggestions_page():
     )
 
     if web.request.method == 'POST':
+        from src.web.shelf_watch_service import bookorbit_queue_library_allowed, bookorbit_queue_library_status
+        from flask_babel import gettext as _
+
+        def library_refusal():
+            message = _("This BookOrbit book is outside your library filter or its library could not be verified.")
+            if web.request.headers.get('X-Requested-With') == 'XMLHttpRequest' or web.request.form.get('watch_review_source_id'):
+                return web.jsonify({'error': 'bookorbit_library_excluded', 'message': message}), 409
+            web.flash(message, "warning")
+            return web.redirect(web.url_for('suggestions'))
+
         action = web.request.form.get('action')
         if clients is None:
             if action == 'add_to_queue' and (web.request.form.get('watch_review_source_id') or '').strip():
@@ -182,6 +192,8 @@ def suggestions_page():
                     ebook_source_path='',
                     ebook_source_file_id=str(ebook.source_file_id) if ebook.source_file_id is not None else None,
                 )
+                if not bookorbit_queue_library_allowed(queue_item, clients):
+                    return library_refusal()
                 added = web._match_queue_add(queue_item, idempotent=True, watch_only_ebook=ebook.watch_only_ebook)
                 if added is None:
                     return web.jsonify({'error': 'watch_review_queue_write_failed'}), 500
@@ -190,6 +202,8 @@ def suggestions_page():
             else:
                 queue_item = web._queue_item_from_match_form(clients)
                 if queue_item:
+                    if not bookorbit_queue_library_allowed(queue_item, clients):
+                        return library_refusal()
                     web._match_queue_add(queue_item)
             return web._match_queue_response()
 
@@ -215,6 +229,8 @@ def suggestions_page():
                     return web.jsonify({'error': 'stale_generation'}), 409
                 candidates = {entry['ebook_key']: entry for entry in projection['entries']
                               if not entry.get('ignored')}
+                approved_items = []
+                skipped_library = 0
                 for key in dict.fromkeys(web.request.form.getlist('ebook_keys')):
                     entry = candidates.get(key)
                     if not entry or not entry.get('filename'):
@@ -243,8 +259,15 @@ def suggestions_page():
                         'storyteller_uuid': '', 'audio_only': False,
                         'readalong_epub_requested': False,
                     }
+                    if bookorbit_queue_library_status(item, clients, record=entry, fresh=False) != "allowed":
+                        skipped_library += 1
+                        continue
+                    approved_items.append(item)
+                for item in approved_items:
                     web._match_queue_add(item)
-                return web._match_queue_response()
+                response = web.make_response(web._match_queue_response())
+                response.headers['X-Skipped-Library'] = str(skipped_library)
+                return response
 
             keys = web.request.form.getlist('bridge_keys')
             seen_generation = web.request.form.get('generation')
@@ -264,7 +287,9 @@ def suggestions_page():
             skipped_no_item = 0
             already_queued = 0
             skipped_manual = 0
+            skipped_library = 0
 
+            approved_items = []
             for key in keys:
                 suggestion = cache_by_abs.get(key)
                 if not suggestion:
@@ -282,6 +307,11 @@ def suggestions_page():
                 if not item:
                     skipped_no_item += 1
                     continue
+                if bookorbit_queue_library_status(item, clients, record=suggestion, fresh=False) != "allowed":
+                    skipped_library += 1
+                    continue
+                approved_items.append(item)
+            for item in approved_items:
                 if web._match_queue_add(item):
                     added += 1
                 else:
@@ -297,6 +327,7 @@ def suggestions_page():
                 )
             response = web.make_response(web._match_queue_response())
             response.headers['X-Skipped-Manual'] = str(skipped_manual)
+            response.headers['X-Skipped-Library'] = str(skipped_library)
             return response
 
         elif action == 'forge_and_match_queue':

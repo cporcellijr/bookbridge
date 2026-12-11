@@ -20,6 +20,41 @@ def _hash_watched_queue_ebook(item):
     )
 
 
+def _library_check_blocks_queue_item(item, clients, *, watch=False) -> bool:
+    """Drop a confirmed outside book; retry unverified books without losing queue ownership."""
+    web = _web_server()
+    from src.web.shelf_watch_service import bookorbit_queue_library_status
+    from src.utils.logging_utils import get_persistent_condition_logger
+
+    state = bookorbit_queue_library_status(item, clients)
+    if state == "allowed":
+        return False
+    key = item.get('watch_review_source_id') if watch else item.get('bridge_key')
+    if state == "outside":
+        if watch:
+            web.logger.warning("Watch queue rejected book outside BookOrbit discovery libraries: %s", key)
+        else:
+            web.logger.warning("Discover queue rejected book outside BookOrbit discovery libraries: %s", key)
+        return True
+
+    # The draining action has already removed this reader's queued items. An
+    # unreadable detail is not a confirmed library change; retain exactly this
+    # queue record, including its original reader and watch-approval identities.
+    with web.MATCH_QUEUE_LOCK:
+        queued = web._read_match_queue_unlocked()
+        identity = (item.get('user_id'), item.get('bridge_key'), item.get('watch_review_source_id'))
+        if not any((current.get('user_id'), current.get('bridge_key'),
+                    current.get('watch_review_source_id')) == identity for current in queued):
+            if not web._write_match_queue_unlocked([*queued, dict(item)]):
+                web.logger.warning("BookOrbit library verification retry could not restore queue item: %s", key)
+    get_persistent_condition_logger().warn(
+        web.logger, f"bookorbit_queue_library_unavailable:{item.get('user_id')}:{key}",
+        "BookOrbit library verification unavailable; queued item retained for retry: %s",
+        key, every=1000000000,
+    )
+    return True
+
+
 def _process_watch_queue_item(item, mode, forge_stage_mode=None):
     """Revalidate the originating approval in the processing reader's scope."""
     web = _web_server()
@@ -50,6 +85,8 @@ def _process_watch_queue_item(item, mode, forge_stage_mode=None):
                     or not watch_queue_ebook(item, web._watch_suggestion_review(key, enrich=False))):
                 web.logger.warning('Watch queue rejected stale or changed approval: %s', key)
                 return
+        if _library_check_blocks_queue_item(item, web.uc(), watch=True):
+            return
         item = dict(item, ebook_source_path="")
         with db.watch_approval_scope():
             if mode == 'forge_only':
@@ -127,6 +164,8 @@ def _process_forge_only_queue(queue_items, forge_stage_mode=None, *, _watch_vali
     for item in queue_items:
         if item.get('watch_review_source_id') and not _watch_validated:
             _process_watch_queue_item(item, 'forge_only', forge_stage_mode)
+            continue
+        if not _watch_validated and _library_check_blocks_queue_item(item, clients):
             continue
         if item.get('audio_only'):
             web._create_audio_only_mapping_from_queue_item(item)
@@ -238,6 +277,8 @@ def _process_batch_queue(queue_items, *, _watch_validated=False):
     for item in queue_items:
         if item.get('watch_review_source_id') and not _watch_validated:
             _process_watch_queue_item(item, 'match')
+            continue
+        if not _watch_validated and _library_check_blocks_queue_item(item, clients):
             continue
         if not item.get('audio_source'):
             # No audio: ebook-only / storyteller-only item — match only.
@@ -492,6 +533,8 @@ def _process_forge_match_queue(queue_items, *, _watch_validated=False):
     for item in queue_items:
         if item.get('watch_review_source_id') and not _watch_validated:
             _process_watch_queue_item(item, 'forge_match')
+            continue
+        if not _watch_validated and _library_check_blocks_queue_item(item, clients):
             continue
         if item.get('audio_only'):
             web._create_audio_only_mapping_from_queue_item(item)

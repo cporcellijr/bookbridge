@@ -46,6 +46,7 @@ PER_USER_CREDENTIAL_KEYS = frozenset({
     "BOOKORBIT_USER", "BOOKORBIT_PASSWORD", "BOOKORBIT_API_KEY", "BOOKORBIT_ENABLED",
     "BOOKORBIT_SHELF_NAME", "BOOKORBIT_ADOPT_REQUESTS", "BOOKORBIT_PAIR_ABS_COPY", "BOOKORBIT_AUDIO_BOOKMARK_TO_EBOOK",
     "EBOOK_HIGHLIGHT_TO_AUDIO_BOOKMARK", "KOREADER_NATIVE_BOOKMARK_SYNC",
+    "BOOKORBIT_LIBRARY_ID",
     "BOOKORBIT_REQUEST_LIBRARY_EBOOK", "BOOKORBIT_REQUEST_LIBRARY_AUDIOBOOK",
     # BookOrbit KOReader-sync account (annotation hub spoke; kosync-style creds)
     "BOOKORBIT_KOSYNC_USER", "BOOKORBIT_KOSYNC_KEY", "BOOKORBIT_KOSYNC_OWNER",
@@ -89,7 +90,7 @@ PER_USER_CREDENTIAL_KEYS = frozenset({
 ENGINE_MIRROR_KEYS = (
     "ABS_KEY", "ABS_LIBRARY_ID",
     "BOOKLORE_USER", "BOOKLORE_PASSWORD", "BOOKLORE_SHELF_NAME", "BOOKLORE_LIBRARY_ID",
-    "BOOKORBIT_USER", "BOOKORBIT_PASSWORD", "BOOKORBIT_API_KEY", "BOOKORBIT_SHELF_NAME",
+    "BOOKORBIT_USER", "BOOKORBIT_PASSWORD", "BOOKORBIT_API_KEY", "BOOKORBIT_SHELF_NAME", "BOOKORBIT_LIBRARY_ID",
     "KAVITA_API_KEY", "KAVITA_LIBRARY_ID", "KAVITA_COLLECTION_NAME",
     "CWA_USERNAME", "CWA_PASSWORD", "CWA_SYNC_TOKEN",
 )
@@ -247,6 +248,7 @@ PER_USER_FIELD_GROUPS = [
         ("BOOKORBIT_ADOPT_REQUESTS", N_("Follow audiobook requests I make in BookOrbit and pair them with my ebook"), "bool"),
         ("BOOKORBIT_PAIR_ABS_COPY", N_("Pair requested audiobooks with my Audiobookshelf copy of the same files"), "bool"),
         ("BOOKORBIT_AUDIO_BOOKMARK_TO_EBOOK", N_("Copy audiobook bookmarks into my ebooks as highlights"), "bool"),
+        ("BOOKORBIT_LIBRARY_ID", N_("Library IDs for finding new books (comma-separated; blank uses all libraries)"), "text"),
         ("BOOKORBIT_REQUEST_LIBRARY_EBOOK", N_("Library ID for ebooks I request (blank uses BookOrbit's default)"), "text"),
         ("BOOKORBIT_REQUEST_LIBRARY_AUDIOBOOK", N_("Library ID for audiobooks I request (blank uses BookOrbit's default)"), "text"),
         ("BOOKORBIT_KOSYNC_USER", N_("KOReader sync username (highlight sync)"), "text"),

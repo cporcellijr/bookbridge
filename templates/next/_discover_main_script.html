@@ -854,6 +854,10 @@
             });
             if (response.status === 409 && submittedReviewId) {
                 const error = await response.json().catch(() => ({}));
+                if (error.error === 'bookorbit_library_excluded') {
+                    if (watchReviewId === submittedReviewId) setFeedback(error.message, true);
+                    return;
+                }
                 // Do not replace a different search the reader started during POST.
                 if (watchReviewId === submittedReviewId) {
                     views.search = null;
@@ -881,6 +885,10 @@
                     }
                     return;
                 }
+            }
+            if (response.status === 409) {
+                const error = await response.json().catch(() => ({}));
+                if (error.error === 'bookorbit_library_excluded') { setFeedback(error.message, true); return; }
             }
             if (!response.ok) throw new Error(`HTTP ${response.status}`);
             const html = await response.text();
@@ -1935,6 +1943,8 @@
                 headers: { 'X-Requested-With': 'XMLHttpRequest' },
             });
             if (response.status === 409) {
+                const error = await response.json().catch(() => ({}));
+                if (error.error === 'bookorbit_library_excluded') { setFeedback(error.message, true); return; }
                 setFeedback(API_ERRORS.stale_generation, true);
                 loadView('pairs');
                 return;
@@ -1955,7 +1965,8 @@
 
             // Suggestions the server left for a person (see the row's "Manual choice").
             const manual = Number.parseInt(response.headers.get('X-Skipped-Manual') || '0', 10) || 0;
-            const failed = keys.length - landed - manual;
+            const excluded = Number.parseInt(response.headers.get('X-Skipped-Library') || '0', 10) || 0;
+            const failed = keys.length - landed - manual - excluded;
             const notes = [];
             if (failed > 0 && landed > 0) {
                 notes.push(bbFormat({{ _('Added {added} of {total}. {failed} could not be queued — re-run Scan Library.')|tojson }}, { added: landed, total: keys.length, failed: failed }));
@@ -1964,6 +1975,9 @@
             }
             if (manual > 0) {
                 notes.push(bbFormat({{ _('{count} skipped: choose the ebook on the card.')|tojson }}, { count: manual }));
+            }
+            if (excluded > 0) {
+                notes.push(bbFormat({{ _('{count} skipped: outside your BookOrbit library filter.')|tojson }}, { count: excluded }));
             }
             bulkFeedback.classList.toggle('show', notes.length > 0);
             bulkFeedback.textContent = notes.join(' ');
@@ -2157,14 +2171,23 @@
                 method: 'POST', headers: { 'X-Requested-With': 'XMLHttpRequest' }, body,
             });
             if (response.status === 409) {
+                const error = await response.json().catch(() => ({}));
+                if (error.error === 'bookorbit_library_excluded') {
+                    setFeedback(error.message, true);
+                    return;
+                }
                 ebookSelectedKeys.clear();
                 setFeedback(API_ERRORS.stale_generation, true);
                 await loadView('ebook_only');
                 return;
             }
             if (!response.ok) throw new Error('HTTP ' + response.status);
+            const excluded = Number.parseInt(response.headers.get('X-Skipped-Library') || '0', 10) || 0;
             $('queueList').innerHTML = await response.text();
             renderQueueCount();
+            if (excluded > 0) {
+                setFeedback(bbFormat({{ _('{count} skipped: outside your BookOrbit library filter.')|tojson }}, { count: excluded }), true);
+            }
             // The queue keys ebook-only books by filename (ebook:<filename>), not by ebook_key.
             const queued = queuedBridgeKeys();
             const filenames = new Map(view.entries.map((entry) => [entry.ebook_key, entry.filename]));
