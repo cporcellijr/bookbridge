@@ -136,7 +136,22 @@ def search_reader_library(clients: Any, media_kind: str, query: str) -> tuple[li
             if not _usable(client):
                 continue
             try:
-                adapter = make(client)
+                if source == "BookOrbit":
+                    # The existing adapter normalizes the same results, but
+                    # acquisition must search beyond new-discovery libraries.
+                    class RequestArrivalView:
+                        def __init__(self, wrapped):
+                            self.wrapped = wrapped
+
+                        def search_audiobooks(self, title, **options):
+                            return self.wrapped.search_audiobooks(title, library_filter=False, **options)
+
+                        def __getattr__(self, name):
+                            return getattr(self.wrapped, name)
+
+                    adapter = make(RequestArrivalView(client))
+                else:
+                    adapter = make(client)
                 hits = adapter.search(query, strict=True) or []
                 if getattr(adapter, "catalog_incomplete", False):
                     raise RuntimeError("Audio catalog search returned partial results")
@@ -192,7 +207,7 @@ def search_reader_library(clients: Any, media_kind: str, query: str) -> tuple[li
                     records = client.search_books(query, strict=True)
                 else:
                     search_options = {
-                        "BookOrbit": {"strict": True},
+                        "BookOrbit": {"strict": True, "library_filter": False},
                         "Kavita": {"require_complete": True},
                         "ABS": {"strict": True},
                         "CWA": {"strict": True},

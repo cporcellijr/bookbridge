@@ -29,6 +29,7 @@ def register(app: Any, web_module: Any) -> None:
         ('/api/admin/users/<int:user_id>/abs-libraries', 'admin_user_abs_libraries', admin_user_abs_libraries, ['POST']),
         ('/api/admin/users/<int:user_id>/booklore-libraries', 'admin_user_booklore_libraries', admin_user_booklore_libraries, ['POST']),
         ('/api/admin/users/<int:user_id>/bookorbit-scan-libraries', 'admin_user_bookorbit_scan_libraries', admin_user_bookorbit_scan_libraries, ['POST']),
+        ('/api/admin/users/<int:user_id>/bookorbit-libraries', 'admin_user_bookorbit_libraries', admin_user_bookorbit_libraries, ['POST']),
         ('/api/admin/users/<int:user_id>/bookfusion/device/start', 'admin_user_bookfusion_device_start', admin_user_bookfusion_device_start, ['POST']),
         ('/api/admin/users/<int:user_id>/bookfusion/device/poll', 'admin_user_bookfusion_device_poll', admin_user_bookfusion_device_poll, ['POST']),
     )
@@ -156,6 +157,24 @@ def admin_user_booklore_libraries(user_id):
     except Exception as e:
         web.logger.warning("Per-user Grimmory library lookup failed for user %s: %s", user_id, e, exc_info=True)
         return web.jsonify({"error": str(e)}), 502
+
+
+@admin_required
+def admin_user_bookorbit_libraries(user_id: int) -> object:
+    """List libraries visible using only the target reader's credentials."""
+    web = _web_server()
+    target = web.database_service.get_user(user_id)
+    if target is None:
+        return web.jsonify({'error': 'Reader not found'}), 404
+    from src.api.bookorbit_client import BookOrbitClient
+    payload = web._posted_user_test_credentials(target, web.request.get_json(silent=True) or {})
+    payload["__allow_global_fallback__"] = web._global_fallback_allowed(web.database_service, target)
+    client = BookOrbitClient(credentials=payload)
+    if not client.is_configured():
+        return web.jsonify({'error': "Configure this reader's BookOrbit credentials first."}), 400
+    return web.jsonify([{"id": lib["id"], "name": lib.get("name") or str(lib["id"])}
+                        for lib in client.get_libraries()
+                        if isinstance(lib, dict) and lib.get("id") is not None])
 
 
 @admin_required

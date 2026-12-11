@@ -67,6 +67,15 @@ def _apply_user_integrations(user_id, own_account: bool = True):
             else:  # text/select: blank clears => inherit master/default
                 values[key] = web.request.form.get(key, '')
 
+    # Validate the complete submission before persisting any credential field.
+    raw_libraries = str(values.get('BOOKORBIT_LIBRARY_ID') or '').strip()
+    if raw_libraries and any(
+        not token.strip().isascii() or not token.strip().isdecimal()
+        or not token.strip().lstrip('0')
+        for token in raw_libraries.split(',')
+    ):
+        return 'BookOrbit discovery library IDs must be positive integers separated by commas.'
+
     destination = values.get('SHELFMARK_AUDIOBOOK_LIBRARY_ID', '')
     saved_destination = str(web.database_service.get_user_credential(user_id, 'SHELFMARK_AUDIOBOOK_LIBRARY_ID', '') or '')
     if destination:
@@ -114,7 +123,7 @@ def _after_user_integrations_saved(user_id):
             val = web.database_service.get_user_credential(user_id, key)
             # Blank optional library IDs deliberately remove the global filter;
             # other blanks keep the configured value/default they inherit.
-            if val or (val == '' and key in {'ABS_LIBRARY_ID', 'BOOKLORE_LIBRARY_ID'}):
+            if val or (val == '' and key in {'ABS_LIBRARY_ID', 'BOOKLORE_LIBRARY_ID', 'BOOKORBIT_LIBRARY_ID'}):
                 web.database_service.set_setting(key, val)
                 web.os.environ[key] = val
 

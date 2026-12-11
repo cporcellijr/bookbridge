@@ -1141,7 +1141,7 @@ class AcquisitionService:
         if not title or not authors:
             return None, "the request has no title or no authors"
         same = [
-            info for info in client.get_all_ebooks()
+            info for info in client.get_all_ebooks(library_filter=False)
             if self._delivered_title_matches(row, info) and _author_set(info.get("authors")) == authors
         ]
         eligible = []
@@ -1196,7 +1196,7 @@ class AcquisitionService:
             and _author_set(hit.get("authors")) == authors
         }
         if audio_ids:
-            hits = [hit for hit in client.search_ebooks(row["title"]) or [] if hit.get("id") is not None]
+            hits = [hit for hit in client.search_ebooks(row["title"], library_filter=False) or [] if hit.get("id") is not None]
             view = {**row, "media_kind": "ebook", "partner_source": "BookOrbit"}
             if hits and self._hand_off(user_id, view, client, hits, auto_pair=False,
                                        review_audio_ids=audio_ids) == "review":
@@ -1209,7 +1209,7 @@ class AcquisitionService:
 
     def _review_adopted(self, user_id: int, row: dict, arrival: dict, client: Any) -> dict:
         """Offer the arrived audiobook to Discover's review against the title's ebooks; never pairs by itself."""
-        hits = [hit for hit in client.search_ebooks(row["title"]) or [] if hit.get("id") is not None]
+        hits = [hit for hit in client.search_ebooks(row["title"], library_filter=False) or [] if hit.get("id") is not None]
         view = {**row, "media_kind": "ebook", "partner_source": "BookOrbit", "partner_source_id": arrival["id"]}
         if hits and self._hand_off(user_id, view, client, hits, auto_pair=False) == "review":
             logger.info(
@@ -1603,7 +1603,7 @@ class AcquisitionService:
                 return {"id": str(matched), "filename": book_file.get("filename") if kind == "ebook" else None}, "matchedBookId", []
             note = f", matchedBookId {matched} has no {kind} file"
         search = client.search_ebooks if kind == "ebook" else client.search_audiobooks
-        hits = [hit for hit in (search(row["title"]) or []) if hit.get("id") is not None]
+        hits = [hit for hit in (search(row["title"], library_filter=False) or []) if hit.get("id") is not None]
         authors = _author_set(row["authors"])
         exact = [
             hit for hit in hits

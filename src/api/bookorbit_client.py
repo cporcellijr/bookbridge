@@ -19,6 +19,7 @@ API quirks (verified against a live instance, see the `bookorbit-api` memo):
 """
 
 import os
+import hashlib
 import json
 import re
 import time
@@ -48,6 +49,7 @@ logger = logging.getLogger(__name__)
 _CACHE_TTL = 3600
 _REFRESH_COOLDOWN = 300
 _DETAIL_TTL = 3600
+_INVALID_DISCOVERY_FILTER = "__no_valid_library_ids__"
 _MANIFEST_VERSION_CHECK_SECONDS = 600
 _MANIFEST_PAGE_SIZE = 200
 _MANIFEST_MAX_PAGES = 10000
@@ -161,6 +163,7 @@ class BookOrbitClient:
         # Memoized LLM rescue verdicts (query -> book id or None); never feeds
         # _filename_index, which is reserved for filename-confirmed matches.
         self._llm_match_cache: dict = {}
+        self._unknown_discovery_libraries: set = set()
         self._detail_cache: dict = {}      # id -> (timestamp, detail dict)
         self._audiobook_api: Optional[str] = None
         self._reading_progress_api: Optional[bool] = None
@@ -443,6 +446,7 @@ class BookOrbitClient:
 
         return {
             "id": book_id,
+            "libraryId": book.get("libraryId"),
             "title": (book.get("title") or "").strip(),
             "subtitle": (book.get("subtitle") or "").strip(),
             "authors": self._format_authors(book.get("authors")),
@@ -603,6 +607,104 @@ class BookOrbitClient:
         self._last_refresh_failed = False
         return self._refresh_book_cache()
 
+    def discovery_library_ids(self) -> set[str]:
+        """Resolve the reader's new-book library filter for this call."""
+        raw = str(resolve_setting(self._creds, "BOOKORBIT_LIBRARY_ID", "") or "")
+        ids = set()
+        invalid = False
+        for value in raw.split(","):
+            value = value.strip()
+            if not value:
+                continue
+            if value.isascii() and value.isdecimal() and value.lstrip("0"):
+                ids.add(value.lstrip("0"))
+            else:
+                invalid = True
+        if invalid:
+            logger.debug("BookOrbit: ignoring invalid discovery library IDs")
+        if raw.strip() and not ids:
+            scope = self._creds or {}
+            reader = str(scope.get("BOOKORBIT_USER") or scope.get("BOOKORBIT_API_KEY")
+                         or scope.get("BOOKORBIT_KOSYNC_OWNER") or "default")
+            identity = hashlib.sha256((reader + ":" + raw.strip()).encode("utf-8")).hexdigest()[:20]
+            get_persistent_condition_logger().warn(
+                logger, f"bookorbit_invalid_library_filter:{identity}",
+                "BookOrbit discovery library filter has no valid IDs; excluding all new books",
+                every=1000000000,
+            )
+            return {_INVALID_DISCOVERY_FILTER}
+        return ids
+
+    def _discovery_library_allows(self, book: dict, ids: set[str],
+                                  detail: Optional[dict] = None) -> bool:
+        if not ids:
+            return True
+        library = book.get("libraryId")
+        if library is None and detail is not None:
+            library = detail.get("libraryId")
+        if library is None and detail is None:
+            # The bulk catalog must not fetch one detail per entry. Reuse only
+            # an already cached detail when the list card omitted the ID.
+            with self._cache_lock:
+                cached = self._detail_cache.get(book.get("id")) or self._detail_cache.get(str(book.get("id")))
+            if cached and time.time() - cached[0] < _DETAIL_TTL:
+                library = cached[1].get("libraryId")
+        library = str(library) if library is not None else ""
+        if not (library.isascii() and library.isdecimal() and library.lstrip("0")):
+            book_id = str(book.get("id"))
+            with self._cache_lock:
+                if book_id not in self._unknown_discovery_libraries:
+                    self._unknown_discovery_libraries.add(book_id)
+                    logger.debug("BookOrbit: discovery excluded book %s with unknown library ID", book_id)
+            return False
+        return library.lstrip("0") in ids
+
+    def discovery_book_library_status(self, book_id: object, *,
+                                      cached: Optional[dict] = None,
+                                      fresh: bool = True) -> str:
+        """Return allowed, outside, or unavailable for a new BookOrbit mapping.
+
+        A failed detail read is not evidence that the book left the filter.
+        Scan/catalog metadata is preferred for bulk selections.
+        """
+        ids = self.discovery_library_ids()
+        if not ids:
+            return "allowed"
+        if ids == {_INVALID_DISCOVERY_FILTER}:
+            return "outside"
+        ids = set(ids)
+        for setting in ("BOOKORBIT_REQUEST_LIBRARY_EBOOK", "BOOKORBIT_REQUEST_LIBRARY_AUDIOBOOK"):
+            raw = str(resolve_setting(self._creds, setting, "") or "").strip()
+            if raw.isascii() and raw.isdecimal() and raw.lstrip("0"):
+                ids.add(raw.lstrip("0"))
+        key = str(book_id or "")
+        if not key.isascii() or not key.isdecimal() or not key.lstrip("0"):
+            return "unavailable"
+        detail = cached if isinstance(cached, dict) else None
+        try:
+            if detail is None and not fresh:
+                with self._cache_lock:
+                    detail = self._book_cache.get(int(key)) or self._book_cache.get(key)
+                if not detail or detail.get("libraryId") is None:
+                    detail = self.get_book_detail(book_id)
+            elif detail is None:
+                detail = self.get_book_detail(book_id, force=True, fresh_only=True)
+        except Exception:
+            logger.warning("BookOrbit discovery library verification failed for book %s",
+                           key, exc_info=True)
+            return "unavailable"
+        if not isinstance(detail, dict) or (
+                detail.get("id") is not None and str(detail["id"]) != key):
+            return "unavailable"
+        library = str(detail.get("libraryId") or "").strip()
+        if not library.isascii() or not library.isdecimal() or not library.lstrip("0"):
+            return "unavailable"
+        return "allowed" if library.lstrip("0") in ids else "outside"
+
+    def discovery_book_allowed(self, book_id: object) -> bool:
+        """Recheck new mappings using fresh provider library information."""
+        return self.discovery_book_library_status(book_id) == "allowed"
+
     def _enrich_ebook(self, book_id, light: dict) -> Optional[dict]:
         """Resolve an ebook's primary filename (via cached detail) for candidate use.
         Returns normalized metadata for a picker candidate.
@@ -643,7 +745,7 @@ class BookOrbitClient:
                     allow_full: bool = False) -> list:
         """BookOrbit metadata search. Uses GET /books/search?q=. POST /books/query
         supports a `q` field; the old `search` field is a no-op. Returns hit dicts
-        shaped ``{id, title, authors, libraryName, formats:[...]}`` (no filename)."""
+        shaped ``{id, title, authors, libraryId, libraryName, formats:[...]}`` (no filename)."""
         if not query:
             return []
         limit = max(1, min(int(limit), self._SEARCH_MAX_LIMIT))
@@ -659,7 +761,7 @@ class BookOrbitClient:
             raise BookOrbitHashUnresolved("BookOrbit catalog search may have reached its result limit")
         return data if isinstance(data, list) else []
 
-    def _with_catalog_hits(self, hits: list, query: str, kind: str, limit: int) -> list:
+    def _with_catalog_hits(self, hits: list, query: str, kind: str, limit: int, ids: set[str]) -> list:
         """``hits`` plus cached-listing books of ``kind`` a typed search matches, best first.
 
         BookOrbit's own search wants the words as one phrase from one field, so
@@ -670,7 +772,11 @@ class BookOrbitClient:
         from src.utils.string_utils import catalog_search_score
 
         seen = {str(hit.get("id")) for hit in hits if isinstance(hit, dict)}
-        books = [info for info in self.get_all_books() if self._info_offers_kind(info, kind)]
+        if ids:
+            hits = [hit for hit in hits if isinstance(hit, dict) and (hit.get("libraryId") is None or self._discovery_library_allows(hit, ids))]
+            seen = {str(hit.get("id")) for hit in hits}
+        books = [info for info in self.get_all_books() if self._info_offers_kind(info, kind)
+                 and self._discovery_library_allows(info, ids)]
 
         def score(info: dict, typos: bool) -> float:
             return catalog_search_score(
@@ -701,7 +807,8 @@ class BookOrbitClient:
         return self._search_raw(search_term, limit)
 
     def search_ebooks(self, search_term: str, limit: int = 20, *, strict: bool = False,
-                      include_files: bool = False, fuzzy: bool = False) -> list:
+                      include_files: bool = False, fuzzy: bool = False,
+                      library_filter: bool = True) -> list:
         """Targeted server-side ebook search for the manual-match picker.
 
         Mirrors BookloreClient.search_books: query BookOrbit's metadata search,
@@ -710,12 +817,18 @@ class BookOrbitClient:
         ``fuzzy`` (searches a person types only) adds word, typo and ISBN matches
         from the cached listing; it is ignored with ``strict``.
         """
+        ids = self.discovery_library_ids() if library_filter else set()
         out = []
         hits = self._search_raw(search_term, limit, strict=True) if strict else self._search_raw(search_term, limit)
         if fuzzy and not strict:
-            hits = self._with_catalog_hits(hits, search_term, "ebook", limit)
+            hits = self._with_catalog_hits(hits, search_term, "ebook", limit, ids)
         for hit in hits:
             if not isinstance(hit, dict) or not self._hit_is_ebook(hit):
+                continue
+            if ids and hit.get("libraryId") is not None and not self._discovery_library_allows(hit, ids):
+                continue
+            if ids and hit.get("libraryId") is None and not self._discovery_library_allows(
+                    hit, ids, self.get_book_detail(hit.get("id"))):
                 continue
             enriched = self._enrich_ebook(
                 hit.get("id"),
@@ -739,7 +852,7 @@ class BookOrbitClient:
         return out
 
     def search_audiobooks(self, search_term: str, limit: int = 20, *, strict: bool = False,
-                          fuzzy: bool = False) -> list:
+                          fuzzy: bool = False, library_filter: bool = True) -> list:
         """Audiobook picker search: ``{id, title, authors, duration_seconds, num_files}``.
 
         With a query, runs the server-side metadata search, keeps audio-format
@@ -751,6 +864,7 @@ class BookOrbitClient:
         Returns dicts with keys: id, title, authors, duration_seconds, num_files,
         total_size_bytes, subtitle, language, seriesName, seriesIndex.
         """
+        ids = self.discovery_library_ids() if library_filter else set()
         safe_term = str(search_term or "").strip()
         if not safe_term:
             return [
@@ -766,17 +880,22 @@ class BookOrbitClient:
                  "sourceFileId": info.get("audioFileId"),
                  "duration_seconds": None, "num_files": None}
                 for info in self.get_all_books()
-                if self._info_offers_kind(info, "audiobook")
+                if self._info_offers_kind(info, "audiobook") and self._discovery_library_allows(info, ids)
             ]
 
         out = []
         hits = self._search_raw(safe_term, limit, strict=True) if strict else self._search_raw(safe_term, limit)
         if fuzzy and not strict:
-            hits = self._with_catalog_hits(hits, safe_term, "audiobook", limit)
+            hits = self._with_catalog_hits(hits, safe_term, "audiobook", limit, ids)
         for hit in hits:
             if not isinstance(hit, dict) or not self._hit_is_audiobook(hit):
                 continue
             if hit.get("id") is None:
+                continue
+            if ids and hit.get("libraryId") is not None and not self._discovery_library_allows(hit, ids):
+                continue
+            if ids and hit.get("libraryId") is None and not self._discovery_library_allows(
+                    hit, ids, self.get_book_detail(hit["id"])):
                 continue
             info = self.get_audiobook_info(hit["id"]) or {}
             # Fetch subtitle/series from book detail (cached per book id)
@@ -805,7 +924,7 @@ class BookOrbitClient:
             })
         return out
 
-    def get_all_ebooks(self) -> list:
+    def get_all_ebooks(self, *, library_filter: bool = True) -> list:
         """Light ebook-kind candidates for the suggestions pool: ``{id, title,
         authors}`` straight from the book cache — NO per-book detail calls.
 
@@ -813,9 +932,10 @@ class BookOrbitClient:
         would be too expensive on a large library, so we deliberately skip filenames here.
         Matching only needs title+author; the real filename is resolved cheaply
         elsewhere (local /books index for the pool, or by id at apply time)."""
+        ids = self.discovery_library_ids() if library_filter else set()
         out = []
         for info in self.get_all_books():
-            if not self._info_offers_kind(info, "ebook"):
+            if not self._info_offers_kind(info, "ebook") or not self._discovery_library_allows(info, ids):
                 continue
             out.append({
                 "id": info.get("id"),
@@ -2894,12 +3014,17 @@ class BookOrbitClient:
             return []
         data = self._parse_json(resp)
         items = data.get("items") if isinstance(data, dict) else (data if isinstance(data, list) else [])
+        ids = self.discovery_library_ids()
         out = []
         for raw in items or []:
             if not isinstance(raw, dict):
                 continue
             book_id = raw.get("id")
+            if ids and raw.get("libraryId") is not None and not self._discovery_library_allows(raw, ids):
+                continue
             detail = self.get_book_detail(book_id)
+            if not self._discovery_library_allows(raw, ids, detail):
+                continue
             filename = ""
             pf = None
             if detail:
@@ -2938,6 +3063,7 @@ class BookOrbitClient:
             return []
         data = self._parse_json(resp)
         items = data.get("books") if isinstance(data, dict) else None
+        ids = self.discovery_library_ids()
         out = []
         for raw in items or []:
             if not isinstance(raw, dict):
@@ -2949,7 +3075,11 @@ class BookOrbitClient:
             if progress < min_progress:
                 continue
             book_id = raw.get("id")
+            if ids and raw.get("libraryId") is not None and not self._discovery_library_allows(raw, ids):
+                continue
             detail = self.get_book_detail(book_id)
+            if not self._discovery_library_allows(raw, ids, detail):
+                continue
             filename = ""
             pf = None
             if detail:

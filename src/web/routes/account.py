@@ -35,6 +35,7 @@ def register(app: Any, web_module: Any) -> None:
         ('/api/account/abs-libraries', 'account_abs_libraries', account_abs_libraries, ['POST']),
         ('/api/account/booklore-libraries', 'account_booklore_libraries', account_booklore_libraries, ['POST']),
         ('/api/account/bookorbit-scan-libraries', 'account_bookorbit_scan_libraries', account_bookorbit_scan_libraries, ['POST']),
+        ('/api/account/bookorbit-libraries', 'account_bookorbit_libraries', account_bookorbit_libraries, ['POST']),
     )
     for rule, endpoint, view, methods in rules:
         if methods is None:
@@ -373,6 +374,23 @@ def account_booklore_libraries():
     except Exception as e:
         web.logger.warning("Self-service Grimmory library lookup failed for user %s: %s", user.id, e, exc_info=True)
         return web.jsonify({"error": str(e)}), 502
+
+
+def account_bookorbit_libraries() -> object:
+    """List libraries visible using only the target reader's credentials."""
+    web = _web_server()
+    target = web.current_user()
+    if target is None:
+        return web.jsonify({'error': 'Reader not found'}), 401
+    from src.api.bookorbit_client import BookOrbitClient
+    payload = web._posted_user_test_credentials(target, web.request.get_json(silent=True) or {})
+    payload["__allow_global_fallback__"] = web._global_fallback_allowed(web.database_service, target)
+    client = BookOrbitClient(credentials=payload)
+    if not client.is_configured():
+        return web.jsonify({'error': "Configure this reader's BookOrbit credentials first."}), 400
+    return web.jsonify([{"id": lib["id"], "name": lib.get("name") or str(lib["id"])}
+                        for lib in client.get_libraries()
+                        if isinstance(lib, dict) and lib.get("id") is not None])
 
 
 def account_bookorbit_scan_libraries():

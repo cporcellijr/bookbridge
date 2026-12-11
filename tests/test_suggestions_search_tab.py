@@ -59,7 +59,9 @@ class SearchTabBase(unittest.TestCase):
             is_configured=lambda: st_configured,
             search_books=MagicMock(return_value=st_results if st_results is not None else []),
         )
-        return SimpleNamespace(storyteller_client=st)
+        from src.api.bookorbit_client import BookOrbitClient
+        return SimpleNamespace(storyteller_client=st, bookorbit_client=BookOrbitClient(
+            credentials={"BOOKORBIT_LIBRARY_ID": "", "__allow_global_fallback__": False}))
 
 
 class TestSearchTabAccess(SearchTabBase):
@@ -327,6 +329,59 @@ class TestSearchApi(SearchTabBase):
                      "ebook_source": "BookOrbit", "ebook_source_id": "2680",
                      "ebook_filename": "Esoterica 1.epub", "ebook_source_file_id": "26801"},
                     **overrides)
+
+    def test_watch_and_discover_refuse_saved_book_outside_library(self):
+        from src.api.bookorbit_client import BookOrbitClient
+
+        self.login()
+        clients = self._esoterica_watch()
+        provider = BookOrbitClient(credentials={"BOOKORBIT_LIBRARY_ID": "1", "__allow_global_fallback__": False})
+        provider.get_book_detail = MagicMock(side_effect=lambda bid, **kw:
+                                             {"id": int(bid), "libraryId": 2})
+        clients.bookorbit_client.discovery_book_allowed = provider.discovery_book_allowed
+        with patch("src.web_server.uc", return_value=clients), patch("src.web_server.DATA_DIR", Path(self.tmp)):
+            for review in ("bookorbit:5387", ""):
+                result = self.client.post("/suggestions", data=self._watch_form(watch_review_source_id=review),
+                                          headers={"X-Requested-With": "XMLHttpRequest"})
+                self.assertEqual(result.status_code, 409)
+                self.assertEqual(result.get_json()["error"], "bookorbit_library_excluded")
+                self.assertIn("outside your library filter", result.get_json()["message"])
+                self.assertEqual(self.web._read_match_queue_unlocked(), [])
+        self.assertEqual(self.svc.get_watch_suggestion("watch:bookorbit:2680", user_id=self.reg.id).status, "pending")
+
+    def test_in_filter_book_is_accepted_through_real_approval_check(self):
+        from src.api.bookorbit_client import BookOrbitClient
+
+        self.login()
+        provider = BookOrbitClient(credentials={
+            "BOOKORBIT_LIBRARY_ID": "3", "__allow_global_fallback__": False})
+        provider.get_book_detail = MagicMock(return_value={"id": 2680, "libraryId": 3})
+        clients = self.clients()
+        clients.bookorbit_client = provider
+        with patch("src.web_server.uc", return_value=clients),              patch("src.web_server.DATA_DIR", Path(self.tmp)):
+            response = self.client.post("/suggestions", data={
+                "action": "add_to_queue", "audio_source": "ABS",
+                "audio_source_id": "abs-1", "audio_title": "An Audiobook",
+                "audio_duration": "3600",
+                "ebook_source": "BookOrbit", "ebook_source_id": "2680",
+                "ebook_filename": "book.epub",
+            })
+            self.assertEqual(response.status_code, 302)
+            queued, = self.web._read_match_queue_unlocked()
+            self.assertEqual(queued["ebook_source_id"], "2680")
+        provider.get_book_detail.assert_called_once_with("2680", force=True, fresh_only=True)
+
+    def test_queued_watch_revalidates_library_before_mapping(self):
+        self.login()
+        clients = self._esoterica_watch()
+        with patch("src.web_server.uc", return_value=clients), patch("src.web_server.DATA_DIR", Path(self.tmp)):
+            self.assertEqual(self.client.post("/suggestions", data=self._watch_form()).status_code, 302)
+            item, = self.web._read_match_queue_unlocked()
+        clients.bookorbit_client.discovery_book_allowed.return_value = False
+        with self.app.test_request_context(), patch.object(self.web, "uc", return_value=clients),                 patch.object(self.web, "get_current_user_id", return_value=self.reg.id),                 patch.object(self.web, "_create_or_update_library_audio_mapping") as mapper:
+            self.web._process_batch_queue([item])
+            mapper.assert_not_called()
+        self.assertEqual(self.svc.get_watch_suggestion("watch:bookorbit:2680", user_id=self.reg.id).status, "pending")
 
     def test_watch_review_queue_allows_saved_alternative_only(self):
         self.login()

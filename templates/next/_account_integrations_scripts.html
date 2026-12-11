@@ -4,6 +4,7 @@
         const ABS_LIB_URL = {{ url_for('account_abs_libraries')|tojson }};
         const BOOKLORE_LIB_URL = {{ url_for('account_booklore_libraries')|tojson }};
         const SCAN_LIB_URL = {{ url_for('account_bookorbit_scan_libraries')|tojson }};
+        const BOOKORBIT_LIB_URL = {{ url_for('account_bookorbit_libraries')|tojson }};
 
         function loadScanLibraries(button) {
             const picker = document.querySelector('[data-scan-library-picker]');
@@ -76,7 +77,7 @@
             const original = btn.textContent;
             btn.disabled = true;
             btn.textContent = '...';
-            const url = service === 'abs' ? ABS_LIB_URL : BOOKLORE_LIB_URL;
+            const url = service === 'abs' ? ABS_LIB_URL : service === 'bookorbit' ? BOOKORBIT_LIB_URL : BOOKLORE_LIB_URL;
             fetch(url, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },

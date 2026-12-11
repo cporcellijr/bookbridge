@@ -188,6 +188,53 @@ def _watch_suggestion_review(source_id: str, *, enrich: bool = True,
     return audiobooks, ebooks, title.lower()
 
 
+def bookorbit_queue_library_status(item: dict, clients: Any, *,
+                                   record: dict | None = None, fresh: bool = True) -> str:
+    """Check both BookOrbit identities; preserve transient uncertainty for retry."""
+    if not item:
+        return "allowed"
+    ids = []
+    if str(item.get("ebook_source") or "").lower() == "bookorbit":
+        ids.append(("ebook", item.get("ebook_source_id")))
+    if str(item.get("audio_source") or "").lower() == "bookorbit":
+        ids.append(("audio", item.get("audio_provider_book_id") or item.get("audio_source_id")))
+    if not ids:
+        return "allowed"
+    client = getattr(clients, "bookorbit_client", None)
+    if client is None:
+        return "unavailable"
+    state = "allowed"
+    for kind, book_id in dict.fromkeys(ids):
+        hint = None
+        if isinstance(record, dict):
+            candidate = record
+            if kind == "ebook" and isinstance(record.get("matches"), list):
+                candidate = next((m for m in record["matches"]
+                                  if isinstance(m, dict)
+                                  and str(m.get("source_id") or m.get("sourceId") or "") == str(book_id)), {})
+            library = candidate.get("libraryId", candidate.get("library_id"))
+            if kind == "audio":
+                library = (record.get("audio_library_id")
+                           or record.get("audioLibraryId") or record.get("libraryId"))
+            if library is not None:
+                hint = {"id": book_id, "libraryId": library}
+        check = getattr(client, "discovery_book_library_status", None)
+        result = check(book_id, cached=hint, fresh=fresh) if callable(check) else None
+        if result not in ("allowed", "outside", "unavailable"):
+            # Older test clients expose only the original Boolean contract.
+            result = "allowed" if client.discovery_book_allowed(book_id) else "outside"
+        if result == "outside":
+            return "outside"
+        if result == "unavailable":
+            state = "unavailable"
+    return state
+
+
+def bookorbit_queue_library_allowed(item: dict, clients: Any) -> bool:
+    """Refuse approvals outside the current reader's BookOrbit scope."""
+    return bookorbit_queue_library_status(item, clients) == "allowed"
+
+
 def watch_queue_ebook(item: dict, review: tuple[list, list, str] | None) -> object | None:
     """Validate the chosen audio and ebook against the saved watch review."""
     web = _web_server()

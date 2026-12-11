@@ -8,6 +8,8 @@ All notable changes to BookBridge will be documented in this file.
 
 ### Added
 
+- **Choose which BookOrbit libraries find new books.** In Account → Integrations, enter the library IDs you want BookBridge to search and watch. Leave the field blank to use all accessible libraries. Continue Reading, Continue Listening and Up Next respect the filter. Existing mappings and the books you explicitly request remain available. (#664)
+
 - **Sync Kindle highlights and notes.** In Account → Integrations, turn on Sync Kindle highlights and notes to exchange highlights (and their attached notes on creation) between BookBridge and linked Send to Kindle documents. Deletions sync both ways. New Kindle highlights are yellow; edits to existing notes from other readers are not pushed yet.
 
 - **Stock Kindle support.** Connect a Kindle from Account → Integrations, pair existing Send to Kindle documents, or send a local EPUB from its book page. Open a newly sent book on the Kindle and BookBridge can give it your existing reading position at the next check or when you choose **Sync Now**. To skip the book pages, switch on **Send new matches to my Kindle** (books you add from then on go to the Kindle on their own), or press **Send my books to Kindle** to send the ones already in your library that aren't on it yet, after a preview, up to 20 at a time.
