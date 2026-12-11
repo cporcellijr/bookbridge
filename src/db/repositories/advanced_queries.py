@@ -232,7 +232,8 @@ class AdvancedQueriesMixin:
         """Link a BookOrbit read-along's hash to its book without touching an existing row's data.
 
         A new row is stamped with the reader and ``READALONG_DOC_SOURCE``; an existing row is
-        only adopted when unlinked and unowned or owned by this reader.
+        only adopted when unlinked and unowned or owned by this reader, and takes the source
+        mark only when it has none. Its progress and owner are never changed.
         """
         with self.get_session() as session:
             return self._adopt_kosync_document_in_session(
@@ -272,9 +273,15 @@ class AdvancedQueriesMixin:
                 target.exists(), ~foreign_primary,
             ),
         )
+        set_ = {"linked_abs_id": abs_id, "last_updated": now}
+        if extra.get("source"):
+            from sqlalchemy import func
+            set_["source"] = func.coalesce(KosyncDocument.source, extra["source"])
+            # A row this book already holds without a source takes the mark once.
+            adoptable = adoptable | ((KosyncDocument.linked_abs_id == abs_id) & KosyncDocument.source.is_(None))
         result = session.execute(stmt.on_conflict_do_update(
             index_elements=["document_hash"],
-            set_={"linked_abs_id": abs_id, "last_updated": now},
+            set_=set_,
             where=adoptable,
         ))
         return bool(result.rowcount)

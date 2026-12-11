@@ -880,6 +880,7 @@ class TestBookOrbitReadalongDiscovery(unittest.TestCase):
 
     def test_linking_keeps_an_existing_rows_progress_and_respects_its_owner(self):
         from src.db.models import KosyncDocument
+        from src.db.repositories._common import READALONG_DOC_SOURCE
         other = self.db.create_user("other", "pw", role="user")
         self.db.save_kosync_document(KosyncDocument(self.READALONG, progress="/body/p[2]", percentage=0.4,
                                                     device="Kobo", user_id=None))
@@ -887,6 +888,21 @@ class TestBookOrbitReadalongDiscovery(unittest.TestCase):
         doc = self.db.get_kosync_document(self.READALONG)
         self.assertEqual((doc.linked_abs_id, doc.progress, float(doc.percentage), doc.device, doc.filename),
                          (self.ABS_ID, "/body/p[2]", 0.4, "Kobo", None))
+
+        self.assertEqual(doc.source, READALONG_DOC_SOURCE)
+        self.assertFalse(self.db.link_readalong_document(self.READALONG, self.ABS_ID, self.reader.id, "x.epub"))
+
+        # Already linked here before the mark existed: marked once; a row with its own source is left alone.
+        unmarked, filesystem = "8" * 32, "9" * 32
+        self.db.save_kosync_document(KosyncDocument(unmarked, linked_abs_id=self.ABS_ID, percentage=0.3,
+                                                    user_id=self.reader.id))
+        self.db.save_kosync_document(KosyncDocument(filesystem, linked_abs_id=self.ABS_ID, source="filesystem"))
+        self.assertTrue(self.db.link_readalong_document(unmarked, self.ABS_ID, self.reader.id, "x.epub"))
+        self.assertFalse(self.db.link_readalong_document(unmarked, self.ABS_ID, self.reader.id, "x.epub"))
+        self.assertFalse(self.db.link_readalong_document(filesystem, self.ABS_ID, self.reader.id, "x.epub"))
+        self.assertEqual(self.db.get_kosync_document(unmarked).source, READALONG_DOC_SOURCE)
+        self.assertEqual(float(self.db.get_kosync_document(unmarked).percentage), 0.3)
+        self.assertEqual(self.db.get_kosync_document(filesystem).source, "filesystem")
 
         theirs = "7" * 32
         self.db.save_kosync_document(KosyncDocument(theirs, user_id=other.id))
