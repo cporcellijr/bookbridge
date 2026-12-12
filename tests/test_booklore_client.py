@@ -431,6 +431,70 @@ def test_grimmory_login_is_not_shared_across_passwords():
     other.session.post.assert_called_once()
 
 
+def _grimmory_client_with_password(password):
+    with patch.dict(os.environ, {
+        "BOOKLORE_SERVER": "http://mock-booklore",
+        "BOOKLORE_USER": "testuser",
+        "BOOKLORE_PASSWORD": password,
+    }):
+        return BookloreClient(database_service=MagicMock())
+
+
+def test_a_slow_login_does_not_block_another_accounts_login():
+    import threading
+
+    slow, other = _grimmory_client(), _grimmory_client_with_password("other-pass")
+    in_login, release = threading.Event(), threading.Event()
+    token = _grimmory_jwt(3600)
+
+    def slow_login(*_a, **_k):
+        in_login.set()
+        release.wait(5)
+        return _login_response(token)
+
+    slow.session.post = MagicMock(side_effect=slow_login)
+    other_token = _grimmory_jwt(3600, issued_at=2_000_000)
+    other.session.post = MagicMock(return_value=_login_response(other_token))
+    worker = threading.Thread(target=slow._get_fresh_token)
+    worker.start()
+    try:
+        assert in_login.wait(5)
+        finished = []
+        runner = threading.Thread(target=lambda: finished.append(other._get_fresh_token()))
+        runner.start()
+        runner.join(2)
+        assert finished == [other_token]
+    finally:
+        release.set()
+        worker.join(5)
+
+
+def test_concurrent_logins_for_one_account_share_a_single_login():
+    import threading
+
+    first, second = _grimmory_client(), _grimmory_client()
+    in_login, release = threading.Event(), threading.Event()
+    token = _grimmory_jwt(3600)
+
+    def slow_login(*_a, **_k):
+        in_login.set()
+        release.wait(5)
+        return _login_response(token)
+
+    first.session.post = MagicMock(side_effect=slow_login)
+    second.session.post = MagicMock()
+    results = []
+    workers = [threading.Thread(target=lambda c=c: results.append(c._get_fresh_token())) for c in (first, second)]
+    workers[0].start()
+    assert in_login.wait(5)
+    workers[1].start()
+    release.set()
+    for worker in workers:
+        worker.join(5)
+    assert results == [token, token]
+    second.session.post.assert_not_called()
+
+
 def test_grimmory_401_drops_the_shared_token_and_logs_in_once():
     client = _grimmory_client()
     stale, fresh = _grimmory_jwt(3600), _grimmory_jwt(3600, issued_at=2_000_000)

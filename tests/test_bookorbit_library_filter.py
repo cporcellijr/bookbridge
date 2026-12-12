@@ -132,6 +132,18 @@ class TestLibraryFilterCorrections(unittest.TestCase):
             self.assertEqual(self.client.search_audiobooks(""), [])
         self.assertEqual(sum("no valid IDs" in message for message in logs.output), 1)
 
+    def test_invalid_filter_still_lets_a_request_destination_library_through(self):
+        self.creds["BOOKORBIT_LIBRARY_ID"] = "not ; valid"
+        self.creds["BOOKORBIT_REQUEST_LIBRARY_EBOOK"] = "7"
+        self.client.get_book_detail = MagicMock(side_effect=lambda bid, **kw: card(int(bid), 7 if str(bid) == "9" else 2))
+        self.assertEqual(self.client.discovery_book_library_status("9"), "allowed")
+        self.assertEqual(self.client.discovery_book_library_status("10"), "outside")
+
+    def test_invalid_filter_without_destinations_excludes_everything(self):
+        self.creds["BOOKORBIT_LIBRARY_ID"] = "not ; valid"
+        self.client.get_book_detail = MagicMock(side_effect=lambda bid, **kw: card(int(bid), 7))
+        self.assertEqual(self.client.discovery_book_library_status("9"), "outside")
+
     def test_fuzzy_catalog_pool_respects_filter(self):
         self.client._search_raw = MagicMock(return_value=[])
         self.client.get_all_books = MagicMock(return_value=[

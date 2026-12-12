@@ -36,6 +36,7 @@ logger = logging.getLogger(__name__)
 # token server-side, so per-instance tokens piled up thousands of rows (#673).
 _SHARED_TOKENS: dict[tuple, tuple[str, float]] = {}
 _SHARED_TOKENS_LOCK = threading.Lock()
+_LOGIN_LOCKS: dict[tuple, threading.Lock] = {}
 _TOKEN_FALLBACK_TTL = 300
 _TOKEN_EXPIRY_MARGIN = 60
 
@@ -44,6 +45,7 @@ def forget_grimmory_logins() -> None:
     """Drop every shared Grimmory access token (next request logs in again)."""
     with _SHARED_TOKENS_LOCK:
         _SHARED_TOKENS.clear()
+        _LOGIN_LOCKS.clear()
 
 
 def _token_lifetime(token: str) -> float:
@@ -299,6 +301,8 @@ class BookloreClient:
         if not all([self.base_url, self.username, self.password]):
             return None
         with _SHARED_TOKENS_LOCK:
+            login_lock = _LOGIN_LOCKS.setdefault(self._token_key(), threading.Lock())
+        with login_lock:
             token = self._cached_token()
             if token:
                 return token
@@ -317,7 +321,8 @@ class BookloreClient:
                         # Grimmory v1.17+ uses accessToken instead of token
                         token = data.get("accessToken") or data.get("token")
                         if token:
-                            _SHARED_TOKENS[self._token_key()] = (token, time.time() + _token_lifetime(token))
+                            with _SHARED_TOKENS_LOCK:
+                                _SHARED_TOKENS[self._token_key()] = (token, time.time() + _token_lifetime(token))
                         return token
 
                     duplicate_conflict = self._is_duplicate_refresh_token_failure(response)

@@ -278,6 +278,20 @@ class TestABSSocketListenerDebounce(unittest.TestCase):
             target_abs_id="owned-book", user_id=3
         )
 
+    def test_dropped_suggestion_check_does_not_start_the_cooldown(self):
+        self.mock_db.get_book.return_value = None
+        self.mock_db.find_book_by_companion_audio.return_value = None
+        event = {"id": "progress", "data": {"libraryItemId": "unknown-item-1"}}
+        held = 0
+        while self.listener._suggestion_sem.acquire(blocking=False):
+            held += 1
+        self.listener._handle_progress_event(event)
+        self.mock_sync.queue_suggestion.assert_not_called()
+        for _ in range(held):
+            self.listener._suggestion_sem.release()
+        self.listener._handle_progress_event(event)
+        self.mock_sync.queue_suggestion.assert_called_once()
+
     def test_companion_progress_routes_to_link_owner_and_suppresses_remote_id_echo(self):
         from src.services.write_tracker import record_write
 

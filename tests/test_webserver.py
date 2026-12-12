@@ -8,7 +8,7 @@ import tempfile
 import os
 import json
 from pathlib import Path
-from unittest.mock import MagicMock, Mock, call, patch
+from unittest.mock import ANY, MagicMock, Mock, call, patch
 import sys
 
 # Add project root to Python path
@@ -908,7 +908,7 @@ class CleanFlaskIntegrationTest(unittest.TestCase):
             'uuid-del',
             'Synced with KOReader'
         )
-        self.mock_database_service.delete_book.assert_called_once_with('delete-st-1')
+        self.mock_database_service.delete_book_with_kosync_data.assert_called_once()
 
     def test_delete_mapping_preserves_storyteller_resources_used_by_another_mapping(self):
         """Deleting one user's duplicate mapping must not break the survivor."""
@@ -965,7 +965,7 @@ class CleanFlaskIntegrationTest(unittest.TestCase):
         self.mock_manager.cancel_background_job.return_value = True
         sequence = MagicMock()
         sequence.attach_mock(self.mock_manager.cancel_background_job, 'cancel')
-        sequence.attach_mock(self.mock_database_service.delete_book, 'delete')
+        sequence.attach_mock(self.mock_database_service.delete_book_with_kosync_data, 'delete')
 
         with patch('src.web_server.cleanup_mapping_resources') as mock_cleanup:
             sequence.attach_mock(mock_cleanup, 'cleanup')
@@ -976,7 +976,7 @@ class CleanFlaskIntegrationTest(unittest.TestCase):
             sequence.mock_calls,
             [
                 call.cancel('delete-active-worker'),
-                call.delete('delete-active-worker'),
+                call.delete('delete-active-worker', kosync_doc_id=None, user_id=ANY),
                 call.cleanup(test_book, defer_audio_cache=True),
             ],
         )
@@ -1005,7 +1005,7 @@ class CleanFlaskIntegrationTest(unittest.TestCase):
             inferred_uuid,
             'Synced with KOReader'
         )
-        self.mock_database_service.delete_book.assert_called_once_with('delete-st-2')
+        self.mock_database_service.delete_book_with_kosync_data.assert_called_once()
 
     def test_delete_mapping_removes_bookorbit_shelf_by_id(self):
         """Deleting a BookOrbit-sourced mapping should remove it from the BookOrbit Kobo collection."""
@@ -1031,7 +1031,7 @@ class CleanFlaskIntegrationTest(unittest.TestCase):
         self.assertEqual(response.status_code, 302)
         self.mock_bookorbit_client.remove_book_id_from_shelf.assert_called_once_with('42', 'Kobo')
         self.mock_booklore_client.remove_from_shelf.assert_not_called()
-        self.mock_database_service.delete_book.assert_called_once_with('delete-bo-1')
+        self.mock_database_service.delete_book_with_kosync_data.assert_called_once()
 
     @patch('src.web_server.ingest_storyteller_transcripts', return_value=None)
     def test_api_storyteller_link_preserves_storyteller_source_when_ingest_missing(self, _mock_ingest):

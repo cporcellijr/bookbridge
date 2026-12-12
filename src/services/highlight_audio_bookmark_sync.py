@@ -258,6 +258,11 @@ class HighlightAudioBookmarkSync:
     def _export(self, user_id, client, book, provider, remote_id, remote_by_id, doc_md5,
                 filename, full_text, row) -> bool:
         ann_key = row["ann_key"]
+        if row["point"] and doc_md5 != str(book.kosync_doc_id or "").strip().lower():
+            # A page bookmark has no quote to verify, and another copy's xpointer need not
+            # resolve to the same paragraph in this EPUB.
+            self._skip(user_id, book, ann_key, "page bookmark from another copy of the ebook")
+            return False
         char = self._parser.resolve_xpath_to_index(filename, row["pos0"])
         if row["point"]:
             # A page bookmark has no quote to check; it marks the top of a page, so the

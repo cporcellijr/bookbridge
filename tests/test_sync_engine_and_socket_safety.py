@@ -167,6 +167,9 @@ def test_sync_daemon_isolates_startup_and_reschedules_failing_jobs():
         with pytest.raises(KeyboardInterrupt):
             sync_daemon_mod.sync_daemon()
 
+    logged = [c.args[0] for c in fake_web.logger.error.call_args_list]
+    assert "❌ Initial sync cycle failed: init boom" in logged
+    assert "❌ Startup step 'Aligned shelf reconcile' failed: shelf boom" in logged
     assert "pending" in ok_ran
     # Crucial: failing jobs must have their next_run advanced into the future (no 30s retry storm)
     now = datetime.datetime.now()

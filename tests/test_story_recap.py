@@ -155,6 +155,19 @@ def test_openai_compatible_recap_rejects_a_truncated_answer_and_retries_without_
     assert "response_format" not in post.call_args.kwargs["json"]
 
 
+def test_openai_json_mode_fallbacks_log_their_original_lines(caplog):
+    with patch.dict(os.environ, {"LLM_BASE_URL": "http://llm:8080/v1"}):
+        client = OpenAICompatibleClient(provider="openai_compatible")
+        replies = [_openai_response("", status=400), _openai_response("", status=400),
+                   _openai_response("{}")]
+        with caplog.at_level("INFO"), patch.object(client, "_post_chat", side_effect=[
+                (r, 100) for r in replies]):
+            client._post_chat_with_json_fallback(
+                "prompt", {"type": "object"}, base_url="http://llm:8080/v1", headers={}, model="m-fallback")
+    assert "OpenAI-compatible server rejected JSON schema; falling back to JSON object mode" in caplog.text
+    assert "OpenAI-compatible server rejected JSON object mode; falling back to prompt-only JSON" in caplog.text
+
+
 def _openai_error(param, message):
     response = Mock(status_code=400)
     response.json.return_value = {"error": {"message": message, "type": "invalid_request_error",

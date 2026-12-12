@@ -439,6 +439,20 @@ class TestKindlePull(EpubCase):
         self.assertEqual(self.rows(deleted=True), [])
         self.client.write_annotations.assert_not_called()
 
+    def test_unplaceable_primary_row_leaves_its_key_to_a_placeable_copy(self) -> None:
+        self.snapshot()
+        copy = self.copy_highlight()
+        entry = dict(datetime=copy.datetime, pos0=copy.pos0, pos1=copy.pos1, text=copy.text,
+                     drawer=copy.drawer, color=copy.color, note=copy.note)
+        self.db.exchange_koreader_annotations(self.user.id, "kobo", [
+            {"hash": DOC, "keys": [], "keysComplete": False, "changes": [entry]}], points=True)
+        primary = self.rows()[0]
+        self.assertEqual(primary.ann_key, copy.ann_key)
+        self.assertTrue(self.run_spoke())
+        self.client.write_annotations.assert_called_once()
+        self.assertIsNone(self.rows()[0].kindle_pending)
+        self.assertIsNotNone(self.copy_rows()[0].kindle_pending)
+
     def test_copy_duplicate_key_prefers_primary_and_pushes_distinct_copy(self) -> None:
         self.snapshot()
         primary = self.hub_highlight()

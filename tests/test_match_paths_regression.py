@@ -323,6 +323,31 @@ class TestMatchPathsRegression(unittest.TestCase):
         self.assertEqual(response.status_code, 302)
         return db.save_book.call_args[0][0]
 
+    def _rematch_with_merge(self, migrate_side_effect):
+        from src.db.models import Book
+
+        db = self.mock_container.mock_database_service
+        db.get_book.return_value = Book(abs_id="ab-1", abs_title="Book", audio_source="ABS",
+                                        audio_source_id="ab-1", ebook_filename="old.epub",
+                                        kosync_doc_id="old-hash", status="active")
+        db.get_book_by_kosync_id.return_value = Book(abs_id="ebook-e0262d5cceb927d0", abs_title="Book",
+                                                     ebook_filename="book.epub", kosync_doc_id="e0262d5cceb927d0aa",
+                                                     sync_mode="ebook_only")
+        db.migrate_book_data.side_effect = migrate_side_effect
+        with patch("src.web_server.get_kosync_id_for_ebook", return_value="e0262d5cceb927d0aa"):
+            response = self.client.post("/match", data={"audiobook_id": "ab-1", "ebook_filename": "book.epub"})
+        return response, db
+
+    def test_failed_merge_keeps_the_kindle_pairings_of_the_previous_ebook(self):
+        response, db = self._rematch_with_merge(RuntimeError("merge failed"))
+        self.assertEqual(response.status_code, 500)
+        db.forget_kindle_book.assert_not_called()
+
+    def test_successful_merge_drops_the_kindle_pairings_of_the_previous_ebook(self):
+        response, db = self._rematch_with_merge(None)
+        self.assertEqual(response.status_code, 302)
+        db.forget_kindle_book.assert_called_once_with("ab-1")
+
     def test_match_merge_never_stores_an_ebook_only_key_as_the_abs_ebook_item(self):
         """#597: merging an ebook-only row stored its `ebook-<hash>` key as the ABS ebook item."""
         existing = Book(abs_id="ebook-e0262d5cceb927d0", abs_title="Book",

@@ -309,6 +309,9 @@ class ABSSocketListener:
                     while len(self._unknown_item_checked) > 500:
                         self._unknown_item_checked.pop(next(iter(self._unknown_item_checked)))
             if not self._suggestion_sem.acquire(blocking=False):
+                # No worker slot: the check never ran, so the next event may try again.
+                with self._lock:
+                    self._unknown_item_checked.pop(library_item_id, None)
                 return
             logger.debug(
                 f"ABS Socket.IO: Progress event for '{library_item_id[:12]}...' "

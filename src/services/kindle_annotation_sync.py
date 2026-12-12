@@ -729,7 +729,6 @@ class KindleAnnotationSync:
                     continue
                 if row.ann_key in claimed:
                     continue
-                claimed.add(row.ann_key)
                 if passages is None or document is None:
                     try:
                         document = self._document(user_id, device, doc_id, client)
@@ -762,6 +761,7 @@ class KindleAnnotationSync:
                 if span is None:
                     defer(row.id, "push-anchor", "Kindle highlight push skipped: anchor unavailable (user=%s doc=%s row=%s)")
                     continue
+                claimed.add(row.ann_key)
                 begin, end, last = span
                 # Amazon's handling of overlapping highlights is unverified.
                 # Avoid merging, replacing or stealing another reader annotation.

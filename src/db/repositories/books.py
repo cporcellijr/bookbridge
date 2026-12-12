@@ -969,49 +969,69 @@ class BooksMixin:
     def delete_book(self, abs_id: str) -> bool:
         """Delete a book and all its related data."""
         with self.get_session() as session:
-            # First, unlink any kosync documents explicitly
-            session.query(KosyncDocument).filter(
-                KosyncDocument.linked_abs_id == abs_id
-            ).update({KosyncDocument.linked_abs_id: None})
-
-            # SQLite foreign-key enforcement is not guaranteed on established
-            # installs, so remove membership rows explicitly instead of relying
-            # on their ON DELETE CASCADE declarations.
-            session.query(UserCompanionAudio).filter_by(abs_id=abs_id).delete(synchronize_session=False)
-            session.query(UserBookFusionLink).filter(
-                UserBookFusionLink.abs_id == abs_id
-            ).delete(synchronize_session=False)
-            session.query(UserKindleLink).filter(UserKindleLink.abs_id == abs_id).delete(synchronize_session=False)
-            session.query(UserBookOrbitLink).filter(
-                UserBookOrbitLink.abs_id == abs_id
-            ).delete(synchronize_session=False)
-            session.query(UserBook).filter(
-                UserBook.abs_id == abs_id
-            ).delete(synchronize_session=False)
-            session.query(ReadingSessionBuffer).filter(
-                ReadingSessionBuffer.abs_id == abs_id
-            ).delete(synchronize_session=False)
-            session.query(TranscriptionPreflight).filter(
-                TranscriptionPreflight.abs_id == abs_id
-            ).delete(synchronize_session=False)
-            session.query(BookSyncMarker).filter(
-                BookSyncMarker.abs_id == abs_id
-            ).delete(synchronize_session=False)
-            # No ORM relationship cascades this one: deleted books left their
-            # backup maps behind (283 MB of orphans on one install).
-            session.query(BookAlignmentBackup).filter(
-                BookAlignmentBackup.abs_id == abs_id
-            ).delete(synchronize_session=False)
-
-            book = session.query(Book).filter(Book.abs_id == abs_id).first()
-            if book:
-                session.delete(book)  # Cascade handles states and jobs; reading sessions are kept as history
-                deleted = True
-            else:
-                deleted = False
+            deleted = self._delete_book_in_session(session, abs_id)
 
         if deleted:
             self._notify_catalog_change()
+        return deleted
+
+    def delete_book_with_kosync_data(
+        self, abs_id: str, kosync_doc_id: str | None = None, user_id: int | None = None
+    ) -> bool:
+        """Delete a book and its KoSync progress in one transaction, so a failure keeps both.
+
+        The KoSync hashes are gathered before the book delete unlinks its documents (#358).
+        """
+        with self.get_session() as session:
+            self._delete_kosync_data_in_session(session, abs_id, kosync_doc_id, user_id)
+            deleted = self._delete_book_in_session(session, abs_id)
+
+        if deleted:
+            self._notify_catalog_change()
+        return deleted
+
+    def _delete_book_in_session(self, session, abs_id: str) -> bool:
+        """Delete a book's rows inside the caller's session; True when the book existed."""
+        # First, unlink any kosync documents explicitly
+        session.query(KosyncDocument).filter(
+            KosyncDocument.linked_abs_id == abs_id
+        ).update({KosyncDocument.linked_abs_id: None})
+
+        # SQLite foreign-key enforcement is not guaranteed on established
+        # installs, so remove membership rows explicitly instead of relying
+        # on their ON DELETE CASCADE declarations.
+        session.query(UserCompanionAudio).filter_by(abs_id=abs_id).delete(synchronize_session=False)
+        session.query(UserBookFusionLink).filter(
+            UserBookFusionLink.abs_id == abs_id
+        ).delete(synchronize_session=False)
+        session.query(UserKindleLink).filter(UserKindleLink.abs_id == abs_id).delete(synchronize_session=False)
+        session.query(UserBookOrbitLink).filter(
+            UserBookOrbitLink.abs_id == abs_id
+        ).delete(synchronize_session=False)
+        session.query(UserBook).filter(
+            UserBook.abs_id == abs_id
+        ).delete(synchronize_session=False)
+        session.query(ReadingSessionBuffer).filter(
+            ReadingSessionBuffer.abs_id == abs_id
+        ).delete(synchronize_session=False)
+        session.query(TranscriptionPreflight).filter(
+            TranscriptionPreflight.abs_id == abs_id
+        ).delete(synchronize_session=False)
+        session.query(BookSyncMarker).filter(
+            BookSyncMarker.abs_id == abs_id
+        ).delete(synchronize_session=False)
+        # No ORM relationship cascades this one: deleted books left their
+        # backup maps behind (283 MB of orphans on one install).
+        session.query(BookAlignmentBackup).filter(
+            BookAlignmentBackup.abs_id == abs_id
+        ).delete(synchronize_session=False)
+
+        book = session.query(Book).filter(Book.abs_id == abs_id).first()
+        if book:
+            session.delete(book)  # Cascade handles states and jobs; reading sessions are kept as history
+            deleted = True
+        else:
+            deleted = False
         return deleted
 
     def cleanup_orphaned_book_references(self) -> dict[str, int]:

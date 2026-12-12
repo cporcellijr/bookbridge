@@ -463,6 +463,14 @@ class SeedGuardTest(_SeedBase):
             self.assertTrue(state.follower_only)
             self.assertEqual((state.current[SEED_KEY], state.current[STALE_KEY]), (target, 0))
 
+    def test_a_second_ignored_open_a_few_bytes_off_the_first_never_leads(self):
+        target, _ = self._seeded()
+        with self.assertLogs("src.sync_clients.kindle_sync_client", level="INFO"):
+            self._read(0)
+        state = self._read(7)
+        self.assertTrue(state.follower_only)
+        self.assertEqual((state.current[SEED_KEY], state.current[STALE_KEY]), (target, 0))
+
     def test_an_unconfirmed_seed_the_reader_already_read_on_from_is_not_a_move_back(self):
         self._sent()
         kindle = _Fresh(confirm=False, land=False)

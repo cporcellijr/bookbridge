@@ -368,7 +368,11 @@ class KindleSyncClient(SyncClient):
                     logger.info("📱 '%s' Kindle document %s shows the %.2f%% BookBridge placed before its first open",
                                 book.abs_id, doc_id, pct * 100)
                     return self._kindle_state(current, pct)
-            elif stale is not None and offset == stale:
+            elif stale is not None and (
+                offset == stale
+                or (_pct_at(document, stale) is not None
+                    and abs(pct - _pct_at(document, stale)) <= self._delta_threshold())
+            ):
                 # The Kindle still reports the first open that ignored BookBridge's place: not reader movement.
                 current.update(guard)
                 return self._kindle_state(current, pct, follower_only=True)

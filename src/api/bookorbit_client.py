@@ -702,13 +702,13 @@ class BookOrbitClient:
         ids = self.discovery_library_ids()
         if not ids:
             return "allowed"
-        if ids == {_INVALID_DISCOVERY_FILTER}:
-            return "outside"
-        ids = set(ids)
+        ids = set(ids) - {_INVALID_DISCOVERY_FILTER}
         for setting in ("BOOKORBIT_REQUEST_LIBRARY_EBOOK", "BOOKORBIT_REQUEST_LIBRARY_AUDIOBOOK"):
             raw = str(resolve_setting(self._creds, setting, "") or "").strip()
             if raw.isascii() and raw.isdecimal() and raw.lstrip("0"):
                 ids.add(raw.lstrip("0"))
+        if not ids:
+            return "outside"
         key = str(book_id or "")
         if not key.isascii() or not key.isdecimal() or not key.lstrip("0"):
             return "unavailable"
@@ -1998,7 +1998,7 @@ class BookOrbitClient:
         try:
             data = resp.json()
         except Exception:
-            logger.warning("BookOrbit: malformed/non-JSON progress response for book %s", book_id)
+            logger.warning("BookOrbit: malformed/non-JSON progress response for book %s", book_id, exc_info=True)
             return None
         if data is None:
             return dict(baseline)
@@ -2328,7 +2328,7 @@ class BookOrbitClient:
                     try:
                         data = resp.json()
                     except Exception:
-                        logger.warning("BookOrbit: malformed/non-JSON playback-state response for book %s", book_id)
+                        logger.warning("BookOrbit: malformed/non-JSON playback-state response for book %s", book_id, exc_info=True)
                         return None
                     if data is not None and not isinstance(data, dict):
                         logger.warning("BookOrbit: unexpected playback-state payload type for book %s", book_id)
@@ -2367,7 +2367,7 @@ class BookOrbitClient:
         try:
             data = resp.json()
         except Exception:
-            logger.warning("BookOrbit: malformed/non-JSON audio-progress response for book %s", book_id)
+            logger.warning("BookOrbit: malformed/non-JSON audio-progress response for book %s", book_id, exc_info=True)
             return None
         if data is None:
             # 200 + JSON null = unstarted (v1.9.0); treat as the 0.0 baseline.

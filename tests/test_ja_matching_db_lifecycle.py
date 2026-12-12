@@ -53,6 +53,43 @@ def test_delete_kosync_data_with_captured_doc_id_and_delete_book_cleans_bookorbi
         assert session.query(KosyncUserProgress).filter_by(document_hash=doc_hash).count() == 0
 
 
+def test_failed_book_delete_keeps_the_mapping_and_every_kosync_progress_row(tmp_path):
+    db = _make_db(tmp_path)
+    user = db.create_user("alice", "pw", role="admin")
+    primary, sibling = "a" * 32, "b" * 32
+    db.save_book(Book(abs_id="b1", abs_title="Book 1", kosync_doc_id=primary, status="active"))
+    with db.get_session() as session:
+        for doc_hash in (primary, sibling):
+            session.add(KosyncDocument(document_hash=doc_hash, linked_abs_id="b1", user_id=user.id))
+            session.add(KosyncUserProgress(user_id=user.id, document_hash=doc_hash, percentage=0.45))
+
+    with patch.object(db, "_delete_book_in_session", side_effect=RuntimeError("boom")):
+        with pytest.raises(RuntimeError):
+            db.delete_book_with_kosync_data("b1", kosync_doc_id=primary, user_id=user.id)
+
+    assert db.get_book("b1") is not None
+    with db.get_session() as session:
+        assert session.query(KosyncUserProgress).filter(
+            KosyncUserProgress.document_hash.in_([primary, sibling])).count() == 2
+
+
+def test_delete_book_with_kosync_data_removes_book_and_sibling_progress(tmp_path):
+    db = _make_db(tmp_path)
+    user = db.create_user("alice", "pw", role="admin")
+    primary, sibling = "a" * 32, "b" * 32
+    db.save_book(Book(abs_id="b1", abs_title="Book 1", kosync_doc_id=primary, status="active"))
+    with db.get_session() as session:
+        for doc_hash in (primary, sibling):
+            session.add(KosyncDocument(document_hash=doc_hash, linked_abs_id="b1", user_id=user.id))
+            session.add(KosyncUserProgress(user_id=user.id, document_hash=doc_hash, percentage=0.45))
+
+    assert db.delete_book_with_kosync_data("b1", kosync_doc_id=primary, user_id=user.id)
+
+    assert db.get_book("b1") is None
+    with db.get_session() as session:
+        assert session.query(KosyncUserProgress).count() == 0
+
+
 def test_delete_kosync_data_preserves_shared_book_and_other_users_progress(tmp_path):
     db = _make_db(tmp_path)
     u1 = db.create_user("alice", "pw", role="admin")

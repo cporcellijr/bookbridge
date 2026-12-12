@@ -543,7 +543,6 @@ def match():
                 return getattr(web, "_FOREIGN_MAPPING_MESSAGE", "Forbidden"), 403
 
         web.database_service.save_book(book)
-        kindle_discovery.forget_replaced_ebook(web.database_service, current_book_entry, book)
         web._claim_book_for_current_user(abs_id)
 
         # [DUPLICATE MERGE] Perform Migration if needed
@@ -575,6 +574,8 @@ def match():
                 web.database_service.absorb_duplicate_mapping(book)
             except Exception as e:
                 web.logger.warning(f"⚠️ Duplicate mapping absorption failed for '{abs_id}': {e}", exc_info=True)
+
+        kindle_discovery.forget_replaced_ebook(web.database_service, current_book_entry, book)
 
         # Trigger Hardcover/StoryGraph automatch in the background (redirect now).
         web._enqueue_tracker_automatch(clients.sync_clients, book)

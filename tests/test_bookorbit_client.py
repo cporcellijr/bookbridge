@@ -428,6 +428,14 @@ def test_update_412_drops_cached_manifest_and_detail(client, caplog):
     assert 12 not in client._detail_cache
 
 
+def test_malformed_progress_response_warning_carries_the_traceback(client, caplog):
+    with patch.object(client, '_make_request', return_value=_Resp(payload=None, status_code=200)):
+        with caplog.at_level("WARNING"):
+            assert client.get_ebook_progress_rich(5) is None
+    record = next(r for r in caplog.records if "malformed/non-JSON progress response for book 5" in r.getMessage())
+    assert record.exc_info
+
+
 def test_update_ebook_progress_uses_primary_file(client):
     client._reading_progress_api = False
     captured = {}

@@ -50,7 +50,10 @@ def sync_daemon():
             try:
                 _startup_fn()
             except Exception as e:
-                web.logger.error(f"❌ Startup step '{_startup_label}' failed: {e}", exc_info=True)
+                if _startup_label == "Initial sync cycle":
+                    web.logger.error(f"❌ Initial sync cycle failed: {e}", exc_info=True)
+                else:
+                    web.logger.error(f"❌ Startup step '{_startup_label}' failed: {e}", exc_info=True)
 
         # Main daemon loop
         while True:

@@ -319,8 +319,10 @@ class OpenAICompatibleClient:
             response_type = "json_schema" if quirk == _NO_JSON_SCHEMA else "json_object"
             if _rejects_json_mode(r, response_type):
                 rejected.append(quirk)
-            mode = "JSON schema" if quirk == _NO_JSON_SCHEMA else "JSON object mode"
-            logger.info(f"OpenAI-compatible model {model} rejected {mode}; trying a plainer JSON request")
+            if quirk == _NO_JSON_SCHEMA:
+                logger.info(f"OpenAI-compatible server rejected JSON schema; falling back to JSON object mode (model={model})")
+            else:
+                logger.info(f"OpenAI-compatible server rejected JSON object mode; falling back to prompt-only JSON (model={model})")
         if r.status_code == 200:
             for quirk in rejected:
                 self._learn_quirk(model, quirk, base_url)
