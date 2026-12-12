@@ -319,7 +319,7 @@ def test_find_time_for_text_handles_cjk_fallback(tmp_path: Path):
 
     ts = transcriber.find_time_for_text(str(transcript_file), "石畳の坂道を下りた先に、レンガ造りの小さな図書館")
     assert ts is not None
-    assert 60.0 <= ts <= 130.0
+    assert 90.0 <= ts <= 125.0
 
 
 # ---------------------------------------------------------------------------
@@ -573,9 +573,10 @@ def test_polisher_svs_zwj_nfd_diacritics_and_10_window_sampling():
     assert "café" in nfd_tokens
 
     # 10-window sampling catches CJK blocks that avoid the start/middle/end thirds
-    en_block = "English reference commentary on maritime navigation. " * 25
-    jp_block = "".join(JAPANESE_SENTENCES) * 4
+    en_block = "English reference commentary on maritime navigation. " * 35
+    jp_block = "".join(JAPANESE_SENTENCES) * 6
     structured = en_block + jp_block + en_block + jp_block + en_block
+    assert len(structured) > 8000
     assert is_cjk_dominant(structured) is True
 
 
@@ -703,7 +704,7 @@ def test_timed_segment_tokens_clamps_end_overhang_and_rejects_malformed_bounds()
 def test_find_anchors_stride1_rejects_teaser_duplicates_and_matches_phase_shifted_cjk():
     service = _make_alignment_service()
 
-    # Build > 2,100 tokens with a repeated 14-char phrase at two non-multiple-of-4 offsets
+    # Build > 2,100 tokens with a repeated 12-char phrase at two non-multiple-of-4 offsets
     repeated = "古い灯台の白い階段を登る"
     sentences = [
         f"第{i + 1}話：" + JAPANESE_SENTENCES[i % len(JAPANESE_SENTENCES)]
@@ -820,3 +821,131 @@ def test_canonical_offset_of_element_excludes_ruby_annotations():
     nodes = content_string_nodes(soup)
     canonical = joined_text(nodes, runs_from_nodes(nodes))
     assert offset == canonical.index("古い灯台")
+
+
+# ---------------------------------------------------------------------------
+# Round 3 regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_find_time_for_text_handles_production_800_char_cjk_query(tmp_path: Path):
+    transcriber = _make_transcriber(tmp_path)
+    transcript_file = tmp_path / "jp_800char.json"
+    segments = [
+        {
+            "start": i * 5.0,
+            "end": (i + 1) * 5.0,
+            "text": f"第{i + 1}節の場面では" + JAPANESE_SENTENCES[i % len(JAPANESE_SENTENCES)],
+        }
+        for i in range(60)
+    ]
+    transcript_file.write_text(json.dumps(segments, ensure_ascii=False), encoding="utf-8")
+
+    book = "".join(s["text"] for s in segments)
+    mid = len(book) // 2
+    query_800 = book[mid - 400 : mid + 400]
+    assert len(query_800) == 800
+
+    ts = transcriber.find_time_for_text(str(transcript_file), query_800, hint_percentage=0.5)
+    assert ts is not None
+    assert 120.0 <= ts <= 180.0
+
+
+def test_recovery_proof_rejects_short_cjk_stub_and_accepts_30_to_50_pct_bilingual():
+    service = _make_alignment_service()
+    jp_sents = [f"第{i + 1}話、港町の古い灯台へ続く石畳の坂道を静かに歩き始めた。" for i in range(25)]
+    matching_segs = [
+        {"start": i * 5.0, "end": (i + 1) * 5.0, "text": sent}
+        for i, sent in enumerate(jp_sents)
+    ]
+
+    # A 4-char CJK stub must NOT pass recovery content proof
+    with pytest.raises(ContentMatchRejected):
+        service._verify_content_match(
+            matching_segs, "古い灯台", abs_id="jp-stub",
+            raise_on_mismatch=True, require_lexical_overlap=True,
+        )
+
+    # 30%-50% CJK bilingual book (where ASR drops Japanese punctuation) must pass
+    # BOTH require_lexical_overlap=True AND the non-LLM lexical guard
+    book_parts, bi_segs = [], []
+    for i in range(30):
+        en = f"Chapter {i + 1} note about sea. "
+        book_parts.append(en + f"第{i + 1}章、港町の古い灯台と静かな海辺の物語。")
+        bi_segs.append({
+            "start": i * 5.0,
+            "end": (i + 1) * 5.0,
+            "text": en + f"第{i + 1}章港町の古い灯台と静かな海辺の物語",
+        })
+    bi_book = "".join(book_parts)
+    assert is_cjk_dominant(bi_book) is True
+    assert service._verify_content_match(
+        bi_segs, bi_book, abs_id="bi-40",
+        raise_on_mismatch=True, require_lexical_overlap=True,
+    ) is True
+
+
+def test_bilingual_cjk_ebook_rejects_unrelated_english_smil_and_recovery(tmp_path: Path):
+    transcriber = _make_transcriber(tmp_path)
+    service = _make_alignment_service()
+
+    # Bilingual ebook (~40% CJK, 60% English)
+    en_book_words = [
+        "harbor", "lighthouse", "morning", "vessel", "compass", "lantern",
+        "sailor", "horizon", "breeze", "current", "anchor", "voyage",
+    ]
+    en_book = " ".join(
+        f"Chapter {i} " + " ".join(en_book_words[(i + j) % len(en_book_words)] for j in range(12)) + "."
+        for i in range(40)
+    )
+    jp_book = "".join(JAPANESE_SENTENCES) * 8
+    bilingual_ebook = en_book + " " + jp_book
+    assert is_cjk_dominant(bilingual_ebook) is True
+
+    # Completely unrelated English audio/SMIL with different vocabulary
+    en_other_words = [
+        "orbital", "telemetry", "thruster", "capsule", "antenna", "reactor",
+        "gravity", "station", "module", "payload", "eclipse", "telemetry",
+    ]
+    unrelated_en_segs = [
+        {
+            "start": i * 5.0,
+            "end": (i + 1) * 5.0,
+            "text": f"Section {i} " + " ".join(en_other_words[(i + j) % len(en_other_words)] for j in range(12)) + ".",
+        }
+        for i in range(40)
+    ]
+
+    ok, score = transcriber.validate_smil(unrelated_en_segs, bilingual_ebook)
+    assert ok is False
+    assert score < 0.05
+
+    with pytest.raises(ContentMatchRejected):
+        service._verify_content_match(
+            unrelated_en_segs, bilingual_ebook, abs_id="bilingual-wrong-en",
+            raise_on_mismatch=True, require_lexical_overlap=True,
+        )
+
+
+def test_rebuild_fragmented_sentences_true_linear_scaling_and_closing_brackets():
+    polisher = Polisher()
+
+    # CJK closing brackets/quotes terminate sentences cleanly
+    bracketed = [
+        {"start": 0.0, "end": 1.0, "text": "【第一章】"},
+        {"start": 1.0, "end": 2.0, "text": "《序幕》"},
+        {"start": 2.0, "end": 3.0, "text": "本文が始まる。"},
+    ]
+    assert len(polisher.rebuild_fragmented_sentences(bracketed, "")) == 3
+
+    # 10,000 unpunctuated CJK segments must complete in true O(N) time (< 0.5s)
+    unpunctuated = [
+        {"start": i * 0.5, "end": i * 0.5 + 0.4, "text": "静かな港町の朝"}
+        for i in range(10000)
+    ]
+    t0 = time.perf_counter()
+    collapsed = polisher.rebuild_fragmented_sentences(unpunctuated, "")
+    elapsed = time.perf_counter() - t0
+    assert len(collapsed) == 1
+    assert len(collapsed[0]["text"]) == 70000
+    assert elapsed < 0.5

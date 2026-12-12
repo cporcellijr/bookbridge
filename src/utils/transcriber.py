@@ -28,7 +28,6 @@ from src.utils.logging_utils import sanitize_log_data, time_execution
 from src.utils.transcription_providers import get_transcription_provider
 from src.utils.polisher import (
     Polisher,
-    char_ngrams_from_compact,
     compact_nfkc,
     has_cjk_chars,
     is_cjk_dominant,
@@ -322,24 +321,27 @@ class AudioTranscriber:
         # Using simple token overlap ratio for speed
         # Levenshtein on huge strings is slow.
         if is_cjk_dominant(smil_norm) or is_cjk_dominant(ebook_norm):
-            smil_compact = compact_nfkc(smil_norm)
-            ebook_compact = compact_nfkc(ebook_norm)
-            if not smil_compact or not ebook_compact:
+            smil_cjk_tokens = self.polisher.tokenize_cjk(smil_text_raw)
+            ebook_cjk_tokens = self.polisher.tokenize_cjk(ebook_text)
+            if not smil_cjk_tokens or not ebook_cjk_tokens:
                 return False, 0.0
-            # Reject trivially short CJK SMIL (< 4 chars) against a normal-sized book
+            # Reject trivially short CJK SMIL (< 4 tokens) against a normal-sized book
             # so 2-3 char common kana fragments cannot false-positive at 100%.
-            if len(smil_compact) < 4 and len(ebook_compact) >= 20:
+            if len(smil_cjk_tokens) < 4 and len(ebook_cjk_tokens) >= 20:
                 return False, 0.0
-            ngram_size = min(4, len(smil_compact), len(ebook_compact))
-            ebook_ngrams = char_ngrams_from_compact(ebook_compact, n=ngram_size)
-            total_ngrams = len(smil_compact) - ngram_size + 1
+            ngram_size = min(4, len(smil_cjk_tokens), len(ebook_cjk_tokens))
+            ebook_ngrams = {
+                "\x1f".join(ebook_cjk_tokens[i:i + ngram_size])
+                for i in range(len(ebook_cjk_tokens) - ngram_size + 1)
+            }
+            total_ngrams = len(smil_cjk_tokens) - ngram_size + 1
             if total_ngrams <= 0:
                 return False, 0.0
-            # Frequency-weighted containment prevents repeated boilerplate segments
-            # from being collapsed by set deduplication.
+            # Frequency-weighted 4-token containment: 4-char n-grams on pure CJK,
+            # 4-word n-grams on embedded Latin so unrelated English cannot collide.
             matched_ngrams = sum(
                 1 for i in range(total_ngrams)
-                if smil_compact[i:i + ngram_size] in ebook_ngrams
+                if "\x1f".join(smil_cjk_tokens[i:i + ngram_size]) in ebook_ngrams
             )
             match_ratio = matched_ngrams / total_ngrams
         else:
@@ -1444,22 +1446,21 @@ class AudioTranscriber:
             cjk_search = is_cjk_dominant(clean_search) or is_cjk_dominant(
                 " ".join(w['text'] for w in windows[:20])
             )
-            if cjk_search:
-                search_key = compact_nfkc(self.polisher.normalize(clean_search))
-                for w in windows:
-                    w['_cjk_key'] = compact_nfkc(self.polisher.normalize(w['text']))
-            else:
-                search_key = clean_search
+            search_key = compact_nfkc(self.polisher.normalize(clean_search)) if cjk_search else clean_search
 
             def _score_window(window: dict) -> float:
                 if cjk_search:
-                    w_key = window['_cjk_key']
+                    w_key = window.get('_cjk_key')
+                    if w_key is None:
+                        w_key = compact_nfkc(self.polisher.normalize(window['text']))
+                        window['_cjk_key'] = w_key
                     if not search_key or not w_key:
                         return 0.0
-                    # partial_ratio is symmetric; when a trailing/sparse window is
-                    # shorter than the query, use full ratio so a 2-char suffix
-                    # cannot hijack the match at 100%.
-                    if len(w_key) < len(search_key):
+                    # partial_ratio is symmetric; guard genuinely short/sparse
+                    # trailing windows (< 24 compact chars) with full ratio so a
+                    # short suffix cannot hijack the match at 100%, while still
+                    # letting full 12-segment windows match 800-char CJK queries.
+                    if len(w_key) < min(len(search_key), 24):
                         return fuzz.ratio(search_key, w_key)
                     return fuzz.partial_ratio(search_key, w_key)
                 return fuzz.token_set_ratio(search_key, window['text'])
