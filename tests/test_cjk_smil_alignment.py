@@ -933,6 +933,26 @@ def test_bilingual_cjk_ebook_rejects_unrelated_english_smil_and_recovery(tmp_pat
             raise_on_mismatch=True, require_lexical_overlap=True,
         )
 
+    # Matching English-only audio paired with the same 30%-50% CJK bilingual ebook
+    # must pass both the main content-match guard and lexical recovery proof
+    # (not fail due to 1-char-per-CJK vs 1-word-per-Latin token inflation).
+    matching_en_segs = [
+        {
+            "start": i * 5.0,
+            "end": (i + 1) * 5.0,
+            "text": f"Chapter {i} " + " ".join(en_book_words[(i + j) % len(en_book_words)] for j in range(12)) + ".",
+        }
+        for i in range(40)
+    ]
+    ok_match, score_match = transcriber.validate_smil(matching_en_segs, bilingual_ebook)
+    assert ok_match is True
+    assert score_match > 0.8
+
+    assert service._verify_content_match(
+        matching_en_segs, bilingual_ebook, abs_id="bilingual-match-en",
+        raise_on_mismatch=True, require_lexical_overlap=True,
+    ) is True
+
 
 def test_rebuild_fragmented_sentences_true_linear_scaling_and_closing_brackets():
     polisher = Polisher()

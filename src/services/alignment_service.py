@@ -1954,8 +1954,28 @@ class AlignmentService:
         self, transcript_text: str, content_text: str,
         diagnostics: Optional[Dict] = None,
     ) -> float:
-        if is_cjk_dominant(transcript_text) or is_cjk_dominant(content_text):
-            return self._cjk_text_overlap(transcript_text, content_text, diagnostics=diagnostics)
+        transcript_cjk = is_cjk_dominant(transcript_text)
+        content_cjk = is_cjk_dominant(content_text)
+        if transcript_cjk or content_cjk:
+            cjk_diag = {} if diagnostics is not None else None
+            cjk_overlap = self._cjk_text_overlap(transcript_text, content_text, diagnostics=cjk_diag)
+            # Bilingual ebooks (30%-50% CJK) paired with matching non-CJK audio
+            # suffer from 1-char-per-CJK vs 1-word-per-Latin token inflation when
+            # sampling across ebook tokens. When only the ebook is CJK-dominant,
+            # also check word-level overlap and adopt it if it actually judged
+            # the text (sampled > 0) with a higher score.
+            if content_cjk and not transcript_cjk:
+                word_diag = {}
+                word_overlap = map_quality.transcript_text_overlap(
+                    transcript_text, content_text, diagnostics=word_diag,
+                )
+                if word_diag.get("sampled", 0) > 0 and word_overlap > cjk_overlap:
+                    if diagnostics is not None:
+                        diagnostics.update(word_diag)
+                    return word_overlap
+            if diagnostics is not None and cjk_diag is not None:
+                diagnostics.update(cjk_diag)
+            return cjk_overlap
         return map_quality.transcript_text_overlap(transcript_text, content_text, diagnostics=diagnostics)
 
     def _verify_content_match(self, segments: List[Dict], full_text: str, abs_id: str = None,
