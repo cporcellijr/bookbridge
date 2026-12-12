@@ -465,3 +465,39 @@ def test_sync_manager_skips_ctc_audio_download_for_japanese_book_on_quartznet(mo
     manager._try_ctc_alignment.assert_not_called()
     transcriber.transcribe_from_smil.assert_called_once()
     alignment_service.align_and_store.assert_called_once()
+
+
+def test_two_overlapping_relative_smils_not_marked_absolute(tmp_path):
+    """Two overlapping relative SMILs (e.g. 0.0-600s and 0.5-600s) must not be misclassified as absolute."""
+    smil1 = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<smil xmlns="http://www.w3.org/ns/SMIL" version="3.0"><body><seq>'
+        '<par><text src="ch1.xhtml#p1"/><audio src="book.m4b" clipBegin="0s" clipEnd="600s"/></par>'
+        '</seq></body></smil>'
+    )
+    smil2 = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<smil xmlns="http://www.w3.org/ns/SMIL" version="3.0"><body><seq>'
+        '<par><text src="ch2.xhtml#p1"/><audio src="book.m4b" clipBegin="0.5s" clipEnd="600s"/></par>'
+        '</seq></body></smil>'
+    )
+    epub_path = _build_epub(
+        str(tmp_path / "two_rel.epub"),
+        {
+            "OEBPS/ch1.smil": smil1,
+            "OEBPS/ch2.smil": smil2,
+            "OEBPS/ch1.xhtml": "<html><body><p id='p1'>one</p></body></html>",
+            "OEBPS/ch2.xhtml": "<html><body><p id='p1'>two</p></body></html>",
+        },
+        [
+            '<item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml" media-overlay="s1"/>',
+            '<item id="c2" href="ch2.xhtml" media-type="application/xhtml+xml" media-overlay="s2"/>',
+            '<item id="s1" href="ch1.smil" media-type="application/smil+xml"/>',
+            '<item id="s2" href="ch2.smil" media-type="application/smil+xml"/>',
+        ],
+        ['<itemref idref="c1"/>', '<itemref idref="c2"/>'],
+    )
+    extractor = SmilExtractor()
+    with zipfile.ZipFile(epub_path, "r") as zf:
+        mode = extractor._detect_timestamp_mode(zf, ["OEBPS/ch1.smil", "OEBPS/ch2.smil"])
+    assert mode == "relative"

@@ -384,9 +384,10 @@ class SmilExtractor:
         # Single audio file with advancing sequential ranges shares one audio clock
         # and is absolute even when short front-matter SMILs start < 30s or chapters
         # have small (>1s) boundary overlaps.
+        min_sequential = max(1, len(sorted_ranges) - 2)
         if (
             len(sample_audio_srcs) <= 1
-            and (strictly_non_overlapping or sequential_count >= len(sorted_ranges) - 2)
+            and (strictly_non_overlapping or sequential_count >= min_sequential)
             and sorted_ranges[-1][0] > sorted_ranges[0][0]
         ):
             return 'absolute'
@@ -399,11 +400,6 @@ class SmilExtractor:
             for starts in per_src_starts.values()
         ):
             return 'auto'
-        
-        # If most files don't start near 0 OR ranges are mostly sequential → absolute
-        # Only when all SMILs share a single audio file (multi-part files can reset clocks).
-        if len(sample_audio_srcs) <= 1 and files_starting_near_zero <= 1 and sequential_count >= len(sorted_ranges) - 2:
-            return 'absolute'
         
         # If most files start near 0 → relative
         if files_starting_near_zero >= len(sample_ranges) * 0.7:
