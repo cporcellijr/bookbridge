@@ -262,6 +262,10 @@ def test_the_ebook_card_marks_a_generated_readalong_copy():
         template = discover_template_source(page)
         assert f"ebookFilename.toLowerCase().endsWith('{_READALONG_SUFFIX}')" in template, page
         assert "_('Read-along')" in template, page
+        # A BookOrbit audiobook entry whose only ebook is the read-along must carry the badge too.
+        badge_line = next(line for line in template.splitlines()
+                          if f"endsWith('{_READALONG_SUFFIX}')) addBadge(" in line)
+        assert "includes(String(source)" not in badge_line, page
 
 
 def test_an_audiobook_title_restating_its_series_is_a_full_match(library):
