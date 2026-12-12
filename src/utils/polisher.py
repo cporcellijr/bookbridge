@@ -42,7 +42,9 @@ _CJK_MIXED_TOKEN_RE = re.compile(
     f"|{_NON_CJK_WORD}(?:(?:['\u2019\u00ad\u200b-\u200d\u2060\u2063\ufeff\u0300-\u036f]*{_NON_CJK_WORD})*)[\u0300-\u036f]*"
 )
 _CJK_SENTENCE_END_RE = re.compile(r'[.?!。！？．…」』】》〉”）’"]$')
-_CJK_BOUNDARY_RE = re.compile(f"[{_CJK_CHAR_RANGE}\u3000-\u303f\uff00-\uffef]")
+_CJK_BOUNDARY_RE = re.compile(
+    f"[{_CJK_CHAR_RANGE}\u3000-\u303f\uff01-\uff0f\uff1a-\uff20\uff3b-\uff40\uff5b-\uff9f]"
+)
 _CJK_SAMPLE_CHARS = 8000
 _CJK_SAMPLE_WINDOWS = 10
 
