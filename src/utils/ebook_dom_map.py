@@ -71,8 +71,9 @@ _CONTENT_STRING_TYPES = (NavigableString, CData)
 # archive bytes as XML, even though it never did when parsing the (lossy)
 # ebooklib-reconstructed content ``extract_text_and_map`` builds ``combined_text``
 # from. Filtering by parent tag name is load-bearing for the XML path
-# (script/style/template/head) and for both HTML and XML paths for ruby
-# annotations (rt/rp), whose text nodes are ordinary NavigableStrings.
+# (where string_containers is empty, covering script/style/template/head/rt/rp)
+# and defensive on the HTML path (where bs4 already wraps them in specialized
+# NavigableString subclasses such as RubyTextString/RubyParenthesisString).
 _EXCLUDED_STRING_PARENTS = frozenset({"script", "style", "template", "head", "rt", "rp"})
 
 # Elements whose edges end a read-along sentence regardless of punctuation.

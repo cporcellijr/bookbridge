@@ -88,7 +88,6 @@ def compact_nfkc(text: str) -> str:
     return _INVISIBLE_AND_WS_RE.sub("", unicodedata.normalize("NFKC", text))
 
 
-
 class Polisher:
     """
     Polishes text for alignment and rebuilds fragmented sentences.
