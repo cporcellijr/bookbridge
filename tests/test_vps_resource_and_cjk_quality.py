@@ -98,17 +98,15 @@ def test_background_tasks_executor_bounds_concurrency(monkeypatch):
         background_tasks._BG_EXECUTOR = old_exec
 
 
-def test_highlight_sync_scheduled_ignores_readest_when_disabled(monkeypatch):
-    monkeypatch.setenv("READEST_ENABLED", "false")
-    monkeypatch.setenv("BOOKORBIT_ANNOTATION_SYNC_MINUTES", "0")
-    monkeypatch.setenv("BOOKLORE_ANNOTATION_SYNC_MINUTES", "0")
-    monkeypatch.setenv("HARDCOVER_ANNOTATION_SYNC_MINUTES", "0")
+def test_admin_readest_off_keeps_readest_highlight_schedule_for_other_readers(monkeypatch):
+    # READEST_ENABLED is a per-user credential: the admin's global "false" must not
+    # unschedule Readest for a reader who enabled it (sync_all gates per user).
+    for k in MERGED_SETTINGS["ALL_APPS_ANNOTATION_SYNC_MINUTES"]:
+        monkeypatch.setenv(k, "0")
     monkeypatch.setenv("READEST_ANNOTATION_SYNC_MINUTES", "15")
-
-    assert _highlight_sync_scheduled() is False
-
-    monkeypatch.setenv("READEST_ENABLED", "true")
-    assert _highlight_sync_scheduled() is True
+    for value in ("false", "true"):
+        monkeypatch.setenv("READEST_ENABLED", value)
+        assert _highlight_sync_scheduled() is True
 
 
 def test_find_slips_detects_japanese_paced_slip():
@@ -257,8 +255,6 @@ def test_readest_annotation_schedule_enabled_by_default_when_unset(monkeypatch):
     monkeypatch.delenv("READEST_ENABLED", raising=False)
     monkeypatch.setenv("READEST_ANNOTATION_SYNC_MINUTES", "15")
     assert _highlight_sync_scheduled() is True
-    monkeypatch.setenv("READEST_ENABLED", "false")
-    assert _highlight_sync_scheduled() is False
 
 
 def test_ctc_releases_forced_aligner_on_early_return_after_emissions(tmp_path):
