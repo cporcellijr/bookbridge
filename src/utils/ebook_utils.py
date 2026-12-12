@@ -1194,51 +1194,111 @@ class EbookParser:
             curr = curr.parent
         return " > ".join(reversed(segments))
 
+    @staticmethod
+    def _py_index_to_utf16_offset(text: str, py_index: int) -> int:
+        clamped = max(0, min(py_index, len(text)))
+        return len(text[:clamped].encode('utf-16-le')) // 2
+
+    @staticmethod
+    def _utf16_offset_to_py_index(text: str, utf16_offset: int) -> int:
+        if utf16_offset <= 0 or not text:
+            return 0
+        encoded = text.encode('utf-16-le')
+        byte_pos = min(utf16_offset * 2, len(encoded))
+        return len(encoded[:byte_pos].decode('utf-16-le', errors='ignore'))
+
     def _generate_cfi(self, spine_index, html_content, local_target_index):
-        """Generate an EPUB CFI for Grimmory/Readium."""
-        soup = BeautifulSoup(html_content, 'html.parser')
-        current_char_count = 0
-        target_tag = None
+        """Generate an EPUB CFI 1.1 locator with odd text-node step and UTF-16 char offset.
 
-        # Only the strings extract_text_and_map counts: soup.find_all(string=True)
-        # also returns the <?xml?> declaration and doctype (~40 chars), which
-        # shifted every CFI to an earlier element.
-        elements = content_string_nodes(soup)
-        for string in elements:
-            text_len = len(string.strip())
-            if text_len == 0: continue
-            if current_char_count + text_len >= local_target_index:
-                target_tag = string.parent
-                break
-            current_char_count += text_len
-            if current_char_count < local_target_index:
-                current_char_count += 1
-
-        if not target_tag:
-            spine_step = (spine_index + 1) * 2
+        Uses ``lxml.html.fromstring`` directly so text-chunk offsets (including
+        whitespace-only nodes before comments/PIs and root-to-body sibling indices)
+        match ``_canonical_offset_in_element`` and EPUB 3 readers.
+        """
+        spine_step = (spine_index + 1) * 2
+        try:
+            tree = html.fromstring(html_content)
+        except Exception:
             return f"epubcfi(/6/{spine_step}!/4/2/1:0)"
 
-        path_segments = []
-        curr = target_tag
-        while curr and curr.name != '[document]':
-            if curr.name == 'body':
-                path_segments.append("4")
-                break
-            index = 1
-            sibling = curr.previous_sibling
-            while sibling:
-                if isinstance(sibling, Tag):
-                    index += 1
-                sibling = sibling.previous_sibling
-            path_segments.append(str(index * 2))
-            curr = curr.parent
+        current_char_count = 0
+        target_el = None
+        target_slot = 0
+        target_raw = None
+        target_prefix_utf16 = 0
+        local_in_stripped = 0
 
-        spine_step = (spine_index + 1) * 2
+        def walk(el):
+            nonlocal current_char_count, target_el, target_slot, target_raw, target_prefix_utf16, local_in_stripped
+            if not isinstance(el.tag, str) or self._local_tag_name(el) in self._CANONICAL_EXCLUDED_TAGS:
+                return False
+
+            slot_idx = 0
+            slot_prefix_utf16 = 0
+
+            def consider(raw: Optional[str]) -> bool:
+                nonlocal current_char_count, target_el, target_slot, target_raw, target_prefix_utf16, local_in_stripped, slot_prefix_utf16
+                if not raw:
+                    return False
+                stripped = raw.strip()
+                if not stripped:
+                    slot_prefix_utf16 += len(raw.encode('utf-16-le')) // 2
+                    return False
+                text_len = len(stripped)
+                if current_char_count + text_len >= local_target_index:
+                    target_el = el
+                    target_slot = slot_idx
+                    target_raw = raw
+                    target_prefix_utf16 = slot_prefix_utf16
+                    local_in_stripped = max(0, min(local_target_index - current_char_count, text_len))
+                    return True
+                current_char_count += text_len
+                if current_char_count < local_target_index:
+                    current_char_count += 1
+                slot_prefix_utf16 += len(raw.encode('utf-16-le')) // 2
+                return False
+
+            if consider(el.text):
+                return True
+
+            for child in el:
+                if isinstance(child.tag, str):
+                    if walk(child):
+                        return True
+                    slot_idx += 1
+                    slot_prefix_utf16 = 0
+                    if consider(child.tail):
+                        return True
+                else:
+                    # Comment / processing instruction: its tail stays in the current logical text chunk
+                    if consider(child.tail):
+                        return True
+            return False
+
+        walk(tree)
+
+        if target_el is None or target_raw is None:
+            return f"epubcfi(/6/{spine_step}!/4/2/1:0)"
+
+        leading_ws = len(target_raw) - len(target_raw.lstrip())
+        utf16_offset = target_prefix_utf16 + self._py_index_to_utf16_offset(target_raw, leading_ws + local_in_stripped)
+        text_step = 2 * target_slot + 1
+
+        path_segments = []
+        curr = target_el
+        while curr is not None and curr is not tree and curr.getparent() is not None:
+            parent = curr.getparent()
+            elem_children = [c for c in parent if isinstance(c.tag, str)]
+            try:
+                index = elem_children.index(curr) + 1
+            except ValueError:
+                break
+            path_segments.append(str(index * 2))
+            curr = parent
+
         element_path = "/".join(reversed(path_segments))
         if not element_path:
-            # Keep CFI parseable even if target text was attached to the document root.
-            element_path = "4/2/1"
-        return f"epubcfi(/6/{spine_step}!/{element_path}:0)"
+            return f"epubcfi(/6/{spine_step}!/4/2/1:{utf16_offset})"
+        return f"epubcfi(/6/{spine_step}!/{element_path}/{text_step}:{utf16_offset})"
 
     def _generate_xpath_bs4(self, html_content, local_target_index):
         """
@@ -2410,7 +2470,7 @@ class EbookParser:
 
             target_node = elements[0]
 
-            node_text = target_node.text_content().strip()
+            node_text = self._canonical_text_of_subtree(target_node)
             clean_anchor = " ".join(node_text.split())
             # An empty element-node locator such as ``p[1].0`` still identifies
             # a structural text boundary. Let zero-offset boundaries reach the
@@ -2523,25 +2583,17 @@ class EbookParser:
             # Tier: LXML-based position fallback (last resort when text-matching fails).
             # Mirrors the fallback in resolve_xpath(). Less precise than text-anchoring
             # but still produces an "xpath"-sourced offset, which is high-confidence.
-            preceding_len = 0
-            found_target = False
-            SEPARATOR_LEN = 1
-            for node in tree.iter():
-                if node == target_node:
-                    found_target = True
-                    if node.text and target_offset > 0:
-                        raw_segment = node.text[: min(len(node.text), target_offset)]
-                        preceding_len += len(raw_segment.strip())
-                    elif target_offset > 0:
-                        preceding_len += target_offset
-                    break
-                if node.text and node.text.strip():
-                    preceding_len += len(node.text.strip()) + SEPARATOR_LEN
-                if node.tail and node.tail.strip():
-                    preceding_len += len(node.tail.strip()) + SEPARATOR_LEN
-
-            if found_target:
-                local_offset = preceding_len
+            elem_start = self._canonical_offset_of_element(tree, target_node)
+            if elem_start is not None:
+                local_offset = elem_start
+                if target_offset > 0:
+                    raw_text = target_node.text or ""
+                    leading_ws = len(raw_text) - len(raw_text.lstrip())
+                    stripped_node = raw_text.strip()
+                    if stripped_node:
+                        local_offset += max(0, min(target_offset - leading_ws, len(stripped_node)))
+                    else:
+                        local_offset += target_offset
                 if chapter_len > 0:
                     local_offset = min(local_offset, chapter_len)
                 global_offset = min(full_len, chapter_base + local_offset)
@@ -2673,82 +2725,17 @@ class EbookParser:
             tree = html.fromstring(item['content'])
 
             # Follow the CFI path precisely through the DOM
-            current_element = tree
-            text_count = 0
-
             logger.debug(f"Following CFI path with {len(element_steps)} steps")
 
-            for i, step in enumerate(element_steps):
-                if not hasattr(step, 'index'):
-                    continue
+            current_element, text_step_index = self._walk_cfi_steps(tree, element_steps)
+            local_offset = self._canonical_offset_in_element(
+                tree, current_element, text_step_index, char_offset
+            )
+            if local_offset is None:
+                local_offset = char_offset
 
-                step_index = step.index
-                step_assertion = getattr(step, 'assertion', None)
-
-                logger.debug(f"Step {i}: index={step_index}, assertion={step_assertion}")
-
-                if step_assertion:
-                    # Look for element with specific ID or class
-                    candidates = current_element.xpath(f".//*[contains(@id, '{step_assertion}') or contains(@class, '{step_assertion}')]")
-                    if candidates:
-                        current_element = candidates[0]
-                        logger.debug(f"Found element with assertion: {step_assertion}")
-                        continue
-
-                # CFI uses 1-based indexing, even numbers for elements
-                if step_index % 2 == 0:  # Even number = element
-                    element_index = (step_index // 2) - 1
-                    children = [child for child in current_element if isinstance(child.tag, str)]
-
-                    if 0 <= element_index < len(children):
-                        current_element = children[element_index]
-                        logger.debug(f"Navigated to child element {element_index}: {current_element.tag}")
-                    else:
-                        logger.warning(f"⚠️ Element index {element_index} out of range (have {len(children)} children)")
-                        break
-                else:  # Odd number = text node
-                    text_index = (step_index // 2)
-                    # For text nodes, we need to count text content
-                    text_nodes = []
-                    for child in current_element:
-                        if child.text and child.text.strip():
-                            text_nodes.append(child.text.strip())
-                        if child.tail and child.tail.strip():
-                            text_nodes.append(child.tail.strip())
-
-                    if 0 <= text_index < len(text_nodes):
-                        # Calculate position up to this text node
-                        text_count += sum(len(text) for text in text_nodes[:text_index])
-                        logger.debug(f"Text node {text_index}, accumulated count: {text_count}")
-                    break
-
-            # Calculate text position within the current element
-            if current_element is not None:
-                # Get all text content up to the current element's position in the document
-                soup = BeautifulSoup(item['content'], 'html.parser')
-                chapter_text = soup.get_text(separator=' ', strip=True)
-
-                # Find the current element's text in the chapter
-                element_text = ""
-                if hasattr(current_element, 'text_content'):
-                    element_text = current_element.text_content()
-
-                if element_text and len(element_text.strip()) > 5:
-                    # Find where this element's content appears in the chapter
-                    element_start = chapter_text.find(element_text.strip()[:50])
-                    if element_start != -1:
-                        local_offset = element_start + char_offset
-                    else:
-                        # Fallback: use text_count + char_offset
-                        local_offset = text_count + char_offset
-                else:
-                    local_offset = text_count + char_offset
-            else:
-                local_offset = text_count + char_offset
-
-            # Clamp to chapter bounds
-            chapter_text = BeautifulSoup(item['content'], 'html.parser').get_text(separator=' ', strip=True)
-            local_offset = min(max(0, local_offset), len(chapter_text))
+            chapter_len = max(0, item['end'] - item['start']) if 'end' in item else len(self._canonical_text_of_subtree(tree))
+            local_offset = min(max(0, local_offset), chapter_len)
 
             # Calculate global position
             global_offset = item['start'] + local_offset
@@ -2765,7 +2752,7 @@ class EbookParser:
             logger.error(f"❌ Error using epubcfi library for '{cfi}': {e}", exc_info=True)
             return None
 
-    _CANONICAL_EXCLUDED_TAGS = frozenset({"script", "style", "template", "head"})
+    _CANONICAL_EXCLUDED_TAGS = frozenset({"script", "style", "template", "head", "rt", "rp"})
 
     def _canonical_offset_of_element(self, root, target) -> Optional[int]:
         """Local offset in a spine item's canonical text where ``target``'s
@@ -2774,8 +2761,8 @@ class EbookParser:
         Walks the lxml tree in document order with ``extract_text_and_map``'s
         rules: each text node stripped and dropped if empty, one space between
         survivors, and no text from comments, processing instructions or
-        ``<script>``/``<style>``/``<template>``/``<head>`` (the same exclusions
-        ``ebook_dom_map.content_string_nodes`` applies).
+        ``<script>``/``<style>``/``<template>``/``<head>``/``<rt>``/``<rp>`` (the same
+        exclusions ``ebook_dom_map.content_string_nodes`` applies).
         """
         count = 0
         seen_text = False
@@ -2804,10 +2791,195 @@ class EbookParser:
             return None
         return count + 1 if seen_text else 0
 
+    @staticmethod
+    def _extract_cfi_assertion_id(assertion: Optional[str]) -> Optional[str]:
+        """Extract the bare XML ID from an EPUB CFI 1.1 assertion, stripping ``;param=val`` and unescaping ``^``."""
+        if not assertion:
+            return None
+        chars = []
+        i = 0
+        n = len(assertion)
+        while i < n:
+            ch = assertion[i]
+            if ch == '^' and i + 1 < n:
+                chars.append(assertion[i + 1])
+                i += 2
+                continue
+            if ch == ';':
+                break
+            chars.append(ch)
+            i += 1
+        result = "".join(chars)
+        return result or None
+
+    def _canonical_text_of_subtree(self, root) -> str:
+        """Extract canonical text from an lxml subtree using extract_text_and_map exclusions."""
+        parts = []
+
+        def walk(element) -> None:
+            if not isinstance(element.tag, str) or self._local_tag_name(element) in self._CANONICAL_EXCLUDED_TAGS:
+                return
+            if element.text and element.text.strip():
+                parts.append(element.text.strip())
+            for child in element:
+                walk(child)
+                if child.tail and child.tail.strip():
+                    parts.append(child.tail.strip())
+
+        walk(root)
+        return " ".join(parts)
+
+    def _walk_cfi_steps(self, tree, element_steps):
+        """Walk EPUB CFI element steps on an lxml tree using exact @id assertions."""
+        current_element = tree
+        text_step_index = None
+
+        for step in element_steps:
+            if not hasattr(step, 'index'):
+                continue
+            step_index = step.index
+            assertion_id = self._extract_cfi_assertion_id(getattr(step, 'assertion', None))
+
+            if step_index % 2 == 0:
+                element_index = (step_index // 2) - 1
+                children = [child for child in current_element if isinstance(child.tag, str)]
+                chosen = children[element_index] if 0 <= element_index < len(children) else None
+
+                if assertion_id:
+                    if chosen is not None and chosen.get('id') == assertion_id:
+                        current_element = chosen
+                        continue
+                    direct_matches = current_element.xpath("./*[@id = $aid]", aid=assertion_id)
+                    if direct_matches:
+                        current_element = direct_matches[0]
+                        continue
+                    exact_matches = current_element.xpath(".//*[@id = $aid]", aid=assertion_id)
+                    if exact_matches:
+                        current_element = exact_matches[0]
+                        continue
+
+                if chosen is not None:
+                    current_element = chosen
+                else:
+                    break
+            else:
+                text_step_index = step_index
+                break
+
+        return current_element, text_step_index
+
+    def _canonical_offset_in_element(
+        self,
+        root,
+        target,
+        text_step_index: Optional[int],
+        utf16_offset: int,
+    ) -> Optional[int]:
+        """Local canonical offset for a CFI landing on ``target`` (optionally at
+        odd ``text_step_index`` and UTF-16 ``utf16_offset``)."""
+        if target is None:
+            return None
+
+        count = 0
+        seen_text = False
+
+        def add(value: Optional[str]) -> None:
+            nonlocal count, seen_text
+            stripped = (value or "").strip()
+            if stripped:
+                if seen_text:
+                    count += 1
+                count += len(stripped)
+                seen_text = True
+
+        def walk_until(element) -> bool:
+            if element is target:
+                return True
+            if isinstance(element.tag, str) and self._local_tag_name(element) not in self._CANONICAL_EXCLUDED_TAGS:
+                add(element.text)
+                for child in element:
+                    if walk_until(child):
+                        return True
+                    add(child.tail)
+            return False
+
+        if not walk_until(root):
+            return None
+
+        if text_step_index is None:
+            base = count + 1 if seen_text else 0
+            if utf16_offset <= 0:
+                return base
+            raw_text = target.text or ""
+            if raw_text.strip():
+                py_off = self._utf16_offset_to_py_index(raw_text, utf16_offset)
+                leading_ws = len(raw_text) - len(raw_text.lstrip())
+                return base + max(0, min(py_off - leading_ws, len(raw_text.strip())))
+            return base + utf16_offset
+
+        # Odd step: slot 0 is before the 1st element child, slot k is after the k-th element child.
+        slot = text_step_index // 2
+        if not isinstance(target.tag, str) or self._local_tag_name(target) in self._CANONICAL_EXCLUDED_TAGS:
+            return count
+
+        def walk_full(element) -> None:
+            if not isinstance(element.tag, str) or self._local_tag_name(element) in self._CANONICAL_EXCLUDED_TAGS:
+                return
+            add(element.text)
+            for c in element:
+                walk_full(c)
+                add(c.tail)
+
+        # Partition target's direct children into logical text slots while preserving
+        # comment/PI-separated sub-chunks so canonical offset matches extract_text_and_map().
+        chunks = []
+        current_chunk = [target.text] if target.text else []
+        elem_children = []
+        for child in target:
+            if isinstance(child.tag, str):
+                chunks.append(current_chunk)
+                elem_children.append(child)
+                current_chunk = [child.tail] if child.tail else []
+            else:
+                if child.tail:
+                    current_chunk.append(child.tail)
+        chunks.append(current_chunk)
+
+        if slot < 0 or slot >= len(chunks):
+            return count + 1 if seen_text else 0
+
+        # Accumulate everything strictly before the target chunk slot.
+        for k in range(slot):
+            for sub in chunks[k]:
+                add(sub)
+            walk_full(elem_children[k])
+
+        slot_subs = chunks[slot]
+        if not slot_subs:
+            return count + 1 if seen_text else 0
+
+        remaining_utf16 = max(0, int(utf16_offset))
+        for idx, sub in enumerate(slot_subs):
+            sub_utf16_len = len(sub.encode('utf-16-le')) // 2
+            is_last = idx == len(slot_subs) - 1
+            if remaining_utf16 < sub_utf16_len or is_last:
+                stripped_sub = sub.strip()
+                if not stripped_sub:
+                    add(sub)
+                    return count + 1 if seen_text else 0
+                py_off = self._utf16_offset_to_py_index(sub, remaining_utf16)
+                leading_ws = len(sub) - len(sub.lstrip())
+                local_in_stripped = max(0, min(py_off - leading_ws, len(stripped_sub)))
+                return (count + 1 if seen_text else 0) + local_in_stripped
+            add(sub)
+            remaining_utf16 -= sub_utf16_len
+
+        return count + 1 if seen_text else 0
+
     def resolve_cfi_to_index(self, filename, cfi) -> Optional[int]:
         """
-        Resolve CFI to canonical global character offset using the same parsing
-        approach as get_text_around_cfi().
+        Resolve CFI to canonical global character offset using exact DOM walking,
+        odd text-node steps, UTF-16 code-unit conversion, and leading-whitespace adjustment.
         """
         if not is_epub_cfi(cfi):
             # A reader that stores a Readium JSON locator (or anything else) in the
@@ -2830,69 +3002,15 @@ class EbookParser:
                 return None
 
             tree = html.fromstring(item['content'])
-            current_element = tree
-            text_count = 0
+            current_element, text_step_index = self._walk_cfi_steps(tree, element_steps)
+            local_offset = self._canonical_offset_in_element(
+                tree, current_element, text_step_index, char_offset
+            )
+            if local_offset is None:
+                local_offset = char_offset
 
-            for step in element_steps:
-                if not hasattr(step, 'index'):
-                    continue
-
-                step_index = step.index
-                step_assertion = getattr(step, 'assertion', None)
-
-                if step_assertion:
-                    candidates = current_element.xpath(
-                        f".//*[contains(@id, '{step_assertion}') or contains(@class, '{step_assertion}')]"
-                    )
-                    if candidates:
-                        current_element = candidates[0]
-                        continue
-
-                if step_index % 2 == 0:
-                    element_index = (step_index // 2) - 1
-                    children = [child for child in current_element if isinstance(child.tag, str)]
-                    if 0 <= element_index < len(children):
-                        current_element = children[element_index]
-                    else:
-                        break
-                else:
-                    text_index = (step_index // 2)
-                    text_nodes = []
-                    for child in current_element:
-                        if child.text and child.text.strip():
-                            text_nodes.append(child.text.strip())
-                        if child.tail and child.tail.strip():
-                            text_nodes.append(child.tail.strip())
-
-                    if 0 <= text_index < len(text_nodes):
-                        text_count += sum(len(text) for text in text_nodes[:text_index])
-                    break
-
-            if current_element is not None:
-                soup = BeautifulSoup(item['content'], 'html.parser')
-                chapter_text = soup.get_text(separator=' ', strip=True)
-                element_text = current_element.text_content() if hasattr(current_element, 'text_content') else ""
-                anchor = element_text.strip()[:50] if element_text else ""
-
-                if len(element_text.strip()) > 5 and chapter_text.count(anchor) == 1:
-                    local_offset = chapter_text.find(anchor) + char_offset
-                else:
-                    # Text too short to anchor (a Calibre "* * *" scene break
-                    # sent readers to the chapter start) or repeated in the
-                    # chapter (the first copy would win): place the element by
-                    # its position in document order instead.
-                    element_start = self._canonical_offset_of_element(tree, current_element)
-                    if element_start is not None:
-                        local_offset = element_start + char_offset
-                    elif anchor and len(element_text.strip()) > 5 and anchor in chapter_text:
-                        local_offset = chapter_text.find(anchor) + char_offset
-                    else:
-                        local_offset = text_count + char_offset
-            else:
-                local_offset = text_count + char_offset
-
-            chapter_text = BeautifulSoup(item['content'], 'html.parser').get_text(separator=' ', strip=True)
-            local_offset = min(max(0, local_offset), len(chapter_text))
+            chapter_len = max(0, item['end'] - item['start']) if 'end' in item else len(self._canonical_text_of_subtree(tree))
+            local_offset = min(max(0, local_offset), chapter_len)
             return item['start'] + local_offset
 
         except Exception as e:
