@@ -102,6 +102,7 @@ class _Base(unittest.TestCase):
         write_tracker._recent_writes.clear()
         ksc._document_map.cache_clear()
         ksc._throttled_until.clear()
+        ksc._conversion_wait.clear()
         own_logger = patch.object(logging_utils, "_persistent_condition_logger", PersistentConditionLogger())
         own_logger.start()
         self.addCleanup(own_logger.stop)
@@ -111,6 +112,7 @@ class _Base(unittest.TestCase):
         write_tracker._recent_writes.update(self._writes)
         ksc._document_map.cache_clear()
         ksc._throttled_until.clear()
+        ksc._conversion_wait.clear()
         for key, value in self._env.items():
             if value is None:
                 os.environ.pop(key, None)
@@ -241,6 +243,7 @@ class KindleReadTest(_Base):
         # Sent hours or days ago and never opened: Amazon still answers "not found", and that is no warning.
         for age in (0.0, kindle_discovery.SENT_GRACE_SECONDS + 1, 30 * 86400.0):
             get_persistent_condition_logger().reset()
+            ksc._conversion_wait.clear()
             self._sent(age=age)
             with self.subTest(age=age), self.assertLogs("src.sync_clients.kindle_sync_client", level="INFO") as logs:
                 self.assertIsNone(self._state(gone))

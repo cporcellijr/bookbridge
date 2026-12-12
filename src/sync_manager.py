@@ -306,6 +306,7 @@ class SyncManager:
         # (user_id, abs_id) -> monotonic time of the last attempt to fill a KoSync
         # follower; an attempt that never completes is not retried for the cooldown.
         self._follower_init_attempts: dict[tuple[int | None, str], float] = {}
+        self._follower_init_marks: dict[tuple[int | None, str], dict[str, str]] = {}
         self._follower_init_lock = threading.Lock()
         # One follow-up timer per user/book; both trackers are evaluated by the
         # targeted cycle, so matching deadlines must not launch duplicate cycles.
@@ -640,7 +641,8 @@ class SyncManager:
         Each attempt is recorded up front and cleared only by a completed write, so
         a failure or an attempt that cannot produce a position (no locator, no
         text, an unresolvable XPath) waits out the cooldown instead of repeating
-        every cycle.
+        every cycle. A follower that is new or whose own placeholder changed since the
+        attempt is retried; one missing from this cycle changes nothing.
         """
         if not any(state.follower_only for state in config.values()):
             return False
@@ -649,9 +651,13 @@ class SyncManager:
             return False
         key = (get_current_user_id(), abs_id)
         now = time.monotonic()
+        marks = {name: repr(sorted((k, repr(v)) for k, v in state.current.items()))
+                 for name, state in config.items() if state.follower_only}
         with self._follower_init_lock:
             last = self._follower_init_attempts.get(key)
-            if last is not None and now - last < _FOLLOWER_INIT_COOLDOWN_SECONDS:
+            seen = self._follower_init_marks.get(key)
+            changed = seen is not None and any(seen.get(name) != mark for name, mark in marks.items())
+            if last is not None and now - last < _FOLLOWER_INIT_COOLDOWN_SECONDS and not changed:
                 get_persistent_condition_logger().warn(
                     logger, f"follower-init:{key[0]}:{abs_id}",
                     "'%s' '%s' A previous attempt to fill a client with no position did not complete; "
@@ -660,6 +666,7 @@ class SyncManager:
                 )
                 return False
             self._follower_init_attempts[key] = now
+            self._follower_init_marks[key] = {**(seen or {}), **marks}
         return True
 
     def _finish_follower_init(self, book: Book, results: dict, abs_id: str, title_snip: str) -> None:
@@ -687,6 +694,7 @@ class SyncManager:
         if written:
             with self._follower_init_lock:
                 self._follower_init_attempts.pop(key, None)
+                self._follower_init_marks.pop(key, None)
             get_persistent_condition_logger().resolve(
                 logger, f"follower-init:{key[0]}:{abs_id}",
                 f"'{abs_id}' '{title_snip}' Client with no position filled",

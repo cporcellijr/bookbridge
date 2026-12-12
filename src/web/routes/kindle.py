@@ -239,7 +239,7 @@ def api_kindle_send(abs_id: str) -> object:
                                         retry_uncertain=retry)
     if result["status"] == "sent":
         return web.jsonify({"ok": True, "doc_id": result["doc_id"],
-                            "message": _("Sent. Open the book on your Kindle once it arrives; it syncs from then on")})
+                            "message": _("Sent. BookBridge sets your place in it once Amazon has prepared it")})
     if result["status"] == "failed" and result.get("reason") == "auth":
         result["status"] = "reconnect"
     if result["status"] == "failed" and result.get("reason") == "throttled":

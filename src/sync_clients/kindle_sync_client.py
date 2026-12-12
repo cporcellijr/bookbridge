@@ -4,8 +4,9 @@ Positions are byte offsets into the document's decoded MOBI markup (the Kindle's
 ``most_recent_read``). Reads map the offset onto the markup's plain text; the
 reported percentage is measured on that plain text, so it lines up with the EPUB.
 Writes find the leader's text in the same plain text, snap to the start of the
-enclosing block and write that offset. A document must be opened once on the
-Kindle before it can be written: Amazon has no position record (and no guid) until then.
+enclosing block and write that offset. Amazon has no position record (and no guid) for
+a document until it is first opened on the Kindle. A document BookBridge sent can still
+get its first position before that: its guid is derived from the converted file (a seed).
 
 Every observation carries ``kindle_doc`` (device serial and document id): the first
 reading of a document on a device is recorded as its starting point, never as movement.
@@ -33,7 +34,7 @@ from src.db.models import Book, State
 from src.services import kindle_discovery
 from src.sync_clients.sync_client_interface import ServiceState, SyncClient, SyncResult, UpdateProgressRequest
 from src.utils.logging_utils import get_persistent_condition_logger
-from src.utils.mobi_text import char_index_at, mobi_html, plain_text_map
+from src.utils.mobi_text import char_index_at, mobi_guid, mobi_html, plain_text_map
 from src.utils.progress_metadata import state_metadata_kwargs
 
 logger = logging.getLogger(__name__)
@@ -53,6 +54,16 @@ _TAG_NAME = re.compile(rb"<\s*(/?)\s*([A-Za-z][A-Za-z0-9]*)")
 
 # Amazon's throttling, per reader: no Kindle call before this monotonic time.
 _throttled_until: dict = {}
+# Sent documents Amazon is still converting, per reader and document: (no download before this
+# monotonic time, the last wait). The wait doubles from the first to the longest.
+_conversion_wait: dict = {}
+_CONVERSION_WAIT_FIRST = 120
+_CONVERSION_WAIT_LONGEST = 1800
+# Metadata of a sent document BookBridge placed before its first open: the offset it placed.
+# Kept until the Kindle shows reading of its own, so a first open that ignored it never leads.
+SEED_KEY = "kindle_seed"
+# The offset of a first open that ignored BookBridge's place (a second one is not reader movement).
+STALE_KEY = "kindle_ignored_at"
 
 
 @lru_cache(maxsize=4)
@@ -63,9 +74,13 @@ def _document_map(path: str, _size: int, _mtime_ns: int) -> tuple:
     return markup, text, offsets
 
 
-def _map_file(path: Path) -> tuple:
+def _revision(path: Path) -> tuple:
     stat = path.stat()
-    return _document_map(str(path), stat.st_size, stat.st_mtime_ns)
+    return stat.st_size, stat.st_mtime_ns
+
+
+def _map_file(path: Path) -> tuple:
+    return _document_map(str(path), *_revision(path))
 
 
 def locate_text(text: str, phrase: str, hint: Optional[float], fuzzy_cutoff: int = 80) -> Optional[int]:
@@ -234,6 +249,64 @@ class KindleSyncClient(SyncClient):
                        doc_id, self._user_id, e, exc_info=True)
             return None
 
+    @staticmethod
+    def _wait_longer(key: tuple, wait: int) -> None:
+        """Doubles the wait before this document is read again, from the first to the longest."""
+        wait = min(max(2 * wait, _CONVERSION_WAIT_FIRST), _CONVERSION_WAIT_LONGEST)
+        _conversion_wait[key] = (time.monotonic() + wait, wait)
+
+    def _seed_source(self, device: dict, doc_id: str, client: KindleClient) -> Optional[tuple]:
+        """``(path, revision, document map, guid)`` of a sent, never-opened document Amazon has converted.
+
+        None while Amazon is still converting it (its download answers "not found"; asked
+        again after a growing wait), on any other failure, and when its guid cannot be
+        derived: such a document waits for its first open, as before.
+        """
+        key = (self._user_id, doc_id)
+        until, wait = _conversion_wait.get(key, (0.0, 0))
+        if time.monotonic() < until:
+            return None
+        try:
+            path = kindle_discovery.cached_document(self._user_id, device["device_serial"], doc_id)
+            if path is None:
+                folder = kindle_discovery.kindle_cache_dir(self._user_id, device["device_serial"])
+                folder.mkdir(parents=True, exist_ok=True)
+                path = Path(client.download(doc_id, str(folder / f"{doc_id}-unknown.mobi")))
+            revision = _revision(path)
+            document = _document_map(str(path), *revision)
+            guid = mobi_guid(path.read_bytes())
+        except KindleError as e:
+            self._wait_longer(key, wait)
+            if isinstance(e, KindleDocumentNotFound):
+                self._warn(f"converting:{doc_id}", "📱 Kindle document %s sent by BookBridge is still being prepared "
+                           "by Amazon for user %s; its place is set once it is ready", doc_id, self._user_id,
+                           level=logging.INFO)
+            else:
+                self._amazon_error(e, doc_id, "download")
+            return None
+        except (ValueError, OSError):
+            self._wait_longer(key, wait)
+            self._warn(f"seed:{doc_id}", "📱 Kindle document %s sent by BookBridge is waiting to be opened on user "
+                       "%s's Kindle; it cannot be given a position before that, so open it once there to start "
+                       "syncing", doc_id, self._user_id, level=logging.INFO, exc_info=True)
+            return None
+        _conversion_wait.pop(key, None)
+        self._resolve(f"converting:{doc_id}", "📱 Kindle document %s sent by BookBridge is ready for user %s",
+                      doc_id, self._user_id)
+        return path, revision, document, guid
+
+    def _kindle_state(self, current: dict, prev_pct: float, follower_only: bool = False) -> ServiceState:
+        return ServiceState(
+            current=current,
+            previous_pct=prev_pct,
+            delta=abs(current["pct"] - prev_pct),
+            threshold=self._delta_threshold(),
+            is_configured=True,
+            display=("Kindle", "{prev:.4%} -> {curr:.4%}"),
+            value_formatter=lambda v: f"{v * 100:.4f}%",
+            follower_only=follower_only,
+        )
+
     def get_service_state(self, book: Book, prev_state: Optional[State], title_snip: str = "",
                           bulk_context: dict = None) -> Optional[ServiceState]:
         device = self._device()
@@ -247,8 +320,19 @@ class KindleSyncClient(SyncClient):
             client = KindleClient(device)
             position = client.get_position(doc_id)
         except KindleError as e:
-            self._amazon_error(e, doc_id, "read", preparing=_sent_unopened(stored, binding))
-            return None
+            unopened = _sent_unopened(stored, binding)
+            if not (unopened and isinstance(e, KindleDocumentNotFound)):
+                self._amazon_error(e, doc_id, "read", preparing=unopened)
+                return None
+            # Sent and never opened: once Amazon has converted it, a placeholder that is filled
+            # from the reader's place in the other apps before the first open.
+            if self._seed_source(device, doc_id, client) is None or self._link(book, self._device()) != link:
+                return None
+            current = {"pct": 0.0, "kindle_doc": binding, kindle_discovery.SENT_MARKER: True}
+            seed = _metadata_of(stored).get(SEED_KEY)
+            if seed is not None:
+                current[SEED_KEY] = seed
+            return self._kindle_state(current, 0.0, follower_only=True)
         self._resolve("auth", "📱 Kindle sign-in for user %s works again", self._user_id)
         offset = (position or {}).get("most_recent")
         if offset is None:
@@ -263,7 +347,7 @@ class KindleSyncClient(SyncClient):
             self._warn(f"range:{doc_id}", "📱 Kindle position %s is outside document %s (%d bytes); progress left alone",
                        offset, doc_id, len(document[0]))
             return None
-        for key in ("gone", "preparing", "read", "unopened", "range", "doc"):
+        for key in ("gone", "preparing", "read", "unopened", "range", "doc", "seed", "download", "converting"):
             self._resolve(f"{key}:{doc_id}", "📱 Kindle document %s readable again for user %s", doc_id, self._user_id)
         if self._link(book, self._device()) != link:
             logger.info("📱 '%s' Kindle reading dropped: the Kindle link changed during the read", book.abs_id)
@@ -271,6 +355,40 @@ class KindleSyncClient(SyncClient):
         current = {"pct": pct, "kindle_offset": offset, "kindle_doc": binding,
                    "_position_marker": f"{binding}:{offset}"}
         metadata = _metadata_of(stored)
+        if metadata.get("kindle_doc") == binding and metadata.get(SEED_KEY) is not None:
+            seed, stale, last = metadata[SEED_KEY], metadata.get(STALE_KEY), metadata.get("kindle_offset")
+            ref = seed if last is None else last
+            guard = {SEED_KEY: seed} if stale is None else {SEED_KEY: seed, STALE_KEY: stale}
+            if offset == ref:
+                current.update(guard)
+                if last is None:
+                    # A seed accepted unconfirmed has landed: the place BookBridge gave it, not movement.
+                    self._db.save_state(State(abs_id=book.abs_id, client_name="kindle", last_updated=time.time(),
+                                              percentage=pct, user_id=self._user_id, **state_metadata_kwargs(current)))
+                    logger.info("📱 '%s' Kindle document %s shows the %.2f%% BookBridge placed before its first open",
+                                book.abs_id, doc_id, pct * 100)
+                    return self._kindle_state(current, pct)
+            elif stale is not None and offset == stale:
+                # The Kindle still reports the first open that ignored BookBridge's place: not reader movement.
+                current.update(guard)
+                return self._kindle_state(current, pct, follower_only=True)
+            else:
+                ref_pct = _pct_at(document, ref)
+                if ref_pct is not None and stale is None and pct < ref_pct - self._delta_threshold():
+                    # The first reading after a seed is behind it: the Kindle opened the book without taking
+                    # its place. That is not the reader moving back: fill it again, like any first open.
+                    current.update(guard)
+                    current[STALE_KEY] = offset
+                    current[kindle_discovery.SENT_MARKER] = True
+                    self._db.save_state(State(abs_id=book.abs_id, client_name="kindle", last_updated=time.time(),
+                                              percentage=pct, user_id=self._user_id, **state_metadata_kwargs(current)))
+                    logger.info("📱 '%s' Kindle document %s opened at %.2f%%, behind the %.2f%% BookBridge placed; "
+                                "it takes the reader's place from the other apps", book.abs_id, doc_id, pct * 100,
+                                ref_pct * 100)
+                    return self._kindle_state(current, pct, follower_only=True)
+                if last is None:
+                    # An unconfirmed seed landed and the reader already read on from it.
+                    return self._kindle_state(current, ref_pct if ref_pct is not None else pct)
         if metadata.get("kindle_doc") == binding and metadata.get(kindle_discovery.SENT_MARKER) \
                 and metadata.get("kindle_offset") in (None, offset):
             # A document BookBridge sent, still where it opened: a placeholder that never leads.
@@ -333,6 +451,14 @@ class KindleSyncClient(SyncClient):
             return SyncResult(None, False)
         doc_id = link["doc_id"]
         binding = f"{device['device_serial']}:{doc_id}"
+        source = None
+        ignored_here = False
+        stored_metadata = _metadata_of(self._db.get_state(book.abs_id, "kindle", user_id=self._user_id))
+        guard = {}
+        if stored_metadata.get("kindle_doc") == binding and stored_metadata.get(SEED_KEY) is not None:
+            guard[SEED_KEY] = stored_metadata[SEED_KEY]
+            if stored_metadata.get(STALE_KEY) is not None:
+                guard[STALE_KEY] = stored_metadata[STALE_KEY]
         try:
             client = KindleClient(device)
             # Fresh guid (Amazon may replace it) and the current position, before any download: a
@@ -341,27 +467,39 @@ class KindleSyncClient(SyncClient):
         except KindleError as e:
             stored = self._db.get_state(book.abs_id, "kindle", user_id=self._user_id)
             preparing = _sent_unopened(stored, binding)
-            self._amazon_error(e, doc_id, "write", preparing=preparing)
-            if preparing and isinstance(e, KindleDocumentNotFound):
+            if not (preparing and isinstance(e, KindleDocumentNotFound) and request.fill_if_absent):
+                self._amazon_error(e, doc_id, "write", preparing=preparing)
+                if preparing and isinstance(e, KindleDocumentNotFound):
+                    return SyncResult(None, True, skipped=True)
+                return SyncResult(None, False)
+            # Sent and never opened: seed it with the guid derived from Amazon's converted file.
+            source = self._seed_source(device, doc_id, client)
+            if source is None:
                 return SyncResult(None, True, skipped=True)
-            return SyncResult(None, False)
-        if not current.get("guid"):
+            current = {"guid": source[3]}
+        if source is not None:
+            document = source[2]
+        elif not current.get("guid"):
             self._warn(f"unopened:{doc_id}", "📱 '%s' has no Kindle position yet; open document %s once on the Kindle",
                        book.abs_id, doc_id, level=logging.INFO)
             stored = self._db.get_state(book.abs_id, "kindle", user_id=self._user_id)
             if _sent_unopened(stored, binding):
                 return SyncResult(None, True, skipped=True)
             return SyncResult(None, False)
-        if request.fill_if_absent:
-            # Fill only the placeholder that is still where it opened; the reader may have just moved.
-            metadata = _metadata_of(self._db.get_state(book.abs_id, "kindle", user_id=self._user_id))
-            if not (metadata.get("kindle_doc") == binding and metadata.get(kindle_discovery.SENT_MARKER)
-                    and metadata.get("kindle_offset") is not None
-                    and metadata.get("kindle_offset") == current.get("most_recent")):
-                logger.info("📱 '%s' Kindle document %s moved since it was opened; not filled from the other apps",
-                            book.abs_id, doc_id)
-                return SyncResult(None, True, skipped=True)
-        document = self._document(device, doc_id, client)
+        else:
+            if request.fill_if_absent:
+                # Fill only the placeholder that is still where it opened; the reader may have just moved.
+                metadata = _metadata_of(self._db.get_state(book.abs_id, "kindle", user_id=self._user_id))
+                opened_here = (metadata.get(kindle_discovery.SENT_MARKER) and metadata.get("kindle_offset") is not None
+                               and metadata.get("kindle_offset") == current.get("most_recent"))
+                # Still reporting the first open that ignored BookBridge's place: it keeps getting the reader's place.
+                ignored_here = (metadata.get(SEED_KEY) is not None and metadata.get(STALE_KEY) is not None
+                                and metadata.get(STALE_KEY) == current.get("most_recent"))
+                if not (metadata.get("kindle_doc") == binding and (opened_here or ignored_here)):
+                    logger.info("📱 '%s' Kindle document %s moved since it was opened; not filled from the other apps",
+                                book.abs_id, doc_id)
+                    return SyncResult(None, True, skipped=True)
+            document = self._document(device, doc_id, client)
         if document is None or not document[1]:
             return SyncResult(None, False)
         markup, text, offsets = document
@@ -375,8 +513,8 @@ class KindleSyncClient(SyncClient):
                            book.abs_id, doc_id, level=logging.INFO)
                 if seen is None:
                     return SyncResult(None, False)
-                return SyncResult(seen, True, {"pct": seen, "kindle_offset": current["most_recent"], "kindle_doc": binding},
-                                  skipped=True)
+                return SyncResult(seen, True, {"pct": seen, "kindle_offset": current["most_recent"], "kindle_doc": binding,
+                                                **guard}, skipped=True)
             self._resolve(f"notfound:{doc_id}", "📱 Kindle document %s passages found again", doc_id)
         elif hint is not None:
             # No text (a reset, or an audio-only position): place by percentage.
@@ -395,13 +533,29 @@ class KindleSyncClient(SyncClient):
                         "the Kindle was left where it is", book.abs_id, doc_id)
             if seen is None or request.fill_if_absent:
                 return SyncResult(None, True, skipped=True)
-            return SyncResult(seen, True, {"pct": seen, "kindle_offset": before, "kindle_doc": binding}, skipped=True)
+            return SyncResult(seen, True, {"pct": seen, "kindle_offset": before, "kindle_doc": binding, **guard},
+                                  skipped=True)
+        if ignored_here and target == stored_metadata.get("kindle_offset"):
+            # The Kindle ignored this very place already; only a new place is worth writing again.
+            logger.debug("📱 '%s' Kindle document %s still ignores the place BookBridge wrote; not written again",
+                         book.abs_id, doc_id)
+            return SyncResult(None, True, skipped=True)
         if seen is not None and 0 <= char_index_at(offsets, before) - char_index_at(offsets, target) <= _ALREADY_THERE_CHARS:
             logger.debug("📱 '%s' Kindle already at the target passage in %s; not written again", book.abs_id, doc_id)
-            return SyncResult(seen, True, {"pct": seen, "kindle_offset": before, "kindle_doc": binding}, skipped=True)
+            return SyncResult(seen, True, {"pct": seen, "kindle_offset": before, "kindle_doc": binding, **guard},
+                                  skipped=True)
+        if source is not None and not self._still_unopened(book, client, doc_id, binding, source):
+            return SyncResult(None, True, skipped=True)
         if self._link(book, self._device()) != link:
             logger.info("📱 '%s' Kindle write dropped: the Kindle link changed during the sync", book.abs_id)
             return SyncResult(None, False)
+        if source is not None:
+            guard = {SEED_KEY: target}
+            # Recorded before the write: one that lands unconfirmed is still known as BookBridge's seed.
+            self._db.save_state(State(abs_id=book.abs_id, client_name="kindle", last_updated=time.time(),
+                                      percentage=0.0, user_id=self._user_id, **state_metadata_kwargs(
+                                          {"kindle_doc": binding, kindle_discovery.SENT_MARKER: True,
+                                           SEED_KEY: target})))
         try:
             confirmed = client.set_position(doc_id, current["guid"], target)
         except KindleError as e:
@@ -420,5 +574,35 @@ class KindleSyncClient(SyncClient):
             logger.info("📱 '%s' Kindle write to %s was accepted but not yet visible; retried next cycle",
                         book.abs_id, doc_id)
             return SyncResult(None, False)
+        if source is not None:
+            logger.info("📱 '%s' Kindle document %s placed at %.2f%% before its first open; "
+                        "the Kindle offers that place when the book is opened", book.abs_id, doc_id, pct * 100)
         return SyncResult(pct, True, {"pct": pct, "kindle_offset": target, "kindle_doc": binding,
-                                      "_position_marker": marker})
+                                      "_position_marker": marker, **guard})
+
+    def _still_unopened(self, book: Book, client: KindleClient, doc_id: str, binding: str, source: tuple) -> bool:
+        """Right before a seed: still sent and never opened, and the file the seed came from is unchanged."""
+        try:
+            unchanged = _revision(source[0]) == source[1]
+        except OSError:
+            unchanged = False
+        if not unchanged:
+            logger.info("📱 '%s' Kindle document %s changed on disk while its first position was prepared; "
+                        "tried again later", book.abs_id, doc_id)
+            return False
+        try:
+            client.get_position(doc_id)
+        except KindleDocumentNotFound:
+            pass
+        except KindleError as e:
+            self._amazon_error(e, doc_id, "write")
+            return False
+        else:
+            logger.info("📱 '%s' Kindle document %s was opened while its first position was prepared; "
+                        "not written", book.abs_id, doc_id)
+            return False
+        if not _sent_unopened(self._db.get_state(book.abs_id, "kindle", user_id=self._user_id), binding):
+            logger.info("📱 '%s' Kindle document %s was read while its first position was prepared; "
+                        "not written", book.abs_id, doc_id)
+            return False
+        return True

@@ -69,18 +69,50 @@ def _trailing_entries_size(record: bytes, flags: int) -> int:
     return size
 
 
+def _palm_database(data: bytes) -> bytes:
+    """The Palm database of a MOBI file, with or without Amazon's 60-byte download prefix."""
+    if data[60:68] == b"BOOKMOBI":
+        return data
+    if data[120:128] == b"BOOKMOBI":
+        return data[60:]
+    raise ValueError("not a MOBI file")
+
+
+# The Palm database name of every Amazon-converted personal document seen so far.
+_CONVERTED_NAME = re.compile(rb"CR![0-9A-Z]{28}")
+
+
+def mobi_guid(data: bytes) -> str:
+    """The sidecar guid of an Amazon-converted personal document: ``<database name>:<MOBI UID, 8 hex digits>``.
+
+    Amazon gives a document this guid when it is first opened; it matched the sidecar
+    for every converted document checked. Raises ValueError for a file without that layout.
+    """
+    pdb = _palm_database(data)
+    name = pdb[:32].split(b"\x00", 1)[0]
+    if not _CONVERTED_NAME.fullmatch(name):
+        raise ValueError("MOBI database name is not an Amazon conversion's")
+    try:
+        count = struct.unpack(">H", pdb[76:78])[0]
+        start = struct.unpack(">I", pdb[_PDB_HEADER_LEN:_PDB_HEADER_LEN + 4])[0]
+        end = struct.unpack(">I", pdb[_PDB_HEADER_LEN + 8:_PDB_HEADER_LEN + 12])[0] if count > 1 else len(pdb)
+    except struct.error as exc:
+        raise ValueError("MOBI file is truncated") from exc
+    if not count or not _PDB_HEADER_LEN + 8 * count <= start < end <= len(pdb):
+        raise ValueError("MOBI first record is out of bounds")
+    rec0 = pdb[start:end]
+    if len(rec0) < 36 or rec0[16:20] != b"MOBI" or struct.unpack(">I", rec0[20:24])[0] < 20:
+        raise ValueError("MOBI header has no unique id")
+    return f"{name.decode('ascii')}:{struct.unpack('>I', rec0[32:36])[0]:08X}"
+
+
 def mobi_html(data: bytes) -> bytes:
     """Decoded text (HTML) of a MOBI file, with or without Amazon's 60-byte download prefix.
 
     Raises ValueError for anything malformed: positions are byte offsets into this
     text, so a half-decoded book must never be used.
     """
-    if data[60:68] == b"BOOKMOBI":
-        pdb = data
-    elif data[120:128] == b"BOOKMOBI":
-        pdb = data[60:]
-    else:
-        raise ValueError("not a MOBI file")
+    pdb = _palm_database(data)
     try:
         count = struct.unpack(">H", pdb[76:78])[0]
         offsets = [struct.unpack(">I", pdb[_PDB_HEADER_LEN + 8 * k:_PDB_HEADER_LEN + 8 * k + 4])[0] for k in range(count)]

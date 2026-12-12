@@ -394,6 +394,13 @@ class KindleWriteTest(_KeyMixin, unittest.TestCase):
         with self.assertLogs("src.api.kindle_client", level="WARNING"):
             self.assertFalse(client.set_position(DOC, GUID, 93792))
 
+    def test_read_back_with_another_guid_is_unconfirmed(self):
+        client, _ = self._client([_Resp(200, b""), _Resp(200, _sidecar(_rec("kindle.most_recent_read", 93792),
+                                                                       guid="CR!OTHER:00000001"))])
+        with self.assertLogs("src.api.kindle_client", level="WARNING") as logs:
+            self.assertFalse(client.set_position(DOC, GUID, 93792))
+        self.assertIn("another guid", logs.output[0])
+
     def test_failed_read_back_after_accepted_post_is_unconfirmed_not_raised(self):
         client, _ = self._client([_Resp(200, b""), _Resp(500, b"")])
         with self.assertLogs("src.api.kindle_client", level="WARNING"):

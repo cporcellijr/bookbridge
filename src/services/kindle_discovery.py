@@ -728,7 +728,8 @@ def _link_sent(database_service, user_id: int, abs_id: str, serial: str, receipt
         receipt.unlink(missing_ok=True)
     except OSError:
         logger.warning("📱 Could not remove the linked Kindle receipt for '%s'", abs_id, exc_info=True)
-    logger.info("📱 '%s' sent to user %s's Kindle as document %s; it syncs once opened on the Kindle",
+    logger.info("📱 '%s' sent to user %s's Kindle as document %s; BookBridge sets its place once Amazon "
+                "has prepared it",
                 abs_id, user_id, doc_id)
     return {"status": "sent", "doc_id": doc_id}
 

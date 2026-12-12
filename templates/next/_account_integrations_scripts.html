@@ -399,7 +399,7 @@
             } else if (result.remaining) {
                 text += ' ' + bbFormat({{ _('{remaining} more to send: press Send my books to Kindle again.')|tojson }}, result);
             }
-            if (result.sent) text += ' ' + {{ _('Open each book on your Kindle once it arrives; it syncs from then on.')|tojson }};
+            if (result.sent) text += ' ' + {{ _('BookBridge sets your place in each book once Amazon has prepared it.')|tojson }};
             return text;
         }
 

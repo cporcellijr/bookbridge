@@ -593,7 +593,7 @@ class KindleClient:
         return dest
 
     def set_position(self, doc_id: str, guid: str, pos: int) -> bool:
-        """Write most-recent-read, then read it back; True only if the read-back shows ``pos``.
+        """Write most-recent-read, then read it back; True only if the read-back shows ``guid`` and ``pos``.
 
         A failed POST raises. False means the POST was accepted but not confirmed:
         it may still land, so callers record it as their own write either way.
@@ -612,5 +612,8 @@ class KindleClient:
             return False
         if after.get("most_recent") != pos:
             logger.warning("⚠️ Kindle write not confirmed for %s: wrote %d, read back %s", doc_id, pos, after.get("most_recent"))
+            return False
+        if after.get("guid") != guid:
+            logger.warning("⚠️ Kindle write not confirmed for %s: the read-back belongs to another guid", doc_id)
             return False
         return True
