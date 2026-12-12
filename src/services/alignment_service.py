@@ -22,7 +22,7 @@ from src.services.segment_fit import Segment, fit_segments, select_anchors
 from src.utils.config_loader import env_truthy
 from src.utils.ebook_utils import INLINE_TEXT_JOINER, LRUCache
 from src.utils.logging_utils import time_execution
-from src.utils.polisher import Polisher, char_ngrams_from_compact, compact_nfkc, is_cjk_dominant
+from src.utils.polisher import Polisher, is_cjk_dominant
 from src.utils.time_utils import utcnow
 from src.utils.transcriber import WORD_SEGMENT_TOLERANCE_S, TranscriptionCancelled
 
@@ -42,6 +42,7 @@ _CJK_BACKFILL_MIN_CHARS = 300
 _CJK_BACKFILL_NGRAM = 8
 _CJK_ANCHOR_MIN_CHAR_STEP = 25
 _CJK_MIN_CHARS_PER_SEC = 0.5
+_CJK_MIN_OVERLAP_TOKENS = 50
 
 
 # ---------------------------------------------------------------------------
@@ -1465,13 +1466,15 @@ class AlignmentService:
         use_cjk = is_cjk_dominant(full_text) or is_cjk_dominant(
             " ".join((s.get("text") or "") for s in segments[:200])
         )
-        transcript_words = []
+        t_words: List[str] = []
+        t_ts: List[float] = []
         timed_word_count = 0
         for seg in segments:
             timed_tokens = self._timed_segment_tokens(seg, use_cjk=use_cjk)
             if timed_tokens:
                 for token in timed_tokens:
-                    transcript_words.append({**token, 'orig_index': len(transcript_words)})
+                    t_words.append(token['word'])
+                    t_ts.append(token['ts'])
                 timed_word_count += len(timed_tokens)
                 continue
             if use_cjk:
@@ -1479,88 +1482,83 @@ class AlignmentService:
                 if not cjk_tokens:
                     continue
                 for token in self._interpolate_tokens(cjk_tokens, seg['start'], seg['end']):
-                    transcript_words.append({**token, 'orig_index': len(transcript_words)})
+                    t_words.append(token['word'])
+                    t_ts.append(token['ts'])
                 continue
 
             raw_words = seg['text'].split()
-            if not raw_words: continue
-            
+            if not raw_words:
+                continue
+
             duration = seg['end'] - seg['start']
             per_word = duration / len(raw_words)
-            
+
             for i, w in enumerate(raw_words):
                 norm = self.polisher.normalize(w)
-                if not norm: continue
-                transcript_words.append({
-                    "word": norm,
-                    "ts": seg['start'] + (i * per_word),
-                    "orig_index": len(transcript_words) # Keep track for slicing
-                })
+                if not norm:
+                    continue
+                t_words.append(norm)
+                t_ts.append(seg['start'] + (i * per_word))
 
         logger.info("   Word timing: %s measured, %s estimated tokens",
-                    timed_word_count, len(transcript_words) - timed_word_count)
+                    timed_word_count, len(t_words) - timed_word_count)
 
-        # 2. Tokenize Book
-        book_words = []
+        # 2. Tokenize Book (parallel lists avoid ~150 MB of per-token dicts on 300k-char CJK novels)
+        b_words: List[str] = []
+        b_chars: List[int] = []
         if use_cjk:
             for tok, char_idx in self.polisher.tokenize_cjk_with_offsets(full_text):
-                book_words.append({
-                    "word": tok,
-                    "char": char_idx,
-                    "orig_index": len(book_words)
-                })
+                b_words.append(tok)
+                b_chars.append(char_idx)
         else:
             for match in re.finditer(r'\S+', full_text):
                 raw_w = match.group()
                 norm = self.polisher.normalize(raw_w)
-                if not norm: continue
-                book_words.append({
-                    "word": norm,
-                    "char": match.start(),
-                    "orig_index": len(book_words)
-                })
+                if not norm:
+                    continue
+                b_words.append(norm)
+                b_chars.append(match.start())
 
-        if not transcript_words or not book_words:
+        if not t_words or not b_words:
             return _fallback("insufficient normalized tokens")
 
         # --- Helper for N-Gram Logic ---
-        def _find_anchors(t_tokens, b_tokens, n_size):
-            # Build unique N-Grams from transcript at stride 1 so every true
-            # duplicate is rejected and phase-shifted noisy runs still match.
+        def _find_anchors(tw: List[str], tt: List[float], bw: List[str], bc: List[int], n_size: int):
+            # Single-dict in-place N-gram intersection at stride 1: keeps peak RAM
+            # low on 300k-char CJK books while rejecting every true duplicate.
             _DUP = object()
             sep = "\x1f" if use_cjk else "_"
-            t_words = [x['word'] for x in t_tokens]
-            b_words = [x['word'] for x in b_tokens]
-            t_grams = {}
-            for i in range(len(t_tokens) - n_size + 1):
-                key = sep.join(t_words[i:i + n_size])
-                t_grams[key] = _DUP if key in t_grams else t_tokens[i]
+            grams: Dict[str, Any] = {}
+            for i in range(len(tw) - n_size + 1):
+                key = sep.join(tw[i:i + n_size])
+                grams[key] = _DUP if key in grams else i
 
-            unique_t = {k: v for k, v in t_grams.items() if v is not _DUP}
-            del t_grams
-            if not unique_t:
+            for dup_key in [k for k, v in grams.items() if v is _DUP]:
+                del grams[dup_key]
+            if not grams:
                 return []
 
-            b_grams = {}
-            for i in range(len(b_tokens) - n_size + 1):
-                key = sep.join(b_words[i:i + n_size])
-                if key in unique_t:
-                    b_grams[key] = _DUP if key in b_grams else b_tokens[i]
+            for i in range(len(bw) - n_size + 1):
+                key = sep.join(bw[i:i + n_size])
+                if key in grams:
+                    val = grams[key]
+                    grams[key] = (val, i) if type(val) is int else _DUP
 
             found = []
-            for key, t_item in unique_t.items():
-                b_item = b_grams.get(key)
-                if b_item is not None and b_item is not _DUP:
+            while grams:
+                _k, val = grams.popitem()
+                if type(val) is tuple:
+                    t_idx, b_idx = val
                     found.append({
-                        "ts": t_item['ts'],
-                        "char": b_item['char'],
-                        "t_idx": t_item['orig_index'],
-                        "b_idx": b_item['orig_index']
+                        "ts": tt[t_idx],
+                        "char": bc[b_idx],
+                        "t_idx": t_idx,
+                        "b_idx": b_idx,
                     })
             return found
 
         # 3. PASS 1: Global Search (N=12)
-        anchors = _find_anchors(transcript_words, book_words, n_size=_LEXICAL_ANCHOR_WORDS)
+        anchors = _find_anchors(t_words, t_ts, b_words, b_chars, n_size=_LEXICAL_ANCHOR_WORDS)
 
         # Sort by character position
         anchors.sort(key=lambda x: x['char'])
@@ -1676,12 +1674,15 @@ class AlignmentService:
 
             # Slice the data: Everything BEFORE the first anchor
             # We use the indices we stored during tokenization
-            t_slice = transcript_words[:first['t_idx']]
-            b_slice = book_words[:first['b_idx']]
+            t_end = first['t_idx']
+            b_end = first['b_idx']
 
-            if t_slice and b_slice:
+            if t_end > 0 and b_end > 0:
                 # Run with reduced N-Gram (N=6 for space-delimited, N=8 for CJK)
-                early_anchors = _find_anchors(t_slice, b_slice, n_size=backfill_ngram)
+                early_anchors = _find_anchors(
+                    t_words[:t_end], t_ts[:t_end], b_words[:b_end], b_chars[:b_end],
+                    n_size=backfill_ngram,
+                )
                 # Ensure overlapping early segments cannot inject ts >= first['ts']
                 early_anchors = [a for a in early_anchors if a['ts'] < first['ts']]
 
@@ -1786,7 +1787,7 @@ class AlignmentService:
         # upgrade. Require a measured majority so a stray timed segment on an
         # otherwise estimated transcript does not mislabel the map.
         method = "lexical"
-        if transcript_words and timed_word_count >= 0.5 * len(transcript_words):
+        if t_words and timed_word_count >= 0.5 * len(t_words):
             method = "lexical_timed"
 
         return final_map, method, map_segments
@@ -1916,21 +1917,26 @@ class AlignmentService:
         self, transcript_text: str, content_text: str,
         diagnostics: Optional[Dict] = None, ngram: int = 4, samples: int = 200,
     ) -> float:
-        """Sampled character n-gram overlap for CJK recovery content proof."""
-        compact_t = compact_nfkc(self.polisher.normalize(transcript_text))
-        compact_b = compact_nfkc(self.polisher.normalize(content_text))
+        """Sampled 4-token n-gram overlap for CJK and CJK-bilingual content proof."""
+        eff_n = max(1, ngram)
+        t_tokens = self.polisher.tokenize_cjk(transcript_text)
+        b_tokens = self.polisher.tokenize_cjk(content_text)
         if diagnostics is not None:
-            diagnostics.update(transcript_tokens=len(compact_t), ebook_tokens=len(compact_b))
-        if len(compact_t) < ngram or len(compact_b) < ngram:
+            diagnostics.update(transcript_tokens=len(t_tokens), ebook_tokens=len(b_tokens))
+        min_tokens = max(eff_n, _CJK_MIN_OVERLAP_TOKENS)
+        if len(t_tokens) < min_tokens or len(b_tokens) < min_tokens:
             return 1.0
-        t_grams = char_ngrams_from_compact(compact_t, n=ngram)
-        max_offset = len(compact_b) - ngram
+        t_grams = {
+            "\x1f".join(t_tokens[i:i + eff_n])
+            for i in range(len(t_tokens) - eff_n + 1)
+        }
+        max_offset = len(b_tokens) - eff_n
         sample_count = min(samples, max_offset + 1)
         if sample_count <= 1:
             offsets = [0]
         else:
             offsets = [max_offset * i // (sample_count - 1) for i in range(sample_count)]
-        matches = [compact_b[offset:offset + ngram] in t_grams for offset in offsets]
+        matches = ["\x1f".join(b_tokens[offset:offset + eff_n]) in t_grams for offset in offsets]
         matched = sum(matches)
         if diagnostics is not None:
             regions = [[] for _ in range(4)]
@@ -1941,6 +1947,14 @@ class AlignmentService:
                 quartiles=[sum(region) / len(region) if region else None for region in regions],
             )
         return matched / len(offsets)
+
+    def _lexical_text_overlap(
+        self, transcript_text: str, content_text: str,
+        diagnostics: Optional[Dict] = None,
+    ) -> float:
+        if is_cjk_dominant(transcript_text) or is_cjk_dominant(content_text):
+            return self._cjk_text_overlap(transcript_text, content_text, diagnostics=diagnostics)
+        return map_quality.transcript_text_overlap(transcript_text, content_text, diagnostics=diagnostics)
 
     def _verify_content_match(self, segments: List[Dict], full_text: str, abs_id: str = None,
                               raise_on_mismatch: bool = False,
@@ -1971,14 +1985,9 @@ class AlignmentService:
             transcript_text = " ".join((s.get("text") or "").strip() for s in segments).strip()
             clean_book = full_text.replace(INLINE_TEXT_JOINER, "")
             diagnostics = {}
-            if is_cjk_dominant(transcript_text) or is_cjk_dominant(clean_book):
-                overlap = self._cjk_text_overlap(
-                    transcript_text, clean_book, diagnostics=diagnostics,
-                )
-            else:
-                overlap = map_quality.transcript_text_overlap(
-                    transcript_text, clean_book, diagnostics=diagnostics,
-                )
+            overlap = self._lexical_text_overlap(
+                transcript_text, clean_book, diagnostics=diagnostics,
+            )
             if diagnostics.get("sampled", 0) <= 0 or overlap < 0.25:
                 reason = (
                     f"Recovery content proof failed for {abs_id or '?'} "
@@ -2030,8 +2039,8 @@ class AlignmentService:
                     # the whole book is the stronger evidence, so it may overturn a refusal.
                     min_overlap = self._env_float("CONTENT_MATCH_MIN_OVERLAP", 0.15)
                     diagnostics = {}
-                    overlap = map_quality.transcript_text_overlap(transcript_text, content_text,
-                                                                  diagnostics=diagnostics)
+                    overlap = self._lexical_text_overlap(transcript_text, content_text,
+                                                         diagnostics=diagnostics)
                     judged = diagnostics.get("sampled", 0) > 0
                     if judged and overlap >= min_overlap:
                         logger.info(
@@ -2066,8 +2075,8 @@ class AlignmentService:
 
         min_overlap = self._env_float("CONTENT_MATCH_MIN_OVERLAP", 0.15)
         diagnostics = {}
-        overlap = map_quality.transcript_text_overlap(transcript_text, content_text,
-                                                      diagnostics=diagnostics)
+        overlap = self._lexical_text_overlap(transcript_text, content_text,
+                                             diagnostics=diagnostics)
         if overlap < min_overlap:
             ratio = diagnostics['ebook_tokens'] / max(1, diagnostics['transcript_tokens'])
             quartiles = ' / '.join(

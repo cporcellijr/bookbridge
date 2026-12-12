@@ -42,7 +42,7 @@ _CJK_MIXED_TOKEN_RE = re.compile(
     f"[{_CJK_CHAR_RANGE}][\u3099\u309a\uff9e\uff9f]*"
     f"|{_NON_CJK_WORD}(?:(?:['\u2019\u00ad\u200b-\u200d\u2060\u2063\ufeff\u0300-\u036f]*{_NON_CJK_WORD})*)[\u0300-\u036f]*"
 )
-_CJK_SENTENCE_END_RE = re.compile(r'[.?!。！？．…」』”）"]$')
+_CJK_SENTENCE_END_RE = re.compile(r'[.?!。！？．…」』】》〉”）’"]$')
 _CJK_BOUNDARY_RE = re.compile(f"[{_CJK_CHAR_RANGE}\u3000-\u303f\uff00-\uffef]")
 _CJK_SAMPLE_CHARS = 8000
 _CJK_SAMPLE_WINDOWS = 10
@@ -274,6 +274,8 @@ class Polisher:
 
         merged_segments = []
         current_segment = segments[0]
+        parts = None
+        cur_tail = current_segment['text'].strip()
 
         for next_segment in segments[1:]:
             # Check gap
@@ -285,27 +287,40 @@ class Polisher:
             if (gap < 2.0
                     and not any(seg.get('words') or seg.get('timed_bounds')
                                 for seg in (current_segment, next_segment))):
-                cur_text = current_segment['text'].strip()
                 next_text = next_segment['text'].strip()
                 # If it ends with ASCII or CJK sentence-ending punctuation, likely a real sentence end.
-                if cur_text and next_text and not _CJK_SENTENCE_END_RE.search(cur_text):
+                if cur_tail and next_text and not _CJK_SENTENCE_END_RE.search(cur_tail[-1]):
                     # Omit ASCII space only when either side of the join boundary is CJK/CJK-punctuation
                     # so adjacent Latin/Hangul words never fuse and merging stays O(1) per segment.
                     sep = (
                         ""
-                        if (_CJK_BOUNDARY_RE.match(cur_text[-1]) or _CJK_BOUNDARY_RE.match(next_text[0]))
+                        if (_CJK_BOUNDARY_RE.match(cur_tail[-1]) or _CJK_BOUNDARY_RE.match(next_text[0]))
                         else " "
                     )
-                    current_segment = {
-                        'start': current_segment['start'],
-                        'end': next_segment['end'],
-                        'text': current_segment['text'] + sep + next_segment['text']
-                    }
+                    if parts is None:
+                        parts = [current_segment['text']]
+                        current_segment = {
+                            'start': current_segment['start'],
+                            'end': next_segment['end'],
+                            'text': '',
+                        }
+                    else:
+                        current_segment['end'] = next_segment['end']
+                    if sep:
+                        parts.append(sep)
+                    parts.append(next_segment['text'])
+                    cur_tail = next_text
                     continue
 
-            # If not merged, push current and move to next
+            # If not merged, flush buffered parts and move to next
+            if parts is not None:
+                current_segment['text'] = "".join(parts)
+                parts = None
             merged_segments.append(current_segment)
             current_segment = next_segment
+            cur_tail = current_segment['text'].strip()
 
+        if parts is not None:
+            current_segment['text'] = "".join(parts)
         merged_segments.append(current_segment)
         return merged_segments
