@@ -324,8 +324,10 @@ class ABSSyncClient(SyncClient):
             # A lagging ABS position is old progress, not listening, so the forward
             # move only caps the credit the cycle measured.
             time_listened = min(request.listening_seconds, max(0.0, ts_for_text - prev_ts))
+            effective_duration = (response.get('duration') if isinstance(response, dict) else None) or getattr(book, 'duration', None)
             result, final_ts = self._update_abs_progress_with_offset(
-                item_id, ts_for_text, prev_ts, time_listened=time_listened
+                item_id, ts_for_text, prev_ts, time_listened=time_listened,
+                duration=effective_duration,
             )
             # Calculate percentage from timestamp for state
             pct = self._abs_to_percentage(final_ts, book)
@@ -342,7 +344,7 @@ class ABSSyncClient(SyncClient):
         logger.warning(f"⚠️ '{book_title}' Not updating ABS progress — could not find timestamp for provided text")
         return SyncResult(None, False)
 
-    def _update_abs_progress_with_offset(self, abs_id, ts, prev_abs_ts: float = 0, time_listened: float = 0):
+    def _update_abs_progress_with_offset(self, abs_id, ts, prev_abs_ts: float = 0, time_listened: float = 0, duration: Optional[float] = None):
         """Apply offset to timestamp and update ABS progress.
 
         Args:
@@ -379,7 +381,10 @@ class ABSSyncClient(SyncClient):
         if isinstance(abs_ok, dict) and abs_ok.get("success"):
             try:
                 from src.services.write_tracker import record_write
-                record_write('ABS', abs_id)
+                written_pct = 0.0 if adjusted_ts == 0.0 else None
+                if not isinstance(duration, bool) and isinstance(duration, (int, float)) and math.isfinite(duration) and duration > 0:
+                    written_pct = max(0.0, min(1.0, float(adjusted_ts) / float(duration)))
+                record_write('ABS', abs_id, pct=written_pct)
             except ImportError:
                 pass
         return abs_ok, adjusted_ts

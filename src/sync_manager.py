@@ -596,12 +596,18 @@ class SyncManager:
                     if success:
                         try:
                             from src.services.write_tracker import record_write
-                            record_write('ABS', item_id)
+                            record_write('ABS', item_id, pct=1.0)
                         except ImportError:
                             pass
+                        abs_done_state = {'pct': 1.0}
+                        dur = getattr(book, 'duration', None)
+                        if dur is not None and dur > 0:
+                            abs_done_state['ts'] = float(dur)
+                        self._persist_state_snapshot(book, client_name, abs_done_state, current_time)
                         logger.info(f"🏁 '{abs_id}' '{title_snip}' completion propagated to '{client_name}'")
                     else:
                         logger.warning(f"⚠️ Completion propagation failed for '{client_name}': mark_finished returned False")
+                        failed[client_name] = SyncResult(None, False)
                 else:
                     request = UpdateProgressRequest(
                         LocatorResult(percentage=1.0), "Book finished", previous_location=None,
@@ -625,8 +631,7 @@ class SyncManager:
                         failed[client_name] = SyncResult(None, False)
             except Exception as e:
                 logger.warning(f"⚠️ Completion propagation failed for '{client_name}': {e}", exc_info=True)
-                if client_name.lower() != 'abs':
-                    failed[client_name] = SyncResult(None, False)
+                failed[client_name] = SyncResult(None, False)
         return failed
 
     def _should_initialize_followers(self, config: dict, abs_id: str, title_snip: str) -> bool:
@@ -2247,7 +2252,7 @@ class SyncManager:
             )
 
     def _fetch_states_parallel(self, book, prev_states_by_client, title_snip, bulk_states_per_client=None, clients_to_use=None,
-                               executor=None):
+                               executor=None, failed_reads=None):
         """Fetch states from specified clients (or all if not specified) in parallel.
 
         `executor` is the sync cycle's shared pool; without it, one is created for this call.
@@ -2286,19 +2291,30 @@ class SyncManager:
                     )
                 try:
                     state = future.result()
+                    prev_state = prev_states_by_client.get(client_name.lower())
                     if state is not None:
                         # Stamp the previously persisted service timestamp so the
                         # freshness guards can ask "does the service itself say the
                         # position changed since we last saved it?" — a same-clock
                         # comparison, immune to cross-service clock skew. Private
                         # key: excluded from locator_json persistence.
-                        prev_state = prev_states_by_client.get(client_name.lower())
                         state.current['_service_prev_updated_at'] = getattr(
                             prev_state, 'service_updated_at', None
                         )
                         self._persist_corrected_duration(book, state)
                         config[client_name] = state
+                    elif (
+                        failed_reads is not None
+                        and prev_state is not None
+                        and prev_state.percentage is not None
+                        and float(prev_state.percentage) > 0.0
+                    ):
+                        # Previously synced client returned None (e.g. HTTP 5xx/timeout) —
+                        # distinguish from genuinely unstarted books (no prior progress).
+                        failed_reads.add(client_name)
                 except Exception as e:
+                    if failed_reads is not None:
+                        failed_reads.add(client_name)
                     logger.warning(f"⚠️ '{client_name}' state fetch failed: {e}", exc_info=True)
 
         return config
@@ -6067,8 +6083,10 @@ class SyncManager:
                     logger.debug(f"'{abs_id}' '{title_snip}' Ebook-only mode - using clients: {list(active_clients.keys())}")
 
                 # Build config using active_clients - parallel fetch
+                failed_reads: set[str] = set()
                 config = self._fetch_states_parallel(
-                    book, prev_states_by_client, title_snip, book_bulk_states, active_clients, executor=state_fetch_pool
+                    book, prev_states_by_client, title_snip, book_bulk_states, active_clients,
+                    executor=state_fetch_pool, failed_reads=failed_reads,
                 )
 
                 # Filtered config now only contains non-None states
@@ -6589,6 +6607,13 @@ class SyncManager:
                             continue
                         if init_followers_only and not is_follower:
                             continue
+                        if client_name in failed_reads:
+                            logger.warning(
+                                f"⚠️ '{abs_id}' '{title_snip}' Skipping '{client_name}' write — "
+                                f"state read failed this cycle (avoiding blind overwrite without CAS/completion guard)"
+                            )
+                            results[client_name] = SyncResult(None, False)
+                            continue
                         if is_follower:
                             # Its state is a placeholder, not a prior read to reuse.
                             client_state = None
@@ -6730,11 +6755,24 @@ class SyncManager:
                     )
                     continue
 
+                abs_completion_persisted = False
                 if propagating_completion:
                     # A failed 100% write replaced the follower's ordinary write, so it retries like one.
-                    results.update(self._propagate_completion(
-                        book, active_clients, leader, abs_id, title_snip, config,
-                    ))
+                    completion_clients = {
+                        k: v for k, v in active_clients.items() if k not in failed_reads
+                    }
+                    completion_failed = self._propagate_completion(
+                        book, completion_clients, leader, abs_id, title_snip, config,
+                    )
+                    results.update(completion_failed)
+                    # _propagate_completion already persisted ABS pct=1.0 on success; skip
+                    # overwriting it in the post-sync save loop while keeping results intact
+                    # for retry cleanup and sync-marker recording.
+                    abs_completion_persisted = (
+                        "ABS" in completion_clients
+                        and "ABS" not in completion_failed
+                        and leader != "ABS"
+                    )
 
                 # Genuine failures only: a policy no-write is success=True, skipped=True.
                 retry_key = (get_current_user_id(), abs_id)
@@ -6746,7 +6784,7 @@ class SyncManager:
                         f"{name} ({result.error_code})" if result.error_code else name
                         for name, result in results.items() if not result.success
                     ))
-                elif results and self._write_retry_state().pop(retry_key, None) is not None:
+                elif (results or propagating_completion) and self._write_retry_state().pop(retry_key, None) is not None:
                     get_persistent_condition_logger().resolve(
                         logger, f"write-retry:{retry_key[0]}:{abs_id}",
                         "'%s' Follower writes succeeded again", abs_id,
@@ -6790,6 +6828,8 @@ class SyncManager:
                     if (result.success and getattr(result, 'skipped', False) is True
                             and result.location is None and not result.updated_state):
                         # Skipped with nothing read: the stored state (e.g. a Kindle placeholder) stays.
+                        continue
+                    if abs_completion_persisted and client_name == "ABS":
                         continue
                     if result.success:
                         # The position in a skipped result is a genuine fresh read of the
