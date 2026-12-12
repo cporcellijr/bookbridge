@@ -739,10 +739,15 @@ def find_slips(alignment_map: Optional[List[Dict]]) -> List[Tuple[float, float]]
         return []
     rate = (chars[-1] - chars[0]) / span
 
+    # Scale text window proportionally for lower-char-per-second scripts (e.g. Japanese ~4-6 chars/s vs English ~15 chars/s)
+    effective_text_window = min(
+        SLIP_TEXT_WINDOW_CHARS,
+        max(600, int(round(rate * SLIP_AUDIO_WINDOW_SECONDS))),
+    )
     squeezed = []
     j = 0
     for i in range(len(points)):
-        while j < len(points) and chars[j] < chars[i] + SLIP_TEXT_WINDOW_CHARS:
+        while j < len(points) and chars[j] < chars[i] + effective_text_window:
             j += 1
         if j == len(points):
             break
@@ -766,3 +771,66 @@ def find_slips(alignment_map: Optional[List[Dict]]) -> List[Tuple[float, float]]
     return [(lo, hi) for lo, hi in _merge_ranges(empty)
             if any(lo - SLIP_AUDIO_WINDOW_SECONDS <= s_hi and s_lo <= hi + SLIP_AUDIO_WINDOW_SECONDS
                    for s_lo, s_hi in squeezed)]
+
+
+def cjk_aware_text_overlap(
+    transcript_text: str,
+    ebook_text: str,
+    samples: int = 200,
+    ngram: int = 6,
+    diagnostics: Optional[Dict] = None,
+) -> float:
+    """Lexical overlap supporting both space-delimited and CJK unspaced scripts.
+
+    Delegates to ``transcript_text_overlap`` for space-delimited scripts, and uses
+    character-level n-gram shingles for CJK/unspaced scripts so recovery checks
+    neither silently skip Japanese books nor accept mismatched ones.
+    """
+    t_tokens = _word_tokens(transcript_text)
+    e_tokens = _word_tokens(ebook_text)
+    if not (_mostly_unspaced_script(t_tokens) or _mostly_unspaced_script(e_tokens)):
+        if samples == 200 and ngram == 6:
+            return transcript_text_overlap(transcript_text, ebook_text, diagnostics=diagnostics)
+        return transcript_text_overlap(
+            transcript_text, ebook_text, samples=samples, ngram=ngram, diagnostics=diagnostics
+        )
+
+    t_chars = "".join(t_tokens)
+    e_chars = "".join(e_tokens)
+    shingle = max(4, min(ngram, 6))
+    if len(t_chars) < shingle * 4 or len(e_chars) < shingle * 4:
+        if diagnostics is not None:
+            diagnostics.update(sampled=0, matched=0, ebook_tokens=len(e_chars), transcript_tokens=len(t_chars), quartiles=[None, None, None, None], mode="cjk_short")
+        return 1.0
+
+    t_shingles = {t_chars[i:i + shingle] for i in range(len(t_chars) - shingle + 1)}
+    max_offset = len(e_chars) - shingle
+    sample_count = min(samples, max_offset + 1)
+    if sample_count <= 1:
+        offsets = [0]
+    else:
+        offsets = [int(round(i * max_offset / (sample_count - 1))) for i in range(sample_count)]
+    q_hits = [0, 0, 0, 0]
+    q_counts = [0, 0, 0, 0]
+    matched = 0
+    span = max(1, max_offset + 1)
+    for off in offsets:
+        q = min(3, (off * 4) // span)
+        q_counts[q] += 1
+        if e_chars[off:off + shingle] in t_shingles:
+            matched += 1
+            q_hits[q] += 1
+    quartiles = [
+        round(q_hits[i] / q_counts[i], 3) if q_counts[i] else None
+        for i in range(4)
+    ]
+    if diagnostics is not None:
+        diagnostics.update(
+            sampled=len(offsets),
+            matched=matched,
+            ebook_tokens=len(e_chars),
+            transcript_tokens=len(t_chars),
+            quartiles=quartiles,
+            mode="cjk_shingle",
+        )
+    return matched / len(offsets) if offsets else 0.0
