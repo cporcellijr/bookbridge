@@ -73,7 +73,7 @@ _CONTENT_STRING_TYPES = (NavigableString, CData)
 # from. Filtering by parent tag name is redundant (but harmless) for the HTML
 # path, since those nodes are already excluded there by type; it is load-bearing
 # for the XML path.
-_EXCLUDED_STRING_PARENTS = frozenset({"script", "style", "template", "head"})
+_EXCLUDED_STRING_PARENTS = frozenset({"script", "style", "template", "head", "rt", "rp"})
 
 # Elements whose edges end a read-along sentence regardless of punctuation.
 # Credit lines, headings and captions often carry no terminal punctuation, so

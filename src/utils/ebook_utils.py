@@ -2765,7 +2765,7 @@ class EbookParser:
             logger.error(f"❌ Error using epubcfi library for '{cfi}': {e}", exc_info=True)
             return None
 
-    _CANONICAL_EXCLUDED_TAGS = frozenset({"script", "style", "template", "head"})
+    _CANONICAL_EXCLUDED_TAGS = frozenset({"script", "style", "template", "head", "rt", "rp"})
 
     def _canonical_offset_of_element(self, root, target) -> Optional[int]:
         """Local offset in a spine item's canonical text where ``target``'s

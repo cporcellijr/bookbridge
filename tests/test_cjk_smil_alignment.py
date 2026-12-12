@@ -1,15 +1,20 @@
 """Tests for CJK (Japanese/Chinese) SMIL validation and lexical alignment (issue #665)."""
 
-import tempfile
+import json
+import unicodedata
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+from bs4 import BeautifulSoup
 
 from src.services.alignment_service import AlignmentService
-from src.utils.polisher import Polisher, char_ngrams, is_cjk_dominant
+from src.services.map_quality import score_map
+from src.services.segment_fit import fit_segments
+from src.utils.ebook_dom_map import content_string_nodes, joined_text, runs_from_nodes
+from src.utils.polisher import Polisher, char_ngrams, has_cjk_chars, is_cjk_dominant
+from src.utils.smil_extractor import SmilExtractor
 from src.utils.transcriber import AudioTranscriber
-
 
 # ---------------------------------------------------------------------------
 # Synthetic CJK fixtures (original sentences, no external book text)
@@ -62,7 +67,7 @@ def _make_alignment_service() -> AlignmentService:
 
 
 # ---------------------------------------------------------------------------
-# Polisher CJK detection & tokenization
+# Polisher CJK detection, normalization, tokenization, and sentence rebuilding
 # ---------------------------------------------------------------------------
 
 
@@ -77,6 +82,14 @@ def test_is_cjk_dominant_detection():
     assert is_cjk_dominant("Hello world with a tiny quote: こんにちは and many more English words here.") is False
     assert is_cjk_dominant("한국어는 단어 사이에 공백을 사용합니다.") is False
     assert is_cjk_dominant("Быстрая коричневая лиса прыгает через ленивую собаку.") is False
+
+    # Non-word CJK punctuation/combining marks must not count as CJK letters
+    assert has_cjk_chars("・・・\u3099\u309a") is False
+    assert is_cjk_dominant("A・B・C・D・E") is False
+    # Special Japanese word characters (〆, 〇, Extension G) are recognized as CJK
+    assert has_cjk_chars("〆切") is True
+    assert has_cjk_chars("二〇二六") is True
+    assert has_cjk_chars("\U00030000") is True
 
 
 def test_tokenize_cjk_with_offsets_preserves_positions_and_embedded_latin():
@@ -95,6 +108,26 @@ def test_tokenize_cjk_with_offsets_preserves_positions_and_embedded_latin():
     assert text[pairs[-1][1]:pairs[-1][1] + 4] == "2026"
 
 
+def test_tokenize_and_normalize_handle_dakuten_nfd_and_word_joiners():
+    polisher = Polisher()
+
+    # Halfwidth katakana with voiced/semi-voiced marks compose into single fullwidth tokens
+    hw = "ｶﾞｷﾞﾊﾟ"
+    assert [tok for tok, _ in polisher.tokenize_cjk_with_offsets(hw)] == ["ガ", "ギ", "パ"]
+
+    # NFD decomposed hiragana/katakana (base + U+3099) survives normalize() and tokenize()
+    nfd = unicodedata.normalize("NFD", "がぎぐげご")
+    assert polisher.normalize(nfd) == "がぎぐげご"
+    assert [tok for tok, _ in polisher.tokenize_cjk_with_offsets(nfd)] == ["が", "ぎ", "ぐ", "げ", "ご"]
+
+    # Word-internal apostrophes, soft hyphens, and INLINE_TEXT_JOINER stay glued inside Latin runs
+    mixed = "彼はdon'tとhel\u2063loとco\u00adopと言った"
+    tokens = [tok for tok, _ in polisher.tokenize_cjk_with_offsets(mixed)]
+    assert "dont" in tokens
+    assert "hello" in tokens
+    assert "coop" in tokens
+
+
 def test_char_ngrams_ignores_whitespace_and_normalizes_nfkc():
     g1 = char_ngrams("第１章 始まり ました", n=4)
     g2 = char_ngrams("第1章始まりました", n=4)
@@ -102,91 +135,151 @@ def test_char_ngrams_ignores_whitespace_and_normalizes_nfkc():
     assert "第1章始" in g1
 
 
+def test_rebuild_fragmented_sentences_preserves_cjk_sentence_boundaries():
+    polisher = Polisher()
+    ebook_text = "".join(JAPANESE_SENTENCES)
+    segments = [
+        {"start": i * 5.0, "end": (i + 1) * 5.0, "text": sent}
+        for i, sent in enumerate(JAPANESE_SENTENCES)
+    ]
+
+    rebuilt = polisher.rebuild_fragmented_sentences(segments, ebook_text)
+
+    # Each Japanese sentence ends with '。', so it must not be collapsed into one giant segment
+    assert len(rebuilt) == len(JAPANESE_SENTENCES)
+    assert rebuilt[0]["text"] == JAPANESE_SENTENCES[0]
+
+    # Split fragments without terminal punctuation should merge without inserting an ASCII space
+    fragments = [
+        {"start": 0.0, "end": 2.0, "text": "早朝の港町には、"},
+        {"start": 2.0, "end": 4.0, "text": "白い霧が静かに立ち込めていた。"},
+    ]
+    merged = polisher.rebuild_fragmented_sentences(fragments, ebook_text)
+    assert len(merged) == 1
+    assert merged[0]["text"] == "早朝の港町には、白い霧が静かに立ち込めていた。"
+
+
 # ---------------------------------------------------------------------------
-# SMIL validation (AudioTranscriber.validate_smil)
+# SMIL validation & low-quality / fallback lookup (AudioTranscriber)
 # ---------------------------------------------------------------------------
 
 
-def test_validate_smil_accepts_matching_japanese_book():
-    with tempfile.TemporaryDirectory() as tmp:
-        transcriber = _make_transcriber(Path(tmp))
-        # Ebook text has continuous paragraphs without spaces between sentences,
-        # while SMIL splits each sentence into its own timed segment.
-        ebook_text = "".join(JAPANESE_SENTENCES)
-        smil_segments = [
-            {"start": i * 5.0, "end": (i + 1) * 5.0, "text": sent}
-            for i, sent in enumerate(JAPANESE_SENTENCES)
-        ]
+def test_validate_smil_accepts_matching_japanese_book(tmp_path: Path):
+    transcriber = _make_transcriber(tmp_path)
+    ebook_text = "".join(JAPANESE_SENTENCES)
+    smil_segments = [
+        {"start": i * 5.0, "end": (i + 1) * 5.0, "text": sent}
+        for i, sent in enumerate(JAPANESE_SENTENCES)
+    ]
 
-        is_valid, score = transcriber.validate_smil(smil_segments, ebook_text)
+    is_valid, score = transcriber.validate_smil(smil_segments, ebook_text)
 
     assert is_valid is True
     assert score >= 0.95
 
 
-def test_validate_smil_accepts_matching_chinese_book():
-    with tempfile.TemporaryDirectory() as tmp:
-        transcriber = _make_transcriber(Path(tmp))
-        ebook_text = "".join(CHINESE_SENTENCES)
-        smil_segments = [
-            {"start": i * 4.0, "end": (i + 1) * 4.0, "text": sent}
-            for i, sent in enumerate(CHINESE_SENTENCES)
-        ]
+def test_validate_smil_accepts_matching_chinese_book(tmp_path: Path):
+    transcriber = _make_transcriber(tmp_path)
+    ebook_text = "".join(CHINESE_SENTENCES)
+    smil_segments = [
+        {"start": i * 4.0, "end": (i + 1) * 4.0, "text": sent}
+        for i, sent in enumerate(CHINESE_SENTENCES)
+    ]
 
-        is_valid, score = transcriber.validate_smil(smil_segments, ebook_text)
+    is_valid, score = transcriber.validate_smil(smil_segments, ebook_text)
 
     assert is_valid is True
     assert score >= 0.95
 
 
-def test_validate_smil_rejects_mismatched_japanese_book():
-    with tempfile.TemporaryDirectory() as tmp:
-        transcriber = _make_transcriber(Path(tmp))
-        ebook_text = "".join(JAPANESE_SENTENCES)
-        wrong_smil = [
-            {"start": i * 5.0, "end": (i + 1) * 5.0, "text": sent}
-            for i, sent in enumerate(UNRELATED_JAPANESE_SENTENCES)
-        ]
+def test_validate_smil_rejects_mismatched_japanese_book(tmp_path: Path):
+    transcriber = _make_transcriber(tmp_path)
+    ebook_text = "".join(JAPANESE_SENTENCES)
+    wrong_smil = [
+        {"start": i * 5.0, "end": (i + 1) * 5.0, "text": sent}
+        for i, sent in enumerate(UNRELATED_JAPANESE_SENTENCES)
+    ]
 
-        is_valid, score = transcriber.validate_smil(wrong_smil, ebook_text)
+    is_valid, score = transcriber.validate_smil(wrong_smil, ebook_text)
 
     assert is_valid is False
     assert score < 0.15
 
 
-def test_validate_smil_rejects_language_mismatch():
-    with tempfile.TemporaryDirectory() as tmp:
-        transcriber = _make_transcriber(Path(tmp))
-        ebook_text = "".join(JAPANESE_SENTENCES)
-        english_smil = [
-            {"start": 0.0, "end": 5.0, "text": "The harbor town was quiet in the early morning mist."},
-            {"start": 5.0, "end": 10.0, "text": "Climbing the old lighthouse stairs felt brisk in the breeze."},
-        ]
+def test_validate_smil_rejects_language_mismatch(tmp_path: Path):
+    transcriber = _make_transcriber(tmp_path)
+    ebook_text = "".join(JAPANESE_SENTENCES)
+    english_smil = [
+        {"start": 0.0, "end": 5.0, "text": "The harbor town was quiet in the early morning mist."},
+        {"start": 5.0, "end": 10.0, "text": "Climbing the old lighthouse stairs felt brisk in the breeze."},
+    ]
 
-        is_valid, score = transcriber.validate_smil(english_smil, ebook_text)
+    is_valid, score = transcriber.validate_smil(english_smil, ebook_text)
 
     assert is_valid is False
     assert score == 0.0
 
 
-def test_validate_smil_preserves_english_behavior():
-    with tempfile.TemporaryDirectory() as tmp:
-        transcriber = _make_transcriber(Path(tmp))
-        ebook_text = (
-            "Morning mist drifted quietly over the harbor town. "
-            "Climbing the old lighthouse steps brought a cool sea breeze."
-        )
-        matching = [
-            {"start": 0.0, "end": 4.0, "text": "Morning mist drifted quietly over the harbor town."},
-            {"start": 4.0, "end": 8.0, "text": "Climbing the old lighthouse steps brought a cool sea breeze."},
-        ]
-        mismatched = [
-            {"start": 0.0, "end": 4.0, "text": "Deep space probes receive faint telemetry signals."},
-            {"start": 4.0, "end": 8.0, "text": "Orbital mechanics require precise thruster burns."},
-        ]
+def test_validate_smil_rejects_boilerplate_flood_and_short_stub(tmp_path: Path):
+    transcriber = _make_transcriber(tmp_path)
+    ebook_text = "".join(JAPANESE_SENTENCES)
 
-        ok, ok_score = transcriber.validate_smil(matching, ebook_text)
-        bad, bad_score = transcriber.validate_smil(mismatched, ebook_text)
+    # 1 genuine sentence + 200x repeated bogus page marker must fail frequency-weighted containment
+    flood_smil = [{"start": 0.0, "end": 5.0, "text": JAPANESE_SENTENCES[0]}] + [
+        {"start": 5.0 + i, "end": 6.0 + i, "text": "ページ番号"}
+        for i in range(200)
+    ]
+    is_valid, score = transcriber.validate_smil(flood_smil, ebook_text)
+    assert is_valid is False
+    assert score < 0.10
+
+    # A < 4 char SMIL stub against a full book must not pass on substring match
+    stub_smil = [
+        {"start": 0.0, "end": 1.0, "text": "早"},
+        {"start": 1.0, "end": 2.0, "text": "朝"},
+    ]
+    is_valid_stub, score_stub = transcriber.validate_smil(stub_smil, ebook_text)
+    assert is_valid_stub is False
+    assert score_stub == 0.0
+
+    # Short NFKC-shrinking text ("ｶﾞｷﾞ" -> "ガギ", 2 chars) must match equal short ebook
+    hw_valid, hw_score = transcriber.validate_smil(
+        [
+            {"start": 0.0, "end": 1.0, "text": "ｶﾞ"},
+            {"start": 1.0, "end": 2.0, "text": "ｷﾞ"},
+        ],
+        "ガギ",
+    )
+    assert hw_valid is True
+    assert hw_score == 1.0
+
+    # NFD dakuten in SMIL must match NFC ebook
+    nfd_smil = [
+        {"start": i * 5.0, "end": (i + 1) * 5.0, "text": unicodedata.normalize("NFD", sent)}
+        for i, sent in enumerate(JAPANESE_SENTENCES)
+    ]
+    nfd_valid, nfd_score = transcriber.validate_smil(nfd_smil, ebook_text)
+    assert nfd_valid is True
+    assert nfd_score >= 0.95
+
+
+def test_validate_smil_preserves_english_behavior(tmp_path: Path):
+    transcriber = _make_transcriber(tmp_path)
+    ebook_text = (
+        "Morning mist drifted quietly over the harbor town. "
+        "Climbing the old lighthouse steps brought a cool sea breeze."
+    )
+    matching = [
+        {"start": 0.0, "end": 4.0, "text": "Morning mist drifted quietly over the harbor town."},
+        {"start": 4.0, "end": 8.0, "text": "Climbing the old lighthouse steps brought a cool sea breeze."},
+    ]
+    mismatched = [
+        {"start": 0.0, "end": 4.0, "text": "Deep space probes receive faint telemetry signals."},
+        {"start": 4.0, "end": 8.0, "text": "Orbital mechanics require precise thruster burns."},
+    ]
+
+    ok, ok_score = transcriber.validate_smil(matching, ebook_text)
+    bad, bad_score = transcriber.validate_smil(mismatched, ebook_text)
 
     assert ok is True
     assert ok_score == pytest.approx(1.0)
@@ -194,19 +287,41 @@ def test_validate_smil_preserves_english_behavior():
     assert bad_score < 0.2
 
 
-def test_is_low_quality_text_handles_cjk_without_spaces():
-    with tempfile.TemporaryDirectory() as tmp:
-        transcriber = _make_transcriber(Path(tmp))
+def test_is_low_quality_text_handles_cjk_without_spaces(tmp_path: Path):
+    transcriber = _make_transcriber(tmp_path)
 
-        assert transcriber._is_low_quality_text("早朝の港町には、白い霧が静かに立ち込めていた。") is False
-        assert transcriber._is_low_quality_text("はい") is True
-        assert transcriber._is_low_quality_text("♪ 音楽 ♪") is True
-        assert transcriber._is_low_quality_text("One two three four") is False
-        assert transcriber._is_low_quality_text("Too short") is True
+    assert transcriber._is_low_quality_text("早朝の港町には、白い霧が静かに立ち込めていた。") is False
+    assert transcriber._is_low_quality_text("はい") is True
+    assert transcriber._is_low_quality_text("第一章") is True  # 3 CJK chars < min_word_count + 1
+    assert transcriber._is_low_quality_text("♪ 音楽 ♪") is True
+    # Mixed CJK + English should not suffer a 30% dominance cliff
+    assert transcriber._is_low_quality_text("APIで同期する") is False
+    assert transcriber._is_low_quality_text("One two three four") is False
+    assert transcriber._is_low_quality_text("Too short") is True
+
+
+def test_find_time_for_text_handles_cjk_fallback(tmp_path: Path):
+    transcriber = _make_transcriber(tmp_path)
+    transcript_file = tmp_path / "jp_transcript.json"
+    # Build 30 segments (window_size=12, stride=6) so segment 20 sits past window 0
+    prefix = [
+        {"start": i * 5.0, "end": (i + 1) * 5.0, "text": UNRELATED_JAPANESE_SENTENCES[i % len(UNRELATED_JAPANESE_SENTENCES)]}
+        for i in range(18)
+    ]
+    target_block = [
+        {"start": (18 + i) * 5.0, "end": (19 + i) * 5.0, "text": sent}
+        for i, sent in enumerate(JAPANESE_SENTENCES)
+    ]
+    segments = prefix + target_block
+    transcript_file.write_text(json.dumps(segments, ensure_ascii=False), encoding="utf-8")
+
+    ts = transcriber.find_time_for_text(str(transcript_file), "石畳の坂道を下りた先に、レンガ造りの小さな図書館")
+    assert ts is not None
+    assert 60.0 <= ts <= 130.0
 
 
 # ---------------------------------------------------------------------------
-# Lexical alignment (AlignmentService._generate_alignment_map_with_method)
+# Lexical alignment (AlignmentService)
 # ---------------------------------------------------------------------------
 
 
@@ -222,10 +337,8 @@ def test_lexical_alignment_anchors_japanese_smil_segments():
 
     assert method == "lexical"
     assert map_segments is None
-    # Must produce real anchors across the book, not a 2-point linear fallback
     assert len(alignment_map) > 50
 
-    # Verify monotonicity and positional accuracy against a known mid-book sentence
     chars = [pt["char"] for pt in alignment_map]
     times = [pt["ts"] for pt in alignment_map]
     assert chars == sorted(chars)
@@ -257,7 +370,7 @@ def test_lexical_alignment_anchors_chinese_smil_segments():
     assert abs(nearest["ts"] - 20.0) <= 1.0
 
 
-def test_lexical_alignment_supports_word_timed_japanese_segments():
+def test_lexical_alignment_supports_word_timed_and_subword_japanese_segments():
     service = _make_alignment_service()
     ebook_text = "".join(JAPANESE_SENTENCES[:4])
     segments = []
@@ -281,15 +394,45 @@ def test_lexical_alignment_supports_word_timed_japanese_segments():
     assert method == "lexical_timed"
     assert len(alignment_map) > 20
 
+    # Overhang within WORD_SEGMENT_TOLERANCE_S (0.5s) and subword-split digits ("20"+"26" == "2026")
+    seg_subword = {
+        "start": 10.0,
+        "end": 12.0,
+        "text": "2026年の計画",
+        "words": [
+            {"word": "20", "start": 9.8, "end": 10.4},
+            {"word": "26", "start": 10.4, "end": 10.8},
+            {"word": "年の計画", "start": 10.8, "end": 12.2},
+        ],
+    }
+    timed = service._timed_segment_tokens(seg_subword, use_cjk=True)
+    assert timed is not None
+    assert [w["word"] for w in timed] == ["2026", "年", "の", "計", "画"]
+
+
+def test_lexical_alignment_bilingual_asymmetric_activates_cjk():
+    service = _make_alignment_service()
+    english_notes = ("Reference commentary on maritime navigation and coastal lighthouses. " * 20)
+    jp_body = "".join(JAPANESE_SENTENCES)
+    ebook_text = english_notes + jp_body
+    # Ebook is <30% CJK overall, but SMIL transcript is 100% Japanese
+    assert is_cjk_dominant(ebook_text) is False
+
+    segments = [
+        {"start": i * 5.0, "end": (i + 1) * 5.0, "text": sent}
+        for i, sent in enumerate(JAPANESE_SENTENCES)
+    ]
+    alignment_map, method, _ = service._generate_alignment_map_with_method(segments, ebook_text)
+
+    assert method == "lexical"
+    assert len(alignment_map) > 50
+
 
 def test_lexical_alignment_backfills_early_japanese_intro():
     service = _make_alignment_service()
-    # Create an intro > 1000 chars & > 30s where surrounding characters differ
-    # between ebook and transcript so no 12-char window matches in Pass 1,
-    # while an 8-char unique core phrase inside the intro is recovered by Pass 2 (N=6).
     filler_ebook = "静かな夜が遠く続く。"
     filler_audio = "穏やかな風をずっと待つ。"
-    unique_core = "琥珀色の懐中時計"  # 8 chars: < 12 (Pass 1), >= 6 (Pass 2)
+    unique_core = "琥珀色の懐中時計"  # 8 chars: < 12 (Pass 1), == 8 (Pass 2)
     intro_ebook = (filler_ebook * 45) + unique_core + (filler_ebook * 60)
     body_text = "".join(JAPANESE_SENTENCES)
     ebook_text = intro_ebook + body_text
@@ -308,13 +451,59 @@ def test_lexical_alignment_backfills_early_japanese_intro():
     assert method == "lexical"
     intro_char = ebook_text.index(unique_core)
     recovered = [pt for pt in alignment_map if abs(pt["char"] - intro_char) <= 2]
-    assert recovered, "Expected Pass 2 (N=6) backfill to anchor 8-char unique phrase inside intro"
+    assert recovered, "Expected Pass 2 (N=8) backfill to anchor 8-char unique phrase inside intro"
     assert abs(recovered[0]["ts"] - 20.0) <= 1.0
 
 
-def test_japanese_alignment_map_scores_high_quality():
-    from src.services.map_quality import score_map
+def test_lexical_alignment_handles_overlapping_and_trailing_empty_segments():
+    service = _make_alignment_service()
+    ebook_text = "".join(JAPANESE_SENTENCES) + "最後の短い後書き。"
+    segments = [
+        {"start": i * 5.0, "end": (i + 1) * 5.0, "text": sent}
+        for i, sent in enumerate(JAPANESE_SENTENCES)
+    ] + [
+        {"start": 40.0, "end": 42.0, "text": "   "},  # trailing empty with earlier end timestamp
+    ]
 
+    alignment_map, method, _ = service._generate_alignment_map_with_method(segments, ebook_text)
+    assert method == "lexical"
+    times = [pt["ts"] for pt in alignment_map]
+    assert all(times[i] <= times[i + 1] for i in range(len(times) - 1))
+
+
+def test_large_japanese_book_thins_anchors_and_preserves_high_quality():
+    service = _make_alignment_service()
+    # Build ~10,000 unique chars (each sentence carries a unique section prefix)
+    sentences = [
+        f"第{i + 1}節：" + JAPANESE_SENTENCES[i % len(JAPANESE_SENTENCES)]
+        for i in range(300)
+    ]
+    ebook_text = "".join(sentences)
+    segments = [
+        {"start": i * 5.0, "end": (i + 1) * 5.0, "text": sent}
+        for i, sent in enumerate(sentences)
+    ]
+
+    alignment_map, method, _ = service._generate_alignment_map_with_method(segments, ebook_text)
+    quality = score_map(alignment_map)
+
+    assert method == "lexical"
+    assert quality.backwards_fraction == 0.0
+    assert quality.score >= 0.90
+    # Thinned from ~900+ raw anchors down to ~380-450 (min_char_step=25)
+    assert 200 <= len(alignment_map) <= 500
+
+
+def test_slow_cjk_narration_accepted_by_fit_segments():
+    # Slow Japanese narration at ~1.5 chars/sec across 300 chars / 200 seconds
+    anchors = [{"char": i * 10, "ts": i * (200.0 / 30.0)} for i in range(31)]
+    segs = fit_segments(anchors, boundaries=[(0, 300)], total_chars=300, min_chars_per_sec=0.5)
+    assert len(segs) == 1
+    assert segs[0].char_start == 0
+    assert segs[0].char_end == 300
+
+
+def test_japanese_alignment_map_scores_high_quality():
     service = _make_alignment_service()
     ebook_text = "".join(JAPANESE_SENTENCES)
     segments = [
@@ -328,3 +517,37 @@ def test_japanese_alignment_map_scores_high_quality():
     assert method == "lexical"
     assert quality.backwards_fraction == 0.0
     assert quality.score >= 0.90
+
+
+# ---------------------------------------------------------------------------
+# Ruby (<ruby>/<rt>/<rp>) parity across DOM map and SMIL extractor
+# ---------------------------------------------------------------------------
+
+
+def test_ruby_annotations_excluded_consistently_in_dom_map_and_smil():
+    xhtml = (
+        '<html xmlns="http://www.w3.org/1999/xhtml"><body>'
+        '<p id="p1"><ruby>早朝<rp>(</rp><rt>そうちょう</rt><rp>)</rp></ruby>の'
+        '<ruby>港町<rt>みなとまち</rt></ruby>には霧が立つ。</p>'
+        "</body></html>"
+    )
+    soup_html = BeautifulSoup(xhtml, "html.parser")
+    soup_xml = BeautifulSoup(xhtml, "xml")
+
+    nodes_html = content_string_nodes(soup_html)
+    nodes_xml = content_string_nodes(soup_xml)
+    text_html = joined_text(nodes_html, runs_from_nodes(nodes_html))
+    text_xml = joined_text(nodes_xml, runs_from_nodes(nodes_xml))
+    assert "そうちょう" not in text_html
+    assert "みなとまち" not in text_html
+    assert text_html == text_xml
+
+    extractor = SmilExtractor()
+    mock_zf = MagicMock()
+    mock_zf.read.return_value = xhtml.encode("utf-8")
+    smil_text = extractor._get_text_content(mock_zf, "OEBPS", "ch1.xhtml#p1")
+    assert smil_text is not None
+    assert "そうちょう" not in smil_text
+    assert "みなとまち" not in smil_text
+    assert "早朝" in smil_text
+    assert "港町" in smil_text

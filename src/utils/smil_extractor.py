@@ -798,11 +798,8 @@ class SmilExtractor:
             if element:
                 # Some aligners nest each word's span inside the next one's, so an
                 # element's full text repeats words that other pars already time.
-                overlay_ids = self._overlay_ids.get(full_path)
-                if overlay_ids:
-                    text = ' '.join(self._own_strings(element, overlay_ids))
-                else:
-                    text = element.get_text(separator=' ', strip=True)
+                overlay_ids = self._overlay_ids.get(full_path) or set()
+                text = ' '.join(self._own_strings(element, overlay_ids))
                 return re.sub(r'\s+', ' ', text).strip()
         
         return None
@@ -827,7 +824,7 @@ class SmilExtractor:
             if isinstance(node, NavigableString):
                 if type(node) in string_types and node.strip():
                     pieces.append(node.strip())
-            elif isinstance(node, Tag) and node.get('id') not in nested_ids:
+            elif isinstance(node, Tag) and node.name not in {'rt', 'rp'} and node.get('id') not in nested_ids:
                 stack.extend(reversed(node.contents))
         return pieces
 
