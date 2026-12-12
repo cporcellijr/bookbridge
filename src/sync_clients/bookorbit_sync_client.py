@@ -141,7 +141,7 @@ class BookOrbitSyncClient(SyncClient):
                 if rich.get(source_key) is not None:
                     current[target_key] = rich[source_key]
 
-        prev_pct = prev_state.percentage if prev_state else 0.0
+        prev_pct = prev_state.percentage if (prev_state and prev_state.percentage is not None) else 0.0
         return ServiceState(
             current=current,
             previous_pct=prev_pct,

@@ -749,7 +749,14 @@ class ABSClient:
         try:
             r = self.session.get(url, timeout=self.timeout)
             if r.status_code == 200:
-                return r.json(), 200
+                data = r.json()
+                if not isinstance(data, dict):
+                    logger.warning(
+                        "⚠️ ABS progress returned non-object JSON for item %s: %s",
+                        item_id, type(data).__name__,
+                    )
+                    return None, 200
+                return data, 200
             return None, r.status_code
         except Exception:
             logger.exception(f"Error fetching ABS progress for item {item_id}")
@@ -1462,7 +1469,7 @@ class ABSClient:
         try:
             # Get collection by name
             collections_url = f"{self.base_url}/api/collections"
-            r = self.session.get(collections_url)
+            r = self.session.get(collections_url, timeout=self.timeout)
             if r.status_code != 200:
                 logger.warning(f"⚠️ Failed to fetch collections to remove item '{item_id}'")
                 return False
@@ -1484,7 +1491,7 @@ class ABSClient:
 
             # Remove from collection
             remove_url = f"{self.base_url}/api/collections/{target_collection['id']}/book/{item_id}"
-            r_remove = self.session.delete(remove_url)
+            r_remove = self.session.delete(remove_url, timeout=self.timeout)
             
             if r_remove.status_code in [200, 201, 204, 404]:
                 logger.info(f"🗑️ Removed item '{item_id}' from ABS Collection: '{collection_name}'")
