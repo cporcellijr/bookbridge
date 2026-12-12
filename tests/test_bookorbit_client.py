@@ -284,9 +284,18 @@ def test_get_audiobook_progress_unstarted_200_null_is_zero_not_none(client):
     # v1.9.0: an unstarted audiobook returns HTTP 200 with a JSON `null` body.
     # That must read as the 0.0 baseline, not None (None drops BookOrbit from sync).
     client._audiobook_api = "legacy"
-    with patch.object(client, '_make_request', return_value=_Resp(None, status_code=200)):
+    null_body = MagicMock(status_code=200, content=b"null")
+    null_body.json.return_value = None
+    with patch.object(client, '_make_request', return_value=null_body):
         prog = client.get_audiobook_progress(5)
     assert prog == {"pct": 0.0, "position_seconds": 0.0, "current_file_id": None, "updated_at": None}
+
+
+def test_get_audiobook_progress_non_json_200_is_a_failed_read(client):
+    # A proxy error page with status 200 is not an unstarted book: reading it as 0% would rewind.
+    client._audiobook_api = "legacy"
+    with patch.object(client, '_make_request', return_value=_Resp(None, status_code=200, content=b"<html>")):
+        assert client.get_audiobook_progress(5) is None
 
 
 def test_update_audiobook_progress_includes_current_file_id(client):
