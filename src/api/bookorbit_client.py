@@ -348,7 +348,7 @@ class BookOrbitClient:
         if value is None:
             return None
         s = str(value).strip()
-        if not s or ".." in s or any(ch in s for ch in ("/", "\\", "?", "#", " ", "\t", "\r", "\n")):
+        if not s or s == "." or ".." in s or any(ch in s for ch in ("/", "\\", "?", "#", " ", "\t", "\r", "\n")):
             return None
         return quote(s, safe="")
 
@@ -2109,7 +2109,7 @@ class BookOrbitClient:
                 with self._cache_lock:
                     if self._reading_progress_api is None:
                         self._reading_progress_api = False
-                    else:
+                    elif self._reading_progress_api is True:
                         logger.error("BookOrbit: transient 404 on /api/v1/reading-progress for %s", book_id)
                         return False
             elif resp is not None and resp.status_code == 200:
@@ -2324,11 +2324,21 @@ class BookOrbitClient:
             if resp is None:
                 return None
             if resp.status_code in (200, 204):
+                if resp.status_code == 200:
+                    try:
+                        data = resp.json()
+                    except Exception:
+                        logger.warning("BookOrbit: malformed/non-JSON playback-state response for book %s", book_id)
+                        return None
+                    if data is not None and not isinstance(data, dict):
+                        logger.warning("BookOrbit: unexpected playback-state payload type for book %s", book_id)
+                        return None
+                else:
+                    data = None
                 self._audiobook_api = "playback"
-                data = self._parse_json(resp) if resp.status_code == 200 else None
                 with self._cache_lock:
                     self._audiobook_playback_states[self._normalize_book_id(book_id)] = data
-                if not isinstance(data, dict):
+                if data is None:
                     return dict(self._AUDIO_UNSTARTED)
                 try:
                     position_seconds = float(data.get("positionMs") or 0.0) / 1000.0
@@ -2354,10 +2364,16 @@ class BookOrbitClient:
             return dict(self._AUDIO_UNSTARTED)
         if resp.status_code != 200:
             return None
-        data = self._parse_json(resp)
-        if not isinstance(data, dict):
-            # 200 + null/empty body = unstarted (v1.9.0); treat as the 0.0 baseline.
+        try:
+            data = resp.json()
+        except Exception:
+            logger.warning("BookOrbit: malformed/non-JSON audio-progress response for book %s", book_id)
+            return None
+        if data is None:
+            # 200 + JSON null = unstarted (v1.9.0); treat as the 0.0 baseline.
             return dict(self._AUDIO_UNSTARTED)
+        if not isinstance(data, dict):
+            return None
         pct = self._to_pct_fraction(data.get("percentage")) or 0.0
         try:
             position_seconds = float(data.get("positionSeconds") or 0.0)
