@@ -75,14 +75,15 @@ _ABBREVIATIONS = frozenset({
 # optionally followed by closing quotes/brackets (a quotation's closing mark
 # lands *after* the period that ends the quoted sentence), then whitespace.
 _BOUNDARY_RE = re.compile(
-    r'(?P<punct>[.!?]+)(?P<quotes>[\'"‘’“”)\]]*)(?P<ws>\s+)'
+    r'(?:(?P<punct>[.!?]+)(?P<quotes>[\'"‘’“”)\]]*)(?P<ws>\s+))'
+    r'|(?:(?P<cjk_end>(?:(?:[。！？‼⁈⁉]|．(?![0-9０-９]))+[」』）】〉》〕\'"‘’“”)\]]*)+)(?P<cjk_ws>\s*))'
 )
 
 # Characters that plausibly open a new sentence, checked on the character
 # immediately following a candidate boundary's whitespace. Anything else
 # (most commonly a lowercase letter -- a trailing clause, an ellipsis
 # mid-thought) means the candidate is not a real boundary.
-_SENTENCE_START_CHARS = frozenset('"\'‘’“”([{—–')
+_SENTENCE_START_CHARS = frozenset('"\'‘’“”([{—–「『（【〈《〔')
 
 # How far a recorded `total_chars` may sit from the EPUB's current extracted
 # length and still be treated as the same book. Deliberately smaller than a
@@ -152,7 +153,7 @@ def _is_real_boundary(text: str, punct_start: int, punct: str, after: str) -> bo
     if not after:
         return True  # end of this spine item's text -- always a real boundary
     ch = after[0]
-    return ch.isupper() or ch.isdigit() or ch in _SENTENCE_START_CHARS
+    return ch.isupper() or (ch.isalpha() and not ch.islower()) or ch.isdigit() or ch in _SENTENCE_START_CHARS
 
 
 def split_sentences(text: str, hard_breaks: Optional[Sequence[int]] = None) -> List[Tuple[int, int]]:
@@ -196,6 +197,14 @@ def split_sentences(text: str, hard_breaks: Optional[Sequence[int]] = None) -> L
     spans: List[Tuple[int, int]] = []
     start = 0
     for match in _BOUNDARY_RE.finditer(text):
+        cjk_end = match.group('cjk_end')
+        if cjk_end:
+            content_end = match.start() + len(cjk_end)
+            if content_end > start:
+                spans.append((start, content_end))
+            start = match.end()
+            continue
+
         punct = match.group('punct')
         content_end = match.start() + len(punct) + len(match.group('quotes'))
         after = text[match.end():match.end() + 1]
