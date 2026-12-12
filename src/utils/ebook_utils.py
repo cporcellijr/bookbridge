@@ -2774,8 +2774,8 @@ class EbookParser:
         Walks the lxml tree in document order with ``extract_text_and_map``'s
         rules: each text node stripped and dropped if empty, one space between
         survivors, and no text from comments, processing instructions or
-        ``<script>``/``<style>``/``<template>``/``<head>`` (the same exclusions
-        ``ebook_dom_map.content_string_nodes`` applies).
+        ``<script>``/``<style>``/``<template>``/``<head>``/``<rt>``/``<rp>`` (the same
+        exclusions ``ebook_dom_map.content_string_nodes`` applies).
         """
         count = 0
         seen_text = False

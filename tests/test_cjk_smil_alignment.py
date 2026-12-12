@@ -1,6 +1,8 @@
 """Tests for CJK (Japanese/Chinese) SMIL validation and lexical alignment (issue #665)."""
 
 import json
+import math
+import time
 import unicodedata
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -8,11 +10,11 @@ from unittest.mock import MagicMock
 import pytest
 from bs4 import BeautifulSoup
 
-from src.services.alignment_service import AlignmentService
+from src.services.alignment_service import AlignmentService, ContentMatchRejected
 from src.services.map_quality import score_map
 from src.services.segment_fit import fit_segments
 from src.utils.ebook_dom_map import content_string_nodes, joined_text, runs_from_nodes
-from src.utils.polisher import Polisher, char_ngrams, has_cjk_chars, is_cjk_dominant
+from src.utils.polisher import Polisher, char_ngrams, compact_nfkc, has_cjk_chars, is_cjk_dominant
 from src.utils.smil_extractor import SmilExtractor
 from src.utils.transcriber import AudioTranscriber
 
@@ -551,3 +553,270 @@ def test_ruby_annotations_excluded_consistently_in_dom_map_and_smil():
     assert "みなとまち" not in smil_text
     assert "早朝" in smil_text
     assert "港町" in smil_text
+
+
+# ---------------------------------------------------------------------------
+# Round 2 regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_polisher_svs_zwj_nfd_diacritics_and_10_window_sampling():
+    polisher = Polisher()
+
+    # BMP SVS (U+FE00), ZWNJ (U+200C), ZWJ (U+200D), and BOM (U+FEFF) are stripped
+    assert compact_nfkc("﻿葛︀城‌と‍海") == "葛城と海"
+
+    # Word-final NFD combining diacritic stays attached to the Latin token
+    nfd_tokens = polisher.tokenize_cjk("彼はcaféに行った")
+    nfc_tokens = polisher.tokenize_cjk("彼はcaféに行った")
+    assert nfd_tokens == nfc_tokens
+    assert "café" in nfd_tokens
+
+    # 10-window sampling catches CJK blocks that avoid the start/middle/end thirds
+    en_block = "English reference commentary on maritime navigation. " * 25
+    jp_block = "".join(JAPANESE_SENTENCES) * 4
+    structured = en_block + jp_block + en_block + jp_block + en_block
+    assert is_cjk_dominant(structured) is True
+
+
+def test_rebuild_fragmented_sentences_mixed_script_boundaries_and_linear_speed():
+    polisher = Polisher()
+
+    # Adjacent Latin or Hangul words must keep a space even inside a CJK-dominant sentence
+    latin_frags = [
+        {"start": 0.0, "end": 1.0, "text": "日本語のMedia"},
+        {"start": 1.0, "end": 2.0, "text": "Overlaysを使う。"},
+    ]
+    rebuilt_latin = polisher.rebuild_fragmented_sentences(latin_frags, "")
+    assert len(rebuilt_latin) == 1
+    assert rebuilt_latin[0]["text"] == "日本語のMedia Overlaysを使う。"
+
+    hangul_frags = [
+        {"start": 0.0, "end": 1.0, "text": "社會의"},
+        {"start": 1.0, "end": 2.0, "text": "변화는 크다."},
+    ]
+    rebuilt_hangul = polisher.rebuild_fragmented_sentences(hangul_frags, "")
+    assert len(rebuilt_hangul) == 1
+    assert rebuilt_hangul[0]["text"] == "社會의 변화는 크다."
+
+    # Fullwidth period (U+FF0E) terminates a CJK sentence
+    fw_period = [
+        {"start": 0.0, "end": 1.0, "text": "第一文が終わる．"},
+        {"start": 1.0, "end": 2.0, "text": "第二文が始まる．"},
+    ]
+    rebuilt_fw = polisher.rebuild_fragmented_sentences(fw_period, "")
+    assert len(rebuilt_fw) == 2
+
+    # O(N) performance on 2,000 unpunctuated CJK fragments (must finish well under 1s)
+    unpunctuated = [
+        {"start": float(i), "end": float(i + 1), "text": "静かな港町の朝"}
+        for i in range(2000)
+    ]
+    t0 = time.perf_counter()
+    collapsed = polisher.rebuild_fragmented_sentences(unpunctuated, "")
+    elapsed = time.perf_counter() - t0
+    assert len(collapsed) == 1
+    assert elapsed < 1.0
+
+
+def test_find_time_for_text_avoids_short_window_hijack_and_normalizes_punctuation(tmp_path: Path):
+    transcriber = _make_transcriber(tmp_path)
+    transcript_file = tmp_path / "jp_short_tail.json"
+    segments = [
+        {"start": i * 5.0, "end": (i + 1) * 5.0, "text": UNRELATED_JAPANESE_SENTENCES[i % len(UNRELATED_JAPANESE_SENTENCES)]}
+        for i in range(12)
+    ] + [
+        {"start": 60.0, "end": 65.0, "text": "「早朝の港町には、白い霧が静かに立ち込めていた。」"},
+        {"start": 65.0, "end": 70.0, "text": "APIのMedia Overlaysを使って同期する。"},
+    ] + [
+        {"start": (14 + i) * 5.0, "end": (15 + i) * 5.0, "text": UNRELATED_JAPANESE_SENTENCES[i % len(UNRELATED_JAPANESE_SENTENCES)]}
+        for i in range(10)
+    ] + [
+        {"start": 120.0, "end": 121.0, "text": "いた。"},
+    ]
+    transcript_file.write_text(json.dumps(segments, ensure_ascii=False), encoding="utf-8")
+
+    # Must match the real passage around 60s, not the trailing "いた。" at 120s
+    ts = transcriber.find_time_for_text(str(transcript_file), "早朝の港町には白い霧が静かに立ち込めていた")
+    assert ts is not None
+    assert 30.0 <= ts <= 70.0
+
+    # Mixed-case Latin embedded in CJK matches case-insensitively
+    ts_mixed = transcriber.find_time_for_text(str(transcript_file), "apiのmedia overlaysを使って同期する")
+    assert ts_mixed is not None
+    assert 30.0 <= ts_mixed <= 75.0
+
+    # hint_percentage path narrows search and still finds the passage
+    ts_hint = transcriber.find_time_for_text(
+        str(transcript_file), "早朝の港町には白い霧が静かに立ち込めていた", hint_percentage=0.5
+    )
+    assert ts_hint is not None
+    assert 30.0 <= ts_hint <= 70.0
+
+
+def test_timed_segment_tokens_clamps_end_overhang_and_rejects_malformed_bounds():
+    service = _make_alignment_service()
+
+    # End-side overhang within WORD_SEGMENT_TOLERANCE_S must clamp ts <= seg_end
+    overhang_seg = {
+        "start": 10.0,
+        "end": 12.0,
+        "text": "港町の朝",
+        "words": [
+            {"word": "港町", "start": 10.0, "end": 11.9},
+            {"word": "の朝", "start": 12.05, "end": 12.15},
+        ],
+    }
+    tokens = service._timed_segment_tokens(overhang_seg, use_cjk=True)
+    assert [t["word"] for t in tokens] == ["港", "町", "の", "朝"]
+    assert all(10.0 <= t["ts"] <= 12.0 for t in tokens)
+
+    # Malformed segment bounds return [] instead of raising or propagating NaN
+    assert service._timed_segment_tokens(
+        {"start": 12.0, "end": 10.0, "text": "港町", "words": [{"word": "港町", "start": 10.0, "end": 11.0}]},
+        use_cjk=True,
+    ) == []
+    assert service._timed_segment_tokens(
+        {"start": float("nan"), "end": 12.0, "text": "港町", "words": [{"word": "港町", "start": 10.0, "end": 11.0}]},
+        use_cjk=True,
+    ) == []
+    assert service._timed_segment_tokens(
+        {"start": 10.0, "end": "bad", "text": "港町", "words": [{"word": "港町", "start": 10.0, "end": 11.0}]},
+        use_cjk=True,
+    ) == []
+    assert service._interpolate_tokens(["港", "町"], float("nan"), 12.0) == []
+
+    # Force-end tolerates non-finite / malformed segment end timestamps
+    ebook_text = "".join(JAPANESE_SENTENCES) + "短い後書き。"
+    segments = [
+        {"start": i * 5.0, "end": (i + 1) * 5.0, "text": sent}
+        for i, sent in enumerate(JAPANESE_SENTENCES)
+    ] + [
+        {"start": 50.0, "end": float("nan"), "text": "ノイズ"},
+        {"start": 51.0, "end": "invalid", "text": "ノイズ"},
+    ]
+    alignment_map, method, _ = service._generate_alignment_map_with_method(segments, ebook_text)
+    assert method == "lexical"
+    assert all(math.isfinite(pt["ts"]) for pt in alignment_map)
+
+
+def test_find_anchors_stride1_rejects_teaser_duplicates_and_matches_phase_shifted_cjk():
+    service = _make_alignment_service()
+
+    # Build > 2,100 tokens with a repeated 14-char phrase at two non-multiple-of-4 offsets
+    repeated = "古い灯台の白い階段を登る"
+    sentences = [
+        f"第{i + 1}話：" + JAPANESE_SENTENCES[i % len(JAPANESE_SENTENCES)]
+        for i in range(90)
+    ]
+    ebook_text = "".join(sentences[:45]) + repeated + "".join(sentences[45:])
+    # Insert the exact same phrase once early in the transcript (teaser) and once in body
+    teaser_seg = {"start": 0.0, "end": 2.0, "text": "予告：" + repeated}
+    body_segs = [
+        {"start": 5.0 + i * 5.0, "end": 5.0 + (i + 1) * 5.0, "text": sent}
+        for i, sent in enumerate(sentences[:45])
+    ] + [
+        {"start": 230.0, "end": 233.0, "text": repeated},
+    ] + [
+        {"start": 235.0 + i * 5.0, "end": 235.0 + (i + 1) * 5.0, "text": sent}
+        for i, sent in enumerate(sentences[45:])
+    ]
+    alignment_map, method, _ = service._generate_alignment_map_with_method(
+        [teaser_seg] + body_segs, ebook_text
+    )
+    assert method == "lexical"
+    rep_char = ebook_text.index(repeated)
+    # The repeated phrase must NOT anchor to the 0.0s teaser
+    near_rep = [pt for pt in alignment_map if abs(pt["char"] - rep_char) <= 15]
+    assert near_rep
+    assert all(pt["ts"] > 100.0 for pt in near_rep)
+
+
+def test_segmented_cjk_map_thins_anchors_per_segment(monkeypatch):
+    service = _make_alignment_service()
+    monkeypatch.setattr(service, "segmented_maps_enabled", lambda: True)
+
+    # Two chapters of ~1,200 chars each, narrated in reverse order (Ch2 then Ch1)
+    ch1_sents = [f"前編第{i + 1}節：" + JAPANESE_SENTENCES[i % len(JAPANESE_SENTENCES)] for i in range(40)]
+    ch2_sents = [f"後編第{i + 1}節：" + UNRELATED_JAPANESE_SENTENCES[i % len(UNRELATED_JAPANESE_SENTENCES)] for i in range(40)]
+    ch1_text = "".join(ch1_sents)
+    ch2_text = "".join(ch2_sents)
+    ebook_text = ch1_text + ch2_text
+    spine_chapters = [
+        {"start": 0, "end": len(ch1_text)},
+        {"start": len(ch1_text), "end": len(ebook_text)},
+    ]
+
+    # Audio narrates ch2 first (0..200s), then ch1 (200..400s)
+    segments = [
+        {"start": i * 5.0, "end": (i + 1) * 5.0, "text": sent}
+        for i, sent in enumerate(ch2_sents)
+    ] + [
+        {"start": 200.0 + i * 5.0, "end": 200.0 + (i + 1) * 5.0, "text": sent}
+        for i, sent in enumerate(ch1_sents)
+    ]
+
+    alignment_map, method, map_segments = service._generate_alignment_map_with_method(
+        segments, ebook_text, spine_chapters=spine_chapters
+    )
+    assert method == "lexical"
+    assert map_segments is not None
+    assert len(map_segments) == 2
+    # Thinned well below the ~2,400 raw character anchors while keeping both chapters dense
+    assert 60 <= len(alignment_map) <= 300
+    assert all("b_idx" not in pt for pt in alignment_map)
+
+
+def test_recovery_content_match_accepts_cjk_and_rejects_mismatch():
+    service = _make_alignment_service()
+    ebook_text = "".join(JAPANESE_SENTENCES)
+    matching_segs = [
+        {"start": i * 5.0, "end": (i + 1) * 5.0, "text": sent}
+        for i, sent in enumerate(JAPANESE_SENTENCES)
+    ]
+    mismatched_segs = [
+        {"start": i * 5.0, "end": (i + 1) * 5.0, "text": sent}
+        for i, sent in enumerate(UNRELATED_JAPANESE_SENTENCES)
+    ]
+
+    assert service._verify_content_match(
+        matching_segs, ebook_text, abs_id="jp-book",
+        raise_on_mismatch=True, require_lexical_overlap=True,
+    ) is True
+
+    with pytest.raises(ContentMatchRejected):
+        service._verify_content_match(
+            mismatched_segs, ebook_text, abs_id="jp-book",
+            raise_on_mismatch=True, require_lexical_overlap=True,
+        )
+
+    # Bilingual asymmetric recovery: English-heavy ebook + Japanese transcript
+    en_notes = "Reference commentary on maritime navigation and coastal lighthouses. " * 12
+    assert is_cjk_dominant(en_notes + ebook_text) is False
+    assert service._verify_content_match(
+        matching_segs, en_notes + ebook_text, abs_id="bilingual-book",
+        raise_on_mismatch=True, require_lexical_overlap=True,
+    ) is True
+
+
+def test_canonical_offset_of_element_excludes_ruby_annotations():
+    from lxml import etree
+
+    from src.utils.ebook_utils import EbookParser
+
+    xhtml = (
+        '<html xmlns="http://www.w3.org/1999/xhtml"><body>'
+        '<p><ruby>早朝<rp>(</rp><rt>そうちょう</rt><rp>)</rp></ruby>の港町</p>'
+        '<p id="target">古い灯台</p>'
+        "</body></html>"
+    )
+    root = etree.fromstring(xhtml.encode("utf-8"))
+    target = root.xpath('//*[@id="target"]')[0]
+
+    parser = EbookParser.__new__(EbookParser)
+    offset = parser._canonical_offset_of_element(root, target)
+
+    soup = BeautifulSoup(xhtml, "xml")
+    nodes = content_string_nodes(soup)
+    canonical = joined_text(nodes, runs_from_nodes(nodes))
+    assert offset == canonical.index("古い灯台")

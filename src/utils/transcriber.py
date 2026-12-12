@@ -1441,13 +1441,28 @@ class AudioTranscriber:
 
             best_match = None
             best_score = 0
-            cjk_search = is_cjk_dominant(clean_search)
-            search_key = compact_nfkc(clean_search) if cjk_search else clean_search
+            cjk_search = is_cjk_dominant(clean_search) or is_cjk_dominant(
+                " ".join(w['text'] for w in windows[:20])
+            )
+            if cjk_search:
+                search_key = compact_nfkc(self.polisher.normalize(clean_search))
+                for w in windows:
+                    w['_cjk_key'] = compact_nfkc(self.polisher.normalize(w['text']))
+            else:
+                search_key = clean_search
 
-            def _score_window(window_text: str) -> float:
+            def _score_window(window: dict) -> float:
                 if cjk_search:
-                    return fuzz.partial_ratio(search_key, compact_nfkc(window_text))
-                return fuzz.token_set_ratio(search_key, window_text)
+                    w_key = window['_cjk_key']
+                    if not search_key or not w_key:
+                        return 0.0
+                    # partial_ratio is symmetric; when a trailing/sparse window is
+                    # shorter than the query, use full ratio so a 2-char suffix
+                    # cannot hijack the match at 100%.
+                    if len(w_key) < len(search_key):
+                        return fuzz.ratio(search_key, w_key)
+                    return fuzz.partial_ratio(search_key, w_key)
+                return fuzz.token_set_ratio(search_key, window['text'])
 
             # First: search near hint if provided
             if hint_percentage is not None:
@@ -1457,7 +1472,7 @@ class AudioTranscriber:
                 nearby_windows = [w for w in windows if w['start'] >= hint_start and w['start'] <= hint_end]
 
                 for window in nearby_windows:
-                    score = _score_window(window['text'])
+                    score = _score_window(window)
                     if score > best_score:
                         best_score = score
                         best_match = window
@@ -1468,7 +1483,7 @@ class AudioTranscriber:
 
             # Second: search all windows
             for window in windows:
-                score = _score_window(window['text'])
+                score = _score_window(window)
                 if score > best_score:
                     best_score = score
                     best_match = window
