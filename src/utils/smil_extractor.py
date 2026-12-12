@@ -329,25 +329,39 @@ class SmilExtractor:
         If files all start near 0 → relative
         """
         sample_ranges = []  # List of (min_ts, max_ts) for each file
+        sample_audio_srcs = set()
+        per_src_starts: dict[str, list[float]] = {}
         
-        for smil_path in smil_files[:min(10, len(smil_files))]:  # Sample more files
+        for smil_path in smil_files:  # Inspect all SMIL files so multi-part audio resets are never missed
             try:
                 smil_content = zf.read(smil_path).decode('utf-8')
                 smil_content = self._strip_namespaces(smil_content)
+                smil_dir = str(Path(smil_path).parent)
+                if smil_dir == '.':
+                    smil_dir = ''
                 
                 root = ET.fromstring(smil_content)
                 
                 timestamps = []
+                file_audio_src = None
                 for par in root.iter('par'):
                     audio_elem = par.find('audio')
                     if audio_elem is not None:
+                        audio_path = self._audio_file_path(smil_dir, audio_elem)
+                        if audio_path:
+                            sample_audio_srcs.add(audio_path)
+                            if file_audio_src is None:
+                                file_audio_src = audio_path
                         clip_begin = self._parse_timestamp(audio_elem.get('clipBegin', '0s'))
                         clip_end = self._parse_timestamp(audio_elem.get('clipEnd', '0s'))
                         timestamps.append(clip_begin)
                         timestamps.append(clip_end)
                 
                 if timestamps:
-                    sample_ranges.append((min(timestamps), max(timestamps)))
+                    min_ts, max_ts = min(timestamps), max(timestamps)
+                    sample_ranges.append((min_ts, max_ts))
+                    if file_audio_src:
+                        per_src_starts.setdefault(file_audio_src, []).append(min_ts)
             except Exception:
                 continue
         
@@ -360,13 +374,35 @@ class SmilExtractor:
         # Check if timestamp ranges are sequential (non-overlapping)
         sorted_ranges = sorted(sample_ranges, key=lambda x: x[0])
         sequential_count = 0
+        strictly_non_overlapping = True
         for i in range(1, len(sorted_ranges)):
             if sorted_ranges[i][0] >= sorted_ranges[i-1][1] - 10:  # 10s tolerance
                 sequential_count += 1
+            if sorted_ranges[i][0] < sorted_ranges[i-1][1] - 1.0:
+                strictly_non_overlapping = False
+        
+        # Single audio file with advancing sequential ranges shares one audio clock
+        # and is absolute even when short front-matter SMILs start < 30s or chapters
+        # have small (>1s) boundary overlaps.
+        if (
+            len(sample_audio_srcs) <= 1
+            and (strictly_non_overlapping or sequential_count >= len(sorted_ranges) - 2)
+            and sorted_ranges[-1][0] > sorted_ranges[0][0]
+        ):
+            return 'absolute'
+        
+        # Multi-part audio where multiple SMILs share a part file with advancing
+        # timestamps (within-part absolute) needs 'auto' so offsets stack per-part
+        # rather than per-SMIL.
+        if len(sample_audio_srcs) > 1 and any(
+            len(starts) > 1 and max(starts) > min(starts)
+            for starts in per_src_starts.values()
+        ):
+            return 'auto'
         
         # If most files don't start near 0 OR ranges are mostly sequential → absolute
-        # But if multiple files start near 0, assume auto/mixed to be safe.
-        if files_starting_near_zero <= 1 and sequential_count >= len(sorted_ranges) - 2:
+        # Only when all SMILs share a single audio file (multi-part files can reset clocks).
+        if len(sample_audio_srcs) <= 1 and files_starting_near_zero <= 1 and sequential_count >= len(sorted_ranges) - 2:
             return 'absolute'
         
         # If most files start near 0 → relative
@@ -381,6 +417,9 @@ class SmilExtractor:
         """Get the min start, max end, and audio src from a SMIL file."""
         try:
             smil_content = zf.read(smil_path).decode('utf-8')
+            smil_dir = str(Path(smil_path).parent)
+            if smil_dir == '.':
+                smil_dir = ''
             # Strip namespaces
             smil_content = self._strip_namespaces(smil_content)
             
@@ -393,7 +432,7 @@ class SmilExtractor:
                 audio = par.find('audio')
                 if audio is not None:
                     if audio_src is None:
-                        audio_src = audio.get('src')
+                        audio_src = self._audio_file_path(smil_dir, audio) or audio.get('src')
                     starts.append(self._parse_timestamp(audio.get('clipBegin', '0s')))
                     ends.append(self._parse_timestamp(audio.get('clipEnd', '0s')))
             
@@ -451,16 +490,7 @@ class SmilExtractor:
         """Process SMIL files with relative timestamps using Smart Duration Mapping."""
         transcript = []
         
-        # Skip obvious front matter
-        content_smil_files = []
-        for path in smil_files:
-            filename = Path(path).stem.lower()
-            if not self._is_front_matter(filename):
-                content_smil_files.append(path)
-        
-        if len(content_smil_files) == 0:
-            logger.warning(f"   ⚠️ ALL SMIL files filtered as front matter!")
-            return []
+        content_smil_files = list(smil_files)
 
         last_matched_abs_idx = -1
         current_sequential_offset = 0.0
@@ -468,15 +498,17 @@ class SmilExtractor:
         for idx, smil_path in enumerate(content_smil_files):
             # 1. Get SMIL duration
             start_raw, end_raw, _ = self._get_raw_info(zf, smil_path)
+            if end_raw <= 0.0 or end_raw <= start_raw:
+                continue
             smil_duration = end_raw - start_raw
             
             best_match_idx = -1
             best_offset = current_sequential_offset
             smallest_diff = float('inf')
             
-            # 2. Search forward in ABS chapters for a duration match
+            # 2. Search strictly forward in ABS chapters for a duration match
             # Look ahead up to 6 chapters to account for skipped intro/prologue tracks
-            search_start = max(0, last_matched_abs_idx)
+            search_start = last_matched_abs_idx + 1
             search_end = min(len(abs_chapters), search_start + 6)
             
             for abs_idx in range(search_start, search_end):
@@ -505,7 +537,9 @@ class SmilExtractor:
             else:
                 logger.warning(f"   ⚠️ No duration match for {Path(smil_path).name} ({smil_duration:.1f}s). Falling back to sequential offset {current_sequential_offset:.1f}s")
                 offset = current_sequential_offset
-                current_sequential_offset += smil_duration
+                # Advance by end_raw (not end_raw - start_raw) so leading silence
+                # included in clip_end + offset is not dropped across chapters.
+                current_sequential_offset += end_raw
 
             segments = self._process_smil_with_offset(zf, smil_path, offset)
             transcript.extend(segments)
@@ -560,8 +594,9 @@ class SmilExtractor:
             start_raw, end_raw, audio_src = self._get_raw_info(zf, smil_path)
             
             if audio_src:
-                # Normalize audio src (handle minimal path differences)
-                audio_src = Path(audio_src).name
+                # Keep full resolved archive path so parts in different folders
+                # sharing a basename (e.g. disc1/01.mp3, disc2/01.mp3) stay distinct.
+                audio_src = audio_src.replace('\\', '/').lstrip('/')
             else:
                 # If no audio source (e.g. text-only SMIL), ignore it for stacking logic
                 # We don't want to break continuity of the current audio file
@@ -680,15 +715,6 @@ class SmilExtractor:
             elif coverage > 105:
                 logger.warning(f"⚠️ Transcript exceeds audiobook: {coverage:.1f}% (ends at {transcript_end:.0f}s, audiobook ends at {abs_end:.0f}s)")
 
-    def _is_front_matter(self, filename: str) -> bool:
-        """Check if filename indicates front matter using word boundary matching."""
-        # Use word boundaries to avoid matching 'toc' in 'TOCREF' etc.
-        front_patterns = [
-            r'\bcontents\b', r'\btoc\b', r'\bcopyright\b', r'\btitle\b', 
-            r'\bcover\b', r'\bdedication\b', r'\backnowledgment\b', 
-            r'\bpreface\b', r'\bforeword\b', r'\bfm0\b', r'\bfrontmatter\b'
-        ]
-        return any(re.search(p, filename, re.IGNORECASE) for p in front_patterns)
 
     def _find_opf_path(self, zf: zipfile.ZipFile) -> Optional[str]:
         try:
@@ -729,18 +755,27 @@ class SmilExtractor:
                 if idref in content_to_overlay:
                     smil_id = content_to_overlay[idref]
                     if smil_id in smil_items and smil_id not in seen_smil:
-                        smil_path = self._resolve_path(opf_dir, smil_items[smil_id])
-                        smil_files.append(smil_path)
+                        raw_href = smil_items[smil_id] or ''
+                        smil_path = self._resolve_path(opf_dir, urllib.parse.unquote(raw_href))
+                        smil_files.append((smil_path, self._resolve_path(opf_dir, raw_href)))
                         seen_smil.add(smil_id)
         
         if not smil_files and smil_items:
             logger.warning("⚠️ Spine media-overlay lookup failed, falling back to natural sort")
-            all_smil = [self._resolve_path(opf_dir, href) for href in smil_items.values()]
-            smil_files = sorted(all_smil, key=self._natural_sort_key)
+            all_smil = [
+                (self._resolve_path(opf_dir, urllib.parse.unquote(href or '')),
+                 self._resolve_path(opf_dir, href or ''))
+                for href in smil_items.values()
+            ]
+            smil_files = sorted(all_smil, key=lambda pair: self._natural_sort_key(pair[0]))
         
         valid_files = []
-        for smil_path in smil_files:
-            for path_variant in [smil_path, smil_path.lstrip('/'), smil_path.replace('\\', '/')]:
+        for decoded_path, raw_path in smil_files:
+            candidates = [
+                decoded_path, decoded_path.lstrip('/'), decoded_path.replace('\\', '/'),
+                raw_path, raw_path.lstrip('/'), raw_path.replace('\\', '/'),
+            ]
+            for path_variant in dict.fromkeys(candidates):
                 try:
                     zf.getinfo(path_variant)
                     valid_files.append(path_variant)

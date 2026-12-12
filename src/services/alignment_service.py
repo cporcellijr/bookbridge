@@ -389,10 +389,29 @@ class AlignmentService:
         near zero instead of being measured on its Latin words alone."""
         middle = len(text) // 2
         sample = text[max(0, middle - 100_000):middle + 100_000].lower()
+        alpha_chars = sum(1 for ch in sample if ch.isalpha())
+        if not alpha_chars:
+            return 0.0
+        # Unspaced scripts (CJK/Thai) collapse whole sentences into single regex
+        # tokens, so require Latin letters to make up at least half of alpha mass.
+        latin_chars = sum(1 for ch in sample if "a" <= ch <= "z")
+        if latin_chars / alpha_chars < 0.5:
+            return 0.0
         words = re.findall(r"[^\W\d_]+(?:'[^\W\d_]+)*", sample)
         if not words:
             return 0.0
         return sum(word in cls._ENGLISH_FUNCTION_WORDS for word in words) / len(words)
+
+    @classmethod
+    def ctc_supports_text(cls, ebook_text: str) -> bool:
+        """Whether the configured CTC model can align ``ebook_text``.
+
+        Avoids downloading remote audio tracks only for QuartzNet to immediately
+        reject a non-English book.
+        """
+        if cls.ctc_model() == "mms_fa":
+            return True
+        return cls._english_share(ebook_text) >= cls._ENGLISH_MIN_SHARE
 
     def _ctc_aligner_class(self) -> type:
         """The aligner class for `ctc_model`."""
