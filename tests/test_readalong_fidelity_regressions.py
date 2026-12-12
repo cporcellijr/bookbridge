@@ -145,28 +145,20 @@ def test_original_mapping_refuses_different_text_with_different_structure():
     assert _resolve_spine_injection_target(original, ref, expected, canonical) is None
 
 
-def _ebooklib_reference(original: bytes) -> tuple[SpineDomMap, str, bytes]:
-    from ebooklib import epub
-
-    item = epub.EpubHtml(file_name="ch1.xhtml", content=original)
-    item.book = epub.EpubBook()
-    canonical = item.get_content()
-    nodes = content_string_nodes(BeautifulSoup(canonical, "html.parser"))
-    runs = runs_from_nodes(nodes)
-    expected = joined_text(nodes, runs)
-    return SpineDomMap(1, "OEBPS/ch1.xhtml", 0, len(expected), runs, len(nodes)), expected, canonical
-
-
 def test_in_order_fallback_refuses_when_only_dropping_body_tails_makes_the_text_line_up():
     """ebooklib drops only the text before body's first element. Dropping
-    every body-level string let a ruby pronunciation stand in for the real
-    "Echo." and put its marker inside <rt>."""
+    every body-level tail string must not let an extra inline node stand in
+    for the real trailing "Echo."."""
+    canonical = (
+        b'<html><body><p>One </p><div>two.</div> three'
+        b'<p><span>Base</span> Echo.</p>Echo.</body></html>'
+    )
     original = (
         b'<?xml version="1.0" encoding="utf-8"?><html xmlns="http://www.w3.org/1999/xhtml">'
         b'<head><title>t</title></head><body><p>One <div>two.</div> three</p>'
-        b'<p><ruby>Base<rt>Echo.</rt></ruby> Echo.</p>Echo.</body></html>'
+        b'<p>Base<span>Echo.</span> Echo.</p>Echo.</body></html>'
     )
-    ref, expected, canonical = _ebooklib_reference(original)
+    ref, expected = _reference(canonical)
 
     assert _resolve_spine_injection_target(original, ref, expected, canonical) is None
 

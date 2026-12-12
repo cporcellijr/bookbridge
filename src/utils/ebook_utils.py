@@ -2765,7 +2765,7 @@ class EbookParser:
             logger.error(f"❌ Error using epubcfi library for '{cfi}': {e}", exc_info=True)
             return None
 
-    _CANONICAL_EXCLUDED_TAGS = frozenset({"script", "style", "template", "head"})
+    _CANONICAL_EXCLUDED_TAGS = frozenset({"script", "style", "template", "head", "rt", "rp"})
 
     def _canonical_offset_of_element(self, root, target) -> Optional[int]:
         """Local offset in a spine item's canonical text where ``target``'s
@@ -2774,8 +2774,8 @@ class EbookParser:
         Walks the lxml tree in document order with ``extract_text_and_map``'s
         rules: each text node stripped and dropped if empty, one space between
         survivors, and no text from comments, processing instructions or
-        ``<script>``/``<style>``/``<template>``/``<head>`` (the same exclusions
-        ``ebook_dom_map.content_string_nodes`` applies).
+        ``<script>``/``<style>``/``<template>``/``<head>``/``<rt>``/``<rp>`` (the same
+        exclusions ``ebook_dom_map.content_string_nodes`` applies).
         """
         count = 0
         seen_text = False

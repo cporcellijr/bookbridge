@@ -70,10 +70,11 @@ _CONTENT_STRING_TYPES = (NavigableString, CData)
 # text would leak into the node list when parsing a spine item's ORIGINAL
 # archive bytes as XML, even though it never did when parsing the (lossy)
 # ebooklib-reconstructed content ``extract_text_and_map`` builds ``combined_text``
-# from. Filtering by parent tag name is redundant (but harmless) for the HTML
-# path, since those nodes are already excluded there by type; it is load-bearing
-# for the XML path.
-_EXCLUDED_STRING_PARENTS = frozenset({"script", "style", "template", "head"})
+# from. Filtering by parent tag name is load-bearing for the XML path
+# (where string_containers is empty, covering script/style/template/head/rt/rp)
+# and defensive on the HTML path (where bs4 already wraps them in specialized
+# NavigableString subclasses such as RubyTextString/RubyParenthesisString).
+_EXCLUDED_STRING_PARENTS = frozenset({"script", "style", "template", "head", "rt", "rp"})
 
 # Elements whose edges end a read-along sentence regardless of punctuation.
 # Credit lines, headings and captions often carry no terminal punctuation, so
