@@ -23,9 +23,8 @@ _CJK_CHAR_RANGE = (
 )
 _CJK_CHAR_RE = re.compile(f"[{_CJK_CHAR_RANGE}]")
 _WORD_CHAR_RE = re.compile(r"[^\W_]")
-# Invisible format/variation characters that must not split embedded Latin/digit
-# tokens or pollute character n-grams (EPUB inline joiner, soft hyphen, ZWSP,
-# variation selectors, IVS).
+# Invisible format/variation characters stripped during NFKC compaction
+# (EPUB inline joiner, soft hyphen, ZWSP, variation selectors, IVS).
 _INVISIBLE_AND_WS_RE = re.compile(
     r"[\s\u00ad\u200b-\u200d\u2060\u2063\ufe00-\ufe0f\ufeff\U000e0100-\U000e01ef]+"
 )
@@ -88,21 +87,6 @@ def compact_nfkc(text: str) -> str:
         return ""
     return _INVISIBLE_AND_WS_RE.sub("", unicodedata.normalize("NFKC", text))
 
-
-def char_ngrams_from_compact(compact: str, n: int = 4) -> set[str]:
-    """Build a set of overlapping character n-grams from an already-compacted string."""
-    if not compact:
-        return set()
-    eff_n = min(max(1, n), len(compact))
-    return {compact[i:i + eff_n] for i in range(len(compact) - eff_n + 1)}
-
-
-def char_ngrams(text: str, n: int = 4) -> set[str]:
-    """Build a set of overlapping character n-grams after NFKC and whitespace removal.
-
-    Applies `compact_nfkc()` and clamps `n` to `[1, len(compact)]`.
-    """
-    return char_ngrams_from_compact(compact_nfkc(text), n=n)
 
 
 class Polisher:
@@ -275,7 +259,7 @@ class Polisher:
         merged_segments = []
         current_segment = segments[0]
         parts = None
-        cur_tail = current_segment['text'].strip()
+        cur_tail = (current_segment.get('text') or '').strip()
 
         for next_segment in segments[1:]:
             # Check gap
@@ -287,9 +271,23 @@ class Polisher:
             if (gap < 2.0
                     and not any(seg.get('words') or seg.get('timed_bounds')
                                 for seg in (current_segment, next_segment))):
-                next_text = next_segment['text'].strip()
+                next_raw = next_segment.get('text') or ''
+                next_text = next_raw.strip()
                 # If it ends with ASCII or CJK sentence-ending punctuation, likely a real sentence end.
-                if cur_tail and next_text and not _CJK_SENTENCE_END_RE.search(cur_tail[-1]):
+                if cur_tail and not _CJK_SENTENCE_END_RE.search(cur_tail[-1]):
+                    if not next_text:
+                        # Absorb interspersed blank segments into the active sentence span
+                        # without disturbing cur_tail so the true boundary character is preserved.
+                        if parts is None:
+                            parts = [current_segment.get('text') or '']
+                            current_segment = {
+                                'start': current_segment['start'],
+                                'end': next_segment['end'],
+                                'text': '',
+                            }
+                        else:
+                            current_segment['end'] = next_segment['end']
+                        continue
                     # Omit ASCII space only when either side of the join boundary is CJK/CJK-punctuation
                     # so adjacent Latin/Hangul words never fuse and merging stays O(1) per segment.
                     sep = (
@@ -298,7 +296,7 @@ class Polisher:
                         else " "
                     )
                     if parts is None:
-                        parts = [current_segment['text']]
+                        parts = [current_segment.get('text') or '']
                         current_segment = {
                             'start': current_segment['start'],
                             'end': next_segment['end'],
@@ -308,7 +306,7 @@ class Polisher:
                         current_segment['end'] = next_segment['end']
                     if sep:
                         parts.append(sep)
-                    parts.append(next_segment['text'])
+                    parts.append(next_raw)
                     cur_tail = next_text
                     continue
 
@@ -318,7 +316,7 @@ class Polisher:
                 parts = None
             merged_segments.append(current_segment)
             current_segment = next_segment
-            cur_tail = current_segment['text'].strip()
+            cur_tail = (current_segment.get('text') or '').strip()
 
         if parts is not None:
             current_segment['text'] = "".join(parts)
