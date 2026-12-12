@@ -350,14 +350,107 @@ def test_get_fresh_token_retries_duplicate_refresh_token_conflict(booklore_clien
 
 
 def test_get_fresh_token_skips_login_when_cached_token_is_fresh(booklore_client):
-    booklore_client._token = "cached-token"
-    booklore_client._token_timestamp = time.time()
+    from src.api import booklore_client as module
+    module._SHARED_TOKENS[booklore_client._token_key()] = ("cached-token", time.time() + 60)
     booklore_client.session.post = MagicMock()
 
     token = booklore_client._get_fresh_token()
 
     assert token == "cached-token"
     booklore_client.session.post.assert_not_called()
+
+
+def _grimmory_jwt(lifetime_seconds, issued_at=1_000_000):
+    import base64
+    def part(obj):
+        return base64.urlsafe_b64encode(json.dumps(obj).encode()).rstrip(b"=").decode()
+    claims = {"sub": "testuser", "iat": issued_at, "exp": issued_at + lifetime_seconds}
+    return f"{part({'alg': 'HS256'})}.{part(claims)}.sig"
+
+
+def _login_response(token):
+    response = MagicMock()
+    response.status_code = 200
+    response.json.return_value = {"accessToken": token, "refreshToken": "refresh"}
+    return response
+
+
+def _grimmory_client():
+    with patch.dict(os.environ, {
+        "BOOKLORE_SERVER": "http://mock-booklore",
+        "BOOKLORE_USER": "testuser",
+        "BOOKLORE_PASSWORD": "testpass",
+    }):
+        return BookloreClient(database_service=MagicMock())
+
+
+def test_grimmory_token_outlives_a_five_minute_sync_cycle():
+    """#673: a 2h Grimmory token was dropped after 300s, so every 5-min cycle logged in again."""
+    client = _grimmory_client()
+    token = _grimmory_jwt(2 * 3600)
+    client.session.post = MagicMock(return_value=_login_response(token))
+
+    with patch("src.api.booklore_client.time.time", return_value=5_000_000):
+        assert client._get_fresh_token() == token
+    for elapsed in (302, 604, 2 * 3600 - 61):
+        with patch("src.api.booklore_client.time.time", return_value=5_000_000 + elapsed):
+            assert client._get_fresh_token() == token
+    assert client.session.post.call_count == 1
+
+    with patch("src.api.booklore_client.time.time", return_value=5_000_000 + 2 * 3600 - 59):
+        client._get_fresh_token()
+    assert client.session.post.call_count == 2
+
+
+def test_new_grimmory_client_reuses_the_account_login():
+    """#673: annotation/bookmark sync build a new client each cycle; each one logged in."""
+    first, second = _grimmory_client(), _grimmory_client()
+    token = _grimmory_jwt(2 * 3600)
+    first.session.post = MagicMock(return_value=_login_response(token))
+    second.session.post = MagicMock()
+
+    assert first._get_fresh_token() == token
+    assert second._get_fresh_token() == token
+    second.session.post.assert_not_called()
+
+
+def test_grimmory_login_is_not_shared_across_passwords():
+    cached = _grimmory_client()
+    cached.session.post = MagicMock(return_value=_login_response(_grimmory_jwt(3600)))
+    cached._get_fresh_token()
+    with patch.dict(os.environ, {
+        "BOOKLORE_SERVER": "http://mock-booklore",
+        "BOOKLORE_USER": "testuser",
+        "BOOKLORE_PASSWORD": "wrong",
+    }):
+        other = BookloreClient(database_service=MagicMock())
+    rejected = MagicMock(status_code=401, text="Bad credentials")
+    other.session.post = MagicMock(return_value=rejected)
+
+    assert other._get_fresh_token() is None
+    other.session.post.assert_called_once()
+
+
+def test_grimmory_401_drops_the_shared_token_and_logs_in_once():
+    client = _grimmory_client()
+    stale, fresh = _grimmory_jwt(3600), _grimmory_jwt(3600, issued_at=2_000_000)
+    client.session.post = MagicMock(side_effect=[_login_response(stale), _login_response(fresh)])
+    client.session.get = MagicMock(side_effect=[MagicMock(status_code=401), MagicMock(status_code=200)])
+
+    response = client._make_request("GET", "/api/v1/books")
+
+    assert response.status_code == 200
+    assert client.session.post.call_count == 2
+    assert client.session.get.call_args.kwargs["headers"]["Authorization"] == f"Bearer {fresh}"
+    assert _grimmory_client()._get_fresh_token() == fresh
+
+
+def test_grimmory_token_lifetime_falls_back_for_opaque_tokens():
+    from src.api.booklore_client import _token_lifetime
+
+    assert _token_lifetime("opaque-token") == 300
+    assert _token_lifetime(_grimmory_jwt(7200)) == 7140
+    assert _token_lifetime(_grimmory_jwt(60)) == 30
 
 
 def test_update_progress_zero_clears_cfi(booklore_client):

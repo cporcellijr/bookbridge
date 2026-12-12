@@ -1,3 +1,4 @@
+import base64
 import os
 import time
 import logging
@@ -29,6 +30,33 @@ from src.utils.user_config import resolve_setting
 from src.utils.series_metadata import extract_series_from_library_detail
 
 logger = logging.getLogger(__name__)
+
+# One Grimmory login per account, shared by every client instance: services build
+# a fresh client each cycle, and every Grimmory login stores a 30-day refresh
+# token server-side, so per-instance tokens piled up thousands of rows (#673).
+_SHARED_TOKENS: dict[tuple, tuple[str, float]] = {}
+_SHARED_TOKENS_LOCK = threading.Lock()
+_TOKEN_FALLBACK_TTL = 300
+_TOKEN_EXPIRY_MARGIN = 60
+
+
+def forget_grimmory_logins() -> None:
+    """Drop every shared Grimmory access token (next request logs in again)."""
+    with _SHARED_TOKENS_LOCK:
+        _SHARED_TOKENS.clear()
+
+
+def _token_lifetime(token: str) -> float:
+    """Seconds to reuse an access token, from its own iat/exp claims (both Grimmory's clock)."""
+    try:
+        payload = token.split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        lifetime = float(claims["exp"]) - float(claims.get("iat") or time.time())
+    except Exception:
+        return _TOKEN_FALLBACK_TTL
+    if lifetime <= 0:
+        return _TOKEN_FALLBACK_TTL
+    return lifetime - min(_TOKEN_EXPIRY_MARGIN, lifetime / 2)
 
 BULK_DETAIL_FETCH_LIMIT = 5000
 STALE_REFRESH_BATCH_SIZE = 1000
@@ -99,10 +127,6 @@ class BookloreClient:
         self._shelf_mapping_cache_key: Optional[tuple] = None
         self._shelf_mapping_cache_ttl: int = 300  # 5 minutes
 
-        self._token = None
-        self._token_timestamp = 0
-        self._token_max_age = 300
-        self._token_lock = threading.Lock()
         self._token_login_retry_delay = float(
             os.getenv("BOOKLORE_LOGIN_RETRY_DELAY_SECONDS", "1.1")
         )
@@ -252,17 +276,32 @@ class BookloreClient:
             or ("duplicate entry" in text and "refresh_token" in text)
         )
 
-    def _current_token_is_fresh(self) -> bool:
-        return bool(self._token) and (time.time() - self._token_timestamp) < self._token_max_age
+    def _token_key(self) -> tuple:
+        return (self.base_url, self.username, self.password)
+
+    def _cached_token(self) -> Optional[str]:
+        entry = _SHARED_TOKENS.get(self._token_key())
+        if entry and time.time() < entry[1]:
+            return entry[0]
+        return None
+
+    def _drop_token(self, token: str) -> None:
+        """Forget a rejected token unless another caller already replaced it."""
+        with _SHARED_TOKENS_LOCK:
+            entry = _SHARED_TOKENS.get(self._token_key())
+            if entry and entry[0] == token:
+                del _SHARED_TOKENS[self._token_key()]
 
     def _get_fresh_token(self):
-        if self._current_token_is_fresh():
-            return self._token
+        token = self._cached_token()
+        if token:
+            return token
         if not all([self.base_url, self.username, self.password]):
             return None
-        with self._token_lock:
-            if self._current_token_is_fresh():
-                return self._token
+        with _SHARED_TOKENS_LOCK:
+            token = self._cached_token()
+            if token:
+                return token
             try:
                 for attempt in range(1, self._token_login_max_attempts + 1):
                     # Use session for login to handle cookies if needed
@@ -276,9 +315,10 @@ class BookloreClient:
                         if not isinstance(data, dict):
                             return None
                         # Grimmory v1.17+ uses accessToken instead of token
-                        self._token = data.get("accessToken") or data.get("token")
-                        self._token_timestamp = time.time()
-                        return self._token
+                        token = data.get("accessToken") or data.get("token")
+                        if token:
+                            _SHARED_TOKENS[self._token_key()] = (token, time.time() + _token_lifetime(token))
+                        return token
 
                     duplicate_conflict = self._is_duplicate_refresh_token_failure(response)
                     if duplicate_conflict and attempt < self._token_login_max_attempts:
@@ -322,9 +362,7 @@ class BookloreClient:
             else: return None
 
             if response.status_code == 401:
-                with self._token_lock:
-                    self._token = None
-                    self._token_timestamp = 0
+                self._drop_token(token)
                 token = self._get_fresh_token()
                 if not token:
                     logger.warning(f"Grimmory: _make_request returning None after 401 retry (no token) for {method} '{endpoint}'")

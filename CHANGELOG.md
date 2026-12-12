@@ -28,6 +28,8 @@ All notable changes to BookBridge will be documented in this file.
 
 ### Fixed
 
+- **BookBridge signs in to Grimmory far less often.** BookBridge now keeps its Grimmory sign-in for as long as Grimmory says it is valid (two hours), and every part of BookBridge shares it. Before, it signed in again every five minutes and on each highlight or bookmark sync, which left Grimmory storing hundreds of new sign-in records a day and made its upgrades slow. Grimmory keeps the records it already has. (#673)
+
 - **Positions written to EPUB readers land on the exact spot.** The EPUB locations (CFIs) BookBridge writes now point at the exact character. Before, they could land a paragraph or more away. Contributed by [@poife](https://github.com/poife) in #668.
 
 - **Deleting a mapping clears its KOReader progress again.** Removing a book's mapping left its KOReader progress behind, so matching the same ebook again brought back the old position. Now it is cleared, and other readers' progress on the same ebook is kept. Merging a duplicate mapping also carries over every reader's links, sessions and bookmarks. Contributed by [@poife](https://github.com/poife) in #671.
