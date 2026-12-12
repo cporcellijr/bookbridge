@@ -14,7 +14,7 @@ from src.services.alignment_service import AlignmentService, ContentMatchRejecte
 from src.services.map_quality import score_map
 from src.services.segment_fit import fit_segments
 from src.utils.ebook_dom_map import content_string_nodes, joined_text, runs_from_nodes
-from src.utils.polisher import Polisher, char_ngrams, compact_nfkc, has_cjk_chars, is_cjk_dominant
+from src.utils.polisher import Polisher, compact_nfkc, has_cjk_chars, is_cjk_dominant
 from src.utils.smil_extractor import SmilExtractor
 from src.utils.transcriber import AudioTranscriber
 
@@ -130,11 +130,9 @@ def test_tokenize_and_normalize_handle_dakuten_nfd_and_word_joiners():
     assert "coop" in tokens
 
 
-def test_char_ngrams_ignores_whitespace_and_normalizes_nfkc():
-    g1 = char_ngrams("第１章 始まり ました", n=4)
-    g2 = char_ngrams("第1章始まりました", n=4)
-    assert g1 == g2
-    assert "第1章始" in g1
+def test_compact_nfkc_ignores_whitespace_and_normalizes_width():
+    assert compact_nfkc("第１章 始まり ました") == "第1章始まりました"
+    assert compact_nfkc("EP⁣UB­3 ｶﾞ") == "EPUB3ガ"
 
 
 def test_rebuild_fragmented_sentences_preserves_cjk_sentence_boundaries():
@@ -296,7 +294,9 @@ def test_is_low_quality_text_handles_cjk_without_spaces(tmp_path: Path):
     assert transcriber._is_low_quality_text("はい") is True
     assert transcriber._is_low_quality_text("第一章") is True  # 3 CJK chars < min_word_count + 1
     assert transcriber._is_low_quality_text("♪ 音楽 ♪") is True
-    # Mixed CJK + English should not suffer a 30% dominance cliff
+    # Mixed CJK + English (< 30% CJK, < 3 whitespace words) must not hit a dominance cliff
+    assert is_cjk_dominant("Synchronizationで同期") is False
+    assert transcriber._is_low_quality_text("Synchronizationで同期") is False
     assert transcriber._is_low_quality_text("APIで同期する") is False
     assert transcriber._is_low_quality_text("One two three four") is False
     assert transcriber._is_low_quality_text("Too short") is True
@@ -408,7 +408,6 @@ def test_lexical_alignment_supports_word_timed_and_subword_japanese_segments():
         ],
     }
     timed = service._timed_segment_tokens(seg_subword, use_cjk=True)
-    assert timed is not None
     assert [w["word"] for w in timed] == ["2026", "年", "の", "計", "画"]
 
 
@@ -435,14 +434,16 @@ def test_lexical_alignment_backfills_early_japanese_intro():
     filler_ebook = "静かな夜が遠く続く。"
     filler_audio = "穏やかな風をずっと待つ。"
     unique_core = "琥珀色の懐中時計"  # 8 chars: < 12 (Pass 1), == 8 (Pass 2)
-    intro_ebook = (filler_ebook * 45) + unique_core + (filler_ebook * 60)
+    # Keep intro between _CJK_BACKFILL_MIN_CHARS (300) and non-CJK 1000-char floor (~608 chars)
+    intro_ebook = (filler_ebook * 30) + unique_core + (filler_ebook * 30)
+    assert 300 < len(intro_ebook) < 1000
     body_text = "".join(JAPANESE_SENTENCES)
     ebook_text = intro_ebook + body_text
 
     segments = [
-        {"start": 0.0, "end": 20.0, "text": filler_audio * 45},
+        {"start": 0.0, "end": 20.0, "text": filler_audio * 30},
         {"start": 20.0, "end": 22.0, "text": unique_core},
-        {"start": 22.0, "end": 45.0, "text": filler_audio * 60},
+        {"start": 22.0, "end": 45.0, "text": filler_audio * 30},
     ] + [
         {"start": 45.0 + i * 5.0, "end": 45.0 + (i + 1) * 5.0, "text": sent}
         for i, sent in enumerate(JAPANESE_SENTENCES)
@@ -949,3 +950,22 @@ def test_rebuild_fragmented_sentences_true_linear_scaling_and_closing_brackets()
     assert len(collapsed) == 1
     assert len(collapsed[0]["text"]) == 70000
     assert elapsed < 0.5
+
+    # Interspersed empty/whitespace segments must not break CJK or Latin merge chains
+    cjk_with_blank = [
+        {"start": 0.0, "end": 1.0, "text": "早朝の"},
+        {"start": 1.0, "end": 1.5, "text": "   "},
+        {"start": 1.5, "end": 2.5, "text": "港町。"},
+    ]
+    merged_cjk = polisher.rebuild_fragmented_sentences(cjk_with_blank, "")
+    assert merged_cjk == [{"start": 0.0, "end": 2.5, "text": "早朝の港町。"}]
+    assert cjk_with_blank[0]["end"] == 1.0  # caller dict not mutated
+
+    latin_with_blank = [
+        {"start": 0.0, "end": 1.0, "text": "Hello"},
+        {"start": 1.0, "end": 1.4, "text": ""},
+        {"start": 1.4, "end": 2.2, "text": "world."},
+    ]
+    assert polisher.rebuild_fragmented_sentences(latin_with_blank, "") == [
+        {"start": 0.0, "end": 2.2, "text": "Hello world."}
+    ]

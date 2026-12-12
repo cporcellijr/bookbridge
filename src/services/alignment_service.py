@@ -1350,6 +1350,8 @@ class AlignmentService:
         if not math.isfinite(start_f) or not math.isfinite(end_f):
             return []
         span = max(0.0, end_f - start_f)
+        if not math.isfinite(span):
+            return []
         step = span / len(raw_tokens)
         return [{'word': tok, 'ts': start_f + (idx * step)} for idx, tok in enumerate(raw_tokens)]
 
@@ -1561,7 +1563,7 @@ class AlignmentService:
         anchors = _find_anchors(t_words, t_ts, b_words, b_chars, n_size=_LEXICAL_ANCHOR_WORDS)
 
         # Sort by character position
-        anchors.sort(key=lambda x: x['char'])
+        anchors.sort(key=lambda x: (x['char'], x['t_idx']))
 
         # Segmented placement (issue #426 phase 2): fit each EPUB spine chapter to
         # the audio independently instead of forcing every candidate anchor into
@@ -1687,7 +1689,7 @@ class AlignmentService:
                 early_anchors = [a for a in early_anchors if a['ts'] < first['ts']]
 
                 # Filter Early Anchors (Must be monotonic with themselves)
-                early_anchors.sort(key=lambda x: x['char'])
+                early_anchors.sort(key=lambda x: (x['char'], x['t_idx']))
                 valid_early = self._filter_monotonic_lis(early_anchors)
 
                 if valid_early:
