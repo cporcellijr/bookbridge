@@ -27,7 +27,7 @@ _WORD_CHAR_RE = re.compile(r"[^\W_]")
 # tokens or pollute character n-grams (EPUB inline joiner, soft hyphen, ZWSP,
 # variation selectors, IVS).
 _INVISIBLE_AND_WS_RE = re.compile(
-    r"[\s\u00ad\u200b\u2060\u2063\ufe0e\ufe0f\U000e0100-\U000e01ef]+"
+    r"[\s\u00ad\u200b-\u200d\u2060\u2063\ufe00-\ufe0f\ufeff\U000e0100-\U000e01ef]+"
 )
 # Matches either:
 #   1. A single unspaced CJK base character together with any trailing voiced/
@@ -40,10 +40,12 @@ _INVISIBLE_AND_WS_RE = re.compile(
 _NON_CJK_WORD = f"[^\\W_{_CJK_CHAR_RANGE}]"
 _CJK_MIXED_TOKEN_RE = re.compile(
     f"[{_CJK_CHAR_RANGE}][\u3099\u309a\uff9e\uff9f]*"
-    f"|{_NON_CJK_WORD}(?:(?:['\u2019\u00ad\u200b\u2060\u2063\u0300-\u036f]*{_NON_CJK_WORD})*)"
+    f"|{_NON_CJK_WORD}(?:(?:['\u2019\u00ad\u200b-\u200d\u2060\u2063\ufeff\u0300-\u036f]*{_NON_CJK_WORD})*)[\u0300-\u036f]*"
 )
-_CJK_SENTENCE_END_RE = re.compile(r'[.?!。！？…」』”）"]$')
+_CJK_SENTENCE_END_RE = re.compile(r'[.?!。！？．…」』”）"]$')
+_CJK_BOUNDARY_RE = re.compile(f"[{_CJK_CHAR_RANGE}\u3000-\u303f\uff00-\uffef]")
 _CJK_SAMPLE_CHARS = 8000
+_CJK_SAMPLE_WINDOWS = 10
 
 
 def has_cjk_chars(text: str) -> bool:
@@ -61,10 +63,13 @@ def is_cjk_dominant(text: str, threshold: float = 0.3) -> bool:
     """
     if not text or text.isascii():
         return False
-    if len(text) > _CJK_SAMPLE_CHARS * 2:
-        third = _CJK_SAMPLE_CHARS // 3
-        mid = len(text) // 2
-        sample = text[:third] + text[mid - third // 2:mid + third // 2] + text[-third:]
+    if len(text) > _CJK_SAMPLE_CHARS:
+        win = _CJK_SAMPLE_CHARS // _CJK_SAMPLE_WINDOWS
+        span = len(text) - win
+        sample = "".join(
+            text[(i * span) // (_CJK_SAMPLE_WINDOWS - 1):(i * span) // (_CJK_SAMPLE_WINDOWS - 1) + win]
+            for i in range(_CJK_SAMPLE_WINDOWS)
+        )
     else:
         sample = text
     sample = unicodedata.normalize("NFC", sample)
@@ -231,7 +236,13 @@ class Polisher:
         for match in _CJK_MIXED_TOKEN_RE.finditer(text):
             raw = match.group()
             start = match.start()
-            if _CJK_CHAR_RE.match(raw[0]):
+            if len(raw) == 1 and (
+                "\u4e00" <= raw <= "\u9fff"
+                or "\u3041" <= raw <= "\u3096"
+                or "\u30a1" <= raw <= "\u30fa"
+            ):
+                tokens.append((raw, start))
+            elif _CJK_CHAR_RE.match(raw[0]):
                 composed = unicodedata.normalize("NFKC", raw)
                 for ch in composed:
                     if _WORD_CHAR_RE.match(ch):
@@ -275,9 +286,16 @@ class Polisher:
                     and not any(seg.get('words') or seg.get('timed_bounds')
                                 for seg in (current_segment, next_segment))):
                 cur_text = current_segment['text'].strip()
+                next_text = next_segment['text'].strip()
                 # If it ends with ASCII or CJK sentence-ending punctuation, likely a real sentence end.
-                if not _CJK_SENTENCE_END_RE.search(cur_text):
-                    sep = "" if (is_cjk_dominant(cur_text) or is_cjk_dominant(next_segment['text'])) else " "
+                if cur_text and next_text and not _CJK_SENTENCE_END_RE.search(cur_text):
+                    # Omit ASCII space only when either side of the join boundary is CJK/CJK-punctuation
+                    # so adjacent Latin/Hangul words never fuse and merging stays O(1) per segment.
+                    sep = (
+                        ""
+                        if (_CJK_BOUNDARY_RE.match(cur_text[-1]) or _CJK_BOUNDARY_RE.match(next_text[0]))
+                        else " "
+                    )
                     current_segment = {
                         'start': current_segment['start'],
                         'end': next_segment['end'],

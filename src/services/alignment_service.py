@@ -22,7 +22,7 @@ from src.services.segment_fit import Segment, fit_segments, select_anchors
 from src.utils.config_loader import env_truthy
 from src.utils.ebook_utils import INLINE_TEXT_JOINER, LRUCache
 from src.utils.logging_utils import time_execution
-from src.utils.polisher import Polisher, is_cjk_dominant
+from src.utils.polisher import Polisher, char_ngrams_from_compact, compact_nfkc, is_cjk_dominant
 from src.utils.time_utils import utcnow
 from src.utils.transcriber import WORD_SEGMENT_TOLERANCE_S, TranscriptionCancelled
 
@@ -296,13 +296,16 @@ class AlignmentService:
             require_lexical_overlap=require_recovery_content_match,
         ):
             return False
-        recovery_use_cjk = is_cjk_dominant(ebook_text)
-        if require_recovery_content_match and any(
-            not self._timed_segment_tokens(segment, use_cjk=recovery_use_cjk)
-            for segment in rebuilt_segments
-        ):
-            logger.warning("Recovery word timings are incomplete for %s; refusing estimated timing", abs_id)
-            return False
+        if require_recovery_content_match:
+            recovery_use_cjk = is_cjk_dominant(ebook_text) or is_cjk_dominant(
+                " ".join((s.get("text") or "") for s in rebuilt_segments[:200])
+            )
+            if any(
+                not self._timed_segment_tokens(segment, use_cjk=recovery_use_cjk)
+                for segment in rebuilt_segments
+            ):
+                logger.warning("Recovery word timings are incomplete for %s; refusing estimated timing", abs_id)
+                return False
 
         # 3. Anchored Alignment
         alignment_map, align_method, map_segments = self._generate_alignment_map_with_method(
@@ -1338,9 +1341,16 @@ class AlignmentService:
         """Linearly assign timestamps across tokens spanning `[start, end]`."""
         if not raw_tokens:
             return []
-        span = max(0.0, end - start)
+        try:
+            start_f = float(start)
+            end_f = float(end)
+        except (TypeError, ValueError):
+            return []
+        if not math.isfinite(start_f) or not math.isfinite(end_f):
+            return []
+        span = max(0.0, end_f - start_f)
         step = span / len(raw_tokens)
-        return [{'word': tok, 'ts': start + (idx * step)} for idx, tok in enumerate(raw_tokens)]
+        return [{'word': tok, 'ts': start_f + (idx * step)} for idx, tok in enumerate(raw_tokens)]
 
     def _timed_segment_tokens(self, segment: Dict, use_cjk: bool = False) -> List[Dict]:
         """Use word timing only when it covers the segment text in order."""
@@ -1348,18 +1358,20 @@ class AlignmentService:
         if not isinstance(words, list) or not words:
             return []
         tokens = []
-        seg_start = float(segment['start'])
-        seg_end = float(segment['end'])
         tolerance = WORD_SEGMENT_TOLERANCE_S if use_cjk else 0.0
-        previous_start = seg_start - tolerance
         try:
+            seg_start = float(segment['start'])
+            seg_end = float(segment['end'])
+            if not math.isfinite(seg_start) or not math.isfinite(seg_end) or seg_end < seg_start:
+                return []
+            previous_start = seg_start - tolerance
             for word in words:
                 start, end = float(word['start']), float(word['end'])
                 if (not math.isfinite(start) or not math.isfinite(end)
                         or start < previous_start or end < start
                         or end > seg_end + tolerance):
                     return []
-                clamped_start = max(seg_start, start) if use_cjk else start
+                clamped_start = min(seg_end, max(seg_start, start)) if use_cjk else start
                 clamped_end = min(seg_end, max(clamped_start, end)) if use_cjk else end
                 previous_start = start
                 if use_cjk:
@@ -1512,25 +1524,26 @@ class AlignmentService:
             return _fallback("insufficient normalized tokens")
 
         # --- Helper for N-Gram Logic ---
-        def _find_anchors(t_tokens, b_tokens, n_size, t_stride: int = 1):
-            # Build unique N-Grams from transcript (optionally strided for large CJK
-            # books to avoid ~5-6x peak RAM overhead while scanning book at stride 1
-            # so phase shifts never miss matches).
+        def _find_anchors(t_tokens, b_tokens, n_size):
+            # Build unique N-Grams from transcript at stride 1 so every true
+            # duplicate is rejected and phase-shifted noisy runs still match.
             _DUP = object()
+            sep = "\x1f" if use_cjk else "_"
             t_words = [x['word'] for x in t_tokens]
             b_words = [x['word'] for x in b_tokens]
             t_grams = {}
-            for i in range(0, len(t_tokens) - n_size + 1, t_stride):
-                key = "_".join(t_words[i:i + n_size])
+            for i in range(len(t_tokens) - n_size + 1):
+                key = sep.join(t_words[i:i + n_size])
                 t_grams[key] = _DUP if key in t_grams else t_tokens[i]
 
             unique_t = {k: v for k, v in t_grams.items() if v is not _DUP}
+            del t_grams
             if not unique_t:
                 return []
 
             b_grams = {}
             for i in range(len(b_tokens) - n_size + 1):
-                key = "_".join(b_words[i:i + n_size])
+                key = sep.join(b_words[i:i + n_size])
                 if key in unique_t:
                     b_grams[key] = _DUP if key in b_grams else b_tokens[i]
 
@@ -1547,10 +1560,7 @@ class AlignmentService:
             return found
 
         # 3. PASS 1: Global Search (N=12)
-        pass1_stride = 4 if (use_cjk and len(transcript_words) > 2000) else 1
-        anchors = _find_anchors(
-            transcript_words, book_words, n_size=_LEXICAL_ANCHOR_WORDS, t_stride=pass1_stride
-        )
+        anchors = _find_anchors(transcript_words, book_words, n_size=_LEXICAL_ANCHOR_WORDS)
 
         # Sort by character position
         anchors.sort(key=lambda x: x['char'])
@@ -1650,7 +1660,7 @@ class AlignmentService:
 
         # 4. PASS 2: Backfill Start (N=6) "Work Backwards"
         # If the first anchor is significantly into the book, try to recover the intro.
-        # Threshold: First anchor is > 1000 chars in AND > 30 seconds in
+        # Threshold: First anchor is > 1000 chars (> 300 for CJK) in AND > 30 seconds in
         # Skipped for the segmented path (issue #426 phase 2): `first['t_idx']` is
         # the anchor's position in audio-chronological order, not char order, so
         # for a segment placed late in the audio (e.g. front-matter narrated last)
@@ -1693,20 +1703,44 @@ class AlignmentService:
 
         # Thin character-dense CJK anchor maps to match English storage/cache
         # footprint while preserving first/last anchors and `t_idx` for slip checks.
-        if use_cjk and not use_segmented and len(valid_anchors) > 500:
-            span_chars = valid_anchors[-1]['char'] - valid_anchors[0]['char']
-            min_step = min(_CJK_ANCHOR_MIN_CHAR_STEP, max(1, span_chars // 100))
-            thinned = []
-            last_char = -min_step
-            for idx, anchor in enumerate(valid_anchors):
-                if idx == 0 or idx == len(valid_anchors) - 1 or (anchor['char'] - last_char) >= min_step:
-                    thinned.append({
-                        "ts": round(anchor['ts'], 3),
-                        "char": anchor['char'],
-                        "t_idx": anchor['t_idx'],
-                    })
-                    last_char = anchor['char']
-            valid_anchors = thinned
+        if use_cjk and len(valid_anchors) > 500:
+            def _thin_anchor_run(run: List[Dict], span_chars: int) -> List[Dict]:
+                if len(run) <= 2:
+                    return [
+                        {"ts": round(a['ts'], 3), "char": a['char'], "t_idx": a['t_idx']}
+                        for a in run
+                    ]
+                min_step = min(_CJK_ANCHOR_MIN_CHAR_STEP, max(1, span_chars // 100))
+                thinned_run = []
+                last_char = -min_step
+                for idx, anchor in enumerate(run):
+                    if idx == 0 or idx == len(run) - 1 or (anchor['char'] - last_char) >= min_step:
+                        thinned_run.append({
+                            "ts": round(anchor['ts'], 3),
+                            "char": anchor['char'],
+                            "t_idx": anchor['t_idx'],
+                        })
+                        last_char = anchor['char']
+                return thinned_run
+
+            if use_segmented and map_segments:
+                segs_by_char = sorted(map_segments, key=lambda seg: seg.char_start)
+                thinned = []
+                seg_idx = 0
+                seg_run: List[Dict] = []
+                for anchor in valid_anchors:
+                    while seg_idx < len(segs_by_char) and anchor['char'] >= segs_by_char[seg_idx].char_end:
+                        if seg_run:
+                            thinned.extend(_thin_anchor_run(seg_run, seg_run[-1]['char'] - seg_run[0]['char']))
+                            seg_run = []
+                        seg_idx += 1
+                    seg_run.append(anchor)
+                if seg_run:
+                    thinned.extend(_thin_anchor_run(seg_run, seg_run[-1]['char'] - seg_run[0]['char']))
+                valid_anchors = thinned
+            else:
+                span_chars = valid_anchors[-1]['char'] - valid_anchors[0]['char']
+                valid_anchors = _thin_anchor_run(valid_anchors, span_chars)
 
         if use_segmented:
             # No global 0.0/end_ts padding here: those force a single flat-map
@@ -1731,10 +1765,17 @@ class AlignmentService:
             if last['char'] < len(full_text):
                 # Guard against trailing empty segments or overlapping timestamps
                 # with end < last['ts'] causing a backwards jump.
-                seg_end = max(
-                    (float(s.get('end', 0.0) or 0.0) for s in segments if (s.get('text') or '').strip()),
-                    default=last['ts'],
-                )
+                finite_ends = []
+                for s in segments:
+                    if not (s.get('text') or '').strip():
+                        continue
+                    try:
+                        val = float(s.get('end', 0.0) or 0.0)
+                    except (TypeError, ValueError):
+                        continue
+                    if math.isfinite(val):
+                        finite_ends.append(val)
+                seg_end = max(finite_ends, default=last['ts'])
                 end_ts = max(last['ts'], seg_end)
                 final_map.append({"char": len(full_text), "ts": end_ts})
 
@@ -1871,6 +1912,36 @@ class AlignmentService:
                 samples.append(chunk)
         return samples
 
+    def _cjk_text_overlap(
+        self, transcript_text: str, content_text: str,
+        diagnostics: Optional[Dict] = None, ngram: int = 4, samples: int = 200,
+    ) -> float:
+        """Sampled character n-gram overlap for CJK recovery content proof."""
+        compact_t = compact_nfkc(self.polisher.normalize(transcript_text))
+        compact_b = compact_nfkc(self.polisher.normalize(content_text))
+        if diagnostics is not None:
+            diagnostics.update(transcript_tokens=len(compact_t), ebook_tokens=len(compact_b))
+        if len(compact_t) < ngram or len(compact_b) < ngram:
+            return 1.0
+        t_grams = char_ngrams_from_compact(compact_t, n=ngram)
+        max_offset = len(compact_b) - ngram
+        sample_count = min(samples, max_offset + 1)
+        if sample_count <= 1:
+            offsets = [0]
+        else:
+            offsets = [max_offset * i // (sample_count - 1) for i in range(sample_count)]
+        matches = [compact_b[offset:offset + ngram] in t_grams for offset in offsets]
+        matched = sum(matches)
+        if diagnostics is not None:
+            regions = [[] for _ in range(4)]
+            for offset, match in zip(offsets, matches):
+                regions[min(3, offset * 4 // (max_offset + 1))].append(match)
+            diagnostics.update(
+                sampled=len(offsets), matched=matched,
+                quartiles=[sum(region) / len(region) if region else None for region in regions],
+            )
+        return matched / len(offsets)
+
     def _verify_content_match(self, segments: List[Dict], full_text: str, abs_id: str = None,
                               raise_on_mismatch: bool = False,
                               require_lexical_overlap: bool = False) -> bool:
@@ -1898,11 +1969,16 @@ class AlignmentService:
             if not segments or not full_text:
                 raise ContentMatchRejected("Recovery content proof is unavailable")
             transcript_text = " ".join((s.get("text") or "").strip() for s in segments).strip()
+            clean_book = full_text.replace(INLINE_TEXT_JOINER, "")
             diagnostics = {}
-            overlap = map_quality.transcript_text_overlap(
-                transcript_text, full_text.replace(INLINE_TEXT_JOINER, ""),
-                diagnostics=diagnostics,
-            )
+            if is_cjk_dominant(transcript_text) or is_cjk_dominant(clean_book):
+                overlap = self._cjk_text_overlap(
+                    transcript_text, clean_book, diagnostics=diagnostics,
+                )
+            else:
+                overlap = map_quality.transcript_text_overlap(
+                    transcript_text, clean_book, diagnostics=diagnostics,
+                )
             if diagnostics.get("sampled", 0) <= 0 or overlap < 0.25:
                 reason = (
                     f"Recovery content proof failed for {abs_id or '?'} "

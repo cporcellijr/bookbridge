@@ -824,7 +824,7 @@ class SmilExtractor:
             if isinstance(node, NavigableString):
                 if type(node) in string_types and node.strip():
                     pieces.append(node.strip())
-            elif isinstance(node, Tag) and node.name not in {'rt', 'rp'} and node.get('id') not in nested_ids:
+            elif isinstance(node, Tag) and (node.name or '').lower() not in {'rt', 'rp'} and node.get('id') not in nested_ids:
                 stack.extend(reversed(node.contents))
         return pieces
 
