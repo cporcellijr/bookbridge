@@ -7,6 +7,7 @@ and storing the results in the database.
 import bisect
 import json
 import logging
+import threading
 import math
 import os
 import re
@@ -191,6 +192,26 @@ class AlignmentService:
         # Lazily-built CTC forced aligner (holds a heavy cached model). Only ever
         # instantiated on the -ctc image when CTC alignment is requested.
         self._forced_aligner = None
+        self._forced_aligner_lock = threading.RLock()
+
+    def _get_forced_aligner_lock(self) -> threading.RLock:
+        lock = getattr(self, "_forced_aligner_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._forced_aligner_lock = lock
+        return lock
+
+    def release_forced_aligner(self) -> None:
+        """Free the lazily-loaded CTC aligner weights once alignment finishes."""
+        with self._get_forced_aligner_lock():
+            aligner = self._forced_aligner
+            if aligner is not None:
+                if hasattr(aligner, "release"):
+                    try:
+                        aligner.release()
+                    except Exception as e:
+                        logger.debug("Forced aligner release failed: %s", e, exc_info=True)
+                self._forced_aligner = None
 
     def _ollama_ready(self) -> bool:
         client = self.ollama_client
@@ -501,8 +522,9 @@ class AlignmentService:
                 )
                 return False
 
-        if type(self._forced_aligner) is not aligner_cls:
-            self._forced_aligner = aligner_cls()
+        # Aligner instantiation, model pass, and weight release are serialized
+        # under `_forced_aligner_lock` so concurrent callers cannot clobber or
+        # release each other's active aligner instance.
 
         text_range = self._ctc_text_range(abs_id, ebook_text, spine_chapters)
         # An existing lexical map lets the aligner chunk a long book (its char->ts
@@ -547,41 +569,47 @@ class AlignmentService:
         # are handed to `align` so the model runs only once. A book the search cannot
         # vouch for falls back to the transcription pipeline (see `_search_prior`).
         precomputed = None
-        if (boundaries is None and spine_chapters
-                and not (audio_duration and audio_duration > 0
-                         and self._forced_aligner.can_single_pass(
-                             audio_duration, ebook_text, text_range=text_range,
-                             exclude_spans=exclude_spans))):
-            precomputed = self._forced_aligner.emissions_for(audio_path, progress_callback=audio_progress)
-            if precomputed is None:
-                return False
-            search_prior = self._search_prior(abs_id, precomputed, ebook_text, spine_chapters)
-            if search_prior is None:
-                return False
-            boundaries, text_range, exclude_spans = search_prior
+        with self._get_forced_aligner_lock():
+            if type(self._forced_aligner) is not aligner_cls:
+                self._forced_aligner = aligner_cls()
+            try:
+                if (boundaries is None and spine_chapters
+                        and not (audio_duration and audio_duration > 0
+                                 and self._forced_aligner.can_single_pass(
+                                     audio_duration, ebook_text, text_range=text_range,
+                                     exclude_spans=exclude_spans))):
+                    precomputed = self._forced_aligner.emissions_for(audio_path, progress_callback=audio_progress)
+                    if precomputed is None:
+                        return False
+                    search_prior = self._search_prior(abs_id, precomputed, ebook_text, spine_chapters)
+                    if search_prior is None:
+                        return False
+                    boundaries, text_range, exclude_spans = search_prior
 
-        # Decode-free pre-flight (issue #426 phase 3): when there is no chunking
-        # prior, `align()` would decode the whole file only to then discover the
-        # pass is too large and bail — audio duration and token count are both known
-        # without decoding, so the doomed run is refused here instead. `boundaries`
-        # is the same chunking prior `align()` itself would consult below.
-        if (boundaries is None and audio_duration and audio_duration > 0
-                and not self._forced_aligner.can_single_pass(
-                    audio_duration, ebook_text, text_range=text_range, exclude_spans=exclude_spans)):
-            logger.info(
-                "⚙️ CTC: skipping the decode for %s — no chunking prior and the book is "
-                "too large for a single pass",
-                abs_id,
-            )
-            return False
+                # Decode-free pre-flight (issue #426 phase 3): when there is no chunking
+                # prior, `align()` would decode the whole file only to then discover the
+                # pass is too large and bail — audio duration and token count are both known
+                # without decoding, so the doomed run is refused here instead. `boundaries`
+                # is the same chunking prior `align()` itself would consult below.
+                if (boundaries is None and audio_duration and audio_duration > 0
+                        and not self._forced_aligner.can_single_pass(
+                            audio_duration, ebook_text, text_range=text_range, exclude_spans=exclude_spans)):
+                    logger.info(
+                        "⚙️ CTC: skipping the decode for %s — no chunking prior and the book is "
+                        "too large for a single pass",
+                        abs_id,
+                    )
+                    return False
 
-        align_kwargs = {"text_range": text_range, "boundaries": boundaries,
-                        "exclude_spans": exclude_spans}
-        if precomputed is not None:
-            align_kwargs["precomputed"] = precomputed
-        elif audio_progress is not None:
-            align_kwargs["progress_callback"] = audio_progress
-        alignment_map = self._forced_aligner.align(audio_path, ebook_text, **align_kwargs)
+                align_kwargs = {"text_range": text_range, "boundaries": boundaries,
+                                "exclude_spans": exclude_spans}
+                if precomputed is not None:
+                    align_kwargs["precomputed"] = precomputed
+                elif audio_progress is not None:
+                    align_kwargs["progress_callback"] = audio_progress
+                alignment_map = self._forced_aligner.align(audio_path, ebook_text, **align_kwargs)
+            finally:
+                self.release_forced_aligner()
         if not alignment_map or len(alignment_map) < 2:
             logger.warning(f"⚠️ CTC alignment produced no usable map for {abs_id}")
             return False

@@ -1,6 +1,40 @@
 """C04 helpers extracted from web_server with no behavior change."""
 
+import atexit
+import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from importlib import import_module
+
+_BG_EXECUTOR_LOCK = threading.Lock()
+_BG_EXECUTOR: ThreadPoolExecutor | None = None
+
+
+def _shutdown_background_executor() -> None:
+    global _BG_EXECUTOR
+    with _BG_EXECUTOR_LOCK:
+        ex = _BG_EXECUTOR
+        _BG_EXECUTOR = None
+    if ex is not None:
+        try:
+            ex.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+
+
+atexit.register(_shutdown_background_executor)
+
+
+def _get_background_executor() -> ThreadPoolExecutor:
+    global _BG_EXECUTOR
+    with _BG_EXECUTOR_LOCK:
+        if _BG_EXECUTOR is None:
+            try:
+                limit = max(1, int(os.environ.get("BOOKBRIDGE_MAX_BACKGROUND_THREADS", "4") or 4))
+            except (TypeError, ValueError):
+                limit = 4
+            _BG_EXECUTOR = ThreadPoolExecutor(max_workers=limit, thread_name_prefix="bg-task")
+        return _BG_EXECUTOR
 
 _WEB_MODULE = None
 
@@ -128,7 +162,7 @@ def _spawn_user_background(fn, *args, label="background"):
             finish_visible_batch()
 
     try:
-        web.threading.Thread(target=runner, daemon=True, name=label).start()
+        _get_background_executor().submit(runner)
     except Exception:
         finish_visible_batch()
         raise
