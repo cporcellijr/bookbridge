@@ -8,6 +8,8 @@ All notable changes to BookBridge will be documented in this file.
 
 ### Added
 
+- **Japanese and Chinese books align.** Read-along EPUBs and transcribed audiobooks in Japanese or Chinese now pass read-along validation and get a word-anchored alignment map instead of falling back to transcription or a rough estimate. Ruby annotations (furigana) are left out of the book text, and slower narration fits per chapter. Contributed by [@poife](https://github.com/poife) in #666.
+
 - **Choose which BookOrbit libraries find new books.** In Account → Integrations, enter the library IDs you want BookBridge to search and watch. Leave the field blank to use all accessible libraries. Continue Reading, Continue Listening and Up Next respect the filter. Existing mappings and the books you explicitly request remain available. (#664)
 
 - **Sync Kindle highlights and notes.** In Account → Integrations, turn on Sync Kindle highlights and notes to exchange highlights (and their attached notes on creation) between BookBridge and linked Send to Kindle documents. Deletions sync both ways. New Kindle highlights are yellow; edits to existing notes from other readers are not pushed yet.
