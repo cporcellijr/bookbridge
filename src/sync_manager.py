@@ -6710,6 +6710,13 @@ class SyncManager:
                             continue
                         if init_followers_only and not is_follower:
                             continue
+                        if client_name in failed_reads:
+                            logger.warning(
+                                f"⚠️ '{abs_id}' '{title_snip}' Skipping '{client_name}' write — "
+                                f"state read failed this cycle (avoiding blind overwrite without CAS/completion guard)"
+                            )
+                            results[client_name] = SyncResult(None, False)
+                            continue
                         if is_follower:
                             # Its state is a placeholder, not a prior read to reuse.
                             client_state = None

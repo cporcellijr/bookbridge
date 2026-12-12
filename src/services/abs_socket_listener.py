@@ -531,6 +531,12 @@ class ABSSocketListener:
                         break
                     sio = self._sio
                 sio.connect(connect_url, **connect_kwargs)
+                if self._debounce_stop_event.is_set():
+                    try:
+                        sio.disconnect()
+                    except Exception:
+                        pass
+                    break
                 sio.wait()
             except Exception as e:
                 logger.error(f"❌ ABS Socket.IO: Connection error — {e}", exc_info=True)
