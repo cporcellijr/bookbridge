@@ -23,7 +23,7 @@ from src.services import map_quality
 from src.services.segment_fit import Segment, fit_segments, select_anchors
 from src.utils.config_loader import env_truthy
 from src.utils.ebook_utils import INLINE_TEXT_JOINER, LRUCache
-from src.utils.polisher import Polisher
+from src.utils.polisher import Polisher, is_cjk_dominant
 from src.utils.logging_utils import time_execution
 from src.utils.transcriber import TranscriptionCancelled
 
@@ -1328,7 +1328,7 @@ class AlignmentService:
         alignment_map, _method, _map_segments = self._generate_alignment_map_with_method(segments, full_text)
         return alignment_map
 
-    def _timed_segment_tokens(self, segment: Dict) -> List[Dict]:
+    def _timed_segment_tokens(self, segment: Dict, use_cjk: bool = False) -> List[Dict]:
         """Use word timing only when it covers the segment text in order."""
         words = segment.get('words')
         if not isinstance(words, list) or not words:
@@ -1343,15 +1343,26 @@ class AlignmentService:
                         or end > float(segment['end'])):
                     return []
                 previous_start = start
-                raw_words = word['word'].split()
-                for raw in raw_words:
-                    norm = self.polisher.normalize(raw)
-                    if norm:
-                        tokens.append({'word': norm, 'ts': start})
+                if use_cjk:
+                    sub_tokens = self.polisher.tokenize_cjk(word['word'])
+                    if sub_tokens:
+                        span = max(0.0, end - start)
+                        step = span / len(sub_tokens)
+                        for idx, tok in enumerate(sub_tokens):
+                            tokens.append({'word': tok, 'ts': start + (idx * step)})
+                else:
+                    raw_words = word['word'].split()
+                    for raw in raw_words:
+                        norm = self.polisher.normalize(raw)
+                        if norm:
+                            tokens.append({'word': norm, 'ts': start})
         except (KeyError, TypeError, ValueError, AttributeError):
             return []
-        expected = [self.polisher.normalize(w) for w in segment['text'].split()]
-        if [t['word'] for t in tokens] != [w for w in expected if w]:
+        if use_cjk:
+            expected = self.polisher.tokenize_cjk(segment['text'])
+        else:
+            expected = [w for w in (self.polisher.normalize(w) for w in segment['text'].split()) if w]
+        if [t['word'] for t in tokens] != expected:
             return []
         return tokens
 
@@ -1403,15 +1414,30 @@ class AlignmentService:
             return _build_linear_fallback_map(reason), "linear", None
 
         # 1. Tokenize Transcript
+        use_cjk = is_cjk_dominant(full_text)
         transcript_words = []
         timed_word_count = 0
         for seg in segments:
-            timed_tokens = self._timed_segment_tokens(seg)
+            timed_tokens = self._timed_segment_tokens(seg, use_cjk=use_cjk)
             if timed_tokens:
                 for token in timed_tokens:
                     transcript_words.append({**token, 'orig_index': len(transcript_words)})
                 timed_word_count += len(timed_tokens)
                 continue
+            if use_cjk:
+                cjk_tokens = self.polisher.tokenize_cjk(seg['text'])
+                if not cjk_tokens:
+                    continue
+                duration = max(0.0, seg['end'] - seg['start'])
+                per_token = duration / len(cjk_tokens)
+                for i, tok in enumerate(cjk_tokens):
+                    transcript_words.append({
+                        "word": tok,
+                        "ts": seg['start'] + (i * per_token),
+                        "orig_index": len(transcript_words)
+                    })
+                continue
+
             raw_words = seg['text'].split()
             if not raw_words: continue
             
@@ -1432,15 +1458,23 @@ class AlignmentService:
 
         # 2. Tokenize Book
         book_words = []
-        for match in re.finditer(r'\S+', full_text):
-            raw_w = match.group()
-            norm = self.polisher.normalize(raw_w)
-            if not norm: continue
-            book_words.append({
-                "word": norm,
-                "char": match.start(),
-                "orig_index": len(book_words)
-            })
+        if use_cjk:
+            for tok, char_idx in self.polisher.tokenize_cjk_with_offsets(full_text):
+                book_words.append({
+                    "word": tok,
+                    "char": char_idx,
+                    "orig_index": len(book_words)
+                })
+        else:
+            for match in re.finditer(r'\S+', full_text):
+                raw_w = match.group()
+                norm = self.polisher.normalize(raw_w)
+                if not norm: continue
+                book_words.append({
+                    "word": norm,
+                    "char": match.start(),
+                    "orig_index": len(book_words)
+                })
 
         if not transcript_words or not book_words:
             return _fallback("insufficient normalized tokens")
