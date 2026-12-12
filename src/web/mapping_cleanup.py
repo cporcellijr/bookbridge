@@ -10,7 +10,7 @@ def _web_server():
     return import_module("src.web_server")
 
 
-def cleanup_mapping_resources(book, defer_audio_cache: bool = False):
+def cleanup_mapping_resources(book, defer_audio_cache: bool = False, user_id: int | None = None):
     """Delete external artifacts and membership data for a mapped book."""
     web = _web_server()
     if not book:
@@ -105,7 +105,9 @@ def cleanup_mapping_resources(book, defer_audio_cache: bool = False):
     # fresh book's empty state (#358). This applies to every sync mode — it was
     # previously done for ebook-only mappings alone.
     try:
-        docs_deleted, progress_deleted = web.database_service.delete_kosync_data_for_book(book.abs_id)
+        docs_deleted, progress_deleted = web.database_service.delete_kosync_data_for_book(
+            book.abs_id, kosync_doc_id=getattr(book, 'kosync_doc_id', None), user_id=user_id
+        )
         # Nor the devices' last reports: Delete Mapping has unlinked the book's hashes by now.
         web.database_service.delete_unlinked_kosync_device_reports()
         if docs_deleted or progress_deleted:

@@ -738,6 +738,7 @@ class TestDatabaseServiceIntegration(unittest.TestCase):
             'user_books': 1,
             'user_bookfusion_links': 1,
             'user_kindle_links': 0,
+            'user_bookorbit_links': 0,
             'kosync_documents': 1,
         })
         with self.db_service.get_session() as session:
