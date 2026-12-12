@@ -960,8 +960,7 @@ class BooksMixin:
             logger.debug("No duplicate mapping to absorb for '%s'", keep_abs_id)
             return None
 
-        self.migrate_book_data(stale_abs_id, keep_abs_id)
-        self.delete_book(stale_abs_id)
+        self.migrate_book_data(stale_abs_id, keep_abs_id, delete_source=True)
         logger.info(
             "🔗 Absorbed duplicate mapping '%s' into '%s'", stale_abs_id, keep_abs_id
         )
@@ -983,6 +982,9 @@ class BooksMixin:
                 UserBookFusionLink.abs_id == abs_id
             ).delete(synchronize_session=False)
             session.query(UserKindleLink).filter(UserKindleLink.abs_id == abs_id).delete(synchronize_session=False)
+            session.query(UserBookOrbitLink).filter(
+                UserBookOrbitLink.abs_id == abs_id
+            ).delete(synchronize_session=False)
             session.query(UserBook).filter(
                 UserBook.abs_id == abs_id
             ).delete(synchronize_session=False)
@@ -1027,6 +1029,9 @@ class BooksMixin:
             kindle_links = session.query(UserKindleLink).filter(
                 ~UserKindleLink.abs_id.in_(valid_book_ids)
             ).delete(synchronize_session=False)
+            bookorbit_links = session.query(UserBookOrbitLink).filter(
+                ~UserBookOrbitLink.abs_id.in_(valid_book_ids)
+            ).delete(synchronize_session=False)
             kosync_links = session.query(KosyncDocument).filter(
                 KosyncDocument.linked_abs_id.isnot(None),
                 ~KosyncDocument.linked_abs_id.in_(valid_book_ids),
@@ -1035,6 +1040,7 @@ class BooksMixin:
                 "user_books": int(user_book_links or 0),
                 "user_bookfusion_links": int(bookfusion_links or 0),
                 "user_kindle_links": int(kindle_links or 0),
+                "user_bookorbit_links": int(bookorbit_links or 0),
                 "kosync_documents": int(kosync_links or 0),
             }
 

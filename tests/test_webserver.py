@@ -795,9 +795,10 @@ class CleanFlaskIntegrationTest(unittest.TestCase):
             self.assertEqual(saved_book.abs_ebook_item_id, 'abs-ebook-123')
             self.mock_database_service.migrate_book_data.assert_called_once_with(
                 'ebook-abs-ebook-kosy',
-                'abs-ebook-123'
+                'abs-ebook-123',
+                delete_source=True,
             )
-            self.mock_database_service.delete_book.assert_called_once_with('ebook-abs-ebook-kosy')
+            self.mock_database_service.delete_book.assert_not_called()
         finally:
             src.web_server.get_kosync_id_for_ebook = original_get_kosync
 
