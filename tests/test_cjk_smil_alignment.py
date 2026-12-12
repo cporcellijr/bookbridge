@@ -638,8 +638,9 @@ def test_find_time_for_text_avoids_short_window_hijack_and_normalizes_punctuatio
     ]
     transcript_file.write_text(json.dumps(segments, ensure_ascii=False), encoding="utf-8")
 
-    # Must match the real passage around 60s, not the trailing "いた。" at 120s
-    ts = transcriber.find_time_for_text(str(transcript_file), "早朝の港町には白い霧が静かに立ち込めていた")
+    # 1-char ASR variation ('こ' vs '込') makes window 1 score ~95.2%, so an unguarded
+    # partial_ratio would let the trailing "いた。" (100% substring) hijack the match at 120s.
+    ts = transcriber.find_time_for_text(str(transcript_file), "早朝の港町には白い霧が静かに立ちこめていた")
     assert ts is not None
     assert 30.0 <= ts <= 70.0
 
@@ -705,33 +706,38 @@ def test_timed_segment_tokens_clamps_end_overhang_and_rejects_malformed_bounds()
 def test_find_anchors_stride1_rejects_teaser_duplicates_and_matches_phase_shifted_cjk():
     service = _make_alignment_service()
 
-    # Build > 2,100 tokens with a repeated 12-char phrase at two non-multiple-of-4 offsets
+    # Place `repeated` at char 0 (before any other anchors) so a leaked 0.0s teaser anchor
+    # would survive monotonic LIS (0.0 < 105.0) if duplicate rejection were broken.
     repeated = "古い灯台の白い階段を登る"
     sentences = [
         f"第{i + 1}話：" + JAPANESE_SENTENCES[i % len(JAPANESE_SENTENCES)]
         for i in range(90)
     ]
-    ebook_text = "".join(sentences[:45]) + repeated + "".join(sentences[45:])
-    # Insert the exact same phrase once early in the transcript (teaser) and once in body
+    ebook_text = repeated + "".join(sentences)
+    # 14-token teaser + unmatched filler segments shift body_segs by a non-multiple of 4
     teaser_seg = {"start": 0.0, "end": 2.0, "text": "予告：" + repeated}
+    filler_segs = [
+        {"start": 5.0 + i * 5.0, "end": 5.0 + (i + 1) * 5.0, "text": UNRELATED_JAPANESE_SENTENCES[i % len(UNRELATED_JAPANESE_SENTENCES)]}
+        for i in range(18)
+    ]
+    real_rep_seg = {"start": 100.0, "end": 103.0, "text": repeated}
     body_segs = [
-        {"start": 5.0 + i * 5.0, "end": 5.0 + (i + 1) * 5.0, "text": sent}
-        for i, sent in enumerate(sentences[:45])
-    ] + [
-        {"start": 230.0, "end": 233.0, "text": repeated},
-    ] + [
-        {"start": 235.0 + i * 5.0, "end": 235.0 + (i + 1) * 5.0, "text": sent}
-        for i, sent in enumerate(sentences[45:])
+        {"start": 105.0 + i * 5.0, "end": 105.0 + (i + 1) * 5.0, "text": sent}
+        for i, sent in enumerate(sentences)
     ]
     alignment_map, method, _ = service._generate_alignment_map_with_method(
-        [teaser_seg] + body_segs, ebook_text
+        [teaser_seg] + filler_segs + [real_rep_seg] + body_segs, ebook_text
     )
     assert method == "lexical"
-    rep_char = ebook_text.index(repeated)
-    # The repeated phrase must NOT anchor to the 0.0s teaser
-    near_rep = [pt for pt in alignment_map if abs(pt["char"] - rep_char) <= 15]
-    assert near_rep
-    assert all(pt["ts"] > 100.0 for pt in near_rep)
+    # Phase-shifted body sentences must still anchor cleanly across the whole book
+    assert len(alignment_map) > 50
+    # The repeated phrase at char 0 must NOT anchor to the 0.0s teaser (excluding forced start=0 if added)
+    matched_near_start = [pt for pt in alignment_map if pt["char"] <= len(repeated) and pt["ts"] > 0.0]
+    assert all(pt["ts"] >= 100.0 for pt in matched_near_start)
+    # Specifically, the first real anchor after char 0 must be at >= 100s (not 0.0s..5.0s from teaser)
+    first_body_anchors = [pt for pt in alignment_map if 0 < pt["char"] < 100]
+    assert first_body_anchors
+    assert all(pt["ts"] >= 100.0 for pt in first_body_anchors)
 
 
 def test_segmented_cjk_map_thins_anchors_per_segment(monkeypatch):
