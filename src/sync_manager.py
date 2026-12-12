@@ -2073,7 +2073,15 @@ class SyncManager:
                 if hasattr(self.database_service, "get_all_jobs"):
                     try:
                         for job in self.database_service.get_all_jobs() or []:
-                            if getattr(job, "abs_id", None):
+                            if not getattr(job, "abs_id", None):
+                                continue
+                            progress = getattr(job, "progress", 0.0)
+                            lease_id = getattr(job, "lease_id", None)
+                            try:
+                                is_incomplete = progress is None or float(progress) < 1.0
+                            except (TypeError, ValueError):
+                                is_incomplete = True
+                            if lease_id or is_incomplete:
                                 pending_job_spellings.update(cache_dir_spellings(job.abs_id))
                     except Exception as e:
                         jobs_loaded = False
@@ -6691,13 +6699,6 @@ class SyncManager:
                     try:
                         if client_name in ('StoryGraph', 'Hardcover', 'Goodreads', 'Fable'):
                             # Driven by the idle-cooldown handlers, not the dispatch loop.
-                            continue
-                        if client_name in failed_reads:
-                            logger.warning(
-                                f"⚠️ '{abs_id}' '{title_snip}' Skipping '{client_name}' write — "
-                                f"state read failed this cycle (avoiding blind overwrite without CAS/completion guard)"
-                            )
-                            results[client_name] = SyncResult(None, False)
                             continue
                         client_state = config.get(client_name)
                         is_follower = bool(client_state and client_state.follower_only)

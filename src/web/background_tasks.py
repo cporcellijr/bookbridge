@@ -1,5 +1,6 @@
 """C04 helpers extracted from web_server with no behavior change."""
 
+import atexit
 import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -7,6 +8,21 @@ from importlib import import_module
 
 _BG_EXECUTOR_LOCK = threading.Lock()
 _BG_EXECUTOR: ThreadPoolExecutor | None = None
+
+
+def _shutdown_background_executor() -> None:
+    global _BG_EXECUTOR
+    with _BG_EXECUTOR_LOCK:
+        ex = _BG_EXECUTOR
+        _BG_EXECUTOR = None
+    if ex is not None:
+        try:
+            ex.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+
+
+atexit.register(_shutdown_background_executor)
 
 
 def _get_background_executor() -> ThreadPoolExecutor:
