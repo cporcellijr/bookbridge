@@ -85,7 +85,10 @@ class TestBatchClaimsForUser(unittest.TestCase):
 
         tok = ws.set_current_user_id(7)
         try:
+            # The reader's BookOrbit library filter is tested on its own; without this the
+            # test depends on another file leaving a client container behind.
             with patch.object(ws, "database_service", db), \
+                 patch("src.web.shelf_watch_service.bookorbit_queue_library_status", return_value="allowed"), \
                  patch.object(ws, "_create_or_update_library_audio_mapping",
                               return_value=(fake_saved, None, None)) as mapping_mock:
                 ws._process_batch_queue([item])

@@ -4,10 +4,23 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from src.services import write_tracker
 from src.sync_clients.sync_client_interface import LocatorResult, ServiceState
 from src.sync_manager import SyncManager
+
+
+@pytest.fixture(autouse=True)
+def _no_recorded_writes():
+    """Leader selection reads the process-wide write tracker: start without another file's writes."""
+    saved = dict(write_tracker._recent_writes)
+    write_tracker._recent_writes.clear()
+    yield
+    write_tracker._recent_writes.clear()
+    write_tracker._recent_writes.update(saved)
 
 
 def _state(current: dict) -> ServiceState:
