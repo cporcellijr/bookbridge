@@ -610,8 +610,7 @@ def _upsert_storyteller_mapping(
 
     if migration_source_id and migration_source_id != saved_book.abs_id:
         try:
-            web.database_service.migrate_book_data(migration_source_id, saved_book.abs_id)
-            web.database_service.delete_book(migration_source_id)
+            web.database_service.migrate_book_data(migration_source_id, saved_book.abs_id, delete_source=True)
             web.logger.info(
                 "Match ebook-only create: migrated '%s' into '%s'",
                 web.sanitize_log_data(migration_source_id),

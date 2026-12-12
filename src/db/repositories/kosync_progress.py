@@ -233,7 +233,9 @@ class KoSyncProgressMixin:
 
             return True
 
-    def delete_kosync_data_for_book(self, abs_id: str) -> tuple[int, int]:
+    def delete_kosync_data_for_book(
+        self, abs_id: str, kosync_doc_id: str | None = None, user_id: int | None = None
+    ) -> tuple[int, int]:
         """Delete every KoSync document, per-user progress row and device report for a book.
 
         Called when a mapping is removed. KoSync progress must not outlive the
@@ -249,7 +251,7 @@ class KoSyncProgressMixin:
 
         with self.get_session() as session:
             self._mark_progress_written(session, abs_id)
-            hashes = {
+            candidates = {
                 row[0]
                 for row in session.query(KosyncDocument.document_hash)
                 .filter(KosyncDocument.linked_abs_id == abs_id)
@@ -257,10 +259,74 @@ class KoSyncProgressMixin:
                 if row[0]
             }
             book = session.query(Book).filter(Book.abs_id == abs_id).first()
-            if book and book.kosync_doc_id:
-                hashes.add(book.kosync_doc_id)
+            for extra_hash in (kosync_doc_id, book.kosync_doc_id if book else None):
+                if extra_hash:
+                    candidates.add(extra_hash)
+
+            hashes: set[str] = set()
+            for candidate_hash in candidates:
+                other_book = session.query(Book.abs_id).filter(
+                    Book.kosync_doc_id == candidate_hash, Book.abs_id != abs_id
+                ).first()
+                if other_book:
+                    session.query(KosyncDocument).filter(
+                        KosyncDocument.document_hash == candidate_hash,
+                        KosyncDocument.linked_abs_id == abs_id,
+                    ).update({KosyncDocument.linked_abs_id: other_book[0]}, synchronize_session=False)
+                    continue
+                other_doc = session.query(KosyncDocument.document_hash).filter(
+                    KosyncDocument.document_hash == candidate_hash,
+                    KosyncDocument.linked_abs_id.isnot(None),
+                    KosyncDocument.linked_abs_id != abs_id,
+                ).first()
+                if other_doc:
+                    continue
+                hashes.add(candidate_hash)
+
             if not hashes:
                 return 0, 0
+
+            if user_id is not None:
+                progress_deleted = (
+                    session.query(KosyncUserProgress)
+                    .filter(
+                        KosyncUserProgress.document_hash.in_(hashes),
+                        KosyncUserProgress.user_id == user_id,
+                    )
+                    .delete(synchronize_session=False)
+                )
+                remaining_progress_hashes = {
+                    row[0]
+                    for row in session.query(KosyncUserProgress.document_hash)
+                    .filter(
+                        KosyncUserProgress.document_hash.in_(hashes),
+                        KosyncUserProgress.user_id != user_id,
+                    )
+                    .all()
+                }
+                foreign_doc_hashes = {
+                    row[0]
+                    for row in session.query(KosyncDocument.document_hash)
+                    .filter(
+                        KosyncDocument.document_hash.in_(hashes),
+                        KosyncDocument.user_id.isnot(None),
+                        KosyncDocument.user_id != user_id,
+                    )
+                    .all()
+                }
+                doc_hashes_to_delete = hashes - remaining_progress_hashes - foreign_doc_hashes
+                if doc_hashes_to_delete:
+                    session.query(KosyncDeviceReport).filter(
+                        KosyncDeviceReport.document_hash.in_(doc_hashes_to_delete)
+                    ).delete(synchronize_session=False)
+                    documents_deleted = (
+                        session.query(KosyncDocument)
+                        .filter(KosyncDocument.document_hash.in_(doc_hashes_to_delete))
+                        .delete(synchronize_session=False)
+                    )
+                else:
+                    documents_deleted = 0
+                return int(documents_deleted or 0), int(progress_deleted or 0)
 
             progress_deleted = (
                 session.query(KosyncUserProgress)

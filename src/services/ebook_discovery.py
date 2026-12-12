@@ -585,9 +585,19 @@ def _author_key(value):
     from rapidfuzz import utils
 
     decomposed = unicodedata.normalize("NFKD", value or "")
-    plain = "".join(char for char in decomposed if not unicodedata.combining(char))
+    plain = unicodedata.normalize(
+        "NFC",
+        "".join(
+            char for char in decomposed
+            if not unicodedata.combining(char) or char in ("\u3099", "\u309a")
+        ),
+    )
     processed = utils.default_process(plain)
-    return " ".join(sorted(processed.split())) if processed else ""
+    if not processed:
+        return ""
+    if any("\u3040" <= ch <= "\u9fff" for ch in processed):
+        return "".join(processed.split())
+    return " ".join(sorted(processed.split()))
 
 
 def _title_variants(service, title):

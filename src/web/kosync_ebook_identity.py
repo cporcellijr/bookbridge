@@ -107,12 +107,60 @@ def get_kosync_id_for_ebook(ebook_filename, booklore_id=None, original_filename=
 
     # Check the EPUB cache explicitly when LibraryService acquired a file outside /books.
     epub_cache = web.container.epub_cache_dir()
+    cached_path = None
+    expected_bo_hashes: dict[str, str] = {}
+    bookorbit_client = clients.bookorbit_client
+    if bookorbit_id and bookorbit_client and bookorbit_client.is_configured():
+        try:
+            detail = bookorbit_client.get_book_detail(bookorbit_id, force=True)
+            if isinstance(detail, dict):
+                for f_item in detail.get("files") or []:
+                    if isinstance(f_item, dict) and f_item.get("fileHash"):
+                        fname = f_item.get("filename") or f_item.get("fileName") or ""
+                        if fname:
+                            expected_bo_hashes[fname] = str(f_item["fileHash"]).strip().lower()
+        except Exception as e:
+            web.logger.debug("BookOrbit get_book_detail failed for cache revalidation (%s): %s", bookorbit_id, e)
+            expected_bo_hashes = {}
+
     for cache_filename in dict.fromkeys((ebook_filename, original_filename)):
         if not cache_filename:
             continue
-        cached_path = web.safe_cache_path(epub_cache, cache_filename)
-        if cached_path and cached_path.exists():
-            return web.container.ebook_parser().get_kosync_id(cached_path)
+        candidate_path = web.safe_cache_path(epub_cache, cache_filename)
+        if candidate_path is not None and cached_path is None:
+            cached_path = candidate_path
+        if candidate_path and candidate_path.exists():
+            parser = web.container.ebook_parser()
+            try:
+                local_kosync_id = parser.get_kosync_id(candidate_path)
+                expected_bo_hash = expected_bo_hashes.get(cache_filename)
+                if expected_bo_hash:
+                    if len(expected_bo_hash) == 32:
+                        # BookOrbit fileHash is always a 32-char KOReader partial content MD5,
+                        # even when BookBridge's KOSYNC_HASH_METHOD is "filename".
+                        content_fn = getattr(parser, "get_kosync_content_id", None)
+                        content_hash = content_fn(candidate_path) if callable(content_fn) else None
+                        local_hash = (
+                            content_hash if isinstance(content_hash, str) else (local_kosync_id or "")
+                        ).strip().lower()
+                    elif len(expected_bo_hash) == 64:
+                        import hashlib
+                        h = hashlib.sha256()
+                        with candidate_path.open("rb") as fh:
+                            for chunk in iter(lambda: fh.read(65536), b""):
+                                h.update(chunk)
+                        local_hash = h.hexdigest()
+                    else:
+                        local_hash = expected_bo_hash
+                    if local_hash != expected_bo_hash:
+                        web.logger.info(
+                            "♻️ Cached EPUB '%s' hash mismatch against BookOrbit (%s != %s); re-downloading",
+                            cache_filename, local_hash[:12], expected_bo_hash[:12],
+                        )
+                        continue
+            except FileNotFoundError:
+                continue
+            return local_kosync_id
 
     # On-demand fetching
     # 0. BookOrbit On-Demand — the library hosts the file via API even when the
@@ -133,12 +181,26 @@ def get_kosync_id_for_ebook(ebook_filename, booklore_id=None, original_filename=
                     if kosync_id:
                         web.logger.debug(f"🔍 Computed KOSync ID from BookOrbit download: '{kosync_id}'")
                         if cached_path:
+                            tmp_path = None
                             try:
+                                import os
+                                import tempfile
                                 if not epub_cache.exists():
                                     epub_cache.mkdir(parents=True, exist_ok=True)
-                                cached_path.write_bytes(content)
+                                with tempfile.NamedTemporaryFile(
+                                    dir=epub_cache, prefix=".tmp_epub_", suffix=".epub", delete=False
+                                ) as tmp_fh:
+                                    tmp_fh.write(content)
+                                    tmp_path = tmp_fh.name
+                                os.replace(tmp_path, cached_path)
+                                tmp_path = None
                                 web.logger.info(f"   ✅ Cached BookOrbit download to '{cached_path}'")
                             except Exception as cache_err:
+                                if tmp_path:
+                                    try:
+                                        os.unlink(tmp_path)
+                                    except OSError:
+                                        pass
                                 web.logger.warning(f"⚠️ Failed to cache BookOrbit download: {cache_err}", exc_info=True)
                         return kosync_id
         except Exception as e:
