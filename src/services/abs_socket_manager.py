@@ -167,7 +167,9 @@ class ABSSocketManager:
         global one.
         """
         global_server = os.environ.get("ABS_SERVER", "")
-        global_token = os.environ.get("ABS_KEY", "")
+        global_token = os.environ.get("ABS_KEY", "").strip()
+        if global_token.lower().startswith("bearer "):
+            global_token = global_token[7:].strip()
 
         targets: list[tuple] = []
         seen_tokens: set[str] = set()
@@ -224,7 +226,9 @@ class ABSSocketManager:
         abs_client = getattr(abs_sync, "abs_client", None)
         if not abs_client or not abs_client.is_configured():
             return None
-        token = resolve_setting(bundle.credentials, "ABS_KEY")
+        token = (resolve_setting(bundle.credentials, "ABS_KEY") or "").strip()
+        if token.lower().startswith("bearer "):
+            token = token[7:].strip()
         if not token:
             return None
         server = resolve_setting(bundle.credentials, "ABS_SERVER", os.environ.get("ABS_SERVER", ""))
@@ -430,7 +434,12 @@ class ABSSocketManager:
                 break
 
             elapsed = time.monotonic() - t0
-            if elapsed >= self._healthy_session_secs:
+            auth_ok_evt = getattr(listener, "_auth_ok_event", None)
+            was_healthy = (
+                elapsed >= self._healthy_session_secs
+                and (auth_ok_evt is None or auth_ok_evt.is_set())
+            )
+            if was_healthy:
                 backoff = self._restart_base_secs
             get_persistent_condition_logger().warn(
                 logger,

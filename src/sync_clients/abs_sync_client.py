@@ -422,7 +422,10 @@ class ABSSyncClient(SyncClient):
         if isinstance(abs_ok, dict) and abs_ok.get("success"):
             try:
                 from src.services.write_tracker import record_write
-                record_write('ABS', abs_id)
+                written_pct = 0.0 if adjusted_ts == 0.0 else None
+                if not isinstance(duration, bool) and isinstance(duration, (int, float)) and math.isfinite(duration) and duration > 0:
+                    written_pct = max(0.0, min(1.0, float(adjusted_ts) / float(duration)))
+                record_write('ABS', abs_id, pct=written_pct)
             except ImportError:
                 pass
         return abs_ok, adjusted_ts
