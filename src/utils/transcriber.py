@@ -26,7 +26,13 @@ from collections import OrderedDict
 
 from src.utils.logging_utils import sanitize_log_data, time_execution
 from src.utils.transcription_providers import get_transcription_provider
-from src.utils.polisher import Polisher, char_ngrams, is_cjk_dominant
+from src.utils.polisher import (
+    Polisher,
+    char_ngrams_from_compact,
+    compact_nfkc,
+    has_cjk_chars,
+    is_cjk_dominant,
+)
 from src.utils.storyteller_transcript import StorytellerTranscript
 from src.utils.file_transfers import (
     copy_file_to_path,
@@ -308,29 +314,43 @@ class AudioTranscriber:
         smil_text_raw = " ".join([s['text'] for s in smil_segments])
         smil_norm = self.polisher.normalize(smil_text_raw)
         
-        # Normalize a chunk of ebook text (first 50k chars to save time, or fully if small)
-        # Ideally, we used the full extracted text passed in.
-        ebook_norm = self.polisher.normalize(ebook_text[:max(len(ebook_text), len(smil_text_raw)*2)])
-        
+        ebook_norm = self.polisher.normalize(ebook_text)
+
         if not smil_norm:
             return False, 0.0
-            
+
         # Using simple token overlap ratio for speed
         # Levenshtein on huge strings is slow.
         if is_cjk_dominant(smil_norm) or is_cjk_dominant(ebook_norm):
-            smil_compact = re.sub(r"\s+", "", smil_norm)
-            ebook_compact = re.sub(r"\s+", "", ebook_norm)
-            ngram_size = min(4, len(smil_compact), len(ebook_compact)) if (smil_compact and ebook_compact) else 4
-            smil_tokens = char_ngrams(smil_norm, n=ngram_size)
-            ebook_tokens = char_ngrams(ebook_norm, n=ngram_size)
+            smil_compact = compact_nfkc(smil_norm)
+            ebook_compact = compact_nfkc(ebook_norm)
+            if not smil_compact or not ebook_compact:
+                return False, 0.0
+            # Reject trivially short CJK SMIL (< 4 chars) against a normal-sized book
+            # so 2-3 char common kana fragments cannot false-positive at 100%.
+            if len(smil_compact) < 4 and len(ebook_compact) >= 20:
+                return False, 0.0
+            ngram_size = min(4, len(smil_compact), len(ebook_compact))
+            ebook_ngrams = char_ngrams_from_compact(ebook_compact, n=ngram_size)
+            total_ngrams = len(smil_compact) - ngram_size + 1
+            if total_ngrams <= 0:
+                return False, 0.0
+            # Frequency-weighted containment prevents repeated boilerplate segments
+            # from being collapsed by set deduplication.
+            matched_ngrams = sum(
+                1 for i in range(total_ngrams)
+                if smil_compact[i:i + ngram_size] in ebook_ngrams
+            )
+            match_ratio = matched_ngrams / total_ngrams
         else:
             smil_tokens = set(smil_norm.split())
             ebook_tokens = set(ebook_norm.split())
 
-        common = smil_tokens.intersection(ebook_tokens)
-        if not smil_tokens: return False, 0.0
+            common = smil_tokens.intersection(ebook_tokens)
+            if not smil_tokens:
+                return False, 0.0
 
-        match_ratio = len(common) / len(smil_tokens)
+            match_ratio = len(common) / len(smil_tokens)
         
         # Acceptance Criteria: 
         # Must have significant text overlap (proving it aligns to THIS book)
@@ -1119,9 +1139,12 @@ class AudioTranscriber:
             if marker in lower_text:
                 return True
         
-        # Check word count (for unspaced CJK text, count CJK/word tokens instead)
-        if is_cjk_dominant(cleaned):
-            if len(self.polisher.tokenize_cjk(cleaned)) < min_word_count:
+        # Check word count (for text containing unspaced CJK, count CJK/word tokens
+        # consistently without a 30% dominance cliff; require >= min_word_count + 1
+        # on CJK-dominant text so 3-char chapter labels like "第一章" stay filtered).
+        if has_cjk_chars(cleaned):
+            min_cjk_tokens = min_word_count + 1 if is_cjk_dominant(cleaned) else min_word_count
+            if len(self.polisher.tokenize_cjk(cleaned)) < min_cjk_tokens:
                 return True
         else:
             words = cleaned.split()
@@ -1418,6 +1441,13 @@ class AudioTranscriber:
 
             best_match = None
             best_score = 0
+            cjk_search = is_cjk_dominant(clean_search)
+            search_key = compact_nfkc(clean_search) if cjk_search else clean_search
+
+            def _score_window(window_text: str) -> float:
+                if cjk_search:
+                    return fuzz.partial_ratio(search_key, compact_nfkc(window_text))
+                return fuzz.token_set_ratio(search_key, window_text)
 
             # First: search near hint if provided
             if hint_percentage is not None:
@@ -1427,7 +1457,7 @@ class AudioTranscriber:
                 nearby_windows = [w for w in windows if w['start'] >= hint_start and w['start'] <= hint_end]
 
                 for window in nearby_windows:
-                    score = fuzz.token_set_ratio(clean_search, window['text'])
+                    score = _score_window(window['text'])
                     if score > best_score:
                         best_score = score
                         best_match = window
@@ -1438,7 +1468,7 @@ class AudioTranscriber:
 
             # Second: search all windows
             for window in windows:
-                score = fuzz.token_set_ratio(clean_search, window['text'])
+                score = _score_window(window['text'])
                 if score > best_score:
                     best_score = score
                     best_match = window
