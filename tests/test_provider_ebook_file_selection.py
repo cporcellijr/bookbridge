@@ -221,7 +221,7 @@ def test_orbit_downloads_the_selected_file_even_after_primary_changes():
          patch.object(client, "_make_request", return_value=response()) as request:
         assert client.download_book(7, ebook_filename="readaloud.epub") == b"selected bytes"
     detail.assert_called_once_with(7, force=True, fresh_only=True)
-    request.assert_called_once_with("GET", "/api/v1/books/files/20/download")
+    request.assert_called_once_with("GET", "/api/v1/books/files/20/download", timeout=300, stream=True)
 
 
 def test_orbit_missing_selection_never_falls_back_to_primary():

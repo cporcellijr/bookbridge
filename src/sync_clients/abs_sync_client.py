@@ -1,3 +1,4 @@
+from dataclasses import replace
 import json
 import logging
 import math
@@ -17,6 +18,18 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 class ABSSyncClient(SyncClient):
+    abs_progress_offset: float = 0.0
+
+    @staticmethod
+    def _safe_positive_float(val) -> Optional[float]:
+        if isinstance(val, bool) or val is None:
+            return None
+        try:
+            f = float(val)
+            return f if math.isfinite(f) and f > 0 else None
+        except (TypeError, ValueError):
+            return None
+
     def __init__(self, abs_client: ABSClient, transcriber: AudioTranscriber, ebook_parser: EbookParser, alignment_service=None, database_service=None, user_id=None):
         super().__init__(ebook_parser)
         self.abs_client = abs_client
@@ -65,8 +78,32 @@ class ABSSyncClient(SyncClient):
             abs_duration = item_data.get('duration')
             # Note: Still need to convert to percentage using transcript
         else:
-            # A book missing from a successful bulk read has no progress (the per-book read would 404)
-            response = self.abs_client.get_progress(abs_id) if bulk_context is None else None
+            # A book missing from a successful bulk read has no progress (the per-book read would 404).
+            # When fetching individually, distinguish HTTP 404 (unstarted) from transport/server failures.
+            if bulk_context is None:
+                get_with_status = getattr(self.abs_client, 'get_progress_with_status', None)
+                fetched_with_status = False
+                if callable(get_with_status):
+                    pair = get_with_status(abs_id)
+                    if isinstance(pair, tuple) and len(pair) == 2:
+                        response, http_status = pair
+                        fetched_with_status = True
+                        if response is None and http_status != 404:
+                            logger.warning(
+                                "⚠️ ABS progress fetch failed for '%s' (status=%s); skipping cycle",
+                                abs_id, http_status,
+                            )
+                            return None
+                if not fetched_with_status:
+                    response = self.abs_client.get_progress(abs_id)
+            else:
+                response = None
+            if response is not None and not isinstance(response, dict):
+                logger.warning(
+                    "⚠️ ABS progress payload for '%s' is not a JSON object (%s); skipping cycle",
+                    abs_id, type(response).__name__,
+                )
+                return None
             abs_ts = response.get('currentTime') if response is not None else None
             abs_last_update = response.get('lastUpdate') if response is not None else None
             abs_finished = bool(response.get('isFinished')) if response is not None else False
@@ -103,10 +140,10 @@ class ABSSyncClient(SyncClient):
             pass
         
         # Get previous ABS state values
-        prev_abs_ts = prev_state.timestamp if prev_state else 0
-        prev_abs_pct = prev_state.percentage if prev_state else 0
+        prev_abs_ts = prev_state.timestamp if (prev_state and prev_state.timestamp is not None) else 0.0
+        prev_abs_pct = prev_state.percentage if (prev_state and prev_state.percentage is not None) else 0.0
         
-        delta = abs(abs_ts - prev_abs_ts) if abs_ts and prev_abs_ts else abs(abs_ts - prev_abs_ts) if abs_ts else 0
+        delta = abs(float(abs_ts) - float(prev_abs_ts))
 
         current = {'pct': abs_pct, 'ts': abs_ts}
         # ABS mediaProgress.lastUpdate (epoch ms) — the service's own
@@ -140,18 +177,11 @@ class ABSSyncClient(SyncClient):
         unparseable service value is always None: adopting it would zero the
         divisor and be far worse than the staleness it would fix.
         """
-        try:
-            candidate = float(service_duration)
-        except (TypeError, ValueError):
-            return None
-        if candidate <= 0:
+        candidate = cls._safe_positive_float(service_duration)
+        if candidate is None:
             return None
 
-        stored = book.duration if book else None
-        try:
-            stored = float(stored) if stored else 0.0
-        except (TypeError, ValueError):
-            stored = 0.0
+        stored = cls._safe_positive_float(book.duration if book else None) or 0.0
 
         if stored <= 0:
             return candidate
@@ -240,9 +270,9 @@ class ABSSyncClient(SyncClient):
             return None
             
         if book.transcript_file == "DB_MANAGED" and self.alignment_service:
-             # Just look a bit earlier?
              earlier_ts = max(0, abs_ts - 10)
-             return self.get_text_from_current_state(book, ServiceState({'ts': earlier_ts}))
+             earlier_state = replace(state, current={**state.current, 'ts': earlier_ts})
+             return self.get_text_from_current_state(book, earlier_state)
 
         return self.transcriber.get_previous_segment_text(book.transcript_file, abs_ts)
 
@@ -252,20 +282,6 @@ class ABSSyncClient(SyncClient):
             return SyncResult(None, False)
         primary = (getattr(book, "audio_source", None) or "ABS") == "ABS"
         book_title = book.abs_title or 'Unknown Book'
-        if request.locator_result.percentage == 0.0:
-            logger.info(f"🔄 '{book_title}' Locator percentage is 0.0% — Setting ABS progress to start of book")
-            result, final_ts = self._update_abs_progress_with_offset(item_id, 0.0)
-            updated_state = {
-                'ts': final_ts,
-                'pct': 0.0
-            }
-            return SyncResult(
-                final_ts,
-                result.get("success", False),
-                updated_state,
-                error_code=self._stale_item_error_code(item_id, result) if primary else None,
-            )
-
         # Route database-managed books to AlignmentService and legacy books to Transcriber.
         ts_for_text = None
 
@@ -273,7 +289,9 @@ class ABSSyncClient(SyncClient):
         # timeline (sync_manager's cross-format normalization) over re-deriving
         # one from the locator: it's the exact number the leader decision was
         # made on, and going back through the locator can only lose precision.
-        if (
+        if request.locator_result.percentage == 0.0:
+            ts_for_text = 0.0
+        elif (
             request.target_audio_ts is not None
             and math.isfinite(request.target_audio_ts)
             and request.target_audio_ts >= 0
@@ -302,33 +320,55 @@ class ABSSyncClient(SyncClient):
             )
         if ts_for_text is not None:
             response = self.abs_client.get_progress(item_id)
-            abs_ts = response.get('currentTime') if response is not None else None
-            if abs_ts is not None and ts_for_text < abs_ts and not request.allow_rewind:
-                logger.info(f"🔄 '{book_title}' Not updating ABS progress — target timestamp {ts_for_text:.2f}s is before current ABS position {abs_ts:.2f}s")
+            resp_dict = response if isinstance(response, dict) else None
+            effective_duration = (
+                self._safe_positive_float(resp_dict.get('duration') if resp_dict else None)
+                or self._safe_positive_float(getattr(book, 'duration', None))
+            )
+            abs_ts = None
+            if resp_dict is not None:
+                if resp_dict.get('isFinished') and not request.allow_rewind:
+                    fin_ts = effective_duration if effective_duration is not None else (resp_dict.get('currentTime') or 0.0)
+                    logger.info(f"🔄 '{book_title}' Not updating ABS progress — ABS marks book as finished")
+                    return SyncResult(fin_ts, True, {'ts': fin_ts, 'pct': 1.0}, skipped=True)
+                abs_ts = resp_dict.get('currentTime')
+                if resp_dict.get('isFinished') and effective_duration is not None:
+                    abs_ts = effective_duration
+            elif request.current_state is not None:
+                abs_ts = request.current_state.current.get('ts')
+
+            offset = float(getattr(self, 'abs_progress_offset', 0.0) or 0.0)
+            adjusted_target_ts = max(round(ts_for_text + offset, 2), 0.0)
+            if effective_duration is not None:
+                adjusted_target_ts = min(adjusted_target_ts, round(effective_duration, 2))
+
+            if abs_ts is not None and adjusted_target_ts < abs_ts and not request.allow_rewind:
+                logger.info(f"🔄 '{book_title}' Not updating ABS progress — target timestamp {adjusted_target_ts:.2f}s is before current ABS position {abs_ts:.2f}s")
                 return SyncResult(abs_ts, True, {
                     'ts': abs_ts,
-                    'pct': self._abs_to_percentage(abs_ts, book) or 0,
+                    'pct': self._abs_to_percentage(abs_ts, book, duration_override=effective_duration) or 0,
                 }, skipped=True)
-            if abs_ts is not None and ts_for_text < abs_ts and request.allow_rewind:
+            if abs_ts is not None and adjusted_target_ts < abs_ts and request.allow_rewind:
                 # Refusing a backward write is right for a stale position and wrong
                 # for a reader who deliberately went back. `allow_rewind` is set only
                 # where the bridge corroborated the rewind — the reader kept reading
                 # from the new point — so honouring it here is what stops the ebook
                 # side moving while ABS stays ahead (issue #215 / #391).
                 logger.info(
-                    f"↩️ '{book_title}' Writing ABS backward to {ts_for_text:.2f}s from "
+                    f"↩️ '{book_title}' Writing ABS backward to {adjusted_target_ts:.2f}s from "
                     f"{abs_ts:.2f}s — the bridge corroborated this rewind"
                 )
 
             prev_ts = abs_ts if abs_ts is not None else 0.0
             # A lagging ABS position is old progress, not listening, so the forward
             # move only caps the credit the cycle measured.
-            time_listened = min(request.listening_seconds, max(0.0, ts_for_text - prev_ts))
+            time_listened = min(request.listening_seconds, max(0.0, adjusted_target_ts - prev_ts))
             result, final_ts = self._update_abs_progress_with_offset(
-                item_id, ts_for_text, prev_ts, time_listened=time_listened
+                item_id, ts_for_text, prev_ts, time_listened=time_listened,
+                duration=effective_duration,
             )
             # Calculate percentage from timestamp for state
-            pct = self._abs_to_percentage(final_ts, book)
+            pct = self._abs_to_percentage(final_ts, book, duration_override=effective_duration)
             updated_state = {
                 'ts': final_ts,
                 'pct': pct or 0
@@ -342,7 +382,7 @@ class ABSSyncClient(SyncClient):
         logger.warning(f"⚠️ '{book_title}' Not updating ABS progress — could not find timestamp for provided text")
         return SyncResult(None, False)
 
-    def _update_abs_progress_with_offset(self, abs_id, ts, prev_abs_ts: float = 0, time_listened: float = 0):
+    def _update_abs_progress_with_offset(self, abs_id, ts, prev_abs_ts: float = 0, time_listened: float = 0, duration: Optional[float] = None):
         """Apply offset to timestamp and update ABS progress.
 
         Args:
@@ -354,6 +394,9 @@ class ABSSyncClient(SyncClient):
                 Opt-in reading checkpoints add one second on forward writes.
         """
         adjusted_ts = max(round(ts + self.abs_progress_offset, 2), 0)
+        safe_dur = self._safe_positive_float(duration)
+        if safe_dur is not None:
+            adjusted_ts = min(adjusted_ts, round(safe_dur, 2))
         if self.abs_progress_offset != 0:
             logger.debug(f"   📐 Adjusted timestamp: {ts}s → {adjusted_ts}s (offset: {self.abs_progress_offset:+.1f}s)")
 
