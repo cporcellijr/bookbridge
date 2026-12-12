@@ -2424,30 +2424,27 @@ if __name__ == '__main__':
                     intervals.append(booklore_interval)
             except (TypeError, ValueError):
                 pass
-            try:
-                readest_interval = int(os.environ.get("READEST_ANNOTATION_SYNC_MINUTES", "15") or 0)
-                if readest_interval > 0:
-                    intervals.append(readest_interval)
-            except (TypeError, ValueError):
-                pass
+            readest_enabled = env_truthy("READEST_ENABLED", "true")
+            if readest_enabled:
+                try:
+                    readest_interval = int(os.environ.get("READEST_ANNOTATION_SYNC_MINUTES", "15") or 0)
+                    if readest_interval > 0:
+                        intervals.append(readest_interval)
+                except (TypeError, ValueError):
+                    pass
             try:
                 hardcover_interval = int(os.environ.get("HARDCOVER_ANNOTATION_SYNC_MINUTES", "30") or 0)
                 if hardcover_interval > 0:
                     intervals.append(hardcover_interval)
             except (TypeError, ValueError):
                 pass
-            # The Readest "currently reading" upload sweep rides this same daemon
-            # rather than starting its own thread. Without a contribution here, a
-            # user who enables uploads but no annotation sync would get 0 back
-            # from this function and the daemon would never run a cycle at all.
-            # Since the result is a min(), adding this never slows an existing
-            # schedule down.
-            try:
-                readest_upload_interval = int(os.environ.get("READEST_UPLOAD_SWEEP_MINUTES", "60") or 0)
-                if readest_upload_interval > 0:
-                    intervals.append(readest_upload_interval)
-            except (TypeError, ValueError):
-                pass
+            if readest_enabled:
+                try:
+                    readest_upload_interval = int(os.environ.get("READEST_UPLOAD_SWEEP_MINUTES", "60") or 0)
+                    if readest_upload_interval > 0:
+                        intervals.append(readest_upload_interval)
+                except (TypeError, ValueError):
+                    pass
             return min(intervals) if intervals else 0
 
         def _highlight_export_display_metadata(book):
