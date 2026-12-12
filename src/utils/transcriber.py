@@ -26,7 +26,7 @@ from collections import OrderedDict
 
 from src.utils.logging_utils import sanitize_log_data, time_execution
 from src.utils.transcription_providers import get_transcription_provider
-from src.utils.polisher import Polisher
+from src.utils.polisher import Polisher, char_ngrams, is_cjk_dominant
 from src.utils.storyteller_transcript import StorytellerTranscript
 from src.utils.file_transfers import (
     copy_file_to_path,
@@ -317,12 +317,19 @@ class AudioTranscriber:
             
         # Using simple token overlap ratio for speed
         # Levenshtein on huge strings is slow.
-        smil_tokens = set(smil_norm.split())
-        ebook_tokens = set(ebook_norm.split())
-        
+        if is_cjk_dominant(smil_norm) or is_cjk_dominant(ebook_norm):
+            smil_compact = re.sub(r"\s+", "", smil_norm)
+            ebook_compact = re.sub(r"\s+", "", ebook_norm)
+            ngram_size = min(4, len(smil_compact), len(ebook_compact)) if (smil_compact and ebook_compact) else 4
+            smil_tokens = char_ngrams(smil_norm, n=ngram_size)
+            ebook_tokens = char_ngrams(ebook_norm, n=ngram_size)
+        else:
+            smil_tokens = set(smil_norm.split())
+            ebook_tokens = set(ebook_norm.split())
+
         common = smil_tokens.intersection(ebook_tokens)
         if not smil_tokens: return False, 0.0
-        
+
         match_ratio = len(common) / len(smil_tokens)
         
         # Acceptance Criteria: 
@@ -1112,10 +1119,14 @@ class AudioTranscriber:
             if marker in lower_text:
                 return True
         
-        # Check word count
-        words = cleaned.split()
-        if len(words) < min_word_count:
-            return True
+        # Check word count (for unspaced CJK text, count CJK/word tokens instead)
+        if is_cjk_dominant(cleaned):
+            if len(self.polisher.tokenize_cjk(cleaned)) < min_word_count:
+                return True
+        else:
+            words = cleaned.split()
+            if len(words) < min_word_count:
+                return True
         
         return False
 

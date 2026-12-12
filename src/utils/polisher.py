@@ -4,7 +4,46 @@ Handles cleanup of ebook text and reconstruction of fragmented audio sentences.
 """
 
 import re
-from typing import List, Dict, Tuple
+import unicodedata
+from typing import List, Dict, Set, Tuple
+
+# CJK scripts written without spaces between words (Han ideographs, Hiragana,
+# Katakana, ideographic iteration mark '々', and halfwidth Katakana).
+# Korean Hangul is intentionally excluded because it uses spaces between words.
+_CJK_CHAR_RANGE = (
+    r"\u3005\u3040-\u309f\u30a0-\u30ff\u31f0-\u31ff"
+    r"\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
+    r"\uff65-\uff9f\U00020000-\U0002ffff"
+)
+_CJK_CHAR_RE = re.compile(f"[{_CJK_CHAR_RANGE}]")
+_WORD_CHAR_RE = re.compile(r"[^\W_]")
+# Matches either a single unspaced CJK character or a contiguous run of
+# non-CJK alphanumeric characters (Latin, digits, Cyrillic, etc.).
+_CJK_MIXED_TOKEN_RE = re.compile(
+    f"[{_CJK_CHAR_RANGE}]|[^\\W_{_CJK_CHAR_RANGE}]+"
+)
+
+
+def is_cjk_dominant(text: str, threshold: float = 0.3) -> bool:
+    """Return True when at least `threshold` of word characters are unspaced CJK."""
+    if not text or text.isascii():
+        return False
+    cjk_count = len(_CJK_CHAR_RE.findall(text))
+    if not cjk_count:
+        return False
+    word_chars = len(_WORD_CHAR_RE.findall(text))
+    if not word_chars:
+        return False
+    return (cjk_count / word_chars) >= threshold
+
+
+def char_ngrams(text: str, n: int = 4) -> Set[str]:
+    """Build a set of overlapping character n-grams after removing whitespace."""
+    compact = re.sub(r"\s+", "", unicodedata.normalize("NFKC", text or ""))
+    if not compact:
+        return set()
+    eff_n = min(max(1, n), len(compact))
+    return {compact[i:i + eff_n] for i in range(len(compact) - eff_n + 1)}
 
 class Polisher:
     """
@@ -122,6 +161,32 @@ class Polisher:
         result = self.collapse_whitespace(cleaned)
 
         return result
+
+    def tokenize_cjk_with_offsets(self, text: str) -> List[Tuple[str, int]]:
+        """Tokenize CJK-dominant text into (token, char_offset) pairs.
+
+        Each unspaced CJK character becomes its own token while contiguous
+        non-CJK alphanumeric runs (e.g. embedded English words or numbers)
+        stay intact as normalized word tokens. Character offsets always refer
+        to the original `text`.
+        """
+        if not text:
+            return []
+        tokens: List[Tuple[str, int]] = []
+        for match in _CJK_MIXED_TOKEN_RE.finditer(text):
+            raw = match.group()
+            if len(raw) == 1 and _CJK_CHAR_RE.match(raw):
+                tokens.append((unicodedata.normalize("NFKC", raw), match.start()))
+            else:
+                norm = self.normalize(unicodedata.normalize("NFKC", raw))
+                if norm:
+                    for part in norm.split():
+                        tokens.append((part, match.start()))
+        return tokens
+
+    def tokenize_cjk(self, text: str) -> List[str]:
+        """Tokenize CJK-dominant text into normalized character/word tokens."""
+        return [tok for tok, _ in self.tokenize_cjk_with_offsets(text)]
 
     def rebuild_fragmented_sentences(self, segments: List[Dict], ebook_full_text: str) -> List[Dict]:
         """
