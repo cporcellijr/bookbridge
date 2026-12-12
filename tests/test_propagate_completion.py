@@ -68,7 +68,7 @@ class TestPropagateCompletion(unittest.TestCase):
             mgr._propagate_completion(book, active_clients, "BookLore", "test-book", "Test Book")
 
             mock_abs_client.abs_client.mark_finished.assert_called_once_with("test-book")
-            mock_record_write.assert_called_once_with("ABS", "test-book")
+            mock_record_write.assert_called_once_with("ABS", "test-book", pct=1.0)
 
     def test_abs_companion_marks_its_own_item_finished(self):
         """A companion ABS copy is finished by its ABS item id, not the book id (#628)."""
@@ -86,7 +86,7 @@ class TestPropagateCompletion(unittest.TestCase):
             mgr._propagate_completion(book, {"ABS": client}, "BookOrbitAudio", "bridge-book", "Test Book")
 
         client.abs_client.mark_finished.assert_called_once_with("remote-abs")
-        mock_record_write.assert_called_once_with("ABS", "remote-abs")
+        mock_record_write.assert_called_once_with("ABS", "remote-abs", pct=1.0)
 
     def test_abs_failure_does_not_record_write(self):
         """ABS failure does not record the write and logs a warning."""

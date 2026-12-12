@@ -12,28 +12,19 @@ import logging
 import os
 import threading
 import time
+from urllib.parse import urlparse
 
 import requests
 import socketio
 
 from src.services import observation_trail
-from src.services.write_tracker import is_own_write as _tracker_is_own_write
+from src.services.write_tracker import get_recent_write
 from src.utils.logging_utils import get_persistent_condition_logger
 
 logger = logging.getLogger(__name__)
 
 _DEFAULT_DEBOUNCE_SECONDS = 30
 _SELF_WRITE_SLACK_SECONDS = 60
-
-# ---------------------------------------------------------------------------
-# ABS-specific write-suppression wrapper around the shared tracker.
-# ---------------------------------------------------------------------------
-
-
-def is_own_write(abs_id: str, suppression_window: int = 60, user_id=None) -> bool:
-    """Return True if a recent ABS progress event was caused by our own write."""
-    return _tracker_is_own_write('ABS', abs_id, suppression_window, user_id=user_id)
-
 
 def _get_debounce_window() -> int:
     """Return the current ABS Socket.IO debounce interval in seconds."""
@@ -63,7 +54,12 @@ class ABSSocketListener:
         self._server_url = abs_server_url.rstrip("/")
         if self._server_url.endswith("/api"):
             self._server_url = self._server_url[:-4]
-        self._api_token = abs_api_token
+        raw_tok = str(abs_api_token or "").strip()
+        if raw_tok.lower().startswith("bearer "):
+            raw_tok = raw_tok[7:].strip()
+        self._api_token = raw_tok
+        self._unknown_item_checked: dict[str, float] = {}
+        self._suggestion_sem = threading.Semaphore(4)
         self._socket_token: str | None = None
         self._db = database_service
         self._sync_manager = sync_manager
@@ -198,7 +194,11 @@ class ABSSocketListener:
             except Exception as e:
                 logger.warning(f"⚠️ ABS Socket.IO: Token exchange attempt {attempt}/{max_retries} failed — {e}", exc_info=True)
             if attempt < max_retries:
+                if self._debounce_stop_event.is_set():
+                    return None
                 time.sleep(5 * attempt)
+                if self._debounce_stop_event.is_set():
+                    return None
 
         logger.error("❌ ABS Socket.IO: Could not acquire socket token after retries — listener will not start")
         return None
@@ -294,15 +294,36 @@ class ABSSocketListener:
         # Check if this is an active book in our database
         book, _ = self._resolve_progress_book(library_item_id)
         if not book:
+            now_ts = time.time()
+            with self._lock:
+                last_checked = self._unknown_item_checked.get(library_item_id)
+                if last_checked is not None and (now_ts - last_checked) < 300.0:
+                    return
+                self._unknown_item_checked[library_item_id] = now_ts
+                if len(self._unknown_item_checked) > 500:
+                    cutoff = now_ts - 300.0
+                    self._unknown_item_checked = {
+                        k: v for k, v in self._unknown_item_checked.items() if v >= cutoff
+                    }
+                    # Hard cap even under burst flood within 300s
+                    while len(self._unknown_item_checked) > 500:
+                        self._unknown_item_checked.pop(next(iter(self._unknown_item_checked)))
+            if not self._suggestion_sem.acquire(blocking=False):
+                return
             logger.debug(
                 f"ABS Socket.IO: Progress event for '{library_item_id[:12]}...' "
                 f"— unknown book, queuing suggestion check"
             )
-            threading.Thread(
-                target=self._sync_manager.queue_suggestion,
-                kwargs={"abs_id": library_item_id, "user_id": self._user_id},
-                daemon=True,
-            ).start()
+            def _run_suggestion(item_id: str = library_item_id) -> None:
+                try:
+                    self._sync_manager.queue_suggestion(abs_id=item_id, user_id=self._user_id)
+                finally:
+                    self._suggestion_sem.release()
+            try:
+                threading.Thread(target=_run_suggestion, daemon=True).start()
+            except Exception:
+                self._suggestion_sem.release()
+                raise
             return
 
         if book.status != "active":
@@ -327,7 +348,9 @@ class ABSSocketListener:
                 try:
                     self._last_progress[library_item_id] = float(event_progress)
                 except (TypeError, ValueError):
-                    pass
+                    self._last_progress.pop(library_item_id, None)
+            else:
+                self._last_progress.pop(library_item_id, None)
             self._fired.discard(library_item_id)
 
         logger.debug(f"ABS Socket.IO: Progress event recorded for '{book.abs_title}'")
@@ -349,20 +372,20 @@ class ABSSocketListener:
         """Fire sync for any books whose debounce window has elapsed."""
         now = time.time()
         debounce_window = _get_debounce_window()
-        to_fire: list[str] = []
+        to_fire: list[tuple[str, float | None]] = []
 
         with self._lock:
             for abs_id, last_event in list(self._pending.items()):
                 if abs_id in self._fired:
                     continue
                 if now - last_event > debounce_window:
-                    to_fire.append(abs_id)
+                    to_fire.append((abs_id, self._last_progress.get(abs_id)))
 
-            for abs_id in to_fire:
+            for abs_id, _ in to_fire:
                 self._fired.add(abs_id)
                 del self._pending[abs_id]
 
-        for abs_id in to_fire:
+        for abs_id, snapshotted_pct in to_fire:
             book, companion_owner = self._resolve_progress_book(abs_id)
             if not book or book.status != 'active':
                 continue
@@ -389,18 +412,32 @@ class ABSSocketListener:
                     debounce_window + _SELF_WRITE_SLACK_SECONDS,
                     _SELF_WRITE_SLACK_SECONDS,
                 )
-                if is_own_write(
+                recent_write = get_recent_write(
+                    "ABS",
                     abs_id,
                     suppression_window=self_write_window,
                     user_id=target_user_id,
-                ):
-                    logger.debug(f"ABS Socket.IO: Ignoring self-triggered event for '{title}'{self._scope_suffix}")
-                    continue
+                )
+                if recent_write is not None:
+                    written_pct = recent_write.get("pct")
+                    current_pct = snapshotted_pct
+                    if (
+                        written_pct is not None
+                        and current_pct is not None
+                        and abs(float(current_pct) - float(written_pct)) > 0.01
+                    ):
+                        logger.debug(
+                            f"ABS Socket.IO: Allowing user movement for '{title}'{self._scope_suffix} "
+                            f"within self-write window ({written_pct:.2%} -> {current_pct:.2%})"
+                        )
+                    else:
+                        logger.debug(f"ABS Socket.IO: Ignoring self-triggered event for '{title}'{self._scope_suffix}")
+                        continue
                 # Past the own-write check, so this is the user actually listening.
                 # Instrumentation only (issue #215 phase 0).
                 try:
                     observation_trail.record_observation(
-                        "ABS", bridge_id, self._last_progress.get(abs_id), source="socket", user_id=target_user_id,
+                        "ABS", bridge_id, snapshotted_pct, source="socket", user_id=target_user_id,
                     )
                 except Exception as trail_err:
                     logger.debug(f"Could not record ABS observation: {trail_err}", exc_info=True)
@@ -457,10 +494,17 @@ class ABSSocketListener:
             logger.error("❌ ABS Socket.IO: No valid token — listener will not start")
             return
 
+        if self._debounce_stop_event.is_set():
+            return
+
         # Debounce loop does not reference self._sio; safe to start once before strategy loop.
-        self._sio.start_background_task(self._debounce_loop)
+        with self._lock:
+            sio = self._sio
+        sio.start_background_task(self._debounce_loop)
 
         for strategy_idx, token in enumerate(strategies):
+            if self._debounce_stop_event.is_set():
+                break
             self._socket_token = token
             self._auth_failed_event.clear()
             self._auth_ok_event.clear()
@@ -471,18 +515,29 @@ class ABSSocketListener:
                 f"token {self._describe_token(token)})"
             )
             try:
-                self._sio.connect(
-                    self._server_url.replace("https://", "wss://", 1).replace(
-                        "http://", "ws://", 1
-                    ),
-                    transports=["websocket"],
-                    auth={"token": token},
+                parsed = urlparse(self._server_url)
+                ws_scheme = "wss" if parsed.scheme == "https" else "ws"
+                connect_url = (
+                    f"{ws_scheme}://{parsed.netloc}"
+                    if parsed.netloc
+                    else self._server_url.replace("https://", "wss://", 1).replace("http://", "ws://", 1)
                 )
-                self._sio.wait()
+                subpath = (parsed.path or "").strip("/")
+                connect_kwargs = {"transports": ["websocket"], "auth": {"token": token}}
+                if subpath:
+                    connect_kwargs["socketio_path"] = f"{subpath}/socket.io"
+                with self._lock:
+                    if self._debounce_stop_event.is_set():
+                        break
+                    sio = self._sio
+                sio.connect(connect_url, **connect_kwargs)
+                sio.wait()
             except Exception as e:
                 logger.error(f"❌ ABS Socket.IO: Connection error — {e}", exc_info=True)
                 break
 
+            if self._debounce_stop_event.is_set():
+                break
             if self._auth_ok_event.is_set():
                 logger.info("ABS Socket.IO: Session ended after successful auth")
                 break
@@ -494,12 +549,15 @@ class ABSSocketListener:
                         f"trying {remaining} more strategy(s)"
                     )
                     # Reconstruct client to avoid reconnection state-machine races across auth retries.
-                    self._sio = socketio.Client(
-                        reconnection=True,
-                        logger=False,
-                        engineio_logger=False,
-                    )
-                    self._register_handlers()
+                    with self._lock:
+                        if self._debounce_stop_event.is_set():
+                            break
+                        self._sio = socketio.Client(
+                            reconnection=True,
+                            logger=False,
+                            engineio_logger=False,
+                        )
+                        self._register_handlers()
                     continue
                 else:
                     logger.error(
@@ -510,11 +568,16 @@ class ABSSocketListener:
             break
 
     def stop(self) -> None:
-        """Disconnect cleanly."""
+        """Disconnect cleanly and abort any background reconnect loop."""
         self._debounce_stop_event.set()
+        with self._lock:
+            sio = self._sio
         try:
-            if self._sio.connected:
-                self._sio.disconnect()
+            if hasattr(sio, "shutdown"):
+                sio.shutdown()
+                logger.info("🔌 ABS Socket.IO: Shut down")
+            elif sio.connected:
+                sio.disconnect()
                 logger.info("🔌 ABS Socket.IO: Disconnected")
         except Exception as e:
             logger.debug(f"ABS Socket.IO: Error during disconnect: {e}")

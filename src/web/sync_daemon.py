@@ -11,47 +11,50 @@ def _web_server():
     return import_module("src.web_server")
 
 
+def _safe_job(web, label, fn, *args, **kwargs):
+    def _runner():
+        try:
+            return fn(*args, **kwargs)
+        except Exception as job_err:
+            web.logger.error(f"❌ Scheduled job '{label}' failed: {job_err}", exc_info=True)
+            return None
+    return _runner
+
+
 def sync_daemon():
     """Background sync daemon running in a separate thread."""
     web = _web_server()
     try:
         # Setup schedule for sync operations
         # Use the global SYNC_PERIOD_MINS which is validated
-        web.schedule.every(int(web.SYNC_PERIOD_MINS)).minutes.do(web.manager.run_sync_for_all_users)
-        web.schedule.every(int(web.SYNC_PERIOD_MINS)).minutes.do(web._mirror_kosync_logins_from_grimmory)
-        web.schedule.every(1).minutes.do(web.manager.check_pending_jobs)
-        web.schedule.every(30).seconds.do(dispatch_audio_links, web)
-        web.schedule.every(1).minutes.do(web._suggestions_auto_scan_tick)
-        web.schedule.every(1).minutes.do(web.manager.flush_reading_sessions_for_all_users)
-        web.schedule.every(int(web.SYNC_PERIOD_MINS)).minutes.do(web._reconcile_aligned_shelf)
-        web.schedule.every(1).hours.do(web._run_diagnostics_send)
-        web.schedule.every(1).hours.do(web._run_storyteller_library_hourly)
-        web.schedule.every(int(web.SYNC_PERIOD_MINS)).minutes.do(_reconcile_abs_collection)
+        web.schedule.every(int(web.SYNC_PERIOD_MINS)).minutes.do(_safe_job(web, "sync_cycle", web.manager.run_sync_for_all_users))
+        web.schedule.every(int(web.SYNC_PERIOD_MINS)).minutes.do(_safe_job(web, "kosync_login_mirror", web._mirror_kosync_logins_from_grimmory))
+        web.schedule.every(1).minutes.do(_safe_job(web, "pending_jobs", web.manager.check_pending_jobs))
+        web.schedule.every(30).seconds.do(_safe_job(web, "dispatch_audio_links", dispatch_audio_links, web))
+        web.schedule.every(1).minutes.do(_safe_job(web, "suggestions_auto_scan", web._suggestions_auto_scan_tick))
+        web.schedule.every(1).minutes.do(_safe_job(web, "flush_reading_sessions", web.manager.flush_reading_sessions_for_all_users))
+        web.schedule.every(int(web.SYNC_PERIOD_MINS)).minutes.do(_safe_job(web, "reconcile_aligned_shelf", web._reconcile_aligned_shelf))
+        web.schedule.every(1).hours.do(_safe_job(web, "diagnostics_send", web._run_diagnostics_send))
+        web.schedule.every(1).hours.do(_safe_job(web, "storyteller_library_hourly", web._run_storyteller_library_hourly))
+        web.schedule.every(int(web.SYNC_PERIOD_MINS)).minutes.do(_safe_job(web, "reconcile_abs_collection", _reconcile_abs_collection))
 
         web.logger.info(f"🔄 Sync daemon started (period: {web.SYNC_PERIOD_MINS} minutes)")
 
-        web._mirror_kosync_logins_from_grimmory()
-
-        # Run initial sync cycle (per user)
-        try:
-            web.manager.run_sync_for_all_users()
-        except Exception as e:
-            web.logger.error(f"❌ Initial sync cycle failed: {e}", exc_info=True)
-
-        web._reconcile_aligned_shelf()
-
-        # Catch-up diagnostics send on startup (24h guard inside is a no-op when not due)
-        try:
-            web._run_diagnostics_send()
-        except Exception:
-            pass
-
-        _reconcile_abs_collection()
+        for _startup_label, _startup_fn in (
+            ("KoSync login mirror", web._mirror_kosync_logins_from_grimmory),
+            ("Initial sync cycle", web.manager.run_sync_for_all_users),
+            ("Aligned shelf reconcile", web._reconcile_aligned_shelf),
+            ("Diagnostics send", web._run_diagnostics_send),
+            ("ABS collection reconcile", _reconcile_abs_collection),
+        ):
+            try:
+                _startup_fn()
+            except Exception as e:
+                web.logger.error(f"❌ Startup step '{_startup_label}' failed: {e}", exc_info=True)
 
         # Main daemon loop
         while True:
             try:
-                # logger.debug("Running pending schedule jobs...")
                 web.schedule.run_pending()
                 web.time.sleep(30)  # Check every 30 seconds
             except Exception as e:
