@@ -528,17 +528,47 @@ def match():
             series_sequence=_match_series_seq,
         )
 
+        if not migration_source_id and hasattr(web.database_service, "absorb_duplicate_mapping"):
+            dup_id = (
+                web.database_service.find_duplicate_mapping(book)
+                if hasattr(web.database_service, "find_duplicate_mapping")
+                else None
+            )
+            if dup_id and hasattr(web, "_may_absorb_mapping") and not web._may_absorb_mapping(dup_id):
+                return getattr(web, "_FOREIGN_MAPPING_MESSAGE", "Forbidden"), 403
+
         web.database_service.save_book(book)
         web._claim_book_for_current_user(abs_id)
 
         # [DUPLICATE MERGE] Perform Migration if needed
         if migration_source_id:
             try:
-                web.database_service.migrate_book_data(migration_source_id, abs_id)
-                web.database_service.delete_book(migration_source_id)
+                web.database_service.migrate_book_data(migration_source_id, abs_id, delete_source=True)
                 web.logger.info(f"✅ Successfully merged {migration_source_id} into {abs_id}")
             except Exception as e:
-                web.logger.error(f"❌ Failed to merge book data: {e}", exc_info=True)
+                web.logger.error(f"❌ Failed to merge book data from '{migration_source_id}' into '{abs_id}': {e}", exc_info=True)
+                if current_book_entry is None:
+                    try:
+                        web.database_service.delete_book(abs_id)
+                    except Exception as rollback_err:
+                        web.logger.error(
+                            "❌ Failed to roll back newly created book '%s' after merge failure: %s",
+                            abs_id, rollback_err, exc_info=True,
+                        )
+                else:
+                    try:
+                        web.database_service.save_book(current_book_entry)
+                    except Exception as restore_err:
+                        web.logger.error(
+                            "❌ Failed to restore prior book '%s' after merge failure: %s",
+                            abs_id, restore_err, exc_info=True,
+                        )
+                return "Failed to merge existing book mapping", 500
+        elif hasattr(web.database_service, "absorb_duplicate_mapping"):
+            try:
+                web.database_service.absorb_duplicate_mapping(book)
+            except Exception as e:
+                web.logger.warning(f"⚠️ Duplicate mapping absorption failed for '{abs_id}': {e}", exc_info=True)
 
         # Trigger Hardcover/StoryGraph automatch in the background (redirect now).
         web._enqueue_tracker_automatch(clients.sync_clients, book)

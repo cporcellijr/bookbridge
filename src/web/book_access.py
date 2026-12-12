@@ -194,5 +194,17 @@ def _delete_or_unlink_book(user, abs_id, book) -> None:
         web.database_service.remove_pending_shelf_adds(abs_id, user.id)
         return
     worker_cancelled = web.manager.cancel_background_job(abs_id)
+    try:
+        web.database_service.delete_kosync_data_for_book(
+            abs_id,
+            kosync_doc_id=getattr(book, 'kosync_doc_id', None),
+            user_id=getattr(user, 'id', None),
+        )
+    except Exception as e:
+        web.logger.warning("⚠️ Failed to delete KoSync data for '%s': %s", abs_id, e, exc_info=True)
     web.database_service.delete_book(abs_id)
-    web.cleanup_mapping_resources(book, defer_audio_cache=worker_cancelled)
+    uid = getattr(user, 'id', None)
+    if uid is not None:
+        web.cleanup_mapping_resources(book, defer_audio_cache=worker_cancelled, user_id=uid)
+    else:
+        web.cleanup_mapping_resources(book, defer_audio_cache=worker_cancelled)

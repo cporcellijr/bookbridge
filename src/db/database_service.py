@@ -612,20 +612,127 @@ class DatabaseService(
             raw += "|dogear"
         return hashlib.md5(raw.encode("utf-8"), usedforsecurity=False).hexdigest()
 
-    def migrate_book_data(self, old_abs_id: str, new_abs_id: str):
+    def migrate_book_data(self, old_abs_id: str, new_abs_id: str, *, delete_source: bool = False):
         """
         Migrate all associated data (States, Jobs, Links) from one book ID to another.
         Used when merging an existing ebook-only entry into a new audiobook entry.
+        When ``delete_source=True``, deletes the source Book row atomically in the same transaction.
         """
+        if not old_abs_id or not new_abs_id or old_abs_id == new_abs_id:
+            return
         with self.get_session() as session:
             try:
                 # Migrate Foreign Keys
                 # synchronize_session=False is required for updates on collections
+                from .models import (
+                    AcquisitionJob,
+                    AcquisitionRequest,
+                    AudioBookmarkLink,
+                    BookAlignment,
+                    BookAlignmentBackup,
+                    BookOrbitSessionEvent,
+                    BookSyncMarker,
+                    ReadingSessionBuffer,
+                    TranscriptionPreflight,
+                    UserBookFusionLink,
+                    UserBookOrbitLink,
+                    UserCompanionAudio,
+                )
                 self._mark_progress_written(session, old_abs_id, new_abs_id)
-                session.query(State).filter(State.abs_id == old_abs_id).update({State.abs_id: new_abs_id}, synchronize_session=False)
+                # Deduplicate State rows by (user_id, client_name), keeping the newer snapshot
+                new_states_by_key = {
+                    (s.user_id, s.client_name): s
+                    for s in session.query(State).filter(State.abs_id == new_abs_id).all()
+                }
+                for old_st in session.query(State).filter(State.abs_id == old_abs_id).all():
+                    key = (old_st.user_id, old_st.client_name)
+                    existing_st = new_states_by_key.get(key)
+                    if existing_st is not None:
+                        if (old_st.last_updated or 0) > (existing_st.last_updated or 0):
+                            session.delete(existing_st)
+                            session.flush()
+                            old_st.abs_id = new_abs_id
+                            new_states_by_key[key] = old_st
+                        else:
+                            session.delete(old_st)
+                    else:
+                        old_st.abs_id = new_abs_id
+                        new_states_by_key[key] = old_st
+
                 session.query(Job).filter(Job.abs_id == old_abs_id).update({Job.abs_id: new_abs_id}, synchronize_session=False)
                 session.query(ReadingSession).filter(ReadingSession.abs_id == old_abs_id).update({ReadingSession.abs_id: new_abs_id}, synchronize_session=False)
+
+                # Closed ReadingSessionBuffer rows have no uniqueness constraint; open rows
+                # share partial unique index uq_reading_session_buffer_open on (user_id, abs_id, session_type).
+                session.query(ReadingSessionBuffer).filter(
+                    ReadingSessionBuffer.abs_id == old_abs_id,
+                    ReadingSessionBuffer.closed_at.isnot(None),
+                ).update({ReadingSessionBuffer.abs_id: new_abs_id}, synchronize_session=False)
+                open_dest = {
+                    (b.user_id, b.session_type): b
+                    for b in session.query(ReadingSessionBuffer).filter(
+                        ReadingSessionBuffer.abs_id == new_abs_id,
+                        ReadingSessionBuffer.closed_at.is_(None),
+                    ).all()
+                }
+                for old_buf in session.query(ReadingSessionBuffer).filter(
+                    ReadingSessionBuffer.abs_id == old_abs_id,
+                    ReadingSessionBuffer.closed_at.is_(None),
+                ).all():
+                    bkey = (old_buf.user_id, old_buf.session_type)
+                    dest_buf = open_dest.get(bkey)
+                    if dest_buf is not None:
+                        if (old_buf.last_event_at or 0) > (dest_buf.last_event_at or 0):
+                            session.delete(dest_buf)
+                            session.flush()
+                            old_buf.abs_id = new_abs_id
+                            open_dest[bkey] = old_buf
+                        else:
+                            session.delete(old_buf)
+                    else:
+                        old_buf.abs_id = new_abs_id
+                        open_dest[bkey] = old_buf
+
+                session.query(BookOrbitSessionEvent).filter(BookOrbitSessionEvent.abs_id == old_abs_id).update({BookOrbitSessionEvent.abs_id: new_abs_id}, synchronize_session=False)
                 session.query(KosyncDocument).filter(KosyncDocument.linked_abs_id == old_abs_id).update({KosyncDocument.linked_abs_id: new_abs_id}, synchronize_session=False)
+
+                # Deduplicate BookSyncMarker on PK (user_id, abs_id)
+                existing_markers = {
+                    r[0] for r in session.query(BookSyncMarker.user_id).filter(BookSyncMarker.abs_id == new_abs_id).all()
+                }
+                for marker in session.query(BookSyncMarker).filter(BookSyncMarker.abs_id == old_abs_id).all():
+                    if marker.user_id in existing_markers:
+                        session.delete(marker)
+                    else:
+                        marker.abs_id = new_abs_id
+
+                # Deduplicate UserBookOrbitLink on (user_id, abs_id), coalescing complementary fields
+                existing_bo_by_user = {
+                    link.user_id: link
+                    for link in session.query(UserBookOrbitLink).filter(UserBookOrbitLink.abs_id == new_abs_id).all()
+                }
+                for bo_link in session.query(UserBookOrbitLink).filter(UserBookOrbitLink.abs_id == old_abs_id).all():
+                    dest_bo = existing_bo_by_user.get(bo_link.user_id)
+                    if dest_bo is not None:
+                        for attr in ("ebook_id", "audio_id", "title", "author"):
+                            if getattr(dest_bo, attr, None) is None and getattr(bo_link, attr, None) is not None:
+                                setattr(dest_bo, attr, getattr(bo_link, attr))
+                        session.delete(bo_link)
+                    else:
+                        bo_link.abs_id = new_abs_id
+                        existing_bo_by_user[bo_link.user_id] = bo_link
+
+                # Migrate UserBookFusionLink, respecting (user_id, abs_id) uniqueness
+                existing_bf_users = {
+                    r[0] for r in session.query(UserBookFusionLink.user_id).filter(UserBookFusionLink.abs_id == new_abs_id).all()
+                }
+                for bf_link in session.query(UserBookFusionLink).filter(UserBookFusionLink.abs_id == old_abs_id).all():
+                    if bf_link.user_id in existing_bf_users:
+                        session.delete(bf_link)
+                    else:
+                        bf_link.abs_id = new_abs_id
+                        existing_bf_users.add(bf_link.user_id)
+
                 # Carry per-user claims across, deduping against any link the user
                 # already has on the new id (the (user_id, abs_id) pair is unique).
                 existing_new = {
@@ -637,6 +744,31 @@ class DatabaseService(
                     else:
                         link.abs_id = new_abs_id
 
+                # Migrate UserCompanionAudio, deduping on (user_id, provider)
+                existing_comp = {
+                    (r[0], r[1])
+                    for r in session.query(UserCompanionAudio.user_id, UserCompanionAudio.provider)
+                    .filter(UserCompanionAudio.abs_id == new_abs_id)
+                    .all()
+                }
+                for comp in session.query(UserCompanionAudio).filter(UserCompanionAudio.abs_id == old_abs_id).all():
+                    ckey = (comp.user_id, comp.provider)
+                    if ckey in existing_comp:
+                        session.delete(comp)
+                    else:
+                        comp.abs_id = new_abs_id
+                        existing_comp.add(ckey)
+
+                session.query(AudioBookmarkLink).filter(AudioBookmarkLink.abs_id == old_abs_id).update(
+                    {AudioBookmarkLink.abs_id: new_abs_id}, synchronize_session=False
+                )
+                session.query(AcquisitionRequest).filter(AcquisitionRequest.linked_abs_id == old_abs_id).update(
+                    {AcquisitionRequest.linked_abs_id: new_abs_id}, synchronize_session=False
+                )
+                session.query(AcquisitionJob).filter(AcquisitionJob.linked_abs_id == old_abs_id).update(
+                    {AcquisitionJob.linked_abs_id: new_abs_id}, synchronize_session=False
+                )
+
                 # A reader's Story so far choice follows the book unless the new mapping has its own.
                 choice = session.query(Book.story_recap).filter(Book.abs_id == old_abs_id).scalar()
                 if choice is not None:
@@ -644,20 +776,24 @@ class DatabaseService(
                         Book.abs_id == new_abs_id, Book.story_recap.is_(None)
                     ).update({Book.story_recap: choice}, synchronize_session=False)
 
-                # Cleanup non-migratable data (Alignment/Hardcover/StoryGraph)
-                from .models import BookAlignment # Import here to avoid circulars if any, though likely safe at top
-                try:
-                    session.query(BookAlignment).filter(BookAlignment.abs_id == old_abs_id).delete(synchronize_session=False)
-                    session.query(HardcoverDetails).filter(HardcoverDetails.abs_id == old_abs_id).delete(synchronize_session=False)
-                    session.query(StorygraphDetails).filter(StorygraphDetails.abs_id == old_abs_id).delete(synchronize_session=False)
-                    session.query(GoodreadsDetails).filter(GoodreadsDetails.abs_id == old_abs_id).delete(synchronize_session=False)
-                    session.query(FableDetails).filter(FableDetails.abs_id == old_abs_id).delete(synchronize_session=False)
-                except Exception: pass
-                
+                # Cleanup non-migratable data (Alignment/Preflight/Hardcover/StoryGraph/Goodreads/Fable)
+                session.query(BookAlignment).filter(BookAlignment.abs_id == old_abs_id).delete(synchronize_session=False)
+                session.query(BookAlignmentBackup).filter(BookAlignmentBackup.abs_id == old_abs_id).delete(synchronize_session=False)
+                session.query(TranscriptionPreflight).filter(TranscriptionPreflight.abs_id == old_abs_id).delete(synchronize_session=False)
+                session.query(HardcoverDetails).filter(HardcoverDetails.abs_id == old_abs_id).delete(synchronize_session=False)
+                session.query(StorygraphDetails).filter(StorygraphDetails.abs_id == old_abs_id).delete(synchronize_session=False)
+                session.query(GoodreadsDetails).filter(GoodreadsDetails.abs_id == old_abs_id).delete(synchronize_session=False)
+                session.query(FableDetails).filter(FableDetails.abs_id == old_abs_id).delete(synchronize_session=False)
+
+                if delete_source:
+                    session.query(Book).filter(Book.abs_id == old_abs_id).delete(synchronize_session=False)
+
                 logger.info(f"✅ Migrated data from '{old_abs_id}' to '{new_abs_id}'")
             except Exception as e:
                 logger.error(f"❌ Failed to migrate book data: {e}", exc_info=True)
                 raise
+        if delete_source:
+            self._notify_catalog_change()
 
 
 

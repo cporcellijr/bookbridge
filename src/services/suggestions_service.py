@@ -164,10 +164,25 @@ class SuggestionsService:
         if not names or not candidate_names:
             return 0.0
 
+        def _strip_latin_accents(s: str) -> str:
+            # Preserve Japanese dakuten (U+3099) and handakuten (U+309A) so が/ば/ぱ stay distinct from か/は
+            decomposed = unicodedata.normalize("NFKD", s or "")
+            kept = "".join(
+                c for c in decomposed
+                if not unicodedata.combining(c) or c in ("\u3099", "\u309a")
+            )
+            return unicodedata.normalize("NFC", kept)
+
         def ratio(a, b):
-            a, b = ("".join(c for c in unicodedata.normalize("NFKD", s) if not unicodedata.combining(c))
-                    for s in (a, b))
-            return fuzz.token_sort_ratio(a, b, processor=utils.default_process)
+            na, nb = _strip_latin_accents(a), _strip_latin_accents(b)
+            score = fuzz.token_sort_ratio(na, nb, processor=utils.default_process)
+            # For CJK author names (e.g. '村上春樹' vs '村上 春樹'), compare whitespace-collapsed forms too
+            if any("\u3040" <= ch <= "\u9fff" for ch in na + nb):
+                ca = re.sub(r"[\s\u3000・·]+", "", na)
+                cb = re.sub(r"[\s\u3000・·]+", "", nb)
+                if ca and cb:
+                    score = max(score, fuzz.ratio(ca, cb))
+            return score
 
         best = ratio(" & ".join(names), " & ".join(candidate_names))
         for name in names:
@@ -571,7 +586,7 @@ class SuggestionsService:
         trailing edition credits ('Centenary Edition', ', 3rd Edition'), ', Book N' tails,
         and a reordered trailing article ('Title, The' -> 'The Title').
         Smart quotes/dashes are normalized to ASCII."""
-        s = unicodedata.normalize("NFC", (text or "").strip())
+        s = unicodedata.normalize("NFC", (text or "").strip()[:512])
         if not s:
             return ""
         for a, b in (("’", "'"), ("‘", "'"), ("“", '"'),
@@ -579,9 +594,18 @@ class SuggestionsService:
             s = s.replace(a, b)
         s = re.sub(r"^\s*\d{1,3}\s*[\.\)\-:]?\s+", "", s)  # leading "01. " / "02 " / "1) "
         for _ in range(3):  # trailing "(...)" / "[...]" and edition credits
-            new = re.sub(r"\s*[\(\[][^\)\]]*[\)\]]\s*$", "", s).strip()
+            if strip_volume:
+                candidate = re.sub(r"[\(\[（【][^\(\[（【\)\]）】]*[\)\]）】]\s*$", "", s).strip()
+            else:
+                # Preserve trailing volume parens like "(2)" / "（２）" / "(2.5)" / "(第2巻)" when strip_volume=False
+                candidate = re.sub(
+                    r"[\(\[（【](?!\s*(?:第\s{0,4})?[0-9０-９]{1,3}(?:\.[0-9０-９]{1,2})?(?:\s{0,4}巻)?\s*[\)\]）】])[^\(\[（【\)\]）】]*[\)\]）】]\s*$",
+                    "",
+                    s,
+                ).strip()
+            new = candidate or s
             if strip_editions:
-                new = cls._strip_edition_credit(new)
+                new = cls._strip_edition_credit(new) or new
             if new == s:
                 break
             s = new
@@ -604,6 +628,8 @@ class SuggestionsService:
         stripped = re.sub(rf"\s*[,.:;_-]\s*book\s+(?:{words})\s*$", "", stripped, flags=re.I).strip()
         stripped = re.sub(rf"\s*[,.:;_-]?\s*(?<![^\W\d_])(?:volume\s+|vol\.\s*|vol\s+)(?:{words})\s*$",
                           "", stripped, flags=re.I).strip()
+        stripped = re.sub(r"(?:第\s{0,4}[0-9０-９]{1,4}(?:\.[0-9０-９]{1,2})?\s{0,4}巻|(?<![全0-9０-９])[0-9０-９]{1,4}(?:\.[0-9０-９]{1,2})?\s{0,4}巻)\s*$",
+                          "", stripped).strip()
         return stripped or s
 
     _VOLUME_RE = re.compile(r"(?<![^\W\d_])(?:book\s+|volume\s+|vol\.?\s*)(\d+\.\d+|\w+)\b", re.IGNORECASE)
@@ -616,10 +642,16 @@ class SuggestionsService:
             "i ii iii iv v vi vii viii ix x xi xii".split(), start=1)
     }
 
+    _JA_VOLUME_RE = re.compile(
+        r"(?:第\s{0,4}([0-9]{1,4}(?:\.[0-9]{1,2})?)\s{0,4}巻"
+        r"|(?<![全0-9])([0-9]{1,4}(?:\.[0-9]{1,2})?)\s{0,4}巻"
+        r"|[\(\[（]\s{0,2}([0-9]{1,3}(?:\.[0-9]{1,2})?)\s{0,2}[\)\]）](?:\s{0,4}[\(\[（【][^\(\[（【\)\]）】]{1,40}[\)\]）】]){0,2}\s*$)"
+    )
+
     @classmethod
     def _volume_number(cls, text: str) -> Optional[float]:
-        """The number in a "Book 3", "Book 2.5", "Book One", "Volume II", or "Vol. 2" credit, if any."""
-        text = text or ""
+        """The number in a "Book 3", "Book 2.5", "Book One", "Volume II", "Vol. 2", or Japanese "第3巻"/"(3)" credit, if any."""
+        text = unicodedata.normalize("NFKC", (text or "")[:512])
         for match in cls._VOLUME_RE.finditer(text):
             token = match.group(1).lower()
             if token.isdigit():
@@ -635,6 +667,14 @@ class SuggestionsService:
             number = cls._VOLUME_WORDS.get(token) or cls._VOLUME_ROMAN.get(token)
             if number:
                 return number
+        ja_match = cls._JA_VOLUME_RE.search(text)
+        if ja_match:
+            val = next((g for g in ja_match.groups() if g is not None), None)
+            if val is not None:
+                try:
+                    return float(val) if "." in val else int(val)
+                except ValueError:
+                    pass
         return None
 
     @classmethod
@@ -676,7 +716,7 @@ class SuggestionsService:
         """The form two titles compare in: accents, "&" vs "and", a leading article, a
         form-only subtitle, and a subtitle repeating a numbered title ("Hearthomancy
         Vol. 2: Hearthomancy") don't tell books apart."""
-        s = "".join(c for c in unicodedata.normalize("NFKD", title or "") if not unicodedata.combining(c))
+        s = unicodedata.normalize("NFC", "".join(c for c in unicodedata.normalize("NFKD", title or "") if not unicodedata.combining(c) or c in ("\u3099", "\u309a")))
         s = re.sub(r"\s+&\s+", " and ", s)
         head, sep, sub = (part.strip() for part in s.partition(":"))
         if sep and head and (
