@@ -109,7 +109,11 @@ class LocalWhisperProvider(TranscriptionProvider):
             
             model_kwargs = {'device': device, 'compute_type': compute_type}
             if device == 'cpu':
-                model_kwargs['cpu_threads'] = 4
+                try:
+                    align_threads = int(os.environ.get('ALIGN_THREADS', '4') or 4)
+                except (TypeError, ValueError):
+                    align_threads = 4
+                model_kwargs['cpu_threads'] = max(1, align_threads)
             
             self._model = WhisperModel(
                 self.model_size,

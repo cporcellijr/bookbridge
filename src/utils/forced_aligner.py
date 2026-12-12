@@ -157,9 +157,28 @@ class ForcedAligner:
             logger.warning(
                 f"⚠️ CTC: unknown CTC_MODEL '{model}', using mms_fa (the only supported bundle)"
             )
+        if self._device == "cpu":
+            raw_threads = os.environ.get("ALIGN_THREADS", "").strip()
+            if raw_threads:
+                try:
+                    n_threads = max(1, int(raw_threads))
+                    torch.set_num_threads(n_threads)
+                except (TypeError, ValueError):
+                    pass
         logger.info(f"⚙️ CTC: loading MMS_FA forced aligner on {self._device}")
         self._model = bundle.get_model(with_star=False).to(self._device).eval()
         self._dict = bundle.get_dict()
+
+    def release(self) -> None:
+        """Release cached CTC model weights/sessions to reclaim RAM on memory-constrained hosts."""
+        had_session = getattr(self, "_session", None) is not None
+        if self._model is not None or self._dict is not None or had_session:
+            self._model = None
+            self._dict = None
+            if hasattr(self, "_session"):
+                self._session = None
+            import gc
+            gc.collect()
 
     # -- pure helpers (unit-tested without torch) ---------------------------- #
 

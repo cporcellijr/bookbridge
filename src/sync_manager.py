@@ -1984,52 +1984,140 @@ class SyncManager:
         except Exception as e:
             logger.error(f"❌ Error cleaning up stale jobs: {e}", exc_info=True)
 
+    @staticmethod
+    def _dir_size_bytes(directory: Path) -> int:
+        total = 0
+        try:
+            for root, _dirs, files in os.walk(directory):
+                for fname in files:
+                    fpath = Path(root) / fname
+                    try:
+                        if not fpath.is_symlink():
+                            total += fpath.stat().st_size
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        return total
+
     def cleanup_cache(self):
-        """Delete files from ebook cache that are not referenced in the DB."""
-        if not self.epub_cache_dir.exists():
+        """Delete files from ebook cache and audio cache that are not referenced in the DB."""
+        epub_exists = bool(getattr(self, "epub_cache_dir", None) and self.epub_cache_dir.exists())
+        audio_cache_dir = Path(self.data_dir) / "audio_cache" if getattr(self, "data_dir", None) else None
+        audio_exists = bool(audio_cache_dir and audio_cache_dir.exists())
+        if not epub_exists and not audio_exists:
             return
 
         logger.info("🧹 Starting ebook cache cleanup...")
         
         try:
-            # 1. Collect all valid filenames from DB
-            valid_filenames = set()
-            
-            # From Active Books
-            books = self.database_service.get_all_books()
-            for book in books:
-                if book.ebook_filename:
-                    valid_filenames.add(book.ebook_filename)
-                if book.original_ebook_filename:
-                    valid_filenames.add(book.original_ebook_filename)
-            
-            # From Pending Suggestions (covers auto-discovery matches)
-            suggestions = self.database_service.get_all_pending_suggestions(all_users=True)
-            for suggestion in suggestions:
-                # matches property automatically parses the JSON
-                for match in suggestion.matches:
-                    if match.get('filename'):
-                        valid_filenames.add(match['filename'])
-
-            # 2. Iterate cache and delete orphans
             deleted_count = 0
             reclaimed_bytes = 0
-            
-            for file_path in self.epub_cache_dir.iterdir():
-                # Only check files, and ensure we don't delete if it's in our valid list
-                if file_path.is_file() and file_path.name not in valid_filenames:
+
+            if epub_exists:
+                # 1. Collect all valid filenames from DB
+                valid_filenames = set()
+
+                # From Active Books
+                books = self.database_service.get_all_books()
+                for book in books:
+                    if book.ebook_filename:
+                        valid_filenames.add(book.ebook_filename)
+                    if book.original_ebook_filename:
+                        valid_filenames.add(book.original_ebook_filename)
+
+                # From Pending Suggestions (covers auto-discovery matches)
+                suggestions = self.database_service.get_all_pending_suggestions(all_users=True)
+                for suggestion in suggestions:
+                    # matches property automatically parses the JSON
+                    for match in suggestion.matches:
+                        if match.get('filename'):
+                            valid_filenames.add(match['filename'])
+
+                # 2. Iterate cache and delete orphans
+                for file_path in self.epub_cache_dir.iterdir():
+                    # Only check files, and ensure we don't delete if it's in our valid list
+                    if file_path.is_file() and file_path.name not in valid_filenames:
+                        try:
+                            size = file_path.stat().st_size
+                            file_path.unlink()
+                            deleted_count += 1
+                            reclaimed_bytes += size
+                            logger.debug(f"   🗑️ Deleted orphaned cache file: {file_path.name}")
+                        except Exception as e:
+                            logger.warning(f"   ⚠️ Failed to delete {file_path.name}: {e}", exc_info=True)
+
+            # 3. Also prune audio_cache source_tracks for already-aligned books and orphaned book dirs
+            if audio_exists:
+                from src.services.audio_cache_ownership import (
+                    TOMBSTONE_PREFIX,
+                    book_cache_in_use,
+                    cache_dir_spellings,
+                    remove_owned,
+                )
+                # Refresh books/jobs right before audio_cache sweep to narrow TOCTOU window
+                fresh_books = self.database_service.get_all_books()
+                books_by_spelling = {}
+                for b in fresh_books:
+                    for spelling in cache_dir_spellings(b.abs_id):
+                        books_by_spelling.setdefault(spelling, []).append(b)
+                pending_job_spellings = set()
+                jobs_loaded = True
+                if hasattr(self.database_service, "get_all_jobs"):
                     try:
-                        size = file_path.stat().st_size
-                        file_path.unlink()
-                        deleted_count += 1
-                        reclaimed_bytes += size
-                        logger.debug(f"   🗑️ Deleted orphaned cache file: {file_path.name}")
+                        for job in self.database_service.get_all_jobs() or []:
+                            if getattr(job, "abs_id", None):
+                                pending_job_spellings.update(cache_dir_spellings(job.abs_id))
                     except Exception as e:
-                        logger.warning(f"   ⚠️ Failed to delete {file_path.name}: {e}", exc_info=True)
-            
+                        jobs_loaded = False
+                        logger.warning(f"   ⚠️ Skipping audio_cache cleanup: failed to load pending jobs ({e})")
+                if jobs_loaded:
+                    for entry in audio_cache_dir.iterdir():
+                        if not entry.is_dir() or entry.is_symlink():
+                            continue
+                        if entry.name.startswith(TOMBSTONE_PREFIX):
+                            continue
+                        matched_books = books_by_spelling.get(entry.name) or []
+                        if len(matched_books) > 1:
+                            # Ambiguous normalized spelling shared by multiple books — never delete
+                            continue
+                        book_obj = matched_books[0] if len(matched_books) == 1 else None
+                        if book_obj is None:
+                            if entry.name in pending_job_spellings or book_cache_in_use(entry.name):
+                                continue
+                            # Re-check DB right before deleting an unowned directory
+                            if hasattr(self.database_service, "get_book"):
+                                try:
+                                    live_book = self.database_service.get_book(entry.name)
+                                    if live_book is not None and isinstance(getattr(live_book, "abs_id", None), str):
+                                        continue
+                                except Exception:
+                                    continue
+                            try:
+                                dir_bytes = self._dir_size_bytes(entry)
+                                if remove_owned(entry, audio_cache_dir, direct_child=True, book_id=entry.name):
+                                    deleted_count += 1
+                                    reclaimed_bytes += dir_bytes
+                                    logger.debug(f"   🗑️ Deleted orphaned audio_cache dir: {entry.name}")
+                            except Exception as e:
+                                logger.warning(f"   ⚠️ Failed to delete orphaned audio_cache dir {entry.name}: {e}")
+                        elif getattr(book_obj, "status", None) == "active":
+                            if book_cache_in_use(book_obj.abs_id) or entry.name in pending_job_spellings:
+                                continue
+                            src_tracks = entry / "source_tracks"
+                            if src_tracks.is_dir() and not src_tracks.is_symlink():
+                                try:
+                                    dir_bytes = self._dir_size_bytes(src_tracks)
+                                    if remove_owned(src_tracks, audio_cache_dir, book_id=book_obj.abs_id):
+                                        deleted_count += 1
+                                        reclaimed_bytes += dir_bytes
+                                        logger.debug(f"   🗑️ Pruned source_tracks for active book: {entry.name}")
+                                except Exception as e:
+                                    logger.warning(f"   ⚠️ Failed to prune source_tracks for {entry.name}: {e}")
+
             if deleted_count > 0:
                 mb = reclaimed_bytes / (1024 * 1024)
-                logger.info(f"✨ Cache cleanup complete: Removed {deleted_count} files ({mb:.2f} MB)")
+                logger.info(f"✨ Cache cleanup complete: Removed {deleted_count} item(s) ({mb:.2f} MB)")
             else:
                 logger.info("✨ Cache is clean (no orphaned files found)")
                 
@@ -3231,7 +3319,7 @@ class SyncManager:
         )
         from src.services import map_quality
         diagnostics = {}
-        overlap = map_quality.transcript_text_overlap(
+        overlap = map_quality.cjk_aware_text_overlap(
             transcript_text, ebook_text, diagnostics=diagnostics,
         )
         if diagnostics.get("sampled", 0) <= 0 or overlap < 0.25:

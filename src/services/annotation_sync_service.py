@@ -58,7 +58,11 @@ logger = logging.getLogger(__name__)
 def _highlight_sync_scheduled() -> bool:
     """False when Settings' highlight interval is 0. The daemon can still wake for
     the Readest upload sweep, which must not copy highlights on its way past."""
+    from src.utils.config_loader import env_truthy
+    readest_enabled = env_truthy("READEST_ENABLED", "true")
     for key in MERGED_SETTINGS["ALL_APPS_ANNOTATION_SYNC_MINUTES"]:
+        if key == "READEST_ANNOTATION_SYNC_MINUTES" and not readest_enabled:
+            continue
         try:
             if int(os.environ.get(key, DEFAULT_CONFIG.get(key, "0")) or 0) > 0:
                 return True
