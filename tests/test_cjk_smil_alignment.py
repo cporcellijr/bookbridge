@@ -950,6 +950,10 @@ def test_bilingual_cjk_ebook_rejects_unrelated_english_smil_and_recovery(tmp_pat
 
     assert service._verify_content_match(
         matching_en_segs, bilingual_ebook, abs_id="bilingual-match-en",
+        raise_on_mismatch=True, require_lexical_overlap=False,
+    ) is True
+    assert service._verify_content_match(
+        matching_en_segs, bilingual_ebook, abs_id="bilingual-match-en",
         raise_on_mismatch=True, require_lexical_overlap=True,
     ) is True
 
