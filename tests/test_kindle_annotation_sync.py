@@ -12,7 +12,7 @@ import sqlalchemy as sa
 
 from src.api.kindle_client import KindleError, KindleRateLimited
 from src.db.database_service import DatabaseService
-from src.db.models import Book
+from src.db.models import Book, KoreaderAnnotation, KosyncDocument
 from src.services.kindle_annotation_sync import (
     KindleAnnotationSync, SPOKE_KEY, _EpubPassages, _normalized, mobi_span, mobi_byte_range, pair_records,
 )
@@ -25,6 +25,7 @@ SERIAL = "ab" * 16
 PDOC = "D" * 32
 STAMP = "2026-12-09 13:31:28.0"
 KEY = "KINDLE_ANNOTATION_SYNC"
+COPY_DOC = "a" * 32
 
 
 def record(kind: str, remote_id: str, begin: int, end: int, **kwargs) -> dict:
@@ -345,6 +346,128 @@ class TestKindlePull(EpubCase):
         self.assertFalse(self.run_spoke())
         self.assertEqual(self.rows()[0].color, "pink")
         self.client.write_annotations.assert_called_once()
+
+    def copy_rows(self, deleted: bool = False) -> list[KoreaderAnnotation]:
+        return self.db.get_user_annotations_for_book(
+            self.user.id, COPY_DOC, include_deleted=deleted)
+
+    def copy_highlight(self, entry: dict | None = None) -> KoreaderAnnotation:
+        self.db.save_kosync_document(KosyncDocument(
+            document_hash=COPY_DOC, linked_abs_id="book", user_id=self.user.id))
+        if entry is None:
+            readalong = passages("<p>Chapter one is short.</p>",
+                                 "<p><span>Intro line here. </span><span>The café</span>"
+                                 "<span> was quiet that evening, and nobody spoke.</span>"
+                                 "<span> Afterwards they left.</span></p>"
+                                 "<p>A second paragraph ends the book.</p>")
+            entry = readalong.locate(TARGET, 0, len(TARGET))
+            self.assertIsNotNone(entry)
+            self.assertIn("/span", entry["pos0"])
+            self.assertIsNone(_EpubPassages(self.spine).to_mobi(
+                entry, self.doc, _normalized(self.doc[1])))
+            entry.update(datetime="2026-12-09 08:00:00", drawer="lighten",
+                         color="pink", note="Test note.")
+        self.db.exchange_koreader_annotations(self.user.id, "@bookorbit", [
+            {"hash": COPY_DOC, "keys": [], "keysComplete": False, "changes": [entry]}])
+        return next(row for row in self.copy_rows() if row.datetime == entry["datetime"])
+
+    def test_copy_push_reserves_and_binds_original_row(self) -> None:
+        self.snapshot()
+        row = self.copy_highlight()
+        def sent(doc_id: str, guid: str, writes: list) -> None:
+            self.assertEqual((doc_id, guid), (PDOC, "guid"))
+            self.assertEqual(writes, [("highlight", "create", self.begin, self.end, None),
+                                      ("note", "create", self.end, self.end, "Test note.")])
+            pending, = self.copy_rows()
+            self.assertEqual(pending.id, row.id)
+            self.assertEqual(pending.kindle_pending, f"create:{self.begin}:{self.end}")
+            self.assertEqual(pending.kindle_binding, SERIAL + ":" + PDOC)
+            self.assertIsNone(pending.kindle_annotation_id)
+        self.client.write_annotations.side_effect = sent
+        self.assertTrue(self.run_spoke())
+        self.snapshot({**self.highlight, "metadata": {}}, self.note)
+        self.assertTrue(self.run_spoke())
+        bound, = self.copy_rows()
+        self.assertEqual((bound.id, bound.kindle_annotation_id, bound.kindle_note_id),
+                         (row.id, "a2bb-uuid", "a1d3-note"))
+        self.assertEqual((bound.pos0, bound.pos1, bound.text, bound.ann_key),
+                         (row.pos0, row.pos1, row.text, row.ann_key))
+        self.assertIsNone(bound.kindle_pending)
+        self.assertEqual(self.rows(deleted=True), [])
+        self.assertFalse(self.run_spoke())
+        self.client.write_annotations.assert_called_once()
+
+    def test_copy_push_defers_repeated_quote(self) -> None:
+        from src.utils.logging_utils import get_persistent_condition_logger
+        get_persistent_condition_logger().reset()
+        self.addCleanup(get_persistent_condition_logger().reset)
+        self.snapshot()
+        row = self.copy_highlight()
+        # The repeat opens the book, where a context-free locate() would take the
+        # nearest-to-start tie; only the uniqueness check refuses it.
+        repeated = [{"spine_index": 1, "content": f"<html><body><p>{TARGET}</p></body></html>"},
+                    *({**item, "spine_index": item["spine_index"] + 1} for item in self.spine)]
+        ep = _EpubPassages(repeated)
+        self.assertEqual(ep.full.count(_normalized(TARGET)[0]), 2)
+        with patch.object(self.parser, "extract_text_and_map", return_value=("", repeated)):
+            with self.assertLogs("src.services.kindle_annotation_sync", "INFO") as logs:
+                self.assertFalse(self.run_spoke())
+        self.assertIn(f"Kindle highlight push skipped: anchor unavailable (user={self.user.id} doc={PDOC} row={row.id})",
+                      "\n".join(logs.output))
+        self.client.write_annotations.assert_not_called()
+        self.assertIsNone(self.copy_rows()[0].kindle_pending)
+
+    def test_copy_bound_edit_and_delete_apply_in_place(self) -> None:
+        row = self.copy_highlight()
+        self.db.set_annotation_spoke_fields(self.user.id, {row.id: {
+            "kindle_annotation_id": self.highlight["annotationId"],
+            "kindle_note_id": self.note["annotationId"], "kindle_version": 1,
+            "kindle_binding": SERIAL + ":" + PDOC}})
+        edited = {**self.note, "text": "Edited ", "lastModificationTime": "2026-12-09 13:33:28.0"}
+        self.snapshot(self.highlight, edited)
+        self.assertTrue(self.run_spoke())
+        updated, = self.copy_rows()
+        self.assertEqual((updated.id, updated.note, updated.pos0, updated.pos1, updated.ann_key),
+                         (row.id, "Edited", row.pos0, row.pos1, row.ann_key))
+        self.assertEqual(self.rows(deleted=True), [])
+        self.snapshot()
+        self.assertTrue(self.run_spoke())
+        self.assertEqual(self.copy_rows(), [])
+        deleted, = self.copy_rows(deleted=True)
+        self.assertEqual(deleted.id, row.id)
+        self.assertTrue(deleted.deleted)
+        self.assertEqual(self.rows(deleted=True), [])
+        self.client.write_annotations.assert_not_called()
+
+    def test_copy_duplicate_key_prefers_primary_and_pushes_distinct_copy(self) -> None:
+        self.snapshot()
+        primary = self.hub_highlight()
+        duplicate = self.copy_highlight(dict(
+            datetime=primary.datetime, pos0=primary.pos0, pos1=primary.pos1,
+            text=primary.text, drawer=primary.drawer, color=primary.color, note=primary.note))
+        self.assertEqual(primary.ann_key, duplicate.ann_key)
+        quote = "A second paragraph ends the book."
+        distinct = self.copy_highlight(dict(
+            _EpubPassages(self.spine).locate(quote, 0, len(quote)),
+            datetime="2026-12-09 08:01:00", drawer="lighten", color="pink"))
+        self.assertTrue(self.run_spoke())
+        self.assertEqual(self.client.write_annotations.call_count, 2)
+        self.assertIsNotNone(self.rows()[0].kindle_pending)
+        copies = {row.id: row for row in self.copy_rows()}
+        self.assertIsNone(copies[duplicate.id].kindle_pending)
+        self.assertIsNotNone(copies[distinct.id].kindle_pending)
+        self.snapshot(self.highlight, self.note)
+        self.run_spoke()
+        self.assertEqual(self.client.write_annotations.call_count, 2)
+        self.assertEqual(self.rows()[0].kindle_annotation_id, self.highlight["annotationId"])
+        self.assertIsNone(self.copy_rows()[0].kindle_pending)
+        # With the remote highlight gone, overlap no longer prevents a
+        # duplicate create; the original tombstone still owns the key.
+        self.snapshot()
+        self.assertTrue(self.run_spoke())
+        self.assertTrue(self.rows(deleted=True)[0].deleted)
+        self.assertEqual(self.client.write_annotations.call_count, 2)
+        self.assertIsNone(self.copy_rows()[0].kindle_pending)
 
     def test_lost_create_reply_does_not_resend_and_late_read_binds(self):
         self.snapshot()
