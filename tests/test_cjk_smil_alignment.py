@@ -506,6 +506,65 @@ def test_slow_cjk_narration_accepted_by_fit_segments():
     assert segs[0].char_end == 300
 
 
+@pytest.mark.parametrize("cjk, expected_floor", [(True, 0.5), (False, 2.0)])
+def test_alignment_passes_script_floor_to_fit_segments(monkeypatch, cjk, expected_floor):
+    import src.services.alignment_service as alignment_module
+
+    monkeypatch.setattr(AlignmentService, "segmented_maps_enabled", staticmethod(lambda: True))
+    seen = []
+
+    def spy(anchors, boundaries, total_chars, **kwargs):
+        seen.append(kwargs.get("min_chars_per_sec"))
+        return []
+
+    monkeypatch.setattr(alignment_module, "fit_segments", spy)
+    if cjk:
+        sentences = JAPANESE_SENTENCES
+    else:
+        sentences = [
+            f"Sentence {i} mentions item{i} beside place{i} near river{i} under sky{i} with friend{i} today."
+            for i in range(10)
+        ]
+    ebook_text = ("" if cjk else " ").join(sentences)
+    segments = [
+        {"start": i * 5.0, "end": (i + 1) * 5.0, "text": sent}
+        for i, sent in enumerate(sentences)
+    ]
+    service = _make_alignment_service()
+    service._generate_alignment_map_with_method(
+        segments, ebook_text, spine_chapters=[{"start": 0, "end": len(ebook_text)}],
+    )
+
+    assert seen == [expected_floor]
+
+
+def test_backfill_drops_early_anchor_timed_after_first_anchor():
+    service = _make_alignment_service()
+    unique_core = "alpha bravo charlie delta echo foxtrot"  # 6 words: Pass 2 only
+    intro_ebook = ("the quiet night went on " * 25) + unique_core + " " + ("the quiet night went on " * 25)
+    assert len(intro_ebook) > 1000
+    body = [
+        f"Sentence {i} mentions item{i} beside place{i} near river{i} under sky{i} with friend{i} today."
+        for i in range(20)
+    ]
+    ebook_text = intro_ebook + " ".join(body)
+    segments = [
+        {"start": 0.0, "end": 20.0, "text": "a gentle wind kept blowing " * 25},
+        # Mis-timed intro segment: listed before the body but stamped after it starts.
+        {"start": 100.0, "end": 102.0, "text": unique_core},
+        {"start": 22.0, "end": 45.0, "text": "a gentle wind kept blowing " * 25},
+    ] + [
+        {"start": 45.0 + i * 5.0, "end": 45.0 + (i + 1) * 5.0, "text": sent}
+        for i, sent in enumerate(body)
+    ]
+
+    alignment_map, method, _ = service._generate_alignment_map_with_method(segments, ebook_text)
+
+    assert method == "lexical"
+    times = [pt["ts"] for pt in alignment_map]
+    assert all(times[i] <= times[i + 1] for i in range(len(times) - 1)), times[:6]
+
+
 def test_japanese_alignment_map_scores_high_quality():
     service = _make_alignment_service()
     ebook_text = "".join(JAPANESE_SENTENCES)
