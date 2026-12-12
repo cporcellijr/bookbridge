@@ -8,7 +8,7 @@ All notable changes to BookBridge will be documented in this file.
 
 ### Added
 
-- **Japanese and Chinese books align.** Read-along EPUBs and transcribed audiobooks in Japanese or Chinese now pass read-along validation and get a word-anchored alignment map instead of falling back to transcription or a rough estimate. Ruby annotations (furigana) are left out of the book text, and slower narration fits per chapter. Contributed by [@poife](https://github.com/poife) in #666.
+- **Japanese and Chinese books align.** Read-along EPUBs and transcribed audiobooks in Japanese or Chinese now pass read-along validation and get a word-anchored alignment map instead of falling back to transcription or a rough estimate. Ruby annotations (furigana) are left out of the book text, slower narration fits per chapter, and sentences split at Japanese and Chinese punctuation. Discover also matches Japanese titles and author names written with or without spaces, and reads volume marks such as 第2巻. Contributed by [@poife](https://github.com/poife) in #666, #667, #668, #671 and #672.
 
 - **Choose which BookOrbit libraries find new books.** In Account → Integrations, enter the library IDs you want BookBridge to search and watch. Leave the field blank to use all accessible libraries. Continue Reading, Continue Listening and Up Next respect the filter. Existing mappings and the books you explicitly request remain available. (#664)
 
@@ -27,6 +27,12 @@ All notable changes to BookBridge will be documented in this file.
 - **Hardcover editions are easier to tell apart.** The picker shows the edition title, language, and publisher when Hardcover supplies them and lists the most tracked editions first. Your linked edition stays selected in that order. If it is unavailable, choose an edition before saving. Contributed by [@tejassharma96](https://github.com/tejassharma96) in #656.
 
 ### Fixed
+
+- **Positions written to EPUB readers land on the exact spot.** The EPUB locations (CFIs) BookBridge writes now point at the exact character. Before, they could land a paragraph or more away. Contributed by [@poife](https://github.com/poife) in #668.
+
+- **Deleting a mapping clears its KOReader progress again.** Removing a book's mapping left its KOReader progress behind, so matching the same ebook again brought back the old position. Now it is cleared, and other readers' progress on the same ebook is kept. Merging a duplicate mapping also carries over every reader's links, sessions and bookmarks. Contributed by [@poife](https://github.com/poife) in #671.
+
+- **A failed read no longer costs you your place.** If BookOrbit returns an error page instead of progress, BookBridge no longer reads it as 0%. A service whose read fails during a sync is not written to in that sync. Contributed by [@poife](https://github.com/poife) in #669 and #670.
 
 - **Ebook highlights reach audiobook bookmarks from every copy of a book.** Turn my ebook highlights into audiobook bookmarks skipped highlights saved on another copy of the book, such as a BookOrbit file whose metadata BookOrbit rewrote, even though they showed on the book page. Highlights made on a read-along that BookBridge delivered to your BookOrbit audiobook now sync too, and become bookmarks when their text is found once in the book. A book skipped because its audio has only a rough alignment is now logged.
 
