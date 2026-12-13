@@ -589,13 +589,16 @@ class SuggestionsService:
                      ("”", '"'), ("–", "-"), ("—", "-")):
             s = s.replace(a, b)
         s = re.sub(r"^\s*\d{1,3}\s*[\.\)\-:]?\s+", "", s)  # leading "01. " / "02 " / "1) "
+        stripped_volume_paren = False
         for _ in range(3):  # trailing "(...)" / "[...]" and edition credits
             if strip_volume:
+                if cls._JA_VOL_OR_SPLIT_PAREN_RE.search(s):
+                    stripped_volume_paren = True
                 candidate = re.sub(r"[\(\[（【][^\(\[（【\)\]）】]*[\)\]）】]\s*$", "", s).strip()
             else:
-                # Preserve trailing volume parens like "(2)" / "（２）" / "(2.5)" / "(第2巻)" when strip_volume=False
+                # Preserve trailing volume parens like "(2)" / "（２）" / "(2.5)" / "(第2巻)" / "（上）" / "(前編)" when strip_volume=False
                 candidate = re.sub(
-                    r"[\(\[（【](?!\s*(?:第\s{0,4})?[0-9０-９]{1,3}(?:\.[0-9０-９]{1,2})?(?:\s{0,4}巻)?\s*[\)\]）】])[^\(\[（【\)\]）】]*[\)\]）】]\s*$",
+                    r"[\(\[（【](?!\s*(?:(?:第\s{0,4})?[0-9０-９]{1,3}(?:[\.．][0-9０-９]{1,2})?(?:\s{0,4}巻)?|(?:上|中|下)巻?|(?:前|中|後)編)\s*[\)\]）】])[^\(\[（【\)\]）】]*[\)\]）】]\s*$",
                     "",
                     s,
                 ).strip()
@@ -605,7 +608,7 @@ class SuggestionsService:
             if new == s:
                 break
             s = new
-        if strip_volume:
+        if strip_volume and not stripped_volume_paren:
             s = cls._strip_volume_credit(s)
         m = re.match(r"^(.*?),\s*(the|a|an)$", s, flags=re.I)
         if m:
@@ -614,18 +617,50 @@ class SuggestionsService:
 
     @classmethod
     def _strip_volume_credit(cls, s: str) -> str:
-        """Drop a trailing "Book 2", "Volume II", or "Vol.3" credit, unless it is the whole title."""
+        """Drop a trailing "Book 2", "Volume II", "Vol.3", or Japanese volume credit, unless it is the whole title."""
         words = "|".join([*cls._VOLUME_WORDS, *cls._VOLUME_ROMAN])
         # Some editions are titled "Series: Book N", and Calibre writes the colon as "_" in file names.
         # A number word or numeral after "Book" needs the separator, since "The Jungle
         # Book II" is a title.
-        stripped = re.sub(r"\s*[,.:;_-]?\s*(?<![^\W\d_])(?:book\s+|volume\s+|vol\.?\s*)\d+(?:\.\d+)?\s*$",
-                          "", s, flags=re.I).strip()
-        stripped = re.sub(rf"\s*[,.:;_-]\s*book\s+(?:{words})\s*$", "", stripped, flags=re.I).strip()
-        stripped = re.sub(rf"\s*[,.:;_-]?\s*(?<![^\W\d_])(?:volume\s+|vol\.\s*|vol\s+)(?:{words})\s*$",
-                          "", stripped, flags=re.I).strip()
-        stripped = re.sub(r"(?:第\s{0,4}[0-9０-９]{1,4}(?:\.[0-9０-９]{1,2})?\s{0,4}巻|(?<![全0-9０-９])[0-9０-９]{1,4}(?:\.[0-9０-９]{1,2})?\s{0,4}巻)\s*$",
-                          "", stripped).strip()
+        for pattern, flags in (
+            (r"\s*[,.:;_-]?\s*(?<![^\W\d_])(?:book\s+|volume\s+|vol\.?\s*)\d+(?:\.\d+)?\s*$", re.I),
+            (rf"\s*[,.:;_-]\s*book\s+(?:{words})\s*$", re.I),
+            (rf"\s*[,.:;_-]?\s*(?<![^\W\d_])(?:volume\s+|vol\.\s*|vol\s+)(?:{words})\s*$", re.I),
+        ):
+            stripped = re.sub(pattern, "", s, flags=flags).strip()
+            if stripped != s:
+                return stripped or s
+
+        # Japanese explicit volume suffix ("第3巻", "12巻"), excluding omnibus "全3巻" / "全 3巻".
+        if not re.search(r"全\s{0,4}[0-9０-９]{1,4}(?:[\.．][0-9０-９]{1,2})?\s{0,4}巻\s*$", s):
+            stripped = re.sub(
+                r"(?:\s{0,4}第\s{0,4}[0-9０-９]{1,4}(?:[\.．][0-9０-９]{1,2})?\s{0,4}巻|\s{0,4}(?<![0-9０-９])[0-9０-９]{1,4}(?:[\.．][0-9０-９]{1,2})?\s{0,4}巻)\s*$",
+                "", s,
+            ).strip()
+            if stripped != s:
+                return stripped or s
+
+        # Japanese split-volume suffix ("上", "下巻", "前編"), excluding omnibus ("上下巻", "前後編").
+        stripped = re.sub(
+            r"(?:(?<![上中前全])\s{1,4}(?:(?:上|中|下)巻?|(?:前|中|後)編)|(?<=[\u3001-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f])(?<![上中前全])(?:(?:上|中|下)巻|(?:前|中|後)編))\s*$",
+            "", s,
+        ).strip()
+        if stripped != s:
+            return stripped or s
+
+        # Unicode Roman numerals (Ⅰ-Ⅻ) or spaced multi-char uppercase Roman numerals after CJK.
+        stripped = re.sub(
+            r"(?<=[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f])(?:\s{0,2}[Ⅰ-Ⅻ]|\s{1,2}(?:XII|XI|IX|VIII|VII|VI|IV|III|II|ＸＩＩ|ＸＩ|ＩＸ|ＶＩＩＩ|ＶＩＩ|ＶＩ|ＩＶ|ＩＩＩ|ＩＩ))\s*$",
+            "", s,
+        ).strip()
+        if stripped != s:
+            return stripped or s
+
+        # Bare CJK-adjacent trailing digits (lowest priority, e.g. "無職転生12", "リゼロ２．５", "ﾘｾﾞﾛ12").
+        stripped = re.sub(
+            r"(?<=[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f])[0-9０-９]{1,3}(?:[\.．][0-9０-９]{1,2})?\s*$",
+            "", s,
+        ).strip()
         return stripped or s
 
     _VOLUME_RE = re.compile(r"(?<![^\W\d_])(?:book\s+|volume\s+|vol\.?\s*)(\d+\.\d+|\w+)\b", re.IGNORECASE)
@@ -638,16 +673,70 @@ class SuggestionsService:
             "i ii iii iv v vi vii viii ix x xi xii".split(), start=1)
     }
 
-    _JA_VOLUME_RE = re.compile(
-        r"(?:第\s{0,4}([0-9]{1,4}(?:\.[0-9]{1,2})?)\s{0,4}巻"
-        r"|(?<![全0-9])([0-9]{1,4}(?:\.[0-9]{1,2})?)\s{0,4}巻"
-        r"|[\(\[（]\s{0,2}([0-9]{1,3}(?:\.[0-9]{1,2})?)\s{0,2}[\)\]）](?:\s{0,4}[\(\[（【][^\(\[（【\)\]）】]{1,40}[\)\]）】]){0,2}\s*$)"
+    _CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+    _JA_VOL_OR_SPLIT_INNER = r"(?:(?:第\s{0,4})?[0-9０-９]{1,3}(?:[\.．][0-9０-９]{1,2})?(?:\s{0,4}巻)?|(?:上|中|下)巻?|(?:前|中|後)編)"
+    _JA_VOL_OR_SPLIT_PAREN_RE = re.compile(
+        rf"[\(\[（【]\s*{_JA_VOL_OR_SPLIT_INNER}\s*[\)\]）】]\s*$"
     )
+    _JA_TRAILING_TAGS = (
+        rf"(?:\s{{0,4}}[\(\[（【](?!\s*{_JA_VOL_OR_SPLIT_INNER}\s*[\)\]）】])[^\(\[（【\)\]）】]{{1,40}}[\)\]）】]){{0,2}}\s*$"
+    )
+    _JA_SPLIT_MAP = {
+        "上": -1, "上巻": -1, "前編": -1,
+        "中": -2, "中巻": -2, "中編": -2,
+        "下": -3, "下巻": -3, "後編": -3,
+    }
+    _JA_EXPLICIT_VOLUME_RE = re.compile(
+        r"(?:第\s{0,4}([0-9]{1,4}(?:\.[0-9]{1,2})?)\s{0,4}巻"
+        r"|(?<![0-9])([0-9]{1,4}(?:\.[0-9]{1,2})?)\s{0,4}巻"
+        r"|[\(\[（【]\s{0,2}([0-9]{1,3}(?:\.[0-9]{1,2})?)\s{0,2}[\)\]）】]" + _JA_TRAILING_TAGS
+        + r")"
+    )
+    _JA_SPLIT_RE = re.compile(
+        r"(?:[\(\[（【]\s{0,2}(上巻?|中巻?|下巻?|前編|中編|後編)\s{0,2}[\)\]）】]"
+        r"|(?<![上中前全])\s{1,4}(上巻?|中巻?|下巻?|前編|中編|後編)"
+        r"|(?<=[\u3001-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff])(?<![上中前全])(上巻|中巻|下巻|前編|中編|後編))"
+        + _JA_TRAILING_TAGS
+    )
+    _JA_UNICODE_ROMAN_RE = re.compile(
+        r"(?<=[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f])\s{0,2}([Ⅰ-Ⅻ])"
+        + _JA_TRAILING_TAGS
+    )
+    _JA_ASCII_ROMAN_RE = re.compile(
+        r"(?<=[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff])\s{1,2}(XII|XI|IX|VIII|VII|VI|IV|III|II)"
+        + _JA_TRAILING_TAGS
+    )
+    _JA_BARE_DIGIT_RE = re.compile(
+        r"(?<=[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff])([0-9]{1,3}(?:\.[0-9]{1,2})?)"
+        + _JA_TRAILING_TAGS
+    )
+
+    @staticmethod
+    def _volumes_conflict(a: Optional[float], b: Optional[float]) -> bool:
+        """Whether two extracted volume numbers represent different volumes.
+
+        Negative values encode Japanese split-volume markers (-1=上/前編, -2=中/中編,
+        -3=下/後編). Against numeric volumes, -3 is compatible with both 2 (2-part
+        上/下 works) and 3 (3-part 上/中/下 works).
+        """
+        if a is None or b is None or a == b:
+            return False
+        if (a < 0) == (b < 0):
+            return True
+        split, num = (a, b) if a < 0 else (b, a)
+        if split == -1:
+            return num != 1
+        if split == -2:
+            return num != 2
+        if split == -3:
+            return num not in (2, 3)
+        return True
 
     @classmethod
     def _volume_number(cls, text: str) -> Optional[float]:
-        """The number in a "Book 3", "Book 2.5", "Book One", "Volume II", "Vol. 2", or Japanese "第3巻"/"(3)" credit, if any."""
-        text = unicodedata.normalize("NFKC", (text or "")[:512])
+        """The number in a "Book 3", "Book 2.5", "Book One", "Volume II", "Vol. 2", or Japanese volume credit, if any."""
+        raw_text = (text or "")[:512]
+        text = unicodedata.normalize("NFKC", raw_text)
         for match in cls._VOLUME_RE.finditer(text):
             token = match.group(1).lower()
             if token.isdigit():
@@ -663,14 +752,35 @@ class SuggestionsService:
             number = cls._VOLUME_WORDS.get(token) or cls._VOLUME_ROMAN.get(token)
             if number:
                 return number
-        ja_match = cls._JA_VOLUME_RE.search(text)
-        if ja_match:
+        for ja_match in cls._JA_EXPLICIT_VOLUME_RE.finditer(text):
+            if ja_match.group(2) is not None and re.search(r"全\s{0,4}$", text[:ja_match.start()]):
+                continue
             val = next((g for g in ja_match.groups() if g is not None), None)
             if val is not None:
                 try:
                     return float(val) if "." in val else int(val)
                 except ValueError:
                     pass
+        split_match = cls._JA_SPLIT_RE.search(text)
+        if split_match:
+            token = next((g for g in split_match.groups() if g is not None), None)
+            if token in cls._JA_SPLIT_MAP:
+                return cls._JA_SPLIT_MAP[token]
+        unicode_roman = cls._JA_UNICODE_ROMAN_RE.search(raw_text)
+        if unicode_roman:
+            return ord(unicode_roman.group(1)) - ord("Ⅰ") + 1
+        ascii_roman = cls._JA_ASCII_ROMAN_RE.search(text)
+        if ascii_roman:
+            number = cls._VOLUME_ROMAN.get(ascii_roman.group(1).lower())
+            if number:
+                return number
+        bare_match = cls._JA_BARE_DIGIT_RE.search(text)
+        if bare_match:
+            val = bare_match.group(1)
+            try:
+                return float(val) if "." in val else int(val)
+            except ValueError:
+                pass
         return None
 
     @classmethod
@@ -715,27 +825,39 @@ class SuggestionsService:
         s = unicodedata.normalize("NFC", "".join(c for c in unicodedata.normalize("NFKD", title or "") if not unicodedata.combining(c) or c in ("\u3099", "\u309a")))
         s = re.sub(r"\s+&\s+", " and ", s)
         head, sep, sub = (part.strip() for part in s.partition(":"))
-        if sep and head and (
-            cls._GENERIC_SUBTITLE_RE.fullmatch(sub)
-            or (cls._volume_number(head) is not None
-                and set(sub.casefold().split()) <= set(head.casefold().split()))
-        ):
-            s = cls._strip_volume_credit(head)
+        if sep and head:
+            sub_cf = sub.casefold()
+            head_stripped_cf = cls._strip_volume_credit(head).casefold()
+            is_repeated_sub = cls._volume_number(head) is not None and (
+                set(sub_cf.split()) <= set(head.casefold().split())
+                or re.sub(r"\s+", "", sub_cf) == re.sub(r"\s+", "", head_stripped_cf)
+            )
+            if cls._GENERIC_SUBTITLE_RE.fullmatch(sub) or is_repeated_sub:
+                s = cls._strip_volume_credit(head)
         return re.sub(r"^(?:the|a|an)\s+", "", s.strip(), flags=re.IGNORECASE)
 
     @classmethod
     def _title_score(cls, audio_title: str, audio_full_title: str, candidate_title: str) -> tuple[float, bool]:
         from rapidfuzz import fuzz
 
+        def _pair_score(a: str, b: str) -> float:
+            s = float(fuzz.token_sort_ratio(a, b))
+            if cls._CJK_RE.search(a) or cls._CJK_RE.search(b):
+                a_compact = re.sub(r"\s+", "", a)
+                b_compact = re.sub(r"\s+", "", b)
+                if a_compact and b_compact:
+                    s = max(s, float(fuzz.ratio(a_compact, b_compact)))
+            return s
+
         audio_title, audio_full_title, candidate_title = (
             cls._comparable_title(t) for t in (audio_title, audio_full_title, candidate_title))
-        score = float(fuzz.token_sort_ratio(audio_title, candidate_title))
+        score = _pair_score(audio_title, candidate_title)
         if audio_full_title:
-            score = max(score, float(fuzz.token_sort_ratio(audio_full_title, candidate_title)))
-        if (":" in audio_title) != (":" in candidate_title):
-            stripped = float(fuzz.token_sort_ratio(
+            score = max(score, _pair_score(audio_full_title, candidate_title))
+        if (":" in audio_title) != (":" in candidate_title) and not (":" in audio_full_title and ":" in candidate_title):
+            stripped = _pair_score(
                 audio_title.split(":", 1)[0].strip(), candidate_title.split(":", 1)[0].strip()
-            ))
+            )
             if stripped > score:
                 return stripped, True
         return score, False
@@ -1155,8 +1277,7 @@ class SuggestionsService:
             # Normalizing drops a ", Book N" tail, so two volumes of one series would
             # otherwise score as the same title.
             candidate_volume = candidate_info.get("volume")
-            if (not series_number_compared and None not in (audio_volume, candidate_volume)
-                    and audio_volume != candidate_volume):
+            if not series_number_compared and self._volumes_conflict(audio_volume, candidate_volume):
                 continue
             # Titles that agree only once one side's "Book N" tail is dropped could name any
             # volume. The other side's series number, whatever the series is called, says
@@ -1169,7 +1290,7 @@ class SuggestionsService:
                 numbered = candidate_volume if volume_only_in_candidate else audio_volume
                 if not unnumbered or unnumbered[1] is None:
                     volume_unconfirmed = True
-                elif unnumbered[1] != numbered:
+                elif self._volumes_conflict(unnumbered[1], numbered):
                     if unnumbered[0] == norm_audio_title.casefold():
                         continue
                     # Sources number some series differently, so leave it for review.
@@ -1550,7 +1671,7 @@ class SuggestionsService:
                 if (entry.get("source"), str(entry.get("source_id"))) in seen or entry.get("name") in seen:
                     continue
                 # Normalized titles drop the volume, so every volume of a series embeds alike.
-                if None not in (audio_volume, entry.get("volume")) and entry.get("volume") != audio_volume:
+                if self._volumes_conflict(audio_volume, entry.get("volume")):
                     continue
                 new_matches.append(self._match_from_pool(entry, min(100.0 * cos, score_cap)))
             if not new_matches:
@@ -1927,7 +2048,15 @@ class SuggestionsService:
 
     @classmethod
     def _same_words_in_order(cls, title: str, other: str) -> bool:
-        return bool(title) and cls._comparable_title(title).split() == cls._comparable_title(other).split()
+        if not title:
+            return False
+        a = cls._comparable_title(title)
+        b = cls._comparable_title(other)
+        if a.split() == b.split():
+            return True
+        if cls._CJK_RE.search(a) or cls._CJK_RE.search(b):
+            return re.sub(r"\s+", "", a) == re.sub(r"\s+", "", b)
+        return False
 
     @staticmethod
     def _reordered_title(title_score: float, exact_title: bool) -> bool:
@@ -2029,7 +2158,7 @@ class SuggestionsService:
         norm_audio = cls._normalize_title_for_match(audio_title).casefold() or audio_title.casefold()
         ebook_number = cls._title_number(ebook_title, norm_ebook)
         audio_number = cls._title_number(audio_title, norm_audio)
-        if None not in (ebook_number, audio_number) and ebook_number != audio_number:
+        if cls._volumes_conflict(ebook_number, audio_number):
             return None
         title_score, subtitle_stripped = cls._title_score(norm_ebook, "", norm_audio)
         exact_title = cls._same_words_in_order(norm_ebook, norm_audio)
@@ -2079,9 +2208,12 @@ class SuggestionsService:
             audio_number = audio_series[1]
 
         def record_agreement() -> None:
-            if evidence is None or ebook_number is None or ebook_number != audio_number:
+            if (evidence is None or ebook_number is None or audio_number is None
+                    or self._volumes_conflict(ebook_number, audio_number)):
                 return
-            if ebook_series and ebook_series == audio_series and ebook_series[1] == ebook_number:
+            if (ebook_series and ebook_series == audio_series
+                    and ebook_series[1] is not None
+                    and not self._volumes_conflict(ebook_series[1], ebook_number)):
                 evidence["volume_reason"] = "same_series"
             elif self._same_words_in_order(
                 self._TRAILING_NUMBER_RE.sub("", ebook_normalized).strip(),
@@ -2091,7 +2223,7 @@ class SuggestionsService:
 
         if ebook_number is not None and audio_number is not None:
             record_agreement()
-            return ebook_number != audio_number
+            return self._volumes_conflict(ebook_number, audio_number)
         if ebook_series and audio_series and ebook_series[0] != audio_series[0]:
             return False
         # An index from a different series is not a volume credit for this title.
@@ -2105,8 +2237,7 @@ class SuggestionsService:
             if ebook_series or (ebook_stem and f" {ebook_stem} " in f" {audio_series[0]} "):
                 audio_number = audio_series[1]
         record_agreement()
-        return (ebook_number is not None and audio_number is not None
-                and ebook_number != audio_number)
+        return self._volumes_conflict(ebook_number, audio_number)
 
     def scan_ebook_candidates(
         self, ebook: dict, pool: AudioCandidateIndex | dict | List[dict] | None,
