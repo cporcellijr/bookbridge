@@ -24,6 +24,7 @@ Environment:
 
 from __future__ import annotations
 
+import copy
 import gzip
 import hashlib
 import inspect
@@ -60,6 +61,16 @@ def _mark_alive() -> None:
 
 class LeaseLost(Exception):
     """The main instance ended this worker's lease; abandon the book."""
+
+
+def _make_cancelled_lease_lost(message: str) -> LeaseLost:
+    """Create a LeaseLost exception that is also a TranscriptionCancelled."""
+    from src.utils.transcriber import TranscriptionCancelled
+
+    class _CancelledLeaseLost(LeaseLost, TranscriptionCancelled):
+        pass
+
+    return _CancelledLeaseLost(message)
 
 
 class MainClient:
@@ -185,17 +196,66 @@ class Heartbeat(threading.Thread):
 
 
 class WorkerAudioSource:
-    """Audio source adapter over the downloaded parts (registered under the book's source name)."""
+    """Audio source adapter over worker audio parts (registered under the book's source name).
 
-    def __init__(self, audio_paths: list[Path], extensions: list[str], chapters: list):
-        self._files = [{"local_path": str(p), "ext": ext} for p, ext in zip(audio_paths, extensions)]
-        self._chapters = chapters
+    When ``audio_entries`` and ``download_fn`` are provided, audio files are
+    downloaded lazily on the first ``get_audio_files()`` call so SMIL-only
+    alignments skip transferring large audiobook files.
+    """
+
+    def __init__(
+        self,
+        audio_paths: list[Path],
+        extensions: list[str],
+        chapters: list,
+        *,
+        audio_entries: Optional[list[dict]] = None,
+        download_fn: Optional[Callable[[dict, Path], None]] = None,
+    ):
+        if len(audio_paths) != len(extensions):
+            raise ValueError("audio_paths and extensions must have the same length")
+        if (audio_entries is None) != (download_fn is None):
+            raise ValueError("audio_entries and download_fn must be provided together")
+        if audio_entries is not None and len(audio_entries) != len(audio_paths):
+            raise ValueError("audio_entries and audio_paths must have the same length")
+        self._audio_paths = list(audio_paths)
+        self._extensions = list(extensions)
+        self._audio_entries = [dict(e) for e in audio_entries] if audio_entries is not None else None
+        self._download_fn = download_fn
+        self._lock = threading.Lock()
+        self._downloaded_indices: set[int] = set()
+        self._files = [{"local_path": str(p), "ext": ext} for p, ext in zip(self._audio_paths, self._extensions)]
+        self._chapters = copy.deepcopy(list(chapters))
+
+    @staticmethod
+    def _is_part_ready(dest: Path, entry: dict) -> bool:
+        try:
+            if not dest.is_file():
+                return False
+            expected_size = entry.get("size")
+            if isinstance(expected_size, int) and not isinstance(expected_size, bool) and expected_size >= 0:
+                return dest.stat().st_size == expected_size
+            return True
+        except OSError:
+            return False
+
+    def _ensure_downloaded(self) -> None:
+        if self._download_fn is None or self._audio_entries is None:
+            return
+        with self._lock:
+            for idx, (entry, dest) in enumerate(zip(self._audio_entries, self._audio_paths)):
+                if idx in self._downloaded_indices and self._is_part_ready(dest, entry):
+                    continue
+                self._downloaded_indices.discard(idx)
+                self._download_fn(entry, dest)
+                self._downloaded_indices.add(idx)
 
     def get_audio_files(self, source_id: str, bridge_key: str | None = None) -> list[dict]:
+        self._ensure_downloaded()
         return [dict(entry) for entry in self._files]
 
     def get_chapters(self, source_id: str) -> list:
-        return list(self._chapters)
+        return copy.deepcopy(self._chapters)
 
 
 class WorkerLibrary:
@@ -330,6 +390,105 @@ class AlignmentWorker:
             if key in PIPELINE_SETTING_KEYS and isinstance(value, str):
                 os.environ[key] = value
 
+    @staticmethod
+    def _safe_audio_ext(raw_ext: Any) -> str:
+        if not isinstance(raw_ext, str):
+            return "mp3"
+        ext = raw_ext.strip().lstrip(".").strip().lower()
+        if not ext or not ext.isascii() or not ext.isalnum():
+            return "mp3"
+        return ext
+
+    @staticmethod
+    def _safe_epub_name(raw_name: Any) -> str:
+        if not isinstance(raw_name, str):
+            return "book.epub"
+        candidate = Path(raw_name.replace("\\", "/")).name.strip()
+        if (
+            candidate in ("", ".", "..")
+            or candidate.casefold() == "audio"
+            or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in candidate)
+        ):
+            return "book.epub"
+        return candidate
+
+    @staticmethod
+    def _entry_index(entry: dict) -> int:
+        idx = entry.get("index")
+        if isinstance(idx, bool) or not isinstance(idx, int) or idx < 0:
+            raise RuntimeError(f"alignment manifest entry has invalid index: {idx!r}")
+        return idx
+
+    @staticmethod
+    def _validate_manifest_shape(manifest: Any) -> tuple[str, list[dict], list]:
+        if not isinstance(manifest, dict):
+            raise RuntimeError("alignment manifest must be a dict")
+        lease_id = manifest.get("lease_id")
+        if not isinstance(lease_id, str) or not lease_id.strip():
+            raise RuntimeError("alignment manifest is missing a valid lease_id")
+        manifest_files = manifest.get("files")
+        if not isinstance(manifest_files, list) or not all(isinstance(e, dict) for e in manifest_files):
+            raise RuntimeError("alignment manifest files must be a list of dicts")
+        chapters = manifest.get("chapters")
+        if chapters is not None and not isinstance(chapters, list):
+            raise RuntimeError("alignment manifest chapters must be a list")
+        return lease_id, manifest_files, chapters or []
+
+    @classmethod
+    def _parse_manifest_entries(cls, manifest: Any) -> tuple[str, dict, list[dict], list]:
+        lease_id, manifest_files, chapters = cls._validate_manifest_shape(manifest)
+        epub_entries = [e for e in manifest_files if e.get("role") == "epub"]
+        if len(epub_entries) != 1:
+            raise RuntimeError(f"alignment manifest must contain exactly one epub entry (found {len(epub_entries)})")
+        audio_entries = [e for e in manifest_files if e.get("role") == "audio"]
+        seen_indices: set[int] = set()
+        for entry in [epub_entries[0], *audio_entries]:
+            idx = cls._entry_index(entry)
+            if idx in seen_indices:
+                raise RuntimeError(f"alignment manifest has duplicate file index: {idx}")
+            seen_indices.add(idx)
+        return lease_id, epub_entries[0], audio_entries, chapters
+
+    def _prepare_inputs(
+        self, manifest: dict, files_dir: Path, token, lost: threading.Event
+    ) -> tuple[Path, WorkerAudioSource]:
+        """Download the EPUB eagerly and configure lazy downloads for audio parts."""
+        lease_id, epub_entry, audio_entries, chapters = self._parse_manifest_entries(manifest)
+        epub_dest = files_dir / f"{self._entry_index(epub_entry):03d}.epub"
+        self.client.download(lease_id, epub_entry, epub_dest, lost)
+        epub_path = files_dir / self._safe_epub_name(epub_entry.get("name"))
+        if epub_dest != epub_path:
+            epub_dest.rename(epub_path)
+
+        audio_dir = files_dir / "audio"
+        audio_dir.mkdir(parents=True, exist_ok=True)
+        audio_exts = [self._safe_audio_ext(e.get("ext")) for e in audio_entries]
+        audio_paths = [
+            audio_dir / f"{self._entry_index(entry):03d}.{ext}"
+            for entry, ext in zip(audio_entries, audio_exts)
+        ]
+
+        def download_audio_entry(entry: dict, dest: Path) -> None:
+            if lost.is_set() or token.is_cancelled():
+                lost.set()
+                token.cancel()
+                raise _make_cancelled_lease_lost("lease ended before audio download")
+            try:
+                self.client.download(lease_id, entry, dest, lost)
+            except LeaseLost as exc:
+                lost.set()
+                token.cancel()
+                raise _make_cancelled_lease_lost(str(exc)) from exc
+
+        adapter = WorkerAudioSource(
+            audio_paths,
+            audio_exts,
+            chapters,
+            audio_entries=audio_entries,
+            download_fn=download_audio_entry,
+        )
+        return epub_path, adapter
+
     def _align(self, manifest: dict, job_dir: Path, token, lost: threading.Event,
                progress: dict) -> dict:
         from src.db.database_service import DatabaseService
@@ -343,19 +502,9 @@ class AlignmentWorker:
         from src.utils.transcriber import AudioTranscriber
         from src.api.llm_client import create_llm_client
 
-        lease_id = manifest["lease_id"]
         files_dir = job_dir / "files"
         files_dir.mkdir(parents=True, exist_ok=True)
-        local_paths: list[Path] = []
-        for entry in manifest["files"]:
-            suffix = ".epub" if entry["role"] == "epub" else f".{entry.get('ext') or 'mp3'}"
-            dest = files_dir / f"{entry['index']:03d}{suffix}"
-            self.client.download(lease_id, entry, dest, lost)
-            local_paths.append(dest)
-        epub_name = manifest["files"][0].get("name") or "book.epub"
-        epub_path = files_dir / Path(epub_name).name
-        local_paths[0].rename(epub_path)
-        audio_entries = manifest["files"][1:]
+        epub_path, adapter = self._prepare_inputs(manifest, files_dir, token, lost)
 
         self._apply_settings(manifest.get("settings") or {})
         work_dir = job_dir / "work"
@@ -370,9 +519,6 @@ class AlignmentWorker:
 
         book_fields = manifest["book"]
         audio_source = book_fields.get("audio_source") or "ABS"
-        adapter = WorkerAudioSource(
-            local_paths[1:], [e.get("ext") or "mp3" for e in audio_entries], manifest.get("chapters") or [],
-        )
         manager = SyncManager(
             transcriber=transcriber, ebook_parser=ebook_parser, database_service=db,
             alignment_service=alignment_service, sync_clients={},
