@@ -417,6 +417,9 @@ class ABSClient:
 
     def get_ebook_files(self, item_id, *, strict: bool = False):
         """Get ebook files for an item (from libraryFiles)."""
+        # ABS can never serve a key BookBridge minted for a book with no ABS item.
+        if is_synthetic_book_key(item_id):
+            return []
         if not self.is_configured():
             if strict:
                 raise RuntimeError("ABS is not configured")
