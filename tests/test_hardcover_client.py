@@ -313,6 +313,10 @@ class TestHardcoverClient(unittest.TestCase):
         self.client.query = Mock(return_value={"lists": []})
         self.assertEqual(self.client.get_user_lists(), [])
 
+        self.client.query = Mock(return_value={"lists": None, "list_books": {"id": 1}})
+        self.assertIsNone(self.client.get_user_lists())
+        self.assertIsNone(self.client.get_list_book_memberships([11]))
+
     def test_get_list_book_memberships_skips_empty_list_ids(self):
         self.client.query = Mock()
 

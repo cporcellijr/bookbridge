@@ -226,6 +226,9 @@ preload("bridge_sqlite_state", function()
     function BridgeSqliteState:get_pending_sessions()
         return {}
     end
+    function BridgeSqliteState:get_managed_paths()
+        return {}
+    end
     return BridgeSqliteState
 end)
 
@@ -631,22 +634,34 @@ assert(#deleted_paths == 0 and empty_result.deleted == 0 and empty_result.errors
 assert(saved_items["kobo-book"] ~= nil and saved_items["keep-book"] ~= nil,
     "an empty manifest must leave every managed entry in state")
 
--- Collections: an older bridge (404) falls back to the manifest's shelves, with
--- no fingerprint; a manifest whose revision is unchanged still plans collections.
+-- Collections: an older bridge (404) falls back to the manifest's shelves; a
+-- manifest whose revision is unchanged still plans collections, with the same fallback.
 manifest_extra = { books = { { abs_id = "keep-book", filename = "Keep.epub", content_hash = "hash-keep",
     shelves = { "Owned" } } } }
 bridge.api.getDeviceCollections = function() return false, "HTTP 404", 404 end
 local fallback = bridge:_runSync().collections
-assert(fallback and fallback.status == "ok" and type(fallback.fingerprint) == "string"
+assert(fallback and fallback.status == "ok"
     and fallback.by_path[keep_path] and fallback.by_path[keep_path][1] == "Owned",
     "an older bridge must fall back to the manifest's shelves")
 local planned = 0
 bridge.api.getDeviceCollections = function() planned = planned + 1; return false, "HTTP 503", 503 end
 bridge._getStateScalar = function() return "new-revision" end
 local unchanged_result = bridge:_runSync()
+bridge.api.getDeviceCollections = function() return false, "HTTP 404", 404 end
+manifest_extra = {}
+local stored_items = bridge._loadStateItems
+bridge._loadStateItems = function()
+    return { ["keep-book"] = { local_path = keep_path, shelves = { "Owned" } } }
+end
+local unchanged_fallback = bridge:_runSync()
+bridge._loadStateItems = stored_items
 bridge._getStateScalar = function() return "old-revision" end
 assert(unchanged_result.unchanged and planned == 1 and unchanged_result.collections.status == "error",
     "an unchanged manifest must still plan collections")
+assert(unchanged_fallback.unchanged and unchanged_fallback.collections.status == "ok"
+    and unchanged_fallback.collections.by_path[keep_path]
+    and unchanged_fallback.collections.by_path[keep_path][1] == "Owned",
+    "an older bridge with an unchanged manifest must fall back to the stored shelves")
 bridge.api.getDeviceCollections = nil
 manifest_extra = {}
 
@@ -1034,13 +1049,15 @@ do
     assert(#saved_managed == 1 and saved_managed[1] == "Kobo", "only BridgeSync's own collections are recorded")
 end
 
--- Collections by hash: planned in the forked child, written in the parent only
--- when the result changed; an error keeps what the device has, and a 404 (older
--- bridge) is reported so _runSync falls back to manifest shelves.
+-- Collections by hash: planned in the forked child, reconciled in the parent on
+-- every sync; an error keeps what the device has, and a 404 (older bridge) is
+-- reported so _runSync falls back to manifest shelves.
 do
     local stored, writes, warned, logged = {}, {}, {}, {}
-    local response = { true, { source = "hardcover", by_hash = { ABC = { "Next" } }, by_uuid = {} } }
-    local write_ok = true
+    local response = { true, { source = "hardcover", by_abs_id = {}, by_hash = { ABC = { "Next" } }, by_uuid = {} } }
+    local write_result = "updated"
+    local snapshot = {}
+    local index_calls = {}
     local sync
     sync = BridgeSync:new{
         server_url = "http://bridge", username = "reader", key = "test",
@@ -1058,16 +1075,21 @@ do
             delSetting = function(_, key) stored[key] = nil end,
             flush = function() end,
         },
-        _buildLibraryHashIndex = function() return { abc = "/books/a.epub" }, { abc = { "/books/a.epub" } } end,
-        _loadStateItems = function()
+        _buildLibraryHashIndex = function(_, _, _, read_only)
+            index_calls[#index_calls + 1] = read_only
+            return { abc = "/books/a.epub" }, { abc = { "/books/a.epub" } }
+        end,
+        _loadStateItems = function() error("collections must use the one-query managed-path snapshot") end,
+        _managedPathsSnapshot = function()
             -- The child has no SQLite handle; it must use the parent's snapshot.
             assert(not sync._in_subprocess, "managed books read in the forked child")
-            return {}
+            return snapshot
         end,
         _writeCollections = function(_, map)
             assert(not sync._in_subprocess, "collections written in the forked child")
             writes[#writes + 1] = map
-            return write_ok
+            if write_result == "updated" then return "updated", 1, 1, 0 end
+            return write_result
         end,
         _preflightNetwork = function() return true end,
         _snapshotStatsSyncState = function() return {} end,
@@ -1091,67 +1113,151 @@ do
     }
     assert(sync:syncReadingStats(true), "stats sync must succeed")
     assert(#writes == 1 and writes[1]["/books/a.epub"][1] == "Next", "the matched book lands in its collection")
-    assert(sync:syncReadingStats(true) and #writes == 1, "an unchanged result must not rewrite collections")
-    assert(table.concat(logged, "|"):find("Collections unchanged", 1, true),
-        "an unchanged result is logged")
-    response = { true, { source = "hardcover", by_hash = {}, by_uuid = {} } }
-    assert(sync:_applyCollectionPlan(sync:_collectionPlan({}, {})) == "updated" and #writes == 2,
+    assert(index_calls[1] == true, "planning indexes the library read-only")
+    assert(table.concat(logged, "|"):find("Collections synced: 1 book(s), 1 collection(s), 0 removed", 1, true),
+        "an update is logged with what was written")
+    write_result = "unchanged"
+    assert(sync:syncReadingStats(true) and #writes == 2, "every sync reconciles with KOReader's collections")
+    assert(table.concat(logged, "|"):find("Collections unchanged", 1, true), "an unchanged result is logged")
+    write_result = "updated"
+
+    -- The status exchange's library index is reused, not rebuilt.
+    sync._runBookStatusSync = function() return { hash_paths = { abc = { "/books/b.epub" } } } end
+    index_calls = {}
+    assert(sync:syncReadingStats(true) and #index_calls == 0 and writes[3]["/books/b.epub"],
+        "the status exchange's index is reused")
+    sync._runBookStatusSync = function() return {} end
+
+    -- A book the bridge knows by abs_id only is placed from the parent's snapshot.
+    local lfs = package.loaded["libs/libkoreader-lfs"]
+    local real_attributes = lfs.attributes
+    lfs.attributes = function(path, attribute)
+        if path == "/books/managed.epub" and attribute == "mode" then return "file" end
+        return real_attributes(path, attribute)
+    end
+    snapshot = { ["abs-1"] = { local_path = "/books/managed.epub" } }
+    response = { true, { source = "hardcover", by_abs_id = { ["abs-1"] = { "Owned" } }, by_hash = {}, by_uuid = {} } }
+    local ok_abs = sync:syncReadingStats(true)
+    lfs.attributes = real_attributes
+    assert(ok_abs and writes[4]["/books/managed.epub"] and writes[4]["/books/managed.epub"][1] == "Owned",
+        "a managed book is placed by abs_id")
+    snapshot = nil
+    assert(sync:syncReadingStats(true) and #writes == 4, "an unreadable managed-book list writes nothing")
+    snapshot = {}
+
+    local n = #writes
+    response = { true, { source = "hardcover", by_abs_id = {}, by_hash = {}, by_uuid = {} } }
+    assert(sync:_applyCollectionPlan(sync:_collectionPlan({}, {})) == "updated" and #writes == n + 1,
         "an emptied result still clears managed collections")
-    response = { true, { source = "hardcover", by_hash = { ABC = { "Later" } }, by_uuid = {} } }
-    write_ok = false
-    assert(sync:_applyCollectionPlan(sync:_collectionPlan({}, {})) == "error" and #writes == 3,
+    write_result = false
+    assert(sync:_applyCollectionPlan(sync:_collectionPlan({}, {})) == "error" and #writes == n + 2,
         "a failed write is reported")
-    write_ok = true
-    assert(sync:_applyCollectionPlan(sync:_collectionPlan({}, {})) == "updated" and #writes == 4,
-        "a failed write must not record its fingerprint, so the next sync retries")
-    response = { true, {} }
-    assert(sync:_applyCollectionPlan(sync:_collectionPlan({}, {})) == "error" and #writes == 4,
-        "a response without a source must not clear collections")
+    write_result = "updated"
+    local warned_before = #warned
+    for _, bad in ipairs({
+        {},
+        { source = "hardcover", by_hash = {}, by_uuid = {} },
+        { source = "hardcover", by_abs_id = {}, by_hash = "x", by_uuid = {} },
+    }) do
+        response = { true, bad }
+        assert(sync:_applyCollectionPlan(sync:_collectionPlan({}, {})) == "error" and #writes == n + 2,
+            "a malformed response must not clear collections")
+    end
     response = { false, "HTTP 500", 500 }
-    assert(sync:_applyCollectionPlan(sync:_collectionPlan({}, {})) == "error" and #writes == 4 and #warned == 2,
-        "an error keeps current collections")
+    assert(sync:_applyCollectionPlan(sync:_collectionPlan({}, {})) == "error" and #writes == n + 2
+        and #warned == warned_before + 4, "an error keeps current collections")
     response = { false, "HTTP 404", 404 }
     assert(sync:_collectionPlan({}, {}).status == "missing", "404 reports an older bridge")
-    -- An older bridge's manifest shelves are fingerprinted too, so a repeat is not rewritten.
-    local shelves_plan = { status = "ok", by_path = {}, fingerprint = "" }
-    assert(sync:_applyCollectionPlan(shelves_plan) == "updated" and #writes == 5, "manifest shelves are written")
-    assert(sync:_applyCollectionPlan(shelves_plan) == "unchanged" and #writes == 5, "and not rewritten unchanged")
+    assert(sync:_applyCollectionPlan({ status = "ok", by_path = {} }) == "updated" and #writes == n + 3,
+        "manifest shelves are written")
 
-    -- A failed stats upload still syncs collections, and saves no watermark.
-    local saved_scalars, errs = 0, {}
+    -- The child's Calibre parse goes back to the parent, whose memory the next fork inherits.
+    response = { true, { source = "calibre", by_abs_id = {}, by_hash = {}, by_uuid = { U = { "X" } } } }
+    local calibre_plan = sync:_collectionPlan({}, {})
+    assert(calibre_plan.status == "ok" and type(calibre_plan.calibre_cache) == "table",
+        "a uuid plan carries the Calibre parse")
+    local BC = package.loaded["bridge_collections"]
+    local real_restore, restored = BC.restoreCache, nil
+    BC.restoreCache = function(cache) restored = cache end
+    local handed = {}
+    sync:_applyCollectionPlan({ status = "error", calibre_cache = handed })
+    BC.restoreCache = real_restore
+    assert(restored == handed, "the parent adopts the child's Calibre parse")
+
+    -- A failed stats upload still syncs collections, and saves no watermark,
+    -- merges nothing and records no fingerprint, so the next sync uploads again.
+    local saved_scalars, errs, merged, fingerprinted = 0, {}, 0, 0
     sync._saveStateScalar = function() saved_scalars = saved_scalars + 1 end
+    sync._mergeForeignStatistics = function() merged = merged + 1; return {} end
+    sync._recordSyncFingerprint = function() fingerprinted = fingerprinted + 1 end
     sync._collectStatisticsPayload = function()
-        return { page_stats = { { md5 = "m" } }, books = {}, device_key = "reader", watermark = 9 }
+        return { page_stats = { { md5 = "m" } }, books = {}, device_key = "reader", watermark = 9,
+            db_fingerprint = "db-1" }
     end
     local batches = package.loaded["bridge_stats_batches"]
     local original_build = batches.build
     batches.build = function(rows) return { { page_stats = rows, books = {} } } end
     sync.api.uploadStatistics = function() return false, 500, "HTTP 500" end
     sync.logErr = function(_, ...) errs[#errs + 1] = table.concat({ ... }, " ") end
-    response = { true, { source = "hardcover", by_hash = { ABC = { "After" } }, by_uuid = {} } }
-    assert(sync:syncReadingStats(true) == false, "a failed upload fails the stats sync")
-    batches.build = original_build
-    assert(#writes == 6 and writes[6]["/books/a.epub"][1] == "After",
+    response = { true, { source = "hardcover", by_abs_id = {}, by_hash = { ABC = { "After" } }, by_uuid = {} } }
+    local upload_ok = sync:syncReadingStats(true)
+    assert(upload_ok == false, "a failed upload fails the stats sync")
+    assert(#writes == n + 4 and writes[n + 4]["/books/a.epub"][1] == "After",
         "collections still sync when the stats upload fails")
-    assert(saved_scalars == 0 and errs[1] and errs[1]:find("HTTP 500", 1, true),
-        "no watermark is saved and the failure is reported")
+    assert(saved_scalars == 0 and merged == 0 and fingerprinted == 0 and errs[1]
+        and errs[1]:find("HTTP 500", 1, true), "nothing is recorded and the failure is reported")
+    sync.api.uploadStatistics = function() return true, 200, "" end
+    assert(sync:syncReadingStats(true) and merged == 1 and fingerprinted == 1 and saved_scalars > 0,
+        "a successful upload merges and records")
+    batches.build = original_build
 end
 
--- Writing collections: Bridge Sync's own carry a mark, names recorded by an older
--- version are trusted once, an unchanged result writes nothing, items are
--- numbered once, and a failed write reloads KOReader's collections.
+-- Writing collections: Bridge Sync's own carry their name as a mark, names an
+-- older version recorded are trusted once, every sync repairs what changed on
+-- the device, only what differs is rebuilt, and a write that failed or never
+-- reached collection.lua reloads KOReader's collections from the file.
 do
+    local function copy(value)
+        if type(value) ~= "table" then return value end
+        local out = {}
+        for k, v in pairs(value) do out[k] = copy(v) end
+        return out
+    end
+    local function count(t)
+        local c = 0
+        for _ in pairs(t or {}) do c = c + 1 end
+        return c
+    end
     local function fakeCollections(initial)
-        local RC = { coll = {}, coll_settings = {}, writes = 0, reads = 0, scans = 0, last_read_time = 5 }
+        local RC = { coll = {}, coll_settings = {}, writes = 0, reads = 0, scans = 0, rebuilt = {}, last_read_time = 5 }
         for name, files in pairs(initial) do
             RC.coll[name] = {}
             for _, file in ipairs(files) do RC.coll[name][file] = { file = file, order = 1 } end
             RC.coll_settings[name] = { order = 1 }
         end
-        function RC:_read() self.reads = self.reads + 1 end
-        function RC:write() self.writes = self.writes + 1 end
+        local function save(self) self.disk = { coll = copy(self.coll), coll_settings = copy(self.coll_settings) } end
+        save(RC)
+        -- Like KOReader, reload only when the file is newer than the last read.
+        function RC:_read()
+            self.reads = self.reads + 1
+            if self.last_read_time == 0 then
+                self.coll, self.coll_settings = copy(self.disk.coll), copy(self.disk.coll_settings)
+                self.last_read_time = 5
+            end
+        end
+        function RC:write()
+            self.writes = self.writes + 1
+            -- LuaSettings:flush() ignores a failed write.
+            if not self.lose_writes then save(self) end
+        end
+        -- The reader changes collections on the device.
+        function RC:edit(change) change(self.coll, self.coll_settings); save(self) end
         function RC:isFileInCollection(file, name) return self.coll[name] ~= nil and self.coll[name][file] ~= nil end
-        function RC:addCollection(name) self.coll_settings[name] = { order = 9 }; self.coll[name] = {} end
+        function RC:addCollection(name)
+            self.rebuilt[#self.rebuilt + 1] = name
+            self.coll_settings[name] = { order = 9 }
+            self.coll[name] = {}
+        end
         function RC:removeCollection(name) self.coll[name] = nil; self.coll_settings[name] = nil end
         function RC:addItem(file, name)
             if self.fail_on == file then error("addItem failed") end
@@ -1165,6 +1271,7 @@ do
         return RC
     end
     local stored = { managed_collections = { "Kobo" } }
+    local logged = {}
     local RC = fakeCollections({ Kobo = { "/b/old.epub" }, Mine = { "/b/a.epub" } })
     package.loaded["readcollection"] = RC
     local sync = BridgeSync:new{
@@ -1175,32 +1282,92 @@ do
         },
         _fileExists = function() return true end,
         _refreshCollectionsUI = function() end,
-        logInfo = function() end,
+        logInfo = function(_, ...) logged[#logged + 1] = table.concat({ ... }, " ") end,
         logWarn = function() end,
     }
     local plan = { ["/b/c.epub"] = { "Kobo" }, ["/b/a.epub"] = { "Kobo", "Mine" } }
-    assert(sync:_writeCollections(plan) and RC.writes == 1, "a collection an older version recorded is rebuilt")
-    assert(RC.coll_settings.Kobo.bridgesync and stored.collections_marked, "and marked as Bridge Sync's")
+    local outcome, books, written, removed = sync:_writeCollections(plan)
+    assert(outcome == "updated" and books == 2 and written == 1 and removed == 0 and RC.writes == 1,
+        "a collection an older version recorded is rebuilt")
+    assert(RC.coll_settings.Kobo.bridgesync == "Kobo" and stored.collections_marked, "and marked with its name")
     assert(RC.coll.Kobo["/b/a.epub"].order == 1 and RC.coll.Kobo["/b/c.epub"].order == 2
         and RC.scans == 0 and RC.coll_settings.Kobo.collate == nil, "items are numbered once, in path order")
     assert(not RC.coll.Kobo["/b/old.epub"], "a dropped item leaves")
     assert(not RC.coll_settings.Mine.bridgesync and stored.managed_collections[1] == "Kobo"
         and #stored.managed_collections == 1, "the reader's own collection is not taken over")
-    assert(sync:_writeCollections(plan) and RC.writes == 1, "an unchanged result writes nothing")
+    assert(sync:_writeCollections(plan) == "unchanged" and RC.writes == 1, "an unchanged result writes nothing")
+    local skips = 0
+    for _, line in ipairs(logged) do
+        if line:find("Skipping shelf Mine", 1, true) then skips = skips + 1 end
+    end
+    assert(skips == 1, "a name conflict is logged once per session")
+
+    -- Repair: what the reader deleted on the device comes back on the next sync.
+    RC:edit(function(coll, settings) coll.Kobo, settings.Kobo = nil, nil end)
+    assert(sync:_writeCollections(plan) == "updated" and RC.coll.Kobo and RC.coll.Kobo["/b/c.epub"],
+        "a deleted collection is repaired")
+    RC:edit(function(coll) coll.Kobo["/b/c.epub"] = nil end)
+    assert(sync:_writeCollections(plan) == "updated" and RC.coll.Kobo["/b/c.epub"], "a removed item is repaired")
+
+    -- Only what differs is rebuilt.
+    local plan_two = { ["/b/c.epub"] = { "Kobo" }, ["/b/a.epub"] = { "Kobo", "Mine" }, ["/b/t.epub"] = { "Two" } }
+    RC.rebuilt = {}
+    assert(sync:_writeCollections(plan_two) == "updated" and #RC.rebuilt == 1 and RC.rebuilt[1] == "Two",
+        "an unchanged collection is not rebuilt")
+
+    -- A collection the reader renamed is theirs; the name Bridge Sync wants is made again.
+    RC:edit(function(coll, settings)
+        coll.Keep, settings.Keep = coll.Two, settings.Two
+        coll.Two, settings.Two = nil, nil
+    end)
+    assert(sync:_writeCollections(plan) == "unchanged" and RC.coll.Keep, "a renamed collection is not removed")
+    assert(sync:_writeCollections(plan_two) == "updated" and RC.coll.Two and RC.coll.Keep
+        and RC.coll_settings.Keep.bridgesync == "Two", "nor taken back")
+
+    -- A 0.9.30 mark (true) on a recorded name is still Bridge Sync's and gets the name.
+    RC:edit(function(_, settings) settings.Kobo.bridgesync = true end)
+    assert(sync:_writeCollections(plan_two) == "updated" and RC.coll_settings.Kobo.bridgesync == "Kobo",
+        "a 0.9.30 mark is upgraded")
+
+    -- Two spellings of one file are one item, so the result settles.
+    local FFI = package.loaded["ffi/util"]
+    FFI.realpath = function(path) return (path:gsub("^/alias/", "/b/")) end
+    local aliased = { ["/alias/z.epub"] = { "Zed" }, ["/b/z.epub"] = { "Zed" } }
+    local first = sync:_writeCollections(aliased)
+    local second = sync:_writeCollections(aliased)
+    FFI.realpath = nil
+    assert(first == "updated" and count(RC.coll.Zed) == 1 and RC.coll.Zed["/b/z.epub"], "paths are canonical")
+    assert(second == "unchanged", "and an aliased plan is not rewritten every sync")
 
     -- The reader deletes Kobo and makes their own with the same name.
-    RC.coll.Kobo = { ["/b/x.epub"] = { file = "/b/x.epub", order = 1 } }
-    RC.coll_settings.Kobo = { order = 2 }
+    RC:edit(function(coll, settings)
+        coll.Kobo = { ["/b/x.epub"] = { file = "/b/x.epub", order = 1 } }
+        settings.Kobo = { order = 2 }
+    end)
     assert(sync:_writeCollections({}) and RC.coll.Kobo and RC.coll.Kobo["/b/x.epub"],
         "a reader's collection with a recorded name is never removed")
     assert(sync:_writeCollections(plan) and RC.coll.Kobo["/b/x.epub"] and not RC.coll.Kobo["/b/a.epub"],
         "nor replaced")
 
+    -- A write that never reached collection.lua is a failure, not a success.
+    RC.lose_writes = true
+    assert(sync:_writeCollections({ ["/b/n.epub"] = { "New" } }) == false, "an unwritten collection.lua is reported")
+    assert(RC.coll.New == nil, "and KOReader's collections match the file again")
+    RC.lose_writes = nil
+
     RC.fail_on = "/b/n.epub"
-    RC.last_read_time = 5
     local reads = RC.reads
     assert(sync:_writeCollections({ ["/b/n.epub"] = { "New" } }) == false, "a failed write is reported")
-    assert(RC.last_read_time == 0 and RC.reads == reads + 2, "and KOReader's collections are reloaded from disk")
+    assert(RC.coll.New == nil and RC.reads == reads + 2, "and KOReader's collections are reloaded from disk")
+    package.loaded["readcollection"] = nil
+
+    -- With nothing to own, the one-time trust in recorded names ends.
+    local fresh = {}
+    package.loaded["readcollection"] = fakeCollections({})
+    sync.settings.readSetting = function(_, key) return fresh[key] end
+    sync.settings.saveSetting = function(_, key, value) fresh[key] = value end
+    assert(sync:_writeCollections({}) == "unchanged" and fresh.collections_marked == true,
+        "an empty device is marked migrated")
     package.loaded["readcollection"] = nil
 end
 
@@ -1227,9 +1394,14 @@ do
         _safeRemove = function(_, path) removed[#removed + 1] = path; return true end,
     }
     local ok_call, err = pcall(function() return sync:_buildHashIndex() end)
+    local cache_saves = 0
+    sync._saveStateScalarJSON = function() cache_saves = cache_saves + 1 end
+    local ok_planning, planning_err = pcall(function() return sync:_buildHashIndex(true) end)
     lfs.attributes, lfs.dir = real_attributes, real_dir
     assert(ok_call, err)
+    assert(ok_planning, planning_err)
     assert(#removed == 1 and removed[1] == "/dl/old.part", "only a stale .part is removed: " .. table.concat(removed, ","))
+    assert(cache_saves == 0, "a read-only index for planning removes nothing and saves no hash cache")
 end
 
 -- The Kindle downloaded Household Inheritance then deleted it through its old
@@ -1256,6 +1428,11 @@ do
                 return ids
             end,
             get_all_state_items_for_book = function(_, id) return items[id] end,
+            get_managed_paths = function()
+                local paths = {}
+                for id, entry in pairs(items) do paths[id] = entry.local_path end
+                return paths
+            end,
             replace_state = function(_, saved, saved_revision)
                 items, revision = saved, saved_revision
                 return true

@@ -1,5 +1,5 @@
 -- Executable coverage for bridge_collections.lua: the Calibre inbox index, the
--- path resolution of the bridge's collections, and the change fingerprint.
+-- path resolution of the bridge's collections, and the parse cache handoff.
 
 local plugin_dir = assert(arg[1], "plugin directory argument required")
 package.path = plugin_dir .. "/?.lua;" .. package.path
@@ -73,6 +73,12 @@ expect(Collections.calibreIndex("/bad") == nil, "bad JSON")
 texts["/text/metadata.calibre"] = "notalist"
 decoded["notalist"] = "text"
 expect(Collections.calibreIndex("/text") == nil, "non-list JSON")
+texts["/obj/metadata.calibre"] = "object"
+decoded["object"] = { error = "busy" }
+expect(Collections.calibreIndex("/obj") == nil, "a JSON object is not a book list")
+texts["/empty/metadata.calibre"] = "emptylist"
+decoded["emptylist"] = {}
+expect(next(Collections.calibreIndex("/empty")) == nil, "an empty list is an empty library")
 texts["/torn/metadata.calibre"] = "good"
 decoded["good"] = { { uuid = "kept", lpath = "kept.epub" } }
 on_disk["/torn/kept.epub"] = true
@@ -135,16 +141,25 @@ expect(next(Collections.shelvesByPath({ by_abs_id = { ["abs-1"] = { "Next" } } }
 local multi = Collections.shelvesByPath({ by_hash = { H = { "Owned" } } }, { h = { "/one.epub", "/two.epub" } }, {}, {})
 expect(multi["/one.epub"][1] == "Owned" and multi["/two.epub"][1] == "Owned", "every copy of a hash")
 
--- The fingerprint ignores name order and tells different results apart.
-local fp1 = Collections.fingerprint({ ["/a"] = { "x", "y" }, ["/b"] = { "z" } })
-local fp2 = Collections.fingerprint({ ["/b"] = { "z" }, ["/a"] = { "y", "x" } })
-expect(fp1 == fp2, "stable across order")
-expect(fp1 ~= Collections.fingerprint({ ["/a"] = { "x" }, ["/b"] = { "z" } }), "different names differ")
-expect(Collections.fingerprint({}) == "" and Collections.fingerprint({}) ~= fp1, "empty fingerprint")
-expect(Collections.fingerprint({ ["/a"] = { "A", "BC" } }) ~= Collections.fingerprint({ ["/a"] = { "AB", "C" } }),
-    "names must not run together")
-expect(Collections.fingerprint({ ["/a"] = { "A", "B" } }) ~= Collections.fingerprint({ ["/a"] = { "A\1B" } }),
-    "a name holding a separator must not match two names")
+-- A parse made in the forked child is adopted by the parent: the next sync
+-- does not parse an unchanged file again, and a torn rewrite serves it.
+reset()
+texts["/hand/metadata.calibre"] = "h1"
+decoded["h1"] = { { uuid = "h", lpath = "h.epub" } }
+on_disk["/hand/h.epub"] = true
+Collections.calibreIndex("/hand")
+local snapshot = {}
+for file, entry in pairs(Collections.cacheSnapshot()) do snapshot[file] = entry end
+local cache = Collections.cacheSnapshot()
+for file in pairs(snapshot) do cache[file] = nil end -- the parent never saw the child's parse
+Collections.restoreCache({ ["/junk"] = "x", ["/half"] = { stamp = 1, index = {} } })
+expect(cache["/junk"] == nil and cache["/half"] == nil, "malformed cache entries are ignored")
+Collections.restoreCache(snapshot)
+parses = 0
+expect(Collections.calibreIndex("/hand")["h"] == "/hand/h.epub" and parses == 0, "the adopted parse is reused")
+texts["/hand/metadata.calibre"] = "garbage"
+stamps["/hand/metadata.calibre"] = 3
+expect((Collections.calibreIndex("/hand") or {})["h"] == "/hand/h.epub", "and serves a torn rewrite")
 
 io.open = real_open
 print("BridgeSync collections tests passed")

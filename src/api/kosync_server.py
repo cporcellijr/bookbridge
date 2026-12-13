@@ -397,19 +397,25 @@ def _split_csv(value: str) -> list[str]:
     return [part.strip() for part in str(value or "").split(",") if part.strip()]
 
 
-def _manifest_fallback_allowed(user_id) -> bool:
+def _manifest_fallback_policy(user_id) -> Optional[bool]:
     """Whether manifest collection resolution may fall back to the global config.
 
     Mirrors the app-wide policy (see _bind_request_user_context): only the
     primary admin inherits the shared os.environ settings/credentials, every
     other user is isolated to their own so one reader's shelves/lists never
-    bleed into another's manifest."""
+    bleed into another's manifest. None when the user could not be read."""
     try:
         user = _database_service.get_user(user_id) if _database_service else None
     except Exception as e:
         logger.warning("Manifest fallback-policy lookup failed (user_id=%s): %s", user_id, e, exc_info=True)
-        return False
+        return None
     return global_fallback_allowed(_database_service, user)
+
+
+def _manifest_fallback_allowed(user_id) -> bool:
+    """_manifest_fallback_policy, with an unreadable user isolated (False, never None:
+    resolve_setting only isolates on `is False`)."""
+    return _manifest_fallback_policy(user_id) is True
 
 
 _CREDENTIALS_LOOKUP_FAILED_KEY = "_credentials_lookup_failed"
@@ -423,7 +429,10 @@ def _booklore_credentials_for_manifest(user_id):
     except Exception as e:
         logger.warning("Manifest Grimmory shelf credentials lookup failed (user_id=%s): %s", user_id, e, exc_info=True)
         return {_ALLOW_GLOBAL_FALLBACK_KEY: False, _CREDENTIALS_LOOKUP_FAILED_KEY: True}
-    credentials[_ALLOW_GLOBAL_FALLBACK_KEY] = _manifest_fallback_allowed(user_id)
+    allowed = _manifest_fallback_policy(user_id)
+    credentials[_ALLOW_GLOBAL_FALLBACK_KEY] = allowed is True
+    if allowed is None:
+        credentials[_CREDENTIALS_LOOKUP_FAILED_KEY] = True
     return credentials
 
 

@@ -1943,6 +1943,16 @@ class TestShelfMappingFailures:
             with pytest.raises(RuntimeError):
                 booklore_client.get_book_shelf_mapping(mode="magic", excludes=[])
 
+    def test_malformed_magic_books_body_raises(self, booklore_client):
+        with patch.object(booklore_client, "_make_request") as mock_req:
+            mock_req.side_effect = [
+                MockResponse([]),
+                MockResponse([{"id": 2, "name": "Smart", "filterJson": "{}"}]),
+                MockResponse({"error": "maintenance"}),
+            ]
+            with pytest.raises(RuntimeError):
+                booklore_client.get_book_shelf_mapping(mode="magic", excludes=[])
+
     def test_unused_list_failure_is_ignored(self, booklore_client):
         with patch.object(booklore_client, "_make_request") as mock_req:
             mock_req.side_effect = [

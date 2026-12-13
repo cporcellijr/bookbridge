@@ -3365,11 +3365,12 @@ class BookloreClient:
             logger.warning("Grimmory: Failed to fetch books for magic shelf evaluation")
             return None
         data = self._parse_json_response(response, "Grimmory all books for filter")
+        if isinstance(data, dict):
+            data = data.get("content", data.get("books"))
         if isinstance(data, list):
             return data
-        if isinstance(data, dict):
-            return data.get("content", data.get("books", []))
-        return []
+        logger.warning("Grimmory: Unexpected book list for magic shelf evaluation")
+        return None
 
     @staticmethod
     def _resolve_filter_field(book: dict, field: str):

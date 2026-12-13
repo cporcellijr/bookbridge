@@ -45,10 +45,11 @@ BookBridge doesn't know get nothing.
   Source off → empty maps. Mapping unavailable (outage, no cache) → 503 so the
   device keeps what it has.
 
-## Plugin (0.9.30)
+## Plugin (0.9.31)
 
 - `bridge_collections.lua` (pure): read the Calibre inbox index, resolve the
-  response into path → names, and a stable fingerprint.
+  response into path → names. (0.9.30 also fingerprinted the result; 0.9.31
+  dropped that, see the third round below.)
 - `_collectionPlan(history_index)` in the Stats & status step, after status.
   Both sync steps run in a forked child, so the child only plans; the parent
   writes with `_applyCollectionPlan`, like reading history (0.9.29 wrote in the
@@ -83,6 +84,27 @@ BookBridge doesn't know get nothing.
   Hardcover list sync). The admin's global Grimmory sync shelf is excluded only
   for readers who inherit the global config. Calibre ids are looked up in one
   batched query.
+- Third round (0.9.31), collection repair: no fingerprint. Every valid plan is
+  reconciled with KOReader's live collections in the parent, so a collection
+  deleted or edited on the device comes back at the next sync; only shelves
+  that differ are rebuilt and nothing is written when all match. Ownership is
+  the mark itself, `bridgesync = <name>` (0.9.30's `true` on a recorded name
+  is upgraded): a renamed collection carries the old name and stays the
+  reader's, and a crash before managed_collections is saved loses nothing.
+  The one-time trust in pre-0.9.30 names stays on purpose (0.9.28 replaced
+  them by name every sync; dropping it would freeze existing users'
+  collections). Writes are read back from collection.lua (LuaSettings:flush
+  ignores failures). Paths are realpath'd as KOReader stores them. A conflict
+  logs once per session. The Stats step's managed books are one SQLite query
+  in the parent (`get_managed_paths`), nil on failure → plan error; an
+  unchanged manifest with an old bridge falls back to the stored shelves;
+  planning indexes the library read-only (no .part cleanup, no hash-cache
+  write). Responses need all three maps; `metadata.calibre` must be a list;
+  the child's Calibre parse is handed to the parent so the cache survives.
+  Server: a non-list Hardcover `lists`/`list_books` or Grimmory book body is
+  a failure (503), and an unreadable fallback policy marks the credentials
+  lookup failed (503) while staying isolated (`False`, never `None`, since
+  `resolve_setting` isolates only on `is False`).
 - Not automatic: a collection 0.9.29 wrote and then forgot (the owner's devices
   only; 0.9.29 never shipped) stays the reader's. Delete it by hand once.
 
@@ -96,7 +118,7 @@ BookBridge doesn't know get nothing.
 - Python: endpoint per source, user isolation, 503 on outage, uuid + hash
   fan-out, Calibre id paths (CWA, filename, original filename).
 - Lua: inbox index (both file names, missing file, bad JSON, missing lpath),
-  resolve, fingerprint, write-only-on-change, 404 fallback.
+  resolve, write-only-on-change, repair, ownership by name mark, 404 fallback.
 - `luac -p`, full suite.
 - Live: endpoint on the running server for the admin (curl with KoSync auth),
   then the plugin on the Kindle with a hand-made `metadata.calibre`.

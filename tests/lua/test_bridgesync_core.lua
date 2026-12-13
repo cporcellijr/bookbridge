@@ -756,6 +756,19 @@ do
     assert(stmt.params[2] == "abs-1" and stmt.params[3] == 1000 and stmt.params[4] == 300)
 end
 
+-- Managed paths come back in one query; a failed read is nil, never an empty library.
+do
+    local state, conn = newState()
+    conn:script_rows({ { "abs-1", "/books/a.epub", "string" }, { "abs-2", "7", "number" } })
+    local paths = state:get_managed_paths()
+    local stmt = lastStmt(conn)
+    assert(stmt.sql:find("item_key = 'local_path'", 1, true) and stmt.params[1] == "bridgesync",
+        "get_managed_paths must read only local_path rows for this plugin")
+    assert(paths["abs-1"] == "/books/a.epub" and paths["abs-2"] == nil, "only string paths are returned")
+    conn.prepare = function() error("database is locked") end
+    assert(state:get_managed_paths() == nil, "a failed read must be nil, not an empty library")
+end
+
 -- Batch upload marking binds ids after the plugin name.
 do
     local state, conn = newState()

@@ -21,7 +21,10 @@ local function readIndex(file, inbox)
     local text = handle:read("*a")
     handle:close()
     local ok, entries = pcall(json.decode, text or "")
-    if not ok or type(entries) ~= "table" then return cached and cached.index end
+    -- metadata.calibre is an array of books; anything else is a file mid-write.
+    if not ok or type(entries) ~= "table" or (next(entries) ~= nil and entries[1] == nil) then
+        return cached and cached.index
+    end
 
     local index = {}
     for _, entry in ipairs(entries) do
@@ -97,24 +100,20 @@ function Collections.shelvesByPath(response, hash_index, uuid_index, items)
     return by_path
 end
 
--- Length-prefixed, so no path or name can mimic a separator.
-local function field(text)
-    return #text .. ":" .. text
+--- The parsed metadata files, so a forked child can hand its parse to the parent.
+function Collections.cacheSnapshot()
+    return parsed_cache
 end
 
---- A deterministic string for {path = {names}}; name order within a path does not matter.
-function Collections.fingerprint(shelves_by_path)
-    local paths = {}
-    for path in pairs(shelves_by_path or {}) do paths[#paths + 1] = path end
-    table.sort(paths)
-    local parts = {}
-    for _, path in ipairs(paths) do
-        local names = {}
-        for i, name in ipairs(shelves_by_path[path]) do names[i] = field(name) end
-        table.sort(names)
-        parts[#parts + 1] = field(path) .. #names .. ";" .. table.concat(names)
+--- Adopt a cacheSnapshot() taken in a forked child.
+function Collections.restoreCache(cache)
+    for file, entry in pairs(cache) do
+        if type(file) == "string" and type(entry) == "table" and type(entry.stamp) == "string"
+            and type(entry.index) == "table"
+        then
+            parsed_cache[file] = entry
+        end
     end
-    return table.concat(parts)
 end
 
 return Collections

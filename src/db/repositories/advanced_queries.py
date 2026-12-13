@@ -452,7 +452,7 @@ class AdvancedQueriesMixin:
             ).first()
             return row[0] if row else None
 
-    def get_calibre_book_ids(self, filenames: Iterable[str]) -> dict[str, Optional[str]]:
+    def get_calibre_book_ids(self, filenames: Iterable[Optional[str]]) -> dict[str, Optional[str]]:
         """get_calibre_book_id for many EPUB names in one query; unknown names are absent."""
         names = sorted({name for name in filenames if name})
         found: dict[str, Optional[str]] = {}

@@ -132,6 +132,10 @@ WHERE plugin_name = ? AND abs_id = ?
 SELECT DISTINCT abs_id FROM plugin_state_items
 WHERE plugin_name = ? ORDER BY abs_id
 ]],
+    get_managed_paths = [[
+SELECT abs_id, item_value, item_type FROM plugin_state_items
+WHERE plugin_name = ? AND item_key = 'local_path'
+]],
     delete_all_state_items = [[
 DELETE FROM plugin_state_items WHERE plugin_name = ?
 ]],
@@ -376,6 +380,18 @@ function BridgeSqliteState:get_all_books()
         table.insert(books, row[1])
     end
     return books
+end
+
+--- abs_id -> local_path for every managed book, in one query; nil when the read fails.
+function BridgeSqliteState:get_managed_paths()
+    local rows = self:_rows("get_managed_paths", SQL.get_managed_paths, PLUGIN_NAME)
+    if not rows then return nil end
+    local paths = {}
+    for _, row in ipairs(rows) do
+        local path = decode_value(row[2], row[3], nil)
+        if type(path) == "string" then paths[row[1]] = path end
+    end
+    return paths
 end
 
 -- Atomically replace the whole item map (mirrors the LuaSettings backend's

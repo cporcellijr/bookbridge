@@ -969,9 +969,8 @@ class HardcoverClient:
             """,
             {"userId": int(user_id)},
         )
-        if result is None:
-            return None
-        return result.get("lists") or []
+        lists = result.get("lists") if isinstance(result, dict) else None
+        return lists if isinstance(lists, list) else None
 
     def get_list_book_memberships(self, list_ids: list[int]) -> Optional[List[Dict]]:
         """Return list/book memberships for the given Hardcover list ids, or None when unreadable."""
@@ -990,9 +989,8 @@ class HardcoverClient:
             """,
             {"listIds": ids},
         )
-        if result is None:
-            return None
-        return result.get("list_books") or []
+        rows = result.get("list_books") if isinstance(result, dict) else None
+        return rows if isinstance(rows, list) else None
 
     def create_list(self, name: str, description: str = "") -> Optional[Dict]:
         """Create a private unranked Hardcover list for the current user."""

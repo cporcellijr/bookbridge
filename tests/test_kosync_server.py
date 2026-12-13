@@ -2059,6 +2059,22 @@ class TestKosyncEndpoints(unittest.TestCase):
             response = self.client.get("/koreader/device-sync/collections", headers=self.auth_headers)
         self.assertEqual(response.status_code, 503)
 
+    def test_device_collections_endpoint_503_when_fallback_policy_unreadable(self):
+        """An unreadable user is not a regular user: isolating the admin would read their
+        collection source as "off" and clear the device's collections."""
+        from src.api import kosync_server
+        from src import web_server
+
+        library, _ = self._calibre_library()
+        svc = web_server.database_service
+        with self._calibre_env(library), \
+                patch.object(svc, "get_user", side_effect=RuntimeError("db down")):
+            response = self.client.get("/koreader/device-sync/collections", headers=self.auth_headers)
+            isolated = kosync_server._manifest_fallback_allowed(svc._default_user_id())
+        self.assertEqual(response.status_code, 503)
+        # resolve_setting isolates only on `is False`; None would leak the admin's credentials.
+        self.assertIs(isolated, False)
+
     def test_device_collections_endpoint_503_when_calibre_uuids_unreadable(self):
         from src.api import kosync_server
         from src import web_server
