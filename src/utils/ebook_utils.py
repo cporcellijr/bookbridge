@@ -6,7 +6,7 @@ from typing import Optional
 
 import ebooklib
 from ebooklib import epub
-from bs4 import BeautifulSoup, Tag
+from bs4 import BeautifulSoup, CData, NavigableString, Tag
 from lxml import etree, html
 from urllib.parse import unquote, urlsplit
 import hashlib
@@ -166,7 +166,8 @@ class LRUCache:
 
 class EbookParser:
     CRENGINE_FRAGILE_INLINE_TAGS = {
-        "span", "em", "strong", "b", "i", "u", "a", "font", "small", "big", "sub", "sup"
+        "span", "em", "strong", "b", "i", "u", "a", "font", "small", "big", "sub", "sup",
+        "ruby", "rb", "rt", "rp", "rtc",
     }
     CRENGINE_STRUCTURAL_TAGS = {
         "p", "div", "section", "article", "blockquote",
@@ -1758,7 +1759,7 @@ class EbookParser:
             pass
 
         if isinstance(element, Tag):
-            text_nodes = [child for child in element.children if isinstance(child, str)]
+            text_nodes = [child for child in element.children if type(child) in (NavigableString, CData)]
             for i, node in enumerate(text_nodes, start=1):
                 if str(node).strip():
                     return "/text()" if i == 1 else f"/text()[{i}]"
@@ -1785,16 +1786,52 @@ class EbookParser:
         except Exception:
             return None
 
-    def _build_crengine_safe_text_xpath(self, element, spine_index, html_content) -> str:
-        el_tag = self._local_tag_name(element)
-        anchor = self._nearest_crengine_anchor(element)
+    @staticmethod
+    def _has_leading_non_empty_direct_text(element) -> bool:
+        if element is None:
+            return False
+        if isinstance(element, Tag):
+            for child in element.children:
+                if isinstance(child, Tag):
+                    return False
+                if type(child) in (NavigableString, CData) and str(child).strip():
+                    return True
+            return False
+        if getattr(element, "text", None) and str(element.text).strip():
+            return True
+        for child in element:
+            if isinstance(child.tag, str):
+                return False
+            if getattr(child, "tail", None) and str(child.tail).strip():
+                return True
+        return False
 
+    @staticmethod
+    def _has_any_direct_text_node(element) -> bool:
+        if element is None:
+            return False
+        if isinstance(element, Tag):
+            return any(type(child) in (NavigableString, CData) and bool(str(child)) for child in element.children)
+        try:
+            return bool(element.xpath("text()"))
+        except Exception:
+            return False
+
+    def _build_crengine_safe_text_xpath(self, element, spine_index, html_content) -> str:
+        anchor = self._nearest_crengine_anchor(element)
         suffix = self._first_non_empty_direct_text_suffix(anchor)
+        xpath_base = self._build_xpath(anchor)
+
+        if (
+            element is not anchor
+            and self._has_any_direct_text_node(anchor)
+            and not self._has_leading_non_empty_direct_text(anchor)
+        ):
+            return f"/body/DocFragment[{spine_index}]/{xpath_base}.0"
 
         if not suffix:
             suffix = "/text()"
 
-        xpath_base = self._build_xpath(anchor)
         return f"/body/DocFragment[{spine_index}]/{xpath_base}{suffix}.0"
 
     def _structural_anchor_xpath(self, tree, spine_index) -> Optional[str]:
@@ -2031,27 +2068,33 @@ class EbookParser:
                     
             tree = html.fromstring(target_item['content'])
             current_occurrence = 0
-            
-            for el in tree.iter():
+            matched_el = None
+
+            def _walk_canonical_anchor(el) -> bool:
+                nonlocal current_occurrence, matched_el
+                if not isinstance(el.tag, str) or self._local_tag_name(el) in self._CANONICAL_EXCLUDED_TAGS:
+                    return False
                 if el.text and el.text == search_text:
                     if current_occurrence == occurrence_index:
-                        return self._build_crengine_safe_text_xpath(
-                            el,
-                            target_item['spine_index'],
-                            target_item['content']
-                        )
+                        matched_el = el
+                        return True
                     current_occurrence += 1
-                    
-                if el.tail and el.tail == search_text:
-                    if current_occurrence == occurrence_index:
-                        parent = el.getparent()
-                        node_to_build = parent if parent is not None else el
-                        return self._build_crengine_safe_text_xpath(
-                            node_to_build,
-                            target_item['spine_index'],
-                            target_item['content']
-                        )
-                    current_occurrence += 1
+                for child in el:
+                    if _walk_canonical_anchor(child):
+                        return True
+                    if child.tail and child.tail == search_text:
+                        if current_occurrence == occurrence_index:
+                            matched_el = el
+                            return True
+                        current_occurrence += 1
+                return False
+
+            if _walk_canonical_anchor(tree) and matched_el is not None:
+                return self._build_crengine_safe_text_xpath(
+                    matched_el,
+                    target_item['spine_index'],
+                    target_item['content']
+                )
 
             logger.warning(f"⚠️ Hybrid Anchor mapping failed for '{search_text}'. Falling back to BS4 structural path.")
 
@@ -2059,25 +2102,28 @@ class EbookParser:
             path_segments = []
             curr = target_tag
             anchored = False
+            anchor_tag = None
 
             while curr and curr.name != '[document]':
                 if curr.name == 'body':
                     path_segments.append("body")
                     break
-                
+
                 # Fragile tags are skipped only below the anchor; above it they wrap blocks and CREngine keeps them.
                 if curr.name in self.CRENGINE_FRAGILE_INLINE_TAGS and not anchored:
                     curr = curr.parent
                     continue
+                if not anchored:
+                    anchor_tag = curr
                 anchored = True
-                
+
                 index = 1
                 sibling = curr.previous_sibling
                 while sibling:
                     if isinstance(sibling, Tag) and sibling.name == curr.name:
                         index += 1
                     sibling = sibling.previous_sibling
-                
+
                 path_segments.append(f"{curr.name}[{index}]")
                 curr = curr.parent
 
@@ -2091,6 +2137,13 @@ class EbookParser:
                     target_item['content'],
                     target_item['spine_index']
                 )
+            climbed_inline = anchor_tag is not None and anchor_tag is not target_tag
+            if (
+                climbed_inline
+                and self._has_any_direct_text_node(anchor_tag)
+                and not self._has_leading_non_empty_direct_text(anchor_tag)
+            ):
+                return f"/body/DocFragment[{target_item['spine_index']}]/{xpath}.0"
             return f"/body/DocFragment[{target_item['spine_index']}]/{xpath}/text().0"
 
         except Exception as e:
@@ -2176,6 +2229,42 @@ class EbookParser:
                 yield next_item
 
     @staticmethod
+    def _normalize_ascii_whitespace(text: str) -> str:
+        """Collapse ASCII whitespace while preserving Unicode spaces such as U+3000."""
+        return re.sub(r'[ \t\r\n\f\v]+', ' ', text).strip(' \t\r\n\f\v')
+
+    @staticmethod
+    def _split_xpath_text_node_offset(relative_path: str):
+        """Split a KOReader relative xpath into (clean_xpath, text_node_index, char_offset).
+
+        Preserves the 1-based text-node index from ``/text()[N].MMM`` (or ``1`` for
+        bare ``/text().MMM`` / ``/text()``) so callers can locate the Nth direct
+        text node inside the target element instead of applying ``char_offset``
+        from the element start. Returns ``text_node_index = None`` when no
+        ``/text()`` segment is present (e.g. element boundary ``p[167].0``).
+        """
+        if re.search(r'/text\(\)(?!(?:\[[0-9]{1,9}\])?(?:\.[0-9]{1,9})?\Z)', relative_path):
+            return relative_path, None, 0
+        if re.search(r'\.[0-9]*\.[0-9]{1,9}\Z', relative_path):
+            return relative_path, None, 0
+        match = re.search(r'(?:/text\(\)(?:\[([0-9]{1,9})\])?)?(?:\.([0-9]{1,9}))?\Z', relative_path)
+        if not match or match.start() == len(relative_path):
+            return relative_path, None, 0
+        suffix = match.group(0)
+        has_text_step = '/text()' in suffix
+        raw_index = match.group(1)
+        if raw_index is not None:
+            parsed_index = int(raw_index)
+            text_node_index = parsed_index if parsed_index > 0 else None
+        elif has_text_step:
+            text_node_index = 1
+        else:
+            text_node_index = None
+        offset = int(match.group(2)) if match.group(2) is not None else 0
+        clean_xpath = relative_path[:match.start()]
+        return clean_xpath, text_node_index, offset
+
+    @staticmethod
     def _split_xpath_char_offset(relative_path: str):
         """Split a KOReader relative xpath into (clean_xpath, char_offset).
 
@@ -2185,10 +2274,89 @@ class EbookParser:
         before the path is handed to an XPath engine, otherwise lxml rejects the
         leftover ".0" as an "Invalid expression".
         """
-        offset_match = re.search(r'(?:/text\(\)(?:\[\d+\])?)?\.(\d+)$', relative_path)
-        offset = int(offset_match.group(1)) if offset_match else 0
-        clean_xpath = re.sub(r'(?:/text\(\)(?:\[\d+\])?)?\.\d+$', '', relative_path)
+        clean_xpath, _text_node_index, offset = EbookParser._split_xpath_text_node_offset(relative_path)
         return clean_xpath, offset
+
+    def _has_excluded_ancestor_or_self(self, node) -> bool:
+        curr = node
+        while curr is not None:
+            if not isinstance(curr.tag, str) or self._local_tag_name(curr) in self._CANONICAL_EXCLUDED_TAGS:
+                return True
+            curr = curr.getparent()
+        return False
+
+    def _nearest_non_excluded_ancestor(self, node):
+        curr = node
+        while curr is not None and self._has_excluded_ancestor_or_self(curr):
+            curr = curr.getparent()
+        return curr
+
+    @staticmethod
+    def _append_canonical_text_len(count: int, seen_text: bool, value: Optional[str]):
+        stripped = (value or "").strip()
+        if not stripped:
+            return count, seen_text
+        return count + (1 if seen_text else 0) + len(stripped), True
+
+    def _accumulate_canonical_subtree_len(self, element, count: int, seen_text: bool):
+        if not isinstance(element.tag, str) or self._local_tag_name(element) in self._CANONICAL_EXCLUDED_TAGS:
+            return count, seen_text
+        count, seen_text = self._append_canonical_text_len(count, seen_text, element.text)
+        for child in element:
+            count, seen_text = self._accumulate_canonical_subtree_len(child, count, seen_text)
+            count, seen_text = self._append_canonical_text_len(count, seen_text, child.tail)
+        return count, seen_text
+
+    @staticmethod
+    def _offset_into_direct_text(raw: str, count: int, seen_text: bool, safe_char_offset: int) -> int:
+        stripped = raw.strip()
+        if not stripped:
+            return count
+        node_start = count + 1 if seen_text else 0
+        if safe_char_offset <= 0:
+            return node_start
+        leading_ws = len(raw) - len(raw.lstrip())
+        return node_start + max(0, min(safe_char_offset - leading_ws, len(stripped)))
+
+    def _canonical_offset_within_element_for_text_node(
+        self, target_node, text_node_index: Optional[int], char_offset: int
+    ) -> int:
+        """Compute canonical character offset within ``target_node`` for ``/text()[N].M``.
+
+        Walks ``target_node`` in canonical ``_canonical_text_of_subtree`` order
+        (excluding ``_CANONICAL_EXCLUDED_TAGS`` and comments/PIs) to find the
+        ``text_node_index``-th direct text node (matching XPath ``text()``), then
+        adds ``char_offset`` adjusted for stripped leading whitespace.
+        """
+        if self._has_excluded_ancestor_or_self(target_node):
+            return 0
+
+        safe_char_offset = max(0, char_offset)
+        if text_node_index is None:
+            if safe_char_offset > 0 and target_node.text and target_node.text.strip():
+                leading_ws = len(target_node.text) - len(target_node.text.lstrip())
+                return max(0, safe_char_offset - leading_ws)
+            return safe_char_offset
+
+        count = 0
+        seen_text = False
+        direct_text_seen = 0
+
+        if target_node.text:
+            direct_text_seen += 1
+            if direct_text_seen == text_node_index:
+                return self._offset_into_direct_text(target_node.text, count, seen_text, safe_char_offset)
+            count, seen_text = self._append_canonical_text_len(count, seen_text, target_node.text)
+
+        for child in target_node:
+            count, seen_text = self._accumulate_canonical_subtree_len(child, count, seen_text)
+            if child.tail:
+                direct_text_seen += 1
+                if direct_text_seen == text_node_index:
+                    return self._offset_into_direct_text(child.tail, count, seen_text, safe_char_offset)
+                count, seen_text = self._append_canonical_text_len(count, seen_text, child.tail)
+
+        return min(safe_char_offset, count) if direct_text_seen == 0 else count
 
     def _resolve_xpath_target_node(self, filename, spine_map, reported_spine_index, clean_xpath):
         """
@@ -2298,7 +2466,7 @@ class EbookParser:
             # character offset: "/text().NNN" (single text node) and
             # "/text()[N].MMM" (Nth text node when inline children split a
             # paragraph's text into multiple nodes). Both must be recognised.
-            clean_xpath, target_offset = self._split_xpath_char_offset(relative_path)
+            clean_xpath, target_text_index, target_offset = self._split_xpath_text_node_offset(relative_path)
 
             if clean_xpath.startswith('/'):
                 clean_xpath = '.' + clean_xpath
@@ -2327,62 +2495,60 @@ class EbookParser:
             # Instead of calculating offset via LXML iteration (which drifts),
             # grab the text and FIND it in the spine item content.
             
-            # 1. Extract anchor text directly from target node content only.
-            node_text = target_node.text_content().strip()
-            clean_anchor = " ".join(node_text.split())
-            if not clean_anchor:
+            # 1. Extract canonical anchor text (excluding <rt>/<rp>/<rtc>/<script>/<style>)
+            #    while preserving non-ASCII spaces such as U+3000.
+            node_text = self._canonical_text_of_subtree(target_node)
+            clean_anchor = self._normalize_ascii_whitespace(node_text)
+            if not clean_anchor and (
+                target_offset > 0 or target_item['spine_index'] != spine_index
+            ):
                 return None
 
-            # 2. Find this anchor in the BS4 content (spine_map item)
-            # We search specifically in this chapter's content to minimize false positives
-            bs4_chapter_text = BeautifulSoup(target_item['content'], 'html.parser').get_text(separator=' ', strip=True)
-            
-            local_start_index = bs4_chapter_text.find(clean_anchor)
-            
-            if local_start_index != -1:
-                # Found it! Calculate global position
-                # Add target_offset (clamped to length of anchor)
-                safe_offset = min(target_offset, len(clean_anchor))
-                global_index = target_item['start'] + local_start_index + safe_offset
-                
-                # 3. Return text from the Main Source of Truth (full_text)
-                start = max(0, global_index)
-                end = min(len(full_text), global_index + 600) # Grab enough context
-                return strip_inline_joiner(full_text[start:end])
-            
-            else:
-                # Fallback: If exact match fails (rare), try the old calculation method
-                # (This preserves old behavior if the new matching fails)
-                logger.debug("Exact text match failed, falling back to LXML offset calculation")
-                # Falling back to strict calculation (Logic from original implementation)
-                
-                preceding_len = 0
-                found_target = False
-                SEPARATOR_LEN = 1
+            within_elem_offset = self._canonical_offset_within_element_for_text_node(
+                target_node, target_text_index, target_offset
+            )
+            chapter_len = max(0, target_item['end'] - target_item['start'])
+            bs4_chapter_text = full_text[target_item['start']:target_item['end']].replace(
+                self.INLINE_TEXT_JOINER, " "
+            )
 
-                for node in tree.iter():
-                    if node == target_node:
-                        found_target = True
-                        if node.text and target_offset > 0:
-                            raw_segment = node.text[:min(len(node.text), target_offset)]
-                            preceding_len += len(raw_segment.strip())
-                        elif target_offset > 0:
-                            preceding_len += target_offset
+            # 2. Find this anchor in the canonical chapter slice
+            local_start_index = None
+            matched_anchor = clean_anchor
+            if clean_anchor:
+                candidates = [node_text] if node_text else []
+                if clean_anchor not in candidates:
+                    candidates.append(clean_anchor)
+                for candidate in candidates:
+                    first = bs4_chapter_text.find(candidate)
+                    if first != -1:
+                        local_start_index = first
+                        matched_anchor = candidate
                         break
 
-                    if node.text and node.text.strip():
-                        preceding_len += (len(node.text.strip()) + SEPARATOR_LEN)
-                    if node.tail and node.tail.strip():
-                        preceding_len += (len(node.tail.strip()) + SEPARATOR_LEN)
-                
-                if found_target:
-                     local_pos = preceding_len
-                     global_offset = target_item['start'] + local_pos
-                     start = max(0, global_offset)
-                     end = min(len(full_text), global_offset + 500)
-                     return strip_inline_joiner(full_text[start:end])
+            if local_start_index is not None:
+                safe_offset = min(max(within_elem_offset, 0), len(matched_anchor))
+                local_pos = min(local_start_index + safe_offset, chapter_len)
+                global_index = min(len(full_text), target_item['start'] + local_pos)
 
-                return None
+                # 3. Return text from the Main Source of Truth (full_text)
+                start = max(0, global_index)
+                end = min(len(full_text), global_index + 600)
+                return strip_inline_joiner(full_text[start:end])
+
+            # Fallback: If unique exact match fails (rare), use canonical LXML offset calculation
+            logger.debug("Exact text match failed, falling back to LXML offset calculation")
+            offset_target = self._nearest_non_excluded_ancestor(target_node)
+            elem_start = self._canonical_offset_of_element(tree, offset_target) if offset_target is not None else None
+            if elem_start is not None:
+                safe_offset = min(max(within_elem_offset, 0), len(node_text))
+                local_pos = min(elem_start + safe_offset, chapter_len)
+                global_offset = min(len(full_text), target_item['start'] + local_pos)
+                start = max(0, global_offset)
+                end = min(len(full_text), global_offset + 500)
+                return strip_inline_joiner(full_text[start:end])
+
+            return None
 
         except Exception as e:
             logger.error(f"❌ Error resolving XPath '{xpath_str}': {e}", exc_info=True)
@@ -2422,7 +2588,7 @@ class EbookParser:
                 spine_index = int(match.group(1))
                 relative_path = xpath_str.split(f"DocFragment[{spine_index}]")[-1]
 
-            clean_xpath, target_offset = self._split_xpath_char_offset(relative_path)
+            clean_xpath, target_text_index, target_offset = self._split_xpath_text_node_offset(relative_path)
 
             if clean_xpath.startswith('/'):
                 clean_xpath = '.' + clean_xpath
@@ -2435,7 +2601,7 @@ class EbookParser:
             )
             if target_item is None or target_node is None:
                 return None
-            bs4_chapter_text = BeautifulSoup(target_item['content'], 'html.parser').get_text(separator=' ', strip=True)
+            bs4_chapter_text = full_text[target_item['start']:target_item['end']].replace(self.INLINE_TEXT_JOINER, " ")
 
             elements = []
             try:
@@ -2471,7 +2637,7 @@ class EbookParser:
             target_node = elements[0]
 
             node_text = self._canonical_text_of_subtree(target_node)
-            clean_anchor = " ".join(node_text.split())
+            clean_anchor = self._normalize_ascii_whitespace(node_text)
             # An empty element-node locator such as ``p[1].0`` still identifies
             # a structural text boundary. Let zero-offset boundaries reach the
             # existing LXML positional fallback; non-zero offsets on a textless
@@ -2483,18 +2649,31 @@ class EbookParser:
                 target_offset > 0 or target_item['spine_index'] != spine_index
             ):
                 return None
+            within_elem_offset = self._canonical_offset_within_element_for_text_node(
+                target_node, target_text_index, target_offset
+            )
             chapter_len = max(0, target_item['end'] - target_item['start'])
             chapter_base = target_item['start']
             full_len = len(full_text)
 
             # Tier: exact unique match in BS4 coordinate space.
             if clean_anchor:
-                local_start_index, match_count = _find_unique_index(bs4_chapter_text, clean_anchor)
+                exact_candidates = [node_text] if node_text else []
+                if clean_anchor not in exact_candidates:
+                    exact_candidates.append(clean_anchor)
+                local_start_index = None
+                match_count = 0
+                matched_anchor = clean_anchor
+                for candidate in exact_candidates:
+                    local_start_index, match_count = _find_unique_index(bs4_chapter_text, candidate)
+                    if local_start_index is not None:
+                        matched_anchor = candidate
+                        break
+                    if match_count > 1:
+                        break
                 if local_start_index is not None:
-                    safe_offset = min(max(target_offset, 0), len(clean_anchor))
-                    local_offset = local_start_index + safe_offset
-                    if chapter_len > 0:
-                        local_offset = min(local_offset, chapter_len)
+                    safe_offset = min(max(within_elem_offset, 0), len(matched_anchor))
+                    local_offset = min(local_start_index + safe_offset, chapter_len)
                     global_offset = min(full_len, chapter_base + local_offset)
                     logger.debug(
                         "XPath->index BS4 fallback tier=exact_unique local_start=%s safe_offset=%s local_offset=%s global_offset=%s",
@@ -2513,38 +2692,43 @@ class EbookParser:
 
             # Tier: deterministic unique prefix match in BS4 coordinate space.
             if clean_anchor:
+                prefix_sources = [node_text] if node_text else []
+                if clean_anchor not in prefix_sources:
+                    prefix_sources.append(clean_anchor)
                 prefix_lengths = [100, 80, 60, 50, 40, 30]
-                for prefix_len in prefix_lengths:
-                    if len(clean_anchor) < prefix_len:
-                        continue
-                    prefix = clean_anchor[:prefix_len].strip()
-                    if not prefix:
-                        continue
-                    local_start_index, match_count = _find_unique_index(bs4_chapter_text, prefix)
-                    if local_start_index is None:
-                        if match_count > 1:
-                            logger.debug(
-                                "XPath->index prefix len=%s ambiguous in BS4 chapter text",
-                                prefix_len,
-                            )
-                        continue
+                for source in prefix_sources:
+                    for prefix_len in prefix_lengths:
+                        if len(source) < prefix_len:
+                            continue
+                        prefix = source[:prefix_len].strip(' \t\r\n\f\v')
+                        if not prefix:
+                            continue
+                        local_start_index, match_count = _find_unique_index(bs4_chapter_text, prefix)
+                        if local_start_index is None:
+                            if match_count > 1:
+                                logger.debug(
+                                    "XPath->index prefix len=%s ambiguous in BS4 chapter text",
+                                    prefix_len,
+                                )
+                            continue
 
-                    local_offset = local_start_index
-                    if chapter_len > 0:
-                        local_offset = min(local_offset, chapter_len)
-                    global_offset = min(full_len, chapter_base + local_offset)
-                    logger.debug(
-                        "XPath->index BS4 fallback tier=substring_prefix_unique prefix_len=%s local_offset=%s global_offset=%s",
-                        prefix_len,
-                        local_offset,
-                        global_offset,
-                    )
-                    return global_offset
+                        safe_offset = min(max(within_elem_offset, 0), len(source))
+                        local_offset = min(local_start_index + safe_offset, chapter_len)
+                        global_offset = min(full_len, chapter_base + local_offset)
+                        logger.debug(
+                            "XPath->index BS4 fallback tier=substring_prefix_unique "
+                            "prefix_len=%s local_offset=%s global_offset=%s",
+                            prefix_len,
+                            local_offset,
+                            global_offset,
+                        )
+                        return global_offset
 
             # Tier: deterministic unique normalized match with normalized->raw map.
             if clean_anchor:
                 normalized_chapter_text, norm_to_raw = self._normalize_with_map(bs4_chapter_text)
-                normalized_anchor = self._normalize(clean_anchor)
+                anchor_for_norm = node_text or clean_anchor
+                normalized_anchor = self._normalize(anchor_for_norm)
                 normalized_candidates = [normalized_anchor]
                 for prefix_len in [100, 80, 60, 50, 40, 30]:
                     if len(normalized_anchor) >= prefix_len:
@@ -2567,9 +2751,9 @@ class EbookParser:
                     if norm_index >= len(norm_to_raw):
                         continue
 
-                    local_offset = norm_to_raw[norm_index]
-                    if chapter_len > 0:
-                        local_offset = min(local_offset, chapter_len)
+                    leading_non_alnum = next((i for i, ch in enumerate(anchor_for_norm) if ch.isalnum()), 0)
+                    safe_offset = min(max(within_elem_offset, 0), len(anchor_for_norm))
+                    local_offset = min(max(0, norm_to_raw[norm_index] - leading_non_alnum) + safe_offset, chapter_len)
                     global_offset = min(full_len, chapter_base + local_offset)
                     logger.debug(
                         "XPath->index BS4 fallback tier=normalized_unique candidate_len=%s norm_index=%s local_offset=%s global_offset=%s",
@@ -2583,19 +2767,11 @@ class EbookParser:
             # Tier: LXML-based position fallback (last resort when text-matching fails).
             # Mirrors the fallback in resolve_xpath(). Less precise than text-anchoring
             # but still produces an "xpath"-sourced offset, which is high-confidence.
-            elem_start = self._canonical_offset_of_element(tree, target_node)
+            offset_target = self._nearest_non_excluded_ancestor(target_node)
+            elem_start = self._canonical_offset_of_element(tree, offset_target) if offset_target is not None else None
             if elem_start is not None:
-                local_offset = elem_start
-                if target_offset > 0:
-                    raw_text = target_node.text or ""
-                    leading_ws = len(raw_text) - len(raw_text.lstrip())
-                    stripped_node = raw_text.strip()
-                    if stripped_node:
-                        local_offset += max(0, min(target_offset - leading_ws, len(stripped_node)))
-                    else:
-                        local_offset += target_offset
-                if chapter_len > 0:
-                    local_offset = min(local_offset, chapter_len)
+                safe_offset = min(max(within_elem_offset, 0), len(node_text))
+                local_offset = min(elem_start + safe_offset, chapter_len)
                 global_offset = min(full_len, chapter_base + local_offset)
                 logger.debug(
                     "XPath->index tier=lxml_position_fallback local_offset=%s global_offset=%s",
@@ -2752,7 +2928,7 @@ class EbookParser:
             logger.error(f"❌ Error using epubcfi library for '{cfi}': {e}", exc_info=True)
             return None
 
-    _CANONICAL_EXCLUDED_TAGS = frozenset({"script", "style", "template", "head", "rt", "rp"})
+    _CANONICAL_EXCLUDED_TAGS = frozenset({"script", "style", "template", "head", "rt", "rp", "rtc"})
 
     def _canonical_offset_of_element(self, root, target) -> Optional[int]:
         """Local offset in a spine item's canonical text where ``target``'s
@@ -2814,6 +2990,8 @@ class EbookParser:
 
     def _canonical_text_of_subtree(self, root) -> str:
         """Extract canonical text from an lxml subtree using extract_text_and_map exclusions."""
+        if self._has_excluded_ancestor_or_self(root):
+            return ""
         parts = []
 
         def walk(element) -> None:

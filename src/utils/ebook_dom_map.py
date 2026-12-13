@@ -74,7 +74,7 @@ _CONTENT_STRING_TYPES = (NavigableString, CData)
 # (where string_containers is empty, covering script/style/template/head/rt/rp)
 # and defensive on the HTML path (where bs4 already wraps them in specialized
 # NavigableString subclasses such as RubyTextString/RubyParenthesisString).
-_EXCLUDED_STRING_PARENTS = frozenset({"script", "style", "template", "head", "rt", "rp"})
+_EXCLUDED_STRING_PARENTS = frozenset({"script", "style", "template", "head", "rt", "rp", "rtc"})
 
 # Elements whose edges end a read-along sentence regardless of punctuation.
 # Credit lines, headings and captions often carry no terminal punctuation, so
