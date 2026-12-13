@@ -971,10 +971,16 @@ class ABSClient:
         if not session_id:
             logger.error(f"❌ Failed to create ABS session for item '{abs_id}'")
             return {"success": False, "code": None, "reason": f"Failed to create ABS session for item {abs_id}"}
-        result = self._post_session_sync(abs_id, session_id, payload)
-        if result["success"]:
-            self.close_session(session_id)
-        return result
+        result = None
+        try:
+            result = self._post_session_sync(abs_id, session_id, payload)
+            return result
+        finally:
+            if not (isinstance(result, dict) and result.get("code") == 404):
+                try:
+                    self.close_session(session_id)
+                except Exception as close_err:
+                    logger.debug(f"Failed to close ABS session {session_id}: {close_err}")
 
     def _sync_listening_session(self, abs_id, payload: dict, gap_seconds: float) -> dict:
         """Credit listening to one open session per sitting, as an ABS player does.
@@ -999,13 +1005,23 @@ class ABSClient:
         if not session_id:
             logger.error(f"❌ Failed to create ABS session for item '{abs_id}'")
             return {"success": False, "code": None, "reason": f"Failed to create ABS session for item {abs_id}"}
-        result = self._post_session_sync(abs_id, session_id, payload)
-        with _listening_sessions_lock:
-            if result["success"]:
-                _listening_sessions[key] = (session_id, now)
-            else:
-                _listening_sessions.pop(key, None)
-        return result
+        result = None
+        try:
+            result = self._post_session_sync(abs_id, session_id, payload)
+            with _listening_sessions_lock:
+                if result["success"]:
+                    _listening_sessions[key] = (session_id, now)
+                else:
+                    _listening_sessions.pop(key, None)
+            return result
+        finally:
+            if not (isinstance(result, dict) and (result.get("success") or result.get("code") == 404)):
+                with _listening_sessions_lock:
+                    _listening_sessions.pop(key, None)
+                try:
+                    self.close_session(session_id)
+                except Exception as close_err:
+                    logger.debug(f"Failed to close ABS listening session {session_id}: {close_err}")
 
     def close_idle_listening_sessions(self, idle_seconds: float) -> None:
         """Close this ABS user's listening sessions with no sync for ``idle_seconds``."""

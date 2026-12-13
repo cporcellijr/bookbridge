@@ -9,6 +9,7 @@ services during active playback.
 import base64
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -43,6 +44,8 @@ def _get_debounce_window() -> int:
 class ABSSocketListener:
     """Persistent Socket.IO connection to Audiobookshelf for real-time sync."""
 
+    _CATCH_UP_COOLDOWN_SECONDS = 30.0
+
     def __init__(
         self,
         abs_server_url: str,
@@ -50,6 +53,7 @@ class ABSSocketListener:
         database_service,
         sync_manager,
         user_id=None,
+        catch_up_on_init: bool = False,
     ):
         self._server_url = abs_server_url.rstrip("/")
         if self._server_url.endswith("/api"):
@@ -80,6 +84,11 @@ class ABSSocketListener:
         self._debounce_stop_event = threading.Event()
         self._auth_failed_event = threading.Event()
         self._auth_ok_event = threading.Event()
+        self._had_initial_auth = False
+        self._was_disconnected = False
+        self._catch_up_on_init = bool(catch_up_on_init)
+        self._catch_up_in_flight = False
+        self._last_catch_up_ts = None
 
         self._sio = socketio.Client(
             reconnection=True,
@@ -234,6 +243,8 @@ class ABSSocketListener:
 
         @sio.event
         def disconnect():
+            with self._lock:
+                self._was_disconnected = True
             logger.warning("⚠️ ABS Socket.IO: Disconnected (will auto-reconnect)")
 
         @sio.on("init")
@@ -250,6 +261,54 @@ class ABSSocketListener:
                 f"🔌 ABS Socket.IO: Connection recovered — authenticated as '{username}'{self._scope_suffix}",
             )
             self._auth_ok_event.set()
+            with self._lock:
+                now_mono = time.monotonic()
+                cooldown_ok = (
+                    self._last_catch_up_ts is None
+                    or (now_mono - self._last_catch_up_ts) >= self._CATCH_UP_COOLDOWN_SECONDS
+                )
+                is_reconnect = (self._had_initial_auth and self._was_disconnected) or self._catch_up_on_init
+                should_catch_up = (
+                    is_reconnect
+                    and not self._debounce_stop_event.is_set()
+                    and self._sync_manager is not None
+                    and not self._catch_up_in_flight
+                    and cooldown_ok
+                )
+                self._had_initial_auth = True
+                self._was_disconnected = False
+                self._catch_up_on_init = False
+                if should_catch_up:
+                    self._catch_up_in_flight = True
+                    self._last_catch_up_ts = now_mono
+            if should_catch_up:
+                logger.info(
+                    f"🔄 ABS Socket.IO: Reconnected after disconnect{self._scope_suffix} — triggering catch-up sync"
+                )
+
+                def _run_catch_up():
+                    try:
+                        if self._debounce_stop_event.is_set() or self._sync_manager is None:
+                            return
+                        if self._user_id is None:
+                            target = getattr(
+                                self._sync_manager, "run_sync_for_all_users", self._sync_manager.sync_cycle
+                            )
+                            target(wait_for_lock=True)
+                        else:
+                            self._sync_manager.sync_cycle(user_id=self._user_id, wait_for_lock=True)
+                    except Exception as err:
+                        logger.warning(f"⚠️ ABS Socket.IO: Catch-up sync failed{self._scope_suffix}: {err}")
+                    finally:
+                        with self._lock:
+                            self._catch_up_in_flight = False
+
+                try:
+                    threading.Thread(target=_run_catch_up, daemon=True).start()
+                except Exception as err:
+                    with self._lock:
+                        self._catch_up_in_flight = False
+                    logger.warning(f"⚠️ ABS Socket.IO: Failed to start catch-up sync thread{self._scope_suffix}: {err}")
 
         @sio.on("auth_failed")
         def on_auth_failed(*args):
@@ -424,10 +483,21 @@ class ABSSocketListener:
                 if recent_write is not None:
                     written_pct = recent_write.get("pct")
                     current_pct = snapshotted_pct
+                    self_write_pct_threshold = 0.01
+                    for attr in ("audio_duration", "duration"):
+                        raw_duration = getattr(book, attr, None)
+                        if (
+                            isinstance(raw_duration, (int, float))
+                            and not isinstance(raw_duration, bool)
+                            and math.isfinite(raw_duration)
+                            and raw_duration > 0
+                        ):
+                            self_write_pct_threshold = min(0.01, 60.0 / float(raw_duration))
+                            break
                     if (
                         written_pct is not None
                         and current_pct is not None
-                        and abs(float(current_pct) - float(written_pct)) > 0.01
+                        and abs(float(current_pct) - float(written_pct)) > self_write_pct_threshold
                     ):
                         logger.debug(
                             f"ABS Socket.IO: Allowing user movement for '{title}'{self._scope_suffix} "

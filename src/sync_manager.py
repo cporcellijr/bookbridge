@@ -5654,7 +5654,7 @@ class SyncManager:
         logger.info("⏸️ Skipping sync for user %s: account is disabled or deleted", user_id)
         return False
 
-    def sync_cycle(self, target_abs_id=None, user_id=None, sessions_only: bool = False):
+    def sync_cycle(self, target_abs_id=None, user_id=None, sessions_only: bool = False, wait_for_lock: bool = False):
         """
         Run a sync cycle.
 
@@ -5696,17 +5696,21 @@ class SyncManager:
         try:
             # Prevent race condition: If daemon is running, skip. If Instant Sync, wait.
             acquired = False
-            if target_abs_id:
-                 # Instant Sync: Block and wait for lock (up to 10s)
+            if target_abs_id or wait_for_lock:
+                 # Instant Sync / Reconnect Catch-Up: Block and wait for lock (up to 10s)
                  lock_wait_t0 = time.monotonic()
                  acquired = self._sync_lock.acquire(timeout=10)
                  lock_wait = time.monotonic() - lock_wait_t0
                  if not acquired:
-                     self._queue_pending_sync(target_abs_id, user_id=user_id)
-                     logger.warning(f"⚠️ Sync lock timeout for '{target_abs_id}' after {lock_wait:.1f}s - queued follow-up sync")
+                     if target_abs_id:
+                         self._queue_pending_sync(target_abs_id, user_id=user_id)
+                         logger.warning(f"⚠️ Sync lock timeout for '{target_abs_id}' after {lock_wait:.1f}s - queued follow-up sync")
+                     else:
+                         logger.warning(f"⚠️ Sync lock timeout for catch-up sync after {lock_wait:.1f}s")
                      return
                  if lock_wait > 1.0:
-                     logger.info(f"⏳ Instant sync for '{target_abs_id}' waited {lock_wait:.1f}s for the sync lock")
+                     label = f"Instant sync for '{target_abs_id}'" if target_abs_id else "Catch-up sync"
+                     logger.info(f"⏳ {label} waited {lock_wait:.1f}s for the sync lock")
             else:
                  # Daemon: Non-blocking attempt
                  acquired = self._sync_lock.acquire(blocking=False)
@@ -5797,7 +5801,7 @@ class SyncManager:
                 logger.warning("Skipping user %s (client build failed): %s", getattr(user, "id", None), e, exc_info=True)
         return eligible
 
-    def run_sync_for_all_users(self, target_abs_id=None):
+    def run_sync_for_all_users(self, target_abs_id=None, wait_for_lock: bool = False):
         """Run a sync cycle for every eligible user (shared catalog, per-user
         progress/clients). Falls back to one default cycle when multi-user isn't
         available, preserving single-user behavior."""
@@ -5805,11 +5809,11 @@ class SyncManager:
         if users is None:
             return
         if not users:
-            self.sync_cycle(target_abs_id=target_abs_id)
+            self.sync_cycle(target_abs_id=target_abs_id, wait_for_lock=wait_for_lock)
             return
         for user in users:
             try:
-                self.sync_cycle(target_abs_id=target_abs_id, user_id=user.id)
+                self.sync_cycle(target_abs_id=target_abs_id, user_id=user.id, wait_for_lock=wait_for_lock)
             except Exception as e:
                 logger.error("Sync cycle failed for user %s: %s", getattr(user, "id", None), e, exc_info=True)
 
