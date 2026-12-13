@@ -2431,6 +2431,34 @@ def _note_kosync_off_server_wide(user_id, device) -> None:
         )
 
 
+def _put_not_behind_in_text(book_or_doc, new_progress, baseline_progress) -> bool:
+    """True when a pushed XPointer sits at or after the stored one in the book's text.
+
+    Percentages are each reader's own scale (KOReader pages, Readest locations,
+    BookBridge's normalized timeline), so a reader that moved forward can report a lower
+    percentage than the stored position. When both positions are XPointers in a local
+    EPUB, their order in the text decides instead. Any doubt keeps the percentage rule.
+    """
+    try:
+        if not (isinstance(new_progress, str) and new_progress.startswith("/")
+                and isinstance(baseline_progress, str) and baseline_progress.startswith("/")):
+            return False
+        book = book_or_doc
+        if book is not None and not getattr(book, "ebook_filename", None):
+            linked = getattr(book_or_doc, "linked_abs_id", None)
+            book = _database_service.get_book(linked) if linked and _database_service else None
+        filename = book and (getattr(book, "original_ebook_filename", None) or getattr(book, "ebook_filename", None))
+        if not filename or _container is None:
+            return False
+        parser = _container.ebook_parser()
+        new_index = parser.resolve_xpath_to_index(filename, new_progress)
+        old_index = parser.resolve_xpath_to_index(filename, baseline_progress)
+        return new_index is not None and old_index is not None and int(new_index) >= int(old_index)
+    except Exception as exc:
+        logger.debug("KOSync: text-order check skipped: %s", exc)
+        return False
+
+
 @kosync_sync_bp.route('/syncs/progress', methods=['PUT'])
 @kosync_sync_bp.route('/koreader/syncs/progress', methods=['PUT'])
 @kosync_auth_required
@@ -2551,7 +2579,8 @@ def kosync_put_progress():
         state = _database_service.get_state(state_book.abs_id, "kosync", user_id=request_user_id) if state_book else None
         own_pct = float(baseline.percentage) if baseline is not None and baseline.percentage else 0.0
         if state is not None and state.percentage and float(state.percentage) > own_pct + 0.0001:
-            baseline = SimpleNamespace(percentage=state.percentage, device=None, device_id=None, timestamp=None)
+            baseline = SimpleNamespace(percentage=state.percentage, device=None, device_id=None, timestamp=None,
+                                       progress=getattr(state, "xpath", None))
             state_baseline = True
     baseline_pct = float(baseline.percentage) if baseline and baseline.percentage else 0
     baseline_device = getattr(baseline, "device", None)
@@ -2622,7 +2651,15 @@ def kosync_put_progress():
         and not is_internal
     ):
         new_pct = float(percentage)
-        if new_pct < baseline_pct - 0.0001:
+        if new_pct < baseline_pct - 0.0001 and _put_not_behind_in_text(
+            put_book or observation_doc, progress, getattr(baseline, "progress", None)
+        ):
+            logger.info(
+                "KOSync: Accepting progress from '%s' for doc %s (%.2f%% vs stored %.2f%%): "
+                "percentages differ between readers, and its position is not behind the stored one in the text",
+                device, doc_hash, new_pct * 100, baseline_pct * 100,
+            )
+        elif new_pct < baseline_pct - 0.0001:
             corroborated = False
             fresh_movement = True
             if linked_position or not baseline_unclaimed:
