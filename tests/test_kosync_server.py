@@ -2174,6 +2174,28 @@ class TestKosyncEndpoints(unittest.TestCase):
         self.assertNotIn("shelves", scoped["books"][0])
         fake_client.get_book_shelf_mapping.assert_not_called()
 
+    def test_grimmory_global_sync_shelf_excluded_only_for_inheriting_readers(self):
+        """The admin's global sync shelf name must not hide a regular reader's own
+        Grimmory shelf of the same name (#684)."""
+        from src.api import kosync_server
+        from src.utils.user_config import _ALLOW_GLOBAL_FALLBACK_KEY
+
+        def excludes_for(fallback_allowed):
+            fake_client = MagicMock()
+            fake_client.is_configured.return_value = True
+            fake_client.get_book_shelf_mapping.return_value = {}
+            credentials = {"DEVICE_SYNC_COLLECTIONS": "all", "BOOKLORE_SHELF_NAME": "Mine",
+                           _ALLOW_GLOBAL_FALLBACK_KEY: fallback_allowed}
+            with patch.dict(os.environ, {"BOOKLORE_SHELF_NAME": "Reading"}, clear=False), \
+                    patch.dict(kosync_server._booklore_shelf_mapping_cache, clear=True), \
+                    patch.object(kosync_server, "_booklore_credentials_for_manifest", return_value=credentials), \
+                    patch.object(kosync_server, "BookloreClient", return_value=fake_client):
+                kosync_server._build_booklore_shelf_mapping(42)
+            return fake_client.get_book_shelf_mapping.call_args.kwargs["excludes"]
+
+        self.assertEqual(excludes_for(False), ["Mine"])
+        self.assertEqual(excludes_for(True), ["Mine", "Reading"])
+
     def test_device_sync_manifest_uses_hardcover_lists_for_user_collections(self):
         from src.api import kosync_server
         from src import web_server
@@ -3940,7 +3962,7 @@ class TestKosyncEndpoints(unittest.TestCase):
             db.unlink()
             missing = kosync_server._scope_manifest_to_user(manifest, admin_id)
             # A bridge DB error leaves items as they came instead of failing the request.
-            with patch.object(svc, "get_calibre_book_id", side_effect=RuntimeError("db down")):
+            with patch.object(svc, "get_calibre_book_ids", side_effect=RuntimeError("db down")):
                 broken = kosync_server._scope_manifest_to_user(
                     {**manifest, "books": [dict(manifest["books"][0], shelves=["Favourites", "Next"])]},
                     admin_id,

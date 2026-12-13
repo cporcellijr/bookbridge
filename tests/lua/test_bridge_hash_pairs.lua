@@ -77,4 +77,15 @@ end
 pairs_out = HashPairs.collect(history, { max = 3 })
 assert(#pairs_out == 3, "the cap must bound the pairs, got " .. #pairs_out)
 
+-- Two copies with the same bytes: the index keeps the first, paths keeps both.
+reset()
+local COPY = "/sd/Copy.epub"
+files[OWN], files[COPY] = true, true
+sidecars[OWN] = { partial_md5_checksum = CHECKSUM }
+sidecars[COPY] = { partial_md5_checksum = CHECKSUM }
+local _, copy_index, copy_paths = HashPairs.collect({ { file = OWN }, { file = COPY } })
+assert(copy_index[CHECKSUM:lower()] == OWN, "the index keeps the most recent copy")
+local both = copy_paths[CHECKSUM:lower()]
+assert(#both == 2 and both[1] == OWN and both[2] == COPY, "paths must keep every copy")
+
 print("BridgeSync hash-pairs Lua tests passed")

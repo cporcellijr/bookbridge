@@ -3358,12 +3358,12 @@ class BookloreClient:
         "fileType": "bookType",
     }
 
-    def _fetch_all_books_for_filter(self) -> list[dict]:
-        """Fetch the full book list with metadata intact for filter evaluation."""
+    def _fetch_all_books_for_filter(self) -> Optional[list[dict]]:
+        """Fetch the full book list with metadata intact for filter evaluation; None on failure."""
         response = self._make_request("GET", "/api/v1/books")
         if not response or response.status_code != 200:
             logger.warning("Grimmory: Failed to fetch books for magic shelf evaluation")
-            return []
+            return None
         data = self._parse_json_response(response, "Grimmory all books for filter")
         if isinstance(data, list):
             return data
@@ -3590,6 +3590,10 @@ class BookloreClient:
 
         Returns:
             dict mapping str(book_id) to a list of shelf name strings.
+
+        Raises:
+            RuntimeError: when Grimmory could not be read. A partial mapping would
+            read as books leaving their shelves.
         """
         excludes = set(excludes or [])
         target_ids = {str(book_id) for book_id in (target_book_ids or []) if str(book_id)}
@@ -3610,19 +3614,20 @@ class BookloreClient:
         regular_shelves = []
         magic_shelves = []
 
-        # Process regular shelves
-        for shelf in self.get_all_shelves():
-            shelf_name = shelf.get("name", "")
-            if shelf_name in excludes:
-                continue
-            regular_shelves.append(shelf)
+        raw_shelves = self._get_json_or_none("/api/v1/shelves", "Grimmory shelves list")
+        if raw_shelves is None and mode in ("all", "shelf"):
+            raise RuntimeError("Grimmory shelves could not be read")
+        for shelf in self._normalize_shelves_payload(raw_shelves or []):
+            if shelf.get("name", "") not in excludes:
+                regular_shelves.append(shelf)
 
-        # Process magic shelves
-        for shelf in self.get_all_magic_shelves():
-            shelf_name = shelf.get("name", "")
-            if shelf_name in excludes:
-                continue
-            magic_shelves.append(shelf)
+        raw_magic = self._get_json_or_none("/api/magic-shelves", "Grimmory magic shelves list")
+        if raw_magic is None and mode in ("all", "magic"):
+            raise RuntimeError("Grimmory magic shelves could not be read")
+        for shelf in self._normalize_shelves_payload(raw_magic or []):
+            shelf["magicShelf"] = True
+            if shelf.get("name", "") not in excludes:
+                magic_shelves.append(shelf)
 
         # Regular shelves: fetch book membership per shelf
         if mode in ("all", "shelf"):
@@ -3631,11 +3636,9 @@ class BookloreClient:
                 shelf_name = shelf.get("name", "")
                 if not shelf_id or not shelf_name:
                     continue
-                response = self._make_request("GET", f"/api/v1/shelves/{shelf_id}/books")
-                if not response or response.status_code != 200:
-                    logger.debug("Grimmory: Could not fetch books for shelf '%s' (id=%s)", shelf_name, shelf_id)
-                    continue
-                data = self._parse_json_response(response, f"Grimmory shelf {shelf_name} books")
+                data = self._get_json_or_none(f"/api/v1/shelves/{shelf_id}/books", f"Grimmory shelf {shelf_name} books")
+                if data is None:
+                    raise RuntimeError(f"Grimmory shelf {shelf_id} books could not be read")
                 books = data if isinstance(data, list) else data.get("content", data.get("books", [])) if isinstance(data, dict) else []
                 logger.debug("Grimmory: Shelf '%s' contains %d book(s)", shelf_name, len(books))
                 for book in books:
@@ -3652,6 +3655,8 @@ class BookloreClient:
         # Magic shelves: evaluate filterJson client-side against all books
         if mode in ("all", "magic") and magic_shelves:
             all_books = self._fetch_all_books_for_filter()
+            if all_books is None:
+                raise RuntimeError("Grimmory books for magic shelves could not be read")
             if target_ids:
                 all_books = [
                     book for book in all_books

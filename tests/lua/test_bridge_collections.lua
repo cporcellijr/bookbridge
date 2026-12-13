@@ -131,6 +131,10 @@ expect(managed["/m/managed.epub"] and managed["/m/managed.epub"][1] == "Next", "
 expect(managed["/m/missing.epub"] == nil, "managed file not on disk skipped")
 expect(next(Collections.shelvesByPath({ by_abs_id = { ["abs-1"] = { "Next" } } }, {}, {})) == nil, "no items, no abs_id hits")
 
+-- A hash held in several places puts every copy in its collections.
+local multi = Collections.shelvesByPath({ by_hash = { H = { "Owned" } } }, { h = { "/one.epub", "/two.epub" } }, {}, {})
+expect(multi["/one.epub"][1] == "Owned" and multi["/two.epub"][1] == "Owned", "every copy of a hash")
+
 -- The fingerprint ignores name order and tells different results apart.
 local fp1 = Collections.fingerprint({ ["/a"] = { "x", "y" }, ["/b"] = { "z" } })
 local fp2 = Collections.fingerprint({ ["/b"] = { "z" }, ["/a"] = { "y", "x" } })

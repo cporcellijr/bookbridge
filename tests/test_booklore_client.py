@@ -1912,6 +1912,47 @@ class TestShelfMappingCache:
             assert mock_req.call_count > call_count_after_first
 
 
+class TestShelfMappingFailures:
+    """A Grimmory read failure raises instead of returning a partial mapping (#684):
+    an empty mapping would move every book into "Unsorted" for a day."""
+
+    def test_shelves_list_failure_raises_and_is_not_cached(self, booklore_client):
+        with patch.object(booklore_client, "_make_request") as mock_req:
+            mock_req.side_effect = [MockResponse([], status_code=500), MockResponse([])]
+            with pytest.raises(RuntimeError):
+                booklore_client.get_book_shelf_mapping(mode="all", excludes=[])
+        assert booklore_client._shelf_mapping_cache is None
+
+    def test_shelf_books_failure_raises(self, booklore_client):
+        with patch.object(booklore_client, "_make_request") as mock_req:
+            mock_req.side_effect = [
+                MockResponse([{"id": 1, "name": "Fantasy"}]),
+                MockResponse([]),
+                MockResponse([], status_code=500),
+            ]
+            with pytest.raises(RuntimeError):
+                booklore_client.get_book_shelf_mapping(mode="shelf", excludes=[])
+
+    def test_magic_books_failure_raises(self, booklore_client):
+        with patch.object(booklore_client, "_make_request") as mock_req:
+            mock_req.side_effect = [
+                MockResponse([]),
+                MockResponse([{"id": 2, "name": "Smart", "filterJson": "{}"}]),
+                MockResponse([], status_code=500),
+            ]
+            with pytest.raises(RuntimeError):
+                booklore_client.get_book_shelf_mapping(mode="magic", excludes=[])
+
+    def test_unused_list_failure_is_ignored(self, booklore_client):
+        with patch.object(booklore_client, "_make_request") as mock_req:
+            mock_req.side_effect = [
+                MockResponse([{"id": 1, "name": "Fantasy"}]),
+                MockResponse([], status_code=500),
+                MockResponse([{"id": 10}]),
+            ]
+            assert booklore_client.get_book_shelf_mapping(mode="shelf", excludes=[]) == {"10": ["Fantasy"]}
+
+
 class TestMagicShelfFilterEvaluator:
     """Tests for the client-side magic shelf filterJson evaluator."""
 

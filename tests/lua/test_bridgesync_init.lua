@@ -637,7 +637,7 @@ manifest_extra = { books = { { abs_id = "keep-book", filename = "Keep.epub", con
     shelves = { "Owned" } } } }
 bridge.api.getDeviceCollections = function() return false, "HTTP 404", 404 end
 local fallback = bridge:_runSync().collections
-assert(fallback and fallback.status == "ok" and fallback.fingerprint == nil
+assert(fallback and fallback.status == "ok" and type(fallback.fingerprint) == "string"
     and fallback.by_path[keep_path] and fallback.by_path[keep_path][1] == "Owned",
     "an older bridge must fall back to the manifest's shelves")
 local planned = 0
@@ -1058,7 +1058,7 @@ do
             delSetting = function(_, key) stored[key] = nil end,
             flush = function() end,
         },
-        _buildLibraryHashIndex = function() return { abc = "/books/a.epub" } end,
+        _buildLibraryHashIndex = function() return { abc = "/books/a.epub" }, { abc = { "/books/a.epub" } } end,
         _loadStateItems = function()
             -- The child has no SQLite handle; it must use the parent's snapshot.
             assert(not sync._in_subprocess, "managed books read in the forked child")
@@ -1112,8 +1112,96 @@ do
         "an error keeps current collections")
     response = { false, "HTTP 404", 404 }
     assert(sync:_collectionPlan({}, {}).status == "missing", "404 reports an older bridge")
-    assert(sync:_applyCollectionPlan({ status = "ok", by_path = {} }) == "updated" and #writes == 5
-        and stored.collections_fingerprint == nil, "manifest shelves are always written and clear the fingerprint")
+    -- An older bridge's manifest shelves are fingerprinted too, so a repeat is not rewritten.
+    local shelves_plan = { status = "ok", by_path = {}, fingerprint = "" }
+    assert(sync:_applyCollectionPlan(shelves_plan) == "updated" and #writes == 5, "manifest shelves are written")
+    assert(sync:_applyCollectionPlan(shelves_plan) == "unchanged" and #writes == 5, "and not rewritten unchanged")
+
+    -- A failed stats upload still syncs collections, and saves no watermark.
+    local saved_scalars, errs = 0, {}
+    sync._saveStateScalar = function() saved_scalars = saved_scalars + 1 end
+    sync._collectStatisticsPayload = function()
+        return { page_stats = { { md5 = "m" } }, books = {}, device_key = "reader", watermark = 9 }
+    end
+    local batches = package.loaded["bridge_stats_batches"]
+    local original_build = batches.build
+    batches.build = function(rows) return { { page_stats = rows, books = {} } } end
+    sync.api.uploadStatistics = function() return false, 500, "HTTP 500" end
+    sync.logErr = function(_, ...) errs[#errs + 1] = table.concat({ ... }, " ") end
+    response = { true, { source = "hardcover", by_hash = { ABC = { "After" } }, by_uuid = {} } }
+    assert(sync:syncReadingStats(true) == false, "a failed upload fails the stats sync")
+    batches.build = original_build
+    assert(#writes == 6 and writes[6]["/books/a.epub"][1] == "After",
+        "collections still sync when the stats upload fails")
+    assert(saved_scalars == 0 and errs[1] and errs[1]:find("HTTP 500", 1, true),
+        "no watermark is saved and the failure is reported")
+end
+
+-- Writing collections: Bridge Sync's own carry a mark, names recorded by an older
+-- version are trusted once, an unchanged result writes nothing, items are
+-- numbered once, and a failed write reloads KOReader's collections.
+do
+    local function fakeCollections(initial)
+        local RC = { coll = {}, coll_settings = {}, writes = 0, reads = 0, scans = 0, last_read_time = 5 }
+        for name, files in pairs(initial) do
+            RC.coll[name] = {}
+            for _, file in ipairs(files) do RC.coll[name][file] = { file = file, order = 1 } end
+            RC.coll_settings[name] = { order = 1 }
+        end
+        function RC:_read() self.reads = self.reads + 1 end
+        function RC:write() self.writes = self.writes + 1 end
+        function RC:isFileInCollection(file, name) return self.coll[name] ~= nil and self.coll[name][file] ~= nil end
+        function RC:addCollection(name) self.coll_settings[name] = { order = 9 }; self.coll[name] = {} end
+        function RC:removeCollection(name) self.coll[name] = nil; self.coll_settings[name] = nil end
+        function RC:addItem(file, name)
+            if self.fail_on == file then error("addItem failed") end
+            local order
+            if not self.coll_settings[name].collate then
+                self.scans = self.scans + 1
+                order = 1
+            end
+            self.coll[name][file] = { file = file, order = order }
+        end
+        return RC
+    end
+    local stored = { managed_collections = { "Kobo" } }
+    local RC = fakeCollections({ Kobo = { "/b/old.epub" }, Mine = { "/b/a.epub" } })
+    package.loaded["readcollection"] = RC
+    local sync = BridgeSync:new{
+        settings = {
+            readSetting = function(_, key) return stored[key] end,
+            saveSetting = function(_, key, value) stored[key] = value end,
+            flush = function() end,
+        },
+        _fileExists = function() return true end,
+        _refreshCollectionsUI = function() end,
+        logInfo = function() end,
+        logWarn = function() end,
+    }
+    local plan = { ["/b/c.epub"] = { "Kobo" }, ["/b/a.epub"] = { "Kobo", "Mine" } }
+    assert(sync:_writeCollections(plan) and RC.writes == 1, "a collection an older version recorded is rebuilt")
+    assert(RC.coll_settings.Kobo.bridgesync and stored.collections_marked, "and marked as Bridge Sync's")
+    assert(RC.coll.Kobo["/b/a.epub"].order == 1 and RC.coll.Kobo["/b/c.epub"].order == 2
+        and RC.scans == 0 and RC.coll_settings.Kobo.collate == nil, "items are numbered once, in path order")
+    assert(not RC.coll.Kobo["/b/old.epub"], "a dropped item leaves")
+    assert(not RC.coll_settings.Mine.bridgesync and stored.managed_collections[1] == "Kobo"
+        and #stored.managed_collections == 1, "the reader's own collection is not taken over")
+    assert(sync:_writeCollections(plan) and RC.writes == 1, "an unchanged result writes nothing")
+
+    -- The reader deletes Kobo and makes their own with the same name.
+    RC.coll.Kobo = { ["/b/x.epub"] = { file = "/b/x.epub", order = 1 } }
+    RC.coll_settings.Kobo = { order = 2 }
+    assert(sync:_writeCollections({}) and RC.coll.Kobo and RC.coll.Kobo["/b/x.epub"],
+        "a reader's collection with a recorded name is never removed")
+    assert(sync:_writeCollections(plan) and RC.coll.Kobo["/b/x.epub"] and not RC.coll.Kobo["/b/a.epub"],
+        "nor replaced")
+
+    RC.fail_on = "/b/n.epub"
+    RC.last_read_time = 5
+    local reads = RC.reads
+    assert(sync:_writeCollections({ ["/b/n.epub"] = { "New" } }) == false, "a failed write is reported")
+    assert(RC.last_read_time == 0 and RC.reads == reads + 2, "and KOReader's collections are reloaded from disk")
+    package.loaded["readcollection"] = nil
 end
 
 -- A download cut off by power loss leaves a .part file; an old one is removed, a fresh one is not.
@@ -1264,9 +1352,17 @@ do
     reader._historyHashPairs = function()
         return {}, { shared = "/docs/Book.epub", own = "/docs/Own.epub" }
     end
-    local index = reader:_buildLibraryHashIndex()
+    local index, paths = reader:_buildLibraryHashIndex()
     assert(index.shared == "/managed/Book.epub", "the managed copy must win a shared content hash")
     assert(index.own == "/docs/Own.epub", "the library index must include the reader's own copies")
+    assert(#paths.shared == 2, "collections see every copy of the same bytes")
+
+    reader._buildHashIndex = function() return { shared = "/managed/Book.epub" }, { shared = { "/managed/Book.epub" } } end
+    reader._historyHashPairs = function()
+        return {}, { shared = "/docs/Book.epub" }, { shared = { "/docs/Book.epub", "/sd/Book.epub" } }
+    end
+    local _, all_paths = reader:_buildLibraryHashIndex()
+    assert(#all_paths.shared == 3, "every history copy of a hash is kept")
 end
 
 -- One stats sync reads the history sidecars once, for both the pair upload and

@@ -1,6 +1,6 @@
 import re
 import time
-from typing import List, Optional
+from typing import Iterable, List, Optional
 from ..models import (
     Book,
     State,
@@ -451,6 +451,19 @@ class AdvancedQueriesMixin:
                 CalibreLibraryFile.filename == filename
             ).first()
             return row[0] if row else None
+
+    def get_calibre_book_ids(self, filenames: Iterable[str]) -> dict[str, Optional[str]]:
+        """get_calibre_book_id for many EPUB names in one query; unknown names are absent."""
+        names = sorted({name for name in filenames if name})
+        found: dict[str, Optional[str]] = {}
+        with self.get_session() as session:
+            for start in range(0, len(names), 500):
+                rows = session.query(CalibreLibraryFile.filename, CalibreLibraryFile.calibre_book_id).filter(
+                    CalibreLibraryFile.filename.in_(names[start:start + 500])
+                )
+                for filename, calibre_book_id in rows:
+                    found[filename] = calibre_book_id
+        return found
 
     def remember_calibre_book_id(self, filename: str, calibre_book_id: str) -> None:
         """Record the Calibre book an EPUB name was found as.

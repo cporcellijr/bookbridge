@@ -30,6 +30,8 @@ All notable changes to BookBridge will be documented in this file.
 
 ### Fixed
 
+- **KOReader collections survive a Grimmory or Hardcover outage.** When Grimmory or Hardcover could not be read, Bridge Sync could move every book into an "Unsorted" collection for up to a day. Now your collections stay as they are until the service answers again. (#684)
+
 - **Read-along copies are marked again when you match a book.** A BookOrbit audiobook entry whose only ebook is BookBridge's read-along EPUB showed up in Discover as a second, identical ebook card, so it was easy to match the read-along (which carries the whole audiobook and is too big to send to a Kindle) instead of the standard EPUB. That card shows the 🔊 Read-along badge again.
 
 - **BookBridge signs in to Grimmory far less often.** BookBridge now keeps its Grimmory sign-in for as long as Grimmory says it is valid (two hours), and every part of BookBridge shares it. Before, it signed in again every five minutes and on each highlight or bookmark sync, which left Grimmory storing hundreds of new sign-in records a day and made its upgrades slow. Grimmory keeps the records it already has. (#673)

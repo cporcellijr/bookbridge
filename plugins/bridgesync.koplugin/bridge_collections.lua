@@ -66,7 +66,7 @@ local function addNames(by_path, path, names)
 end
 
 --- {path = {names}} from the bridge response, the managed items (abs_id -> entry
--- with local_path), the hash index and the uuid index.
+-- with local_path), the hash index (hash -> path or list of paths) and the uuid index.
 function Collections.shelvesByPath(response, hash_index, uuid_index, items)
     local by_path = {}
     if type(response) ~= "table" then return by_path end
@@ -80,8 +80,12 @@ function Collections.shelvesByPath(response, hash_index, uuid_index, items)
     end
     if type(response.by_hash) == "table" then
         for md5, names in pairs(response.by_hash) do
-            local path = type(md5) == "string" and hash_index and hash_index[md5:lower()]
-            if path then addNames(by_path, path, names) end
+            local target = type(md5) == "string" and hash_index and hash_index[md5:lower()]
+            if type(target) == "string" then
+                addNames(by_path, target, names)
+            elseif type(target) == "table" then
+                for _, path in ipairs(target) do addNames(by_path, path, names) end
+            end
         end
     end
     if type(response.by_uuid) == "table" then

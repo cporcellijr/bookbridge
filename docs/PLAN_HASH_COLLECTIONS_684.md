@@ -73,10 +73,18 @@ BookBridge doesn't know get nothing.
   handle) and reuses the status step's hash index; indexes are built only when
   the response needs them.
 - An unchanged manifest revision still plans collections.
-- Left as is: name-based ownership of managed collections (older design), one
-  path per content hash, Grimmory upstream failures read as empty shelves
-  (Grimmory client contract, shared with Hardcover sync), the admin's global
-  Grimmory sync shelf excluded for every user, and per-book Calibre id lookups.
+- Second round: Bridge Sync's collections carry a `bridgesync` mark in their
+  KOReader settings, so a reader's own collection with a recorded name is never
+  replaced or removed (names recorded before 0.9.30 are trusted once, then
+  marked). Nothing is written when KOReader already holds the plan; items are
+  numbered once instead of a scan per add. Every copy of a content hash is
+  filed. A failed stats upload no longer stops status and collections. Grimmory
+  read failures raise instead of returning a partial mapping (also protects
+  Hardcover list sync). The admin's global Grimmory sync shelf is excluded only
+  for readers who inherit the global config. Calibre ids are looked up in one
+  batched query.
+- Not automatic: a collection 0.9.29 wrote and then forgot (the owner's devices
+  only; 0.9.29 never shipped) stays the reader's. Delete it by hand once.
 
 ## Not doing
 

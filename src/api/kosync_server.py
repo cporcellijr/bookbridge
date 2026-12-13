@@ -464,10 +464,10 @@ def _build_booklore_shelf_mapping(user_id) -> Optional[dict[str, list[str]]]:
         if not client.is_configured():
             return None
         excludes = _split_csv(str(resolve_setting(credentials, "DEVICE_SYNC_EXCLUDED_SHELVES", "") or ""))
-        sync_shelves = [
-            str(resolve_setting(credentials, "BOOKLORE_SHELF_NAME", "") or "").strip(),
-            str(os.environ.get("BOOKLORE_SHELF_NAME", "") or "").strip(),
-        ]
+        sync_shelves = [str(resolve_setting(credentials, "BOOKLORE_SHELF_NAME", "") or "").strip()]
+        if credentials is None or credentials.get(_ALLOW_GLOBAL_FALLBACK_KEY):
+            # Only a reader who inherits the global Grimmory config shares its sync shelf.
+            sync_shelves.append(str(os.environ.get("BOOKLORE_SHELF_NAME", "") or "").strip())
         for sync_shelf in sync_shelves:
             if sync_shelf and sync_shelf not in excludes:
                 excludes.append(sync_shelf)
@@ -649,8 +649,13 @@ def _apply_calibre_column_collections(manifest: dict, user_id, calibre_ids_out: 
     items = manifest.get("books") or []
     calibre_ids = []
     try:
-        for item in items:
-            book = books_by_abs.get(str(item.get("abs_id") or ""))
+        item_books = [books_by_abs.get(str(item.get("abs_id") or "")) for item in items]
+        known_ids = _database_service.get_calibre_book_ids(
+            name
+            for book in item_books if book is not None
+            for name in (getattr(book, "original_ebook_filename", None), book.ebook_filename)
+        )
+        for book in item_books:
             calibre_id = None
             if book is not None:
                 if getattr(book, "ebook_source", None) == "CWA":
@@ -658,7 +663,7 @@ def _apply_calibre_column_collections(manifest: dict, user_id, calibre_ids_out: 
                 # Device sync delivers original_ebook_filename first, so try it first too.
                 for filename in (getattr(book, "original_ebook_filename", None), book.ebook_filename):
                     if calibre_id is None and filename:
-                        calibre_id = _database_service.get_calibre_book_id(filename)
+                        calibre_id = known_ids.get(filename)
             calibre_ids.append(calibre_id)
     except Exception as e:
         logger.warning("Manifest Calibre book id lookup failed (user_id=%s): %s", user_id, e, exc_info=True)
