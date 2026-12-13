@@ -37,16 +37,23 @@ def sync_daemon():
         web.schedule.every(1).hours.do(_safe_job(web, "diagnostics_send", web._run_diagnostics_send))
         web.schedule.every(1).hours.do(_safe_job(web, "storyteller_library_hourly", web._run_storyteller_library_hourly))
         web.schedule.every(int(web.SYNC_PERIOD_MINS)).minutes.do(_safe_job(web, "reconcile_abs_collection", _reconcile_abs_collection))
+        cleanup_cache = getattr(web.manager, "cleanup_cache", None)
+        if callable(cleanup_cache):
+            web.schedule.every(24).hours.do(_safe_job(web, "cache_cleanup", cleanup_cache))
 
         web.logger.info(f"🔄 Sync daemon started (period: {web.SYNC_PERIOD_MINS} minutes)")
 
-        for _startup_label, _startup_fn in (
+        startup_steps = [
             ("KoSync login mirror", web._mirror_kosync_logins_from_grimmory),
             ("Initial sync cycle", web.manager.run_sync_for_all_users),
             ("Aligned shelf reconcile", web._reconcile_aligned_shelf),
             ("Diagnostics send", web._run_diagnostics_send),
             ("ABS collection reconcile", _reconcile_abs_collection),
-        ):
+        ]
+        if callable(cleanup_cache):
+            startup_steps.append(("Cache cleanup", cleanup_cache))
+
+        for _startup_label, _startup_fn in startup_steps:
             try:
                 _startup_fn()
             except Exception as e:
