@@ -63,15 +63,23 @@ decoded["dotted"] = { { uuid = "bbb-2", lpath = "B.epub" } }
 on_disk["/inbox/B.epub"] = true
 expect(Collections.calibreIndex("/inbox")["bbb-2"] == "/inbox/B.epub", "dotted file is the fallback")
 
--- Failures give an empty index.
+-- No inbox or no metadata file gives an empty index; an unreadable file gives
+-- nil (keep current collections), or its last good read when there is one.
 reset()
 expect(next(Collections.calibreIndex("/none")) == nil, "missing file")
 expect(next(Collections.calibreIndex(nil)) == nil and next(Collections.calibreIndex("")) == nil, "no inbox directory")
 texts["/bad/metadata.calibre"] = "garbage"
-expect(next(Collections.calibreIndex("/bad")) == nil, "bad JSON")
+expect(Collections.calibreIndex("/bad") == nil, "bad JSON")
 texts["/text/metadata.calibre"] = "notalist"
 decoded["notalist"] = "text"
-expect(next(Collections.calibreIndex("/text")) == nil, "non-list JSON")
+expect(Collections.calibreIndex("/text") == nil, "non-list JSON")
+texts["/torn/metadata.calibre"] = "good"
+decoded["good"] = { { uuid = "kept", lpath = "kept.epub" } }
+on_disk["/torn/kept.epub"] = true
+expect(Collections.calibreIndex("/torn")["kept"] == "/torn/kept.epub", "good read")
+texts["/torn/metadata.calibre"] = "garbage"
+stamps["/torn/metadata.calibre"] = 2
+expect((Collections.calibreIndex("/torn") or {})["kept"] == "/torn/kept.epub", "a torn rewrite serves the last good read")
 
 -- Entries without lpath or uuid, or whose file is gone, are skipped.
 reset()
@@ -129,6 +137,10 @@ local fp2 = Collections.fingerprint({ ["/b"] = { "z" }, ["/a"] = { "y", "x" } })
 expect(fp1 == fp2, "stable across order")
 expect(fp1 ~= Collections.fingerprint({ ["/a"] = { "x" }, ["/b"] = { "z" } }), "different names differ")
 expect(Collections.fingerprint({}) == "" and Collections.fingerprint({}) ~= fp1, "empty fingerprint")
+expect(Collections.fingerprint({ ["/a"] = { "A", "BC" } }) ~= Collections.fingerprint({ ["/a"] = { "AB", "C" } }),
+    "names must not run together")
+expect(Collections.fingerprint({ ["/a"] = { "A", "B" } }) ~= Collections.fingerprint({ ["/a"] = { "A\1B" } }),
+    "a name holding a separator must not match two names")
 
 io.open = real_open
 print("BridgeSync collections tests passed")

@@ -1841,6 +1841,8 @@ function BridgeSync:_runSync()
             remaining = 0,
             revision = remote_revision,
             unchanged = true,
+            -- Membership can change without a new manifest (a book opened, a list edited).
+            collections = self:_collectionPlan(nil, self:_loadStateItems()),
         }
     end
 
@@ -2022,9 +2024,9 @@ function BridgeSync:_runSync()
         self:logInfo("Download cap reached:", remaining, "book(s) deferred to next sync")
     end
 
-    if self:_runCollectionSync(nil, items) == "missing" then
-        self:_updateCollections(items)
-        self.settings:delSetting("collections_fingerprint")
+    local collections = self:_collectionPlan(nil, items)
+    if collections.status == "missing" then
+        collections = { status = "ok", by_path = self:_shelvesFromItems(items) }
     end
     -- A dirty sweep (errors or capped downloads) must not persist the server
     -- revision, or the next sync's revision-match short-circuit would never retry.
@@ -2039,11 +2041,8 @@ function BridgeSync:_runSync()
         remaining = remaining,
         revision = remote_revision,
         unchanged = false,
+        collections = collections,
     }
-end
-
-function BridgeSync:_updateCollections(items)
-    self:_writeCollections(self:_shelvesFromItems(items))
 end
 
 -- {path = {shelf names}} for the manifest entries that carry shelves and exist on disk.
@@ -2062,7 +2061,7 @@ function BridgeSync:_writeCollections(shelves_by_path)
     local ok_read, ReadCollection = pcall(require, "readcollection")
     if not ok_read or not ReadCollection then
         self:logWarn("Could not load readcollection for Bridge Sync collections")
-        return
+        return false
     end
 
     local ok_reload, reload_err = pcall(function()
@@ -2072,11 +2071,13 @@ function BridgeSync:_writeCollections(shelves_by_path)
     end)
     if not ok_reload then
         self:logWarn("Could not reload KOReader collections:", tostring(reload_err or "unknown error"))
-        return
+        return false
     end
 
     local shelf_books = {}
     for path, shelves in pairs(shelves_by_path) do
+        -- Planned in the forked child; a file moved since then would make addItem fail midway.
+        if not self:_fileExists(path) then shelves = {} end
         for _, shelf_name in ipairs(shelves) do
             if not shelf_books[shelf_name] then
                 shelf_books[shelf_name] = {
@@ -2127,7 +2128,7 @@ function BridgeSync:_writeCollections(shelves_by_path)
     end)
     if not ok_update then
         self:logWarn("Could not update KOReader collections:", tostring(update_err or "unknown error"))
-        return
+        return false
     end
 
     self.settings:saveSetting("managed_collections", new_managed)
@@ -2137,52 +2138,88 @@ function BridgeSync:_writeCollections(shelves_by_path)
     if #new_managed > 0 then
         self:logInfo("Updated", #new_managed, "KOReader collection(s) from shelf data")
     end
+    return true
 end
 
--- Place the books this device holds into the bridge's collections, by content
--- hash and Calibre uuid. Returns "missing" (old bridge), "error", "unchanged" or
--- "updated"; collections are rewritten only when the result changed.
+-- Where the books this device holds belong in the bridge's collections, by
+-- abs_id, content hash and Calibre uuid. Writes nothing, so it is safe in the
+-- forked child. Returns {status = "missing" (old bridge) | "error"} or
+-- {status = "ok", by_path = ..., fingerprint = ...} for _applyCollectionPlan.
 -- `items` are the managed books (abs_id -> entry); read from state when not given.
-function BridgeSync:_runCollectionSync(history_index, items)
-    local status = "error"
+-- `hash_index` is a library index already built this run, reused when given.
+function BridgeSync:_collectionPlan(history_index, items, hash_index)
+    local plan = { status = "error" }
     local ok_run, run_err = pcall(function()
         local ok, resp, code = self.api:getDeviceCollections()
         if not ok then
             if code == 404 then
-                status = "missing"
+                plan.status = "missing"
             else
                 self:logWarn("Collection sync failed:", tostring(resp))
             end
             return
         end
-        local hash_index = self:_buildLibraryHashIndex(history_index)
-        local inbox = G_reader_settings and G_reader_settings:readSetting("inbox_dir") or nil
-        local by_path = BridgeCollections.shelvesByPath(resp, hash_index, BridgeCollections.calibreIndex(inbox),
-            items or self:_loadStateItems())
-        local fingerprint = BridgeCollections.fingerprint(by_path)
-        if fingerprint == self.settings:readSetting("collections_fingerprint") then
-            self:logInfo("Collections unchanged")
-            status = "unchanged"
-            return
+        if type(resp) ~= "table" or type(resp.source) ~= "string" then
+            error("invalid collections response")
         end
-        self:_writeCollections(by_path)
-        self.settings:saveSetting("collections_fingerprint", fingerprint)
-        self.settings:flush()
+        if type(resp.by_hash) == "table" and next(resp.by_hash) then
+            hash_index = hash_index or self:_buildLibraryHashIndex(history_index)
+        else
+            hash_index = {}
+        end
+        local uuid_index = {}
+        if type(resp.by_uuid) == "table" and next(resp.by_uuid) then
+            local inbox = G_reader_settings and G_reader_settings:readSetting("inbox_dir") or nil
+            uuid_index = BridgeCollections.calibreIndex(inbox)
+            if not uuid_index then
+                -- Mid-transfer metadata.calibre: dropping its books would be a false removal.
+                error("Calibre metadata.calibre is unreadable")
+            end
+        end
+        local by_path = BridgeCollections.shelvesByPath(resp, hash_index, uuid_index,
+            items or self:_loadStateItems())
+        plan = { status = "ok", by_path = by_path, fingerprint = BridgeCollections.fingerprint(by_path) }
+    end)
+    if not ok_run then
+        self:logWarn("Collection sync failed:", tostring(run_err or "unknown error"))
+    end
+    return plan
+end
+
+-- Write a collection plan. Parent process only, like reading history: KOReader's
+-- collections are a live singleton, and the forked child's settings never reach
+-- the parent, so a child-side write is clobbered and its fingerprint forgotten.
+-- A plan without a fingerprint (an older bridge's manifest shelves) is always
+-- written. Returns "unchanged", "updated", "error" when the write failed, or the
+-- plan's status when there was nothing to write.
+function BridgeSync:_applyCollectionPlan(plan)
+    if type(plan) ~= "table" or type(plan.by_path) ~= "table" then
+        return type(plan) == "table" and plan.status or nil
+    end
+    if plan.fingerprint and plan.fingerprint == self.settings:readSetting("collections_fingerprint") then
+        self:logInfo("Collections unchanged")
+        return "unchanged"
+    end
+    if not self:_writeCollections(plan.by_path) then
+        return "error"
+    end
+    if plan.fingerprint then
+        self.settings:saveSetting("collections_fingerprint", plan.fingerprint)
+    else
+        self.settings:delSetting("collections_fingerprint")
+    end
+    self.settings:flush()
+    if plan.fingerprint then
         local books, collections = 0, {}
-        for _, names in pairs(by_path) do
+        for _, names in pairs(plan.by_path) do
             books = books + 1
             for _, name in ipairs(names) do collections[name] = true end
         end
         local count = 0
         for _ in pairs(collections) do count = count + 1 end
         self:logInfo("Collections synced:", books, "book(s),", count, "collection(s)")
-        status = "updated"
-    end)
-    if not ok_run then
-        self:logWarn("Collection sync failed:", tostring(run_err or "unknown error"))
-        return "error"
     end
-    return status
+    return "updated"
 end
 
 --- silent: no messages. refresh_browser: redraw the managed folder even when silent (Sync now).
@@ -2295,6 +2332,7 @@ function BridgeSync:syncFromBridge(silent, refresh_browser)
         self:_showMessage(message, 5)
     end
     self.last_book_sync_errors = tonumber(result.errors) or 0
+    self:_applyCollectionPlan(result.collections)
 
     local FileManager = require("apps/filemanager/filemanager")
     local current_filemanager_path = self:_currentFileManagerPath()
@@ -3257,7 +3295,8 @@ function BridgeSync:_runStatisticsSync(stats_state)
         )
     end
 
-    self:_runCollectionSync(history_index)
+    result.collections = self:_collectionPlan(history_index, stats_state and stats_state.collection_items or {},
+        status_result.hash_index)
 
     return result
 end
@@ -3332,6 +3371,7 @@ function BridgeSync:_runBookStatusSync(history_index)
     local ok_run, run_err = pcall(function()
         local device, device_id = self:_currentDeviceIdentity()
         local hash_index = self:_buildLibraryHashIndex(history_index)
+        result.hash_index = hash_index
         -- `dir` lets collect() also read sidecars whose book file is gone. Mirror
         -- deletion removes the ebook and leaves the .sdr, and on a real device
         -- those are most of the statused sidecars -- their status is still worth
@@ -3426,6 +3466,8 @@ function BridgeSync:syncReadingStats(silent)
     -- child, and the SQLite state connection must never be used across a
     -- fork (inherited fd + POSIX locks).
     local stats_state = self:_snapshotStatsSyncState()
+    -- The child drops the SQLite handle, so it cannot read the managed books itself.
+    stats_state.collection_items = self:_loadStateItems()
 
     local subprocess_ok, success, result = self:_runInSubprocess(function()
         return pcall(function()
@@ -3456,7 +3498,8 @@ function BridgeSync:syncReadingStats(silent)
 
     -- Reading history is written HERE, in the parent: ReadHistory is a live
     -- singleton and the forked child's write to history.lua is clobbered the
-    -- next time the parent flushes its own in-memory copy.
+    -- next time the parent flushes its own in-memory copy. Collections too.
+    self:_applyCollectionPlan(result.collections)
     local library_changed = (result.status_applied or 0) > 0
 
     if result.merge_history then

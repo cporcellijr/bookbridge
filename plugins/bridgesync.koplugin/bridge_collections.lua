@@ -7,19 +7,21 @@ local Collections = {}
 
 local parsed_cache = {} -- file path -> { stamp = "mtime:size", index = {...} }
 
+-- false when the file is absent; nil when it exists but cannot be read and no
+-- earlier read of it is cached (Calibre may be rewriting it mid-transfer).
 local function readIndex(file, inbox)
     local mode = lfs.attributes(file, "mode")
-    if mode ~= "file" then return nil end
+    if mode ~= "file" then return false end
     local stamp = tostring(lfs.attributes(file, "modification")) .. ":" .. tostring(lfs.attributes(file, "size"))
     local cached = parsed_cache[file]
     if cached and cached.stamp == stamp then return cached.index end
 
     local handle = io.open(file, "rb")
-    if not handle then return nil end
+    if not handle then return cached and cached.index end
     local text = handle:read("*a")
     handle:close()
     local ok, entries = pcall(json.decode, text or "")
-    if not ok or type(entries) ~= "table" then return nil end
+    if not ok or type(entries) ~= "table" then return cached and cached.index end
 
     local index = {}
     for _, entry in ipairs(entries) do
@@ -34,13 +36,17 @@ local function readIndex(file, inbox)
     return index
 end
 
---- {lower(uuid) = path} for the Calibre inbox's books that exist on disk.
+--- {lower(uuid) = path} for the Calibre inbox's books that exist on disk; {} with
+-- no inbox or no metadata file, nil when the metadata file is unreadable.
 function Collections.calibreIndex(inbox_dir)
     if type(inbox_dir) ~= "string" or inbox_dir == "" then return {} end
     local inbox = inbox_dir:gsub("/+$", "")
-    return readIndex(inbox .. "/metadata.calibre", inbox)
-        or readIndex(inbox .. "/.metadata.calibre", inbox)
-        or {}
+    local index = readIndex(inbox .. "/metadata.calibre", inbox)
+    if index == false then
+        index = readIndex(inbox .. "/.metadata.calibre", inbox)
+    end
+    if index == false then return {} end
+    return index
 end
 
 local function addNames(by_path, path, names)
@@ -87,6 +93,11 @@ function Collections.shelvesByPath(response, hash_index, uuid_index, items)
     return by_path
 end
 
+-- Length-prefixed, so no path or name can mimic a separator.
+local function field(text)
+    return #text .. ":" .. text
+end
+
 --- A deterministic string for {path = {names}}; name order within a path does not matter.
 function Collections.fingerprint(shelves_by_path)
     local paths = {}
@@ -95,11 +106,11 @@ function Collections.fingerprint(shelves_by_path)
     local parts = {}
     for _, path in ipairs(paths) do
         local names = {}
-        for i, name in ipairs(shelves_by_path[path]) do names[i] = name end
+        for i, name in ipairs(shelves_by_path[path]) do names[i] = field(name) end
         table.sort(names)
-        parts[#parts + 1] = path .. "\n" .. table.concat(names, "\1")
+        parts[#parts + 1] = field(path) .. #names .. ";" .. table.concat(names)
     end
-    return table.concat(parts, "\2")
+    return table.concat(parts)
 end
 
 return Collections

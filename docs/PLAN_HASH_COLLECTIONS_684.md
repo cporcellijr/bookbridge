@@ -45,18 +45,38 @@ BookBridge doesn't know get nothing.
   Source off → empty maps. Mapping unavailable (outage, no cache) → 503 so the
   device keeps what it has.
 
-## Plugin (0.9.29)
+## Plugin (0.9.30)
 
 - `bridge_collections.lua` (pure): read the Calibre inbox index, resolve the
   response into path → names, and a stable fingerprint.
-- `_runCollectionSync(history_index)` in the Stats & status step, after status.
-  Writes collections only when the fingerprint changes (repeated
-  ReadCollection rewrites are what froze a Kindle before). Error → keep current
-  collections. 404 → old server.
+- `_collectionPlan(history_index)` in the Stats & status step, after status.
+  Both sync steps run in a forked child, so the child only plans; the parent
+  writes with `_applyCollectionPlan`, like reading history (0.9.29 wrote in the
+  child: the parent never saw the fingerprint or managed list, so every sync
+  rewrote and a just-written collection looked hand-made). Writes only when the
+  fingerprint changes (repeated ReadCollection rewrites are what froze a Kindle
+  before). Error → keep current collections. 404 → old server.
 - `_runSync` uses the endpoint too; on 404 it falls back to the manifest
   shelves as today, so a new plugin on an old server behaves as before.
-- `_updateCollections` keeps its rules: collections the reader made by hand are
+- `_writeCollections` keeps its rules: collections the reader made by hand are
   never replaced; only BridgeSync-managed ones are rewritten.
+
+## Review fixes (Codex, 2026-12-13)
+
+- Failure is never applied as an empty result. Server: unreadable settings,
+  a Hardcover read failure (no longer cached as "no lists") and an unreadable
+  Calibre uuid map answer 503. Device: a response without `source`, or an
+  unreadable `metadata.calibre` while uuids are expected, keeps current
+  collections; a torn `metadata.calibre` serves its last good read.
+- The fingerprint is saved only after a successful write, and is length-prefixed.
+- The Stats child gets the managed books from the parent (it has no SQLite
+  handle) and reuses the status step's hash index; indexes are built only when
+  the response needs them.
+- An unchanged manifest revision still plans collections.
+- Left as is: name-based ownership of managed collections (older design), one
+  path per content hash, Grimmory upstream failures read as empty shelves
+  (Grimmory client contract, shared with Hardcover sync), the admin's global
+  Grimmory sync shelf excluded for every user, and per-book Calibre id lookups.
 
 ## Not doing
 

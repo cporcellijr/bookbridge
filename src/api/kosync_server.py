@@ -412,6 +412,9 @@ def _manifest_fallback_allowed(user_id) -> bool:
     return global_fallback_allowed(_database_service, user)
 
 
+_CREDENTIALS_LOOKUP_FAILED_KEY = "_credentials_lookup_failed"
+
+
 def _booklore_credentials_for_manifest(user_id):
     if user_id is None or _database_service is None:
         return None
@@ -419,7 +422,7 @@ def _booklore_credentials_for_manifest(user_id):
         credentials = _database_service.get_user_credentials(user_id)
     except Exception as e:
         logger.warning("Manifest Grimmory shelf credentials lookup failed (user_id=%s): %s", user_id, e, exc_info=True)
-        return {_ALLOW_GLOBAL_FALLBACK_KEY: False}
+        return {_ALLOW_GLOBAL_FALLBACK_KEY: False, _CREDENTIALS_LOOKUP_FAILED_KEY: True}
     credentials[_ALLOW_GLOBAL_FALLBACK_KEY] = _manifest_fallback_allowed(user_id)
     return credentials
 
@@ -528,6 +531,8 @@ def _build_hardcover_list_mapping(user_id) -> Optional[dict[str, list[str]]]:
         if not client.is_configured():
             return None
         lists = client.get_user_lists()
+        if lists is None:
+            raise RuntimeError("Hardcover lists could not be read")
         mode = str(resolve_setting(credentials, "DEVICE_SYNC_HARDCOVER_LISTS", "all") or "all").strip().lower()
         if mode == "selected":
             selected = {
@@ -544,6 +549,8 @@ def _build_hardcover_list_mapping(user_id) -> Optional[dict[str, list[str]]]:
                 if entry.get("id") and str(entry.get("name") or "").strip()
             }
             memberships = client.get_list_book_memberships(list(list_names.keys()))
+            if memberships is None:
+                raise RuntimeError("Hardcover list memberships could not be read")
             mapping = {}
             for row in memberships:
                 book_id = str(row.get("book_id") or "").strip()
@@ -3534,6 +3541,9 @@ def koreader_device_collections():
     try:
         user_id = getattr(g, "kosync_user_id", None)
         credentials = _booklore_credentials_for_manifest(user_id)
+        if credentials and credentials.get(_CREDENTIALS_LOOKUP_FAILED_KEY):
+            # Unknown settings are not "off": an off answer clears the device's collections.
+            return jsonify({"error": "Collections unavailable"}), 503
         source = _device_collection_source(credentials)
         if source == "off":
             return jsonify({"source": "off", "by_abs_id": {}, "by_hash": {}, "by_uuid": {}}), 200
@@ -3562,7 +3572,10 @@ def koreader_device_collections():
                 logger.warning("Collections Calibre library folders unavailable (user_id=%s): %s",
                                user_id, e, exc_info=True)
                 library_dirs = ()
-            uuids = calibre_book_uuids(library_dirs) or {}
+            uuids = calibre_book_uuids(library_dirs)
+            if uuids is None:
+                # An empty uuid map would drop every book the device only knows by uuid.
+                return jsonify({"error": "Collections unavailable"}), 503
             for abs_id, shelves in shelved.items():
                 uuid = uuids.get(calibre_ids.get(abs_id, ""))
                 if uuid:

@@ -603,7 +603,6 @@ bridge._saveState = function(_, items)
     saved_items = items
     return true
 end
-bridge._updateCollections = function() end
 bridge._isCurrentDocument = function() return false end
 bridge._deleteManagedFile = function(_, path)
     deleted_paths[#deleted_paths + 1] = path
@@ -631,6 +630,25 @@ assert(#deleted_paths == 0 and empty_result.deleted == 0 and empty_result.errors
     "an empty manifest must skip the delete pass")
 assert(saved_items["kobo-book"] ~= nil and saved_items["keep-book"] ~= nil,
     "an empty manifest must leave every managed entry in state")
+
+-- Collections: an older bridge (404) falls back to the manifest's shelves, with
+-- no fingerprint; a manifest whose revision is unchanged still plans collections.
+manifest_extra = { books = { { abs_id = "keep-book", filename = "Keep.epub", content_hash = "hash-keep",
+    shelves = { "Owned" } } } }
+bridge.api.getDeviceCollections = function() return false, "HTTP 404", 404 end
+local fallback = bridge:_runSync().collections
+assert(fallback and fallback.status == "ok" and fallback.fingerprint == nil
+    and fallback.by_path[keep_path] and fallback.by_path[keep_path][1] == "Owned",
+    "an older bridge must fall back to the manifest's shelves")
+local planned = 0
+bridge.api.getDeviceCollections = function() planned = planned + 1; return false, "HTTP 503", 503 end
+bridge._getStateScalar = function() return "new-revision" end
+local unchanged_result = bridge:_runSync()
+bridge._getStateScalar = function() return "old-revision" end
+assert(unchanged_result.unchanged and planned == 1 and unchanged_result.collections.status == "error",
+    "an unchanged manifest must still plan collections")
+bridge.api.getDeviceCollections = nil
+manifest_extra = {}
 
 local marked_session_ids = nil
 bridge.pending_sessions = {
@@ -850,7 +868,6 @@ for _, failure in ipairs({ "missing", "empty", "size", "hash", "rename", "rename
         _calculateBookHash = function(_, path) return file_bytes(path) end,
         _safeRemove = function(_, path) os.remove(path) end,
         _removeTree = function() error("must use KOReader metadata API, not .epub.sdr") end,
-        _updateCollections = function() end,
         _saveState = function(_, saved, revision) items = saved; saved_revision = revision end,
         logInfo = function() end,
         logWarn = function() end,
@@ -1009,7 +1026,7 @@ do
         logInfo = function() end,
         logWarn = function() end,
     }
-    sync:_updateCollections({ a = { local_path = "/books/a.epub", shelves = { "Favorites", "Kobo" } } })
+    sync:_writeCollections(sync:_shelvesFromItems({ a = { local_path = "/books/a.epub", shelves = { "Favorites", "Kobo" } } }))
     package.loaded["readcollection"] = nil
     local joined = table.concat(calls, ",")
     assert(not joined:find("Favorites", 1, true), "a reader's own collection was touched: " .. joined)
@@ -1017,33 +1034,86 @@ do
     assert(#saved_managed == 1 and saved_managed[1] == "Kobo", "only BridgeSync's own collections are recorded")
 end
 
--- Collections by hash: written only when the result changed, an error keeps what
--- the device has, and a 404 (older bridge) is reported so _runSync falls back.
+-- Collections by hash: planned in the forked child, written in the parent only
+-- when the result changed; an error keeps what the device has, and a 404 (older
+-- bridge) is reported so _runSync falls back to manifest shelves.
 do
-    local stored, writes, warned = {}, {}, {}
-    local response = { true, { by_hash = { ABC = { "Next" } }, by_uuid = {} } }
-    local sync = BridgeSync:new{
-        api = { getDeviceCollections = function() return table.unpack(response) end },
+    local stored, writes, warned, logged = {}, {}, {}, {}
+    local response = { true, { source = "hardcover", by_hash = { ABC = { "Next" } }, by_uuid = {} } }
+    local write_ok = true
+    local sync
+    sync = BridgeSync:new{
+        server_url = "http://bridge", username = "reader", key = "test",
+        api = {
+            getDeviceCollections = function() return table.unpack(response) end,
+            uploadHashPairs = function() return true, { linked = 0, unresolved = 0 } end,
+        },
         settings = {
             readSetting = function(_, key) return stored[key] end,
-            saveSetting = function(_, key, value) stored[key] = value end,
+            saveSetting = function(_, key, value)
+                -- The forked child's settings never reach the parent (Bridge Sync 0.9.29).
+                assert(not sync._in_subprocess, "collection settings saved in the forked child")
+                stored[key] = value
+            end,
+            delSetting = function(_, key) stored[key] = nil end,
             flush = function() end,
         },
         _buildLibraryHashIndex = function() return { abc = "/books/a.epub" } end,
-        _loadStateItems = function() return {} end,
-        _writeCollections = function(_, map) writes[#writes + 1] = map end,
-        logInfo = function() end,
+        _loadStateItems = function()
+            -- The child has no SQLite handle; it must use the parent's snapshot.
+            assert(not sync._in_subprocess, "managed books read in the forked child")
+            return {}
+        end,
+        _writeCollections = function(_, map)
+            assert(not sync._in_subprocess, "collections written in the forked child")
+            writes[#writes + 1] = map
+            return write_ok
+        end,
+        _preflightNetwork = function() return true end,
+        _snapshotStatsSyncState = function() return {} end,
+        _runInSubprocess = function(self, task)
+            self._in_subprocess = true
+            local results = table.pack(task())
+            self._in_subprocess = nil
+            return true, table.unpack(results, 1, results.n)
+        end,
+        _currentDeviceIdentity = function() return "reader", "device-1" end,
+        _collectStatisticsPayload = function() return { page_stats = {}, books = {}, device_key = "reader" } end,
+        _mergeForeignStatistics = function() return {} end,
+        _historyHashPairs = function() return {}, {} end,
+        _runBookStatusSync = function() return {} end,
+        _saveStateScalar = function() end,
+        _recordSyncFingerprint = function() end,
+        _showMessage = function() end,
+        logInfo = function(_, ...) logged[#logged + 1] = table.concat({ ... }, " ") end,
         logWarn = function(_, ...) warned[#warned + 1] = table.concat({ ... }, " ") end,
+        logErr = function(_, ...) error(table.concat({ ... }, " ")) end,
     }
-    assert(sync:_runCollectionSync({}) == "updated", "first result is written")
+    assert(sync:syncReadingStats(true), "stats sync must succeed")
     assert(#writes == 1 and writes[1]["/books/a.epub"][1] == "Next", "the matched book lands in its collection")
-    assert(sync:_runCollectionSync({}) == "unchanged" and #writes == 1, "an unchanged result must not rewrite collections")
-    response = { true, { by_hash = {}, by_uuid = {} } }
-    assert(sync:_runCollectionSync({}) == "updated" and #writes == 2, "an emptied result still clears managed collections")
+    assert(sync:syncReadingStats(true) and #writes == 1, "an unchanged result must not rewrite collections")
+    assert(table.concat(logged, "|"):find("Collections unchanged", 1, true),
+        "an unchanged result is logged")
+    response = { true, { source = "hardcover", by_hash = {}, by_uuid = {} } }
+    assert(sync:_applyCollectionPlan(sync:_collectionPlan({}, {})) == "updated" and #writes == 2,
+        "an emptied result still clears managed collections")
+    response = { true, { source = "hardcover", by_hash = { ABC = { "Later" } }, by_uuid = {} } }
+    write_ok = false
+    assert(sync:_applyCollectionPlan(sync:_collectionPlan({}, {})) == "error" and #writes == 3,
+        "a failed write is reported")
+    write_ok = true
+    assert(sync:_applyCollectionPlan(sync:_collectionPlan({}, {})) == "updated" and #writes == 4,
+        "a failed write must not record its fingerprint, so the next sync retries")
+    response = { true, {} }
+    assert(sync:_applyCollectionPlan(sync:_collectionPlan({}, {})) == "error" and #writes == 4,
+        "a response without a source must not clear collections")
     response = { false, "HTTP 500", 500 }
-    assert(sync:_runCollectionSync({}) == "error" and #writes == 2 and #warned == 1, "an error keeps current collections")
+    assert(sync:_applyCollectionPlan(sync:_collectionPlan({}, {})) == "error" and #writes == 4 and #warned == 2,
+        "an error keeps current collections")
     response = { false, "HTTP 404", 404 }
-    assert(sync:_runCollectionSync({}) == "missing" and #writes == 2, "404 reports an older bridge")
+    assert(sync:_collectionPlan({}, {}).status == "missing", "404 reports an older bridge")
+    assert(sync:_applyCollectionPlan({ status = "ok", by_path = {} }) == "updated" and #writes == 5
+        and stored.collections_fingerprint == nil, "manifest shelves are always written and clear the fingerprint")
 end
 
 -- A download cut off by power loss leaves a .part file; an old one is removed, a fresh one is not.
@@ -1122,7 +1192,6 @@ do
             os.remove(path)
             return true
         end,
-        _updateCollections = function() end,
         _maybeAutoSyncStats = function() end,
         _uploadDeviceLogTail = function() end,
         logInfo = function() end, logWarn = function() end, logErr = function() end,

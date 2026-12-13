@@ -131,9 +131,6 @@ class TestCalibreColumnMemberships(unittest.TestCase):
             self.assertIsNone(calibre_column_memberships(["mood"]))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
     def test_uuids_lower_cased_by_book_id(self):
         self.assertEqual(calibre_book_uuids(), {"1": "uuid-one", "2": "uuid-two", "3": "uuid-three"})
 
@@ -152,3 +149,7 @@ if __name__ == "__main__":
     def test_none_without_library_or_cache(self):
         self.db.unlink()
         self.assertIsNone(calibre_book_uuids())
+
+
+if __name__ == "__main__":
+    unittest.main()

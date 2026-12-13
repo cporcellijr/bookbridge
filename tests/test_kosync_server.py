@@ -2048,6 +2048,51 @@ class TestKosyncEndpoints(unittest.TestCase):
             mode="all", excludes=[], target_book_ids=["42"],
         )
 
+    def test_device_collections_endpoint_503_when_settings_unreadable(self):
+        """Unreadable settings are not "off": off would clear the device's collections."""
+        from src import web_server
+
+        library, _ = self._calibre_library()
+        svc = web_server.database_service
+        with self._calibre_env(library), \
+                patch.object(svc, "get_user_credentials", side_effect=RuntimeError("db down")):
+            response = self.client.get("/koreader/device-sync/collections", headers=self.auth_headers)
+        self.assertEqual(response.status_code, 503)
+
+    def test_device_collections_endpoint_503_when_calibre_uuids_unreadable(self):
+        from src.api import kosync_server
+        from src import web_server
+
+        library, _ = self._calibre_library()
+        svc = web_server.database_service
+        self._collections_book(svc, svc._default_user_id())
+        with self._calibre_env(library), patch.object(kosync_server, "calibre_book_uuids", return_value=None):
+            response = self.client.get("/koreader/device-sync/collections", headers=self.auth_headers)
+        self.assertEqual(response.status_code, 503)
+
+    def test_device_collections_endpoint_hardcover_outage_is_not_cached_as_empty(self):
+        """A Hardcover failure answers 503 and is not cached as "no lists", which
+        would put every book in Unsorted for a day."""
+        from src.api import kosync_server
+
+        fake_client = MagicMock()
+        fake_client.is_configured.return_value = True
+        fake_client.get_user_lists.return_value = None
+        env = {"DEVICE_SYNC_COLLECTION_SOURCE": "hardcover", "DEVICE_SYNC_HARDCOVER_LISTS": "all",
+               "DEVICE_SYNC_HARDCOVER_LIST_NAMES": "", "HARDCOVER_TOKEN": "global-token"}
+        with patch.dict(os.environ, env, clear=False), \
+                patch.dict(kosync_server._hardcover_list_mapping_cache, clear=True), \
+                patch.object(kosync_server, "HardcoverClient", return_value=fake_client):
+            lists_down = self.client.get("/koreader/device-sync/collections", headers=self.auth_headers)
+            fake_client.get_user_lists.return_value = [{"id": 1, "name": "Owned"}]
+            fake_client.get_list_book_memberships.return_value = None
+            members_down = self.client.get("/koreader/device-sync/collections", headers=self.auth_headers)
+            fake_client.get_list_book_memberships.return_value = [{"list_id": 1, "book_id": 101}]
+            recovered = self.client.get("/koreader/device-sync/collections", headers=self.auth_headers)
+        self.assertEqual(lists_down.status_code, 503)
+        self.assertEqual(members_down.status_code, 503)
+        self.assertEqual(recovered.status_code, 200)
+
     def test_device_sync_manifest_hardcover_falls_back_to_global_for_admin(self):
         """The Hardcover-list collection source also honors admin global fallback."""
         from src.api import kosync_server

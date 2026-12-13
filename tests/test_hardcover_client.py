@@ -302,6 +302,17 @@ class TestHardcoverClient(unittest.TestCase):
         variables = self.client.query.call_args[0][1]
         self.assertEqual(variables["listIds"], [11, 12])
 
+    def test_list_reads_return_none_when_hardcover_fails(self):
+        """A failed read must not look like an account with no lists (#684)."""
+        self.client.get_user_id = Mock(return_value=7)
+        self.client.query = Mock(return_value=None)
+
+        self.assertIsNone(self.client.get_user_lists())
+        self.assertIsNone(self.client.get_list_book_memberships([11]))
+
+        self.client.query = Mock(return_value={"lists": []})
+        self.assertEqual(self.client.get_user_lists(), [])
+
     def test_get_list_book_memberships_skips_empty_list_ids(self):
         self.client.query = Mock()
 
