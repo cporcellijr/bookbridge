@@ -8,7 +8,7 @@ All notable changes to BookBridge will be documented in this file.
 
 ### Added
 
-- **Japanese and Chinese books align.** Read-along EPUBs and transcribed audiobooks in Japanese or Chinese now pass read-along validation and get a word-anchored alignment map instead of falling back to transcription or a rough estimate. Ruby annotations (furigana) are left out of the book text, slower narration fits per chapter, and sentences split at Japanese and Chinese punctuation. Discover also matches Japanese titles and author names written with or without spaces, and reads volume marks such as 第2巻. Contributed by [@poife](https://github.com/poife) in #666, #667, #668, #671 and #672.
+- **Japanese and Chinese books align.** Read-along EPUBs and transcribed audiobooks in Japanese or Chinese now pass read-along validation and get a word-anchored alignment map instead of falling back to transcription or a rough estimate. Ruby annotations (furigana) are left out of the book text, slower narration fits per chapter, and sentences split at Japanese and Chinese punctuation. Discover also matches Japanese titles and author names written with or without spaces, and reads volume marks such as 第2巻, 上/下 and (3). Library search finds Japanese and Chinese titles from part of the title, with or without spaces. Contributed by [@poife](https://github.com/poife) in #666, #667, #668, #671, #672 and #676.
 
 - **Choose which BookOrbit libraries find new books.** In Account → Integrations, enter the library IDs you want BookBridge to search and watch. Leave the field blank to use all accessible libraries. Continue Reading, Continue Listening and Up Next respect the filter. Existing mappings and the books you explicitly request remain available. (#664)
 
@@ -36,7 +36,17 @@ All notable changes to BookBridge will be documented in this file.
 
 - **Deleting a mapping clears its KOReader progress again.** Removing a book's mapping left its KOReader progress behind, so matching the same ebook again brought back the old position. Now it is cleared, and other readers' progress on the same ebook is kept. Merging a duplicate mapping also carries over every reader's links, sessions and bookmarks. Contributed by [@poife](https://github.com/poife) in #671.
 
-- **A failed read no longer costs you your place.** If BookOrbit returns an error page instead of progress, BookBridge no longer reads it as 0%. A service whose read fails during a sync is not written to in that sync. Contributed by [@poife](https://github.com/poife) in #669 and #670.
+- **KOReader positions land on the right word in split paragraphs.** When a paragraph's text is broken up by italics, links or ruby, KOReader reports the position inside one piece of it, and BookBridge now counts from that piece instead of from the start of the paragraph. Positions sent to KOReader for a paragraph that opens with styled text now point at the paragraph's start. Contributed by [@poife](https://github.com/poife) in #682.
+
+- **Read-alongs whose chapters span several audio files line up.** Media-overlay EPUBs that switch audio files inside a chapter, or name their files out of order, no longer get overlapping or misplaced timings. More SMIL time formats and clips without an end time are read correctly. Contributed by [@poife](https://github.com/poife) in #679 and #683.
+
+- **Rewinding a book Audiobookshelf marks finished works.** When you go back in a finished book, BookBridge clears Audiobookshelf's finished flag first, so the book moves back to the new position. BookBridge also reads the right file type for m4b tracks, skips tracks Audiobookshelf excludes, and catches up after the Audiobookshelf connection drops. Contributed by [@poife](https://github.com/poife) in #677 and #678.
+
+- **Old cached files are cleaned up.** BookBridge now clears cached ebooks and audio it no longer needs at startup and once a day, and frees the transcription model's memory when a transcription finishes. Contributed by [@poife](https://github.com/poife) in #675.
+
+- **Audiobookshelf no longer logs "Library item not found" for ebook-only books.** Refreshing a KOReader copy of a book with no Audiobookshelf item no longer asks Audiobookshelf for it. Contributed by [@jeffhammett](https://github.com/jeffhammett) in #674.
+
+- **A failed read no longer costs you your place.** If BookOrbit returns an error page instead of progress, BookBridge no longer reads it as 0%. A service whose read fails during a sync is not written to in that sync, and Audiobookshelf is not written to when the check of its current position fails. Contributed by [@poife](https://github.com/poife) in #669, #670 and #686.
 
 - **Ebook highlights reach audiobook bookmarks from every copy of a book.** Turn my ebook highlights into audiobook bookmarks skipped highlights saved on another copy of the book, such as a BookOrbit file whose metadata BookOrbit rewrote, even though they showed on the book page. Highlights made on a read-along that BookBridge delivered to your BookOrbit audiobook now sync too, and become bookmarks when their text is found once in the book. A book skipped because its audio has only a rough alignment is now logged.
 
