@@ -2575,6 +2575,10 @@ class BookOrbitClient:
         return self._read_book_file(file_id, fingerprint_response) or None
 
     def _read_book_file(self, file_id, consume):
+        safe_file_id = self._safe_path_segment(file_id)
+        if safe_file_id is None:
+            logger.warning("BookOrbit: rejected unsafe file_id %r in _read_book_file", file_id)
+            return False
         token = self._get_fresh_token()
         conditions = get_persistent_condition_logger()
         # Per account: one reader's successful download must not announce another's recovery.
@@ -2590,48 +2594,92 @@ class BookOrbitClient:
         conditions.resolve(
             logger, no_token_key, "BookOrbit file downloads signed in again",
         )
-        url = f"{self._get_base_url()}/api/v1/books/files/{file_id}/download"
+        url = f"{self._get_base_url()}/api/v1/books/files/{safe_file_id}/download"
         headers = {"Authorization": f"Bearer {token}", "Accept-Encoding": "identity"}
-        for attempt in range(1, _DOWNLOAD_ATTEMPTS + 1):
-            if attempt > 1:
-                time.sleep(_DOWNLOAD_RETRY_SECONDS * (attempt - 1))
+        api_key_cond = f"bookorbit_api_key_refused:{self._get_base_url()}"
+        auth_retried = False
+        attempt = 1
+        while attempt <= _DOWNLOAD_ATTEMPTS:
+            action = None
             try:
                 with self.session.get(url, headers=headers, stream=True, timeout=300) as resp:
-                    if resp.status_code >= 500 and attempt < _DOWNLOAD_ATTEMPTS:
-                        logger.warning(
-                            "BookOrbit file download got status=%s: file_id=%s, retrying (attempt %s of %s)",
-                            resp.status_code, file_id, attempt + 1, _DOWNLOAD_ATTEMPTS,
-                        )
-                        continue
-                    if resp.status_code != 200:
-                        logger.error(
-                            "BookOrbit file download failed: file_id=%s status=%s",
-                            file_id, resp.status_code,
-                        )
-                        return False
-                    try:
-                        return consume(resp)
-                    except IncompleteTransferError as e:
-                        logger.error(
-                            "BookOrbit file download incomplete: file_id=%s got=%s expected=%s",
-                            file_id,
-                            e.actual_size,
-                            e.expected_size if e.expected_size is not None else "unknown",
-                            exc_info=True,
-                        )
-                        return False
+                    if self._get_api_key():
+                        if resp.status_code == 401:
+                            conditions.warn(
+                                logger, api_key_cond,
+                                "BookOrbit API key refused (401) — revoked, expired, or API keys turned off on the server",
+                            )
+                            return False
+                        conditions.resolve(logger, api_key_cond, "BookOrbit API key accepted again")
+                    elif resp.status_code == 401:
+                        if not auth_retried:
+                            action = "refresh_auth"
+                        else:
+                            logger.error(
+                                "BookOrbit file download failed after token refresh: file_id=%s status=401",
+                                file_id,
+                            )
+                            return False
+                    if action is None:
+                        if resp.status_code >= 500 and attempt < _DOWNLOAD_ATTEMPTS:
+                            logger.warning(
+                                "BookOrbit file download got status=%s: file_id=%s, retrying (attempt %s of %s)",
+                                resp.status_code, file_id, attempt + 1, _DOWNLOAD_ATTEMPTS,
+                            )
+                            action = "retry_backoff"
+                        elif resp.status_code != 200:
+                            logger.error(
+                                "BookOrbit file download failed: file_id=%s status=%s",
+                                file_id, resp.status_code,
+                            )
+                            return False
+                        else:
+                            try:
+                                return consume(resp)
+                            except IncompleteTransferError as e:
+                                logger.error(
+                                    "BookOrbit file download incomplete: file_id=%s got=%s expected=%s",
+                                    file_id,
+                                    e.actual_size,
+                                    e.expected_size if e.expected_size is not None else "unknown",
+                                    exc_info=True,
+                                )
+                                return False
             except (requests.ConnectionError, requests.Timeout) as e:
                 if attempt < _DOWNLOAD_ATTEMPTS:
                     logger.warning(
                         "BookOrbit file download connection failed: file_id=%s, retrying (attempt %s of %s): %s",
                         file_id, attempt + 1, _DOWNLOAD_ATTEMPTS, e, exc_info=True,
                     )
-                    continue
-                logger.error("BookOrbit file download error: file_id=%s: %s", file_id, e, exc_info=True)
-                return False
+                    action = "retry_backoff"
+                else:
+                    logger.error("BookOrbit file download error: file_id=%s: %s", file_id, e, exc_info=True)
+                    return False
             except Exception as e:
                 logger.error("BookOrbit file download error: file_id=%s: %s", file_id, e, exc_info=True)
                 return False
+
+            # Perform token refresh or backoff sleep strictly AFTER closing the streamed response
+            # so the connection is returned to the pool before acquiring _token_lock or sleeping.
+            if action == "refresh_auth":
+                auth_retried = True
+                with self._token_lock:
+                    if self._token == token:
+                        self._token = None
+                        self._token_timestamp = 0
+                token = self._get_fresh_token()
+                if not token:
+                    logger.error(
+                        "BookOrbit file download aborted: unable to refresh token after 401 for file_id=%s",
+                        file_id,
+                    )
+                    return False
+                headers["Authorization"] = f"Bearer {token}"
+                continue
+            if action == "retry_backoff":
+                time.sleep(_DOWNLOAD_RETRY_SECONDS * attempt)
+                attempt += 1
+                continue
         return False
 
     def get_cover_bytes(self, book_id) -> tuple:

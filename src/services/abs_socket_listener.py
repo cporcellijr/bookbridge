@@ -80,6 +80,11 @@ class ABSSocketListener:
         self._last_progress: dict[str, float] = {}
         # Track which abs_ids already had a sync fired for the current event
         self._fired: set[str] = set()
+        # Snapshot of authenticated user's mediaProgress entries from init / user_updated
+        # so user_updated only triggers sync for actual audio-progress deltas.
+        self._user_progress_snapshots: dict[str, tuple] = {}
+        self._snapshots_seeded: bool = False
+        self._abs_user_id: str | None = None
         self._lock = threading.Lock()
         self._debounce_stop_event = threading.Event()
         self._auth_failed_event = threading.Event()
@@ -250,10 +255,13 @@ class ABSSocketListener:
         @sio.on("init")
         def on_init(data):
             username = "unknown"
+            user_obj = None
             if isinstance(data, dict):
                 user = data.get("user", {})
                 if isinstance(user, dict):
                     username = user.get("username", "unknown")
+                    user_obj = user
+            self._seed_user_progress_snapshots(user_obj)
             logger.info(f"🔌 ABS Socket.IO: Authenticated as '{username}'")
             get_persistent_condition_logger().resolve(
                 logger,
@@ -326,6 +334,113 @@ class ABSSocketListener:
         @sio.on("user_item_progress_updated")
         def on_progress_updated(data):
             self._handle_progress_event(data)
+
+        @sio.on("user_updated")
+        def on_user_updated(data):
+            self._handle_user_updated_event(data)
+
+    _MAX_PROGRESS_SNAPSHOTS = 5000
+
+    @staticmethod
+    def _progress_entry_signature(entry: dict) -> tuple:
+        # Deliberately omit lastUpdate so ebook-only PATCHes (which bump lastUpdate
+        # without changing audio progress/currentTime/isFinished) do not trigger
+        # spurious audio sync cycles.
+        return (
+            entry.get("progress"),
+            entry.get("currentTime"),
+            bool(entry.get("isFinished")),
+        )
+
+    def _seed_user_progress_snapshots(self, user_obj: dict | None) -> None:
+        """Seed baseline mediaProgress state on initial Socket.IO init, or diff offline deltas on reconnect."""
+        if not isinstance(user_obj, dict):
+            return
+        user_id_raw = user_obj.get("id")
+        media_progress = user_obj.get("mediaProgress")
+        with self._lock:
+            if user_id_raw is not None and str(user_id_raw).strip():
+                self._abs_user_id = str(user_id_raw).strip()
+            already_seeded = self._snapshots_seeded
+            if not already_seeded and isinstance(media_progress, list):
+                snapshots: dict[str, tuple] = {}
+                for entry in media_progress:
+                    if not isinstance(entry, dict) or entry.get("episodeId"):
+                        continue
+                    item_id = entry.get("libraryItemId") or entry.get("mediaItemId")
+                    if item_id:
+                        snapshots[str(item_id)] = self._progress_entry_signature(entry)
+                        if len(snapshots) >= self._MAX_PROGRESS_SNAPSHOTS:
+                            break
+                self._user_progress_snapshots = snapshots
+                self._snapshots_seeded = True
+        if already_seeded and isinstance(media_progress, list):
+            self._handle_user_updated_event(user_obj)
+
+    def _handle_user_updated_event(self, data: dict) -> None:
+        """Forward changed active-book audio progress entries from ABS user_updated events."""
+        if not isinstance(data, dict):
+            return
+        user_payload = data
+        if "mediaProgress" not in user_payload and isinstance(user_payload.get("user"), dict):
+            user_payload = user_payload["user"]
+        media_progress = user_payload.get("mediaProgress")
+        if not isinstance(media_progress, list):
+            return
+
+        payload_user_id = user_payload.get("id")
+        changed_entries: list[tuple[str, dict]] = []
+        with self._lock:
+            if (
+                self._abs_user_id is not None
+                and payload_user_id is not None
+                and str(payload_user_id).strip() != self._abs_user_id
+            ):
+                # Ignore user_updated broadcasts for other users on admin sockets.
+                return
+
+            was_seeded = self._snapshots_seeded
+            new_snapshots: dict[str, tuple] = {}
+            for entry in media_progress:
+                if not isinstance(entry, dict) or entry.get("episodeId"):
+                    continue
+                item_id = entry.get("libraryItemId") or entry.get("mediaItemId")
+                if not item_id:
+                    continue
+                item_key = str(item_id)
+                if item_key not in new_snapshots and len(new_snapshots) >= self._MAX_PROGRESS_SNAPSHOTS:
+                    break
+                sig = self._progress_entry_signature(entry)
+                prev = self._user_progress_snapshots.get(item_key)
+                new_snapshots[item_key] = sig
+                if was_seeded:
+                    if prev is None or sig != prev:
+                        changed_entries.append((item_key, entry))
+            self._user_progress_snapshots = new_snapshots
+            self._snapshots_seeded = True
+
+        for item_key, entry in changed_entries:
+            try:
+                book, _ = self._resolve_progress_book(item_key)
+            except Exception as e:
+                logger.debug(f"ABS Socket.IO: Failed resolving book '{item_key[:12]}...' on user_updated: {e}")
+                continue
+            if book and getattr(book, "status", None) == "active":
+                self._record_active_progress(book, item_key, entry.get("progress"))
+
+    def _record_active_progress(self, book, library_item_id: str, event_progress) -> None:
+        with self._lock:
+            self._pending[library_item_id] = time.time()
+            if event_progress is not None:
+                try:
+                    self._last_progress[library_item_id] = float(event_progress)
+                except (TypeError, ValueError):
+                    self._last_progress.pop(library_item_id, None)
+            else:
+                self._last_progress.pop(library_item_id, None)
+            self._fired.discard(library_item_id)
+
+        logger.debug(f"ABS Socket.IO: Progress event recorded for '{book.abs_title}'")
 
     def _handle_progress_event(self, data: dict) -> None:
         """Record a progress event in the debounce dict if it belongs to an active book."""
@@ -404,18 +519,20 @@ class ABSSocketListener:
         if event_progress is None:
             event_progress = data.get("progress")
 
-        with self._lock:
-            self._pending[library_item_id] = time.time()
-            if event_progress is not None:
-                try:
-                    self._last_progress[library_item_id] = float(event_progress)
-                except (TypeError, ValueError):
-                    self._last_progress.pop(library_item_id, None)
-            else:
-                self._last_progress.pop(library_item_id, None)
-            self._fired.discard(library_item_id)
+        snapshot_source = inner if isinstance(inner, dict) and (
+            "progress" in inner or "currentTime" in inner or "isFinished" in inner
+        ) else data
+        if (
+            isinstance(snapshot_source, dict)
+            and not snapshot_source.get("episodeId")
+            and ("progress" in snapshot_source or "currentTime" in snapshot_source or "isFinished" in snapshot_source)
+        ):
+            with self._lock:
+                snapshots = self.__dict__.setdefault("_user_progress_snapshots", {})
+                if len(snapshots) < self._MAX_PROGRESS_SNAPSHOTS or str(library_item_id) in snapshots:
+                    snapshots[str(library_item_id)] = self._progress_entry_signature(snapshot_source)
 
-        logger.debug(f"ABS Socket.IO: Progress event recorded for '{book.abs_title}'")
+        self._record_active_progress(book, library_item_id, event_progress)
 
     # ------------------------------------------------------------------
     # Debounce loop

@@ -2,6 +2,7 @@ import glob
 import logging
 import math
 import os
+import tempfile
 import threading
 import time
 import traceback
@@ -2054,7 +2055,14 @@ class SyncManager:
                     # Only check files, and ensure we don't delete if it's in our valid list
                     if file_path.is_file() and file_path.name not in valid_filenames:
                         try:
-                            size = file_path.stat().st_size
+                            st = file_path.stat()
+                            if (
+                                file_path.name.startswith(".tmp_epub_")
+                                and file_path.name.endswith(".tmp")
+                                and (time.time() - st.st_mtime) < 3600
+                            ):
+                                continue
+                            size = st.st_size
                             file_path.unlink()
                             deleted_count += 1
                             reclaimed_bytes += size
@@ -2510,8 +2518,7 @@ class SyncManager:
             return None
 
         try:
-            with open(cached_path, "wb") as f:
-                f.write(content)
+            self._write_bytes_atomic(cached_path, content)
         except Exception as e:
             logger.warning(
                 "⚠️ Failed to write cached EPUB for '%s': %s",
@@ -2523,6 +2530,33 @@ class SyncManager:
 
         logger.info(f"✅ Downloaded EPUB to cache: '{cached_path}'")
         return cached_path
+
+    @staticmethod
+    def _write_bytes_atomic(target_path, content: bytes) -> None:
+        """Write bytes to a sibling temporary file and atomically replace target_path."""
+        target = os.fspath(target_path)
+        target_dir = os.path.dirname(os.path.abspath(target))
+        os.makedirs(target_dir, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(dir=target_dir, prefix=".tmp_epub_", suffix=".tmp")
+        try:
+            f = os.fdopen(fd, "wb")
+            fd = None
+            with f:
+                f.write(content)
+                f.flush()
+            os.chmod(tmp_path, 0o644)
+            os.replace(tmp_path, target)
+        except BaseException:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
 
     def _resolve_local_epub_uncached(self, ebook_filename):
         """
@@ -2594,20 +2628,22 @@ class SyncManager:
         # Note: We use hasattr to prevent crashes if BookloreClient wasn't updated with these methods yet
         booklore_client = self.active_booklore_client
         if hasattr(booklore_client, 'is_configured') and booklore_client.is_configured():
-            book = booklore_client.find_book_by_filename(ebook_filename)
-            if book:
-                logger.info(f"⚡ Downloading EPUB from Grimmory: {sanitize_log_data(ebook_filename)}")
-                if hasattr(booklore_client, 'download_book'):
-                    content = booklore_client.download_book(book['id'])
-                    if content:
-                        with open(cached_path, 'wb') as f:
-                            f.write(content)
-                        logger.info(f"✅ Downloaded EPUB to cache: '{cached_path}'")
-                        return cached_path
-                    else:
-                        logger.error(f"❌ Failed to download EPUB content from Grimmory")
-            else:
-                logger.error(f"❌ EPUB not found in Grimmory: {sanitize_log_data(ebook_filename)}")
+            try:
+                book = booklore_client.find_book_by_filename(ebook_filename)
+                if book:
+                    logger.info(f"⚡ Downloading EPUB from Grimmory: {sanitize_log_data(ebook_filename)}")
+                    if hasattr(booklore_client, 'download_book'):
+                        content = booklore_client.download_book(book['id'])
+                        if content:
+                            self._write_bytes_atomic(cached_path, content)
+                            logger.info(f"✅ Downloaded EPUB to cache: '{cached_path}'")
+                            return cached_path
+                        else:
+                            logger.error(f"❌ Failed to download EPUB content from Grimmory")
+                else:
+                    logger.error(f"❌ EPUB not found in Grimmory: {sanitize_log_data(ebook_filename)}")
+            except Exception as e:
+                logger.warning(f"⚠️ Grimmory EPUB download failed: {e}", exc_info=True)
 
         # Try to download from BookOrbit API (library-hosted; mirrors Grimmory).
         # Lets a BookOrbit-sourced book hydrate when the shared /books volume
@@ -2626,8 +2662,7 @@ class SyncManager:
                     logger.info(f"⚡ Downloading EPUB from BookOrbit: {sanitize_log_data(ebook_filename)}")
                     content = bookorbit_client.download_book(bo_book.get('id'))
                     if content:
-                        with open(cached_path, 'wb') as f:
-                            f.write(content)
+                        self._write_bytes_atomic(cached_path, content)
                         logger.info(f"✅ Downloaded EPUB to cache: '{cached_path}'")
                         return cached_path
                     logger.error("❌ Failed to download EPUB content from BookOrbit")
@@ -2647,8 +2682,7 @@ class SyncManager:
                     logger.info("Downloading EPUB from Kavita: %s", sanitize_log_data(ebook_filename))
                     content = kavita_client.download_book(kavita_book.get('id'))
                     if content:
-                        with open(cached_path, 'wb') as f:
-                            f.write(content)
+                        self._write_bytes_atomic(cached_path, content)
                         logger.info("Downloaded Kavita EPUB to cache: '%s'", cached_path)
                         return cached_path
             except Exception as e:
