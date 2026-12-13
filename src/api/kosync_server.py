@@ -28,7 +28,7 @@ from flask.typing import ResponseReturnValue
 
 from src.api.bookorbit_client import BookOrbitClient, BookOrbitHashUnresolved
 from src.api.booklore_client import BookloreClient
-from src.services.calibre_columns import calibre_column_memberships
+from src.services.calibre_columns import calibre_book_uuids, calibre_column_memberships
 from src.utils.language_key import language_key
 from src.api.hardcover_client import HardcoverClient
 from src.utils.cache_paths import safe_cache_path
@@ -567,10 +567,11 @@ def _build_hardcover_list_mapping(user_id) -> Optional[dict[str, list[str]]]:
         return cached["mapping"] if cached else None
 
 
-def _apply_hardcover_list_collections(manifest: dict, user_id) -> None:
+def _apply_hardcover_list_collections(manifest: dict, user_id) -> bool:
+    """Set item shelves from Hardcover lists; False when no mapping could be applied."""
     mapping = _build_hardcover_list_mapping(user_id)
     if mapping is None or _database_service is None:
-        return
+        return False
     try:
         details_by_abs = {
             str(getattr(details, "abs_id", "") or ""): details
@@ -578,7 +579,7 @@ def _apply_hardcover_list_collections(manifest: dict, user_id) -> None:
         }
     except Exception as e:
         logger.warning("Manifest Hardcover details lookup failed (user_id=%s): %s", user_id, e, exc_info=True)
-        return
+        return False
     for item in manifest.get("books") or []:
         abs_id = str(item.get("abs_id") or "")
         if not abs_id:
@@ -589,17 +590,19 @@ def _apply_hardcover_list_collections(manifest: dict, user_id) -> None:
             item.pop("shelves", None)
             continue
         item["shelves"] = mapping.get(hardcover_book_id) or ["Unsorted"]
+    return True
 
 
-def _apply_booklore_shelf_collections(manifest: dict, user_id) -> None:
+def _apply_booklore_shelf_collections(manifest: dict, user_id) -> bool:
+    """Set item shelves from Grimmory shelves; False when no mapping could be applied."""
     mapping = _build_booklore_shelf_mapping(user_id)
     if mapping is None or _database_service is None:
-        return
+        return False
     try:
         books = _database_service.get_books_by_status("active", user_id=user_id) if user_id else _database_service.get_books_by_status("active")
     except Exception as e:
         logger.warning("Manifest Grimmory shelf book lookup failed (user_id=%s): %s", user_id, e, exc_info=True)
-        return
+        return False
     books_by_abs = {str(book.abs_id): book for book in books}
     for item in manifest.get("books") or []:
         book = books_by_abs.get(str(item.get("abs_id") or ""))
@@ -608,14 +611,19 @@ def _apply_booklore_shelf_collections(manifest: dict, user_id) -> None:
             continue
         source_id = str(getattr(book, "ebook_source_id", "") or "").strip()
         item["shelves"] = mapping.get(source_id) or ["Unsorted"]
+    return True
 
 
-def _apply_calibre_column_collections(manifest: dict, user_id) -> None:
-    """Set each item's shelves from the user's Calibre custom columns."""
+def _apply_calibre_column_collections(manifest: dict, user_id, calibre_ids_out: Optional[dict] = None) -> bool:
+    """Set each item's shelves from the user's Calibre custom columns.
+
+    Returns False when no mapping could be applied. ``calibre_ids_out`` receives
+    ``{abs_id: calibre_id}`` for the items that resolved a Calibre id.
+    """
     credentials = _booklore_credentials_for_manifest(user_id)
     labels = _split_csv(str(resolve_setting(credentials, "DEVICE_SYNC_CALIBRE_COLUMNS", "") or ""))
     if not labels or _database_service is None:
-        return
+        return False
     prefix = str(resolve_setting(credentials, "DEVICE_SYNC_CALIBRE_COLLECTION_PREFIX", "") or "")
     try:
         library_dirs = _container.ebook_parser().search_dirs() if _container is not None else ()
@@ -624,12 +632,12 @@ def _apply_calibre_column_collections(manifest: dict, user_id) -> None:
         library_dirs = ()
     mapping = calibre_column_memberships(labels, library_dirs)
     if mapping is None:
-        return
+        return False
     try:
         books = _database_service.get_books_by_status("active", user_id=user_id) if user_id else _database_service.get_books_by_status("active")
     except Exception as e:
         logger.warning("Manifest Calibre collection book lookup failed (user_id=%s): %s", user_id, e, exc_info=True)
-        return
+        return False
     books_by_abs = {str(book.abs_id): book for book in books}
     items = manifest.get("books") or []
     calibre_ids = []
@@ -647,23 +655,28 @@ def _apply_calibre_column_collections(manifest: dict, user_id) -> None:
             calibre_ids.append(calibre_id)
     except Exception as e:
         logger.warning("Manifest Calibre book id lookup failed (user_id=%s): %s", user_id, e, exc_info=True)
-        return
+        return False
     for item, calibre_id in zip(items, calibre_ids):
         if calibre_id is None:
             item.pop("shelves", None)
             continue
+        if calibre_ids_out is not None:
+            calibre_ids_out[str(item.get("abs_id") or "")] = str(calibre_id)
         item["shelves"] = [prefix + name for name in mapping.get(str(calibre_id)) or ["Unsorted"]]
+    return True
 
 
-def _apply_user_collection_source(manifest: dict, user_id) -> None:
+def _apply_user_collection_source(manifest: dict, user_id) -> bool:
+    """Apply the user's collection source to the manifest items; False when nothing was applied."""
     credentials = _booklore_credentials_for_manifest(user_id)
     source = _device_collection_source(credentials)
     if source == "grimmory":
-        _apply_booklore_shelf_collections(manifest, user_id)
-    elif source == "hardcover":
-        _apply_hardcover_list_collections(manifest, user_id)
-    elif source == "calibre":
-        _apply_calibre_column_collections(manifest, user_id)
+        return _apply_booklore_shelf_collections(manifest, user_id)
+    if source == "hardcover":
+        return _apply_hardcover_list_collections(manifest, user_id)
+    if source == "calibre":
+        return _apply_calibre_column_collections(manifest, user_id)
+    return False
 
 
 class ManifestShelfFilterUnavailable(Exception):
@@ -3504,6 +3517,63 @@ def koreader_merged_book_status():
         return jsonify({"error": "Failed to fetch merged status"}), 500
 
     return jsonify({"enabled": True, "books": winners}), 200
+
+
+@kosync_sync_bp.route('/device-sync/collections', methods=['GET'])
+@kosync_sync_bp.route('/koreader/device-sync/collections', methods=['GET'])
+@kosync_auth_required
+def koreader_device_collections():
+    """Return the reader's collections keyed by book id, content hash and Calibre uuid.
+
+    Lets the device place books it already holds (outside the Managed Folder)
+    into collections. 503 when the mapping is unavailable so the device keeps
+    its current collections.
+    """
+    if not _database_service:
+        return jsonify({"error": "Database service unavailable"}), 503
+    try:
+        user_id = getattr(g, "kosync_user_id", None)
+        credentials = _booklore_credentials_for_manifest(user_id)
+        source = _device_collection_source(credentials)
+        if source == "off":
+            return jsonify({"source": "off", "by_abs_id": {}, "by_hash": {}, "by_uuid": {}}), 200
+        books = _database_service.get_books_by_status("active", user_id=user_id) if user_id else _database_service.get_books_by_status("active")
+        manifest = {"books": [{"abs_id": str(b.abs_id)} for b in books]}
+        calibre_ids: dict[str, str] = {}
+        if source == "calibre":
+            applied = _apply_calibre_column_collections(manifest, user_id, calibre_ids_out=calibre_ids)
+        else:
+            applied = _apply_user_collection_source(manifest, user_id)
+        if not applied:
+            return jsonify({"error": "Collections unavailable"}), 503
+        shelved = {
+            item["abs_id"]: list(item["shelves"]) for item in manifest["books"] if item.get("shelves")
+        }
+        by_hash: dict[str, list[str]] = {}
+        for abs_id, hashes in _database_service.get_linked_hashes_for_books(list(shelved)).items():
+            for md5 in hashes:
+                merged = by_hash.setdefault(md5, [])
+                merged.extend(name for name in shelved[abs_id] if name not in merged)
+        by_uuid: dict[str, list[str]] = {}
+        if source == "calibre":
+            try:
+                library_dirs = _container.ebook_parser().search_dirs() if _container is not None else ()
+            except Exception as e:
+                logger.warning("Collections Calibre library folders unavailable (user_id=%s): %s",
+                               user_id, e, exc_info=True)
+                library_dirs = ()
+            uuids = calibre_book_uuids(library_dirs) or {}
+            for abs_id, shelves in shelved.items():
+                uuid = uuids.get(calibre_ids.get(abs_id, ""))
+                if uuid:
+                    merged = by_uuid.setdefault(uuid, [])
+                    merged.extend(name for name in shelves if name not in merged)
+        logger.info("KOReader collections: source=%s books=%d hashes=%d uuids=%d (user_id=%s)",
+                    source, len(shelved), len(by_hash), len(by_uuid), user_id)
+        return jsonify({"source": source, "by_abs_id": shelved, "by_hash": by_hash, "by_uuid": by_uuid}), 200
+    except Exception as e:
+        logger.error("KOReader collections fetch failed: %s", e, exc_info=True)
+        return jsonify({"error": "Failed to fetch collections"}), 500
 
 
 def _link_device_hash_pair(content_hash, filename_hash, user_id) -> str:

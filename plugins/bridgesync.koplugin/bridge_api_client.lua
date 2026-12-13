@@ -549,6 +549,26 @@ function APIClient:getMergedBookStatus()
     return true, scrubJsonNulls(result)
 end
 
+--- The reader's collections keyed by content hash and Calibre uuid.
+-- Returns ok, data or an error message, plus the HTTP code (404 means an older bridge).
+function APIClient:getDeviceCollections()
+    local ok, code, body = self:_request("GET", "/koreader/device-sync/collections", nil, nil, {
+        block_timeout = 30,
+        total_timeout = 90,
+        attempts = 2,
+    })
+    if not ok then
+        return false, body or ("HTTP " .. tostring(code)), code
+    end
+
+    local parsed, result = pcall(json.decode, body or "{}")
+    if not parsed or type(result) ~= "table" then
+        logger.warn("Bridge Sync API: Invalid collections JSON")
+        return false, "Invalid collections response", code
+    end
+    return true, scrubJsonNulls(result)
+end
+
 local function _urlencode(value)
     return tostring(value or ""):gsub("[^%w%-%.%_%~]", function(char)
         return string.format("%%%02X", string.byte(char))

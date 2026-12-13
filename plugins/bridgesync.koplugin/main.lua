@@ -20,6 +20,7 @@ local socket = require("socket")
 local json = require("json")
 local APIClient = require("bridge_api_client")
 local BridgeAnnotations = require("bridge_annotations")
+local BridgeCollections = require("bridge_collections")
 local BridgeMenu = require("bridge_menu")
 local BridgePages = require("bridge_pages")
 local BridgeSweep = require("bridge_sweep")
@@ -2021,7 +2022,10 @@ function BridgeSync:_runSync()
         self:logInfo("Download cap reached:", remaining, "book(s) deferred to next sync")
     end
 
-    self:_updateCollections(items)
+    if self:_runCollectionSync(nil, items) == "missing" then
+        self:_updateCollections(items)
+        self.settings:delSetting("collections_fingerprint")
+    end
     -- A dirty sweep (errors or capped downloads) must not persist the server
     -- revision, or the next sync's revision-match short-circuit would never retry.
     self:_saveState(items, ManifestRules.revisionToPersist(manifest.revision, errors, remaining))
@@ -2039,6 +2043,22 @@ function BridgeSync:_runSync()
 end
 
 function BridgeSync:_updateCollections(items)
+    self:_writeCollections(self:_shelvesFromItems(items))
+end
+
+-- {path = {shelf names}} for the manifest entries that carry shelves and exist on disk.
+function BridgeSync:_shelvesFromItems(items)
+    local by_path = {}
+    for _, entry in pairs(items) do
+        if entry.shelves and type(entry.shelves) == "table" and entry.local_path and self:_fileExists(entry.local_path) then
+            by_path[entry.local_path] = entry.shelves
+        end
+    end
+    return by_path
+end
+
+-- Mirror {path = {shelf names}} into KOReader collections.
+function BridgeSync:_writeCollections(shelves_by_path)
     local ok_read, ReadCollection = pcall(require, "readcollection")
     if not ok_read or not ReadCollection then
         self:logWarn("Could not load readcollection for Bridge Sync collections")
@@ -2056,19 +2076,17 @@ function BridgeSync:_updateCollections(items)
     end
 
     local shelf_books = {}
-    for _, entry in pairs(items) do
-        if entry.shelves and type(entry.shelves) == "table" and entry.local_path and self:_fileExists(entry.local_path) then
-            for _, shelf_name in ipairs(entry.shelves) do
-                if not shelf_books[shelf_name] then
-                    shelf_books[shelf_name] = {
-                        files = {},
-                        seen = {},
-                    }
-                end
-                if not shelf_books[shelf_name].seen[entry.local_path] then
-                    shelf_books[shelf_name].seen[entry.local_path] = true
-                    table.insert(shelf_books[shelf_name].files, entry.local_path)
-                end
+    for path, shelves in pairs(shelves_by_path) do
+        for _, shelf_name in ipairs(shelves) do
+            if not shelf_books[shelf_name] then
+                shelf_books[shelf_name] = {
+                    files = {},
+                    seen = {},
+                }
+            end
+            if not shelf_books[shelf_name].seen[path] then
+                shelf_books[shelf_name].seen[path] = true
+                table.insert(shelf_books[shelf_name].files, path)
             end
         end
     end
@@ -2119,6 +2137,52 @@ function BridgeSync:_updateCollections(items)
     if #new_managed > 0 then
         self:logInfo("Updated", #new_managed, "KOReader collection(s) from shelf data")
     end
+end
+
+-- Place the books this device holds into the bridge's collections, by content
+-- hash and Calibre uuid. Returns "missing" (old bridge), "error", "unchanged" or
+-- "updated"; collections are rewritten only when the result changed.
+-- `items` are the managed books (abs_id -> entry); read from state when not given.
+function BridgeSync:_runCollectionSync(history_index, items)
+    local status = "error"
+    local ok_run, run_err = pcall(function()
+        local ok, resp, code = self.api:getDeviceCollections()
+        if not ok then
+            if code == 404 then
+                status = "missing"
+            else
+                self:logWarn("Collection sync failed:", tostring(resp))
+            end
+            return
+        end
+        local hash_index = self:_buildLibraryHashIndex(history_index)
+        local inbox = G_reader_settings and G_reader_settings:readSetting("inbox_dir") or nil
+        local by_path = BridgeCollections.shelvesByPath(resp, hash_index, BridgeCollections.calibreIndex(inbox),
+            items or self:_loadStateItems())
+        local fingerprint = BridgeCollections.fingerprint(by_path)
+        if fingerprint == self.settings:readSetting("collections_fingerprint") then
+            self:logInfo("Collections unchanged")
+            status = "unchanged"
+            return
+        end
+        self:_writeCollections(by_path)
+        self.settings:saveSetting("collections_fingerprint", fingerprint)
+        self.settings:flush()
+        local books, collections = 0, {}
+        for _, names in pairs(by_path) do
+            books = books + 1
+            for _, name in ipairs(names) do collections[name] = true end
+        end
+        local count = 0
+        for _ in pairs(collections) do count = count + 1 end
+        self:logInfo("Collections synced:", books, "book(s),", count, "collection(s)")
+        status = "updated"
+    end)
+    if not ok_run then
+        self:logWarn("Collection sync failed:", tostring(run_err or "unknown error"))
+        return "error"
+    end
+    return status
 end
 
 --- silent: no messages. refresh_browser: redraw the managed folder even when silent (Sync now).
@@ -3192,6 +3256,8 @@ function BridgeSync:_runStatisticsSync(stats_state)
             "errors", status_result.errors or 0
         )
     end
+
+    self:_runCollectionSync(history_index)
 
     return result
 end

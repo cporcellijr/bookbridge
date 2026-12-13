@@ -3905,6 +3905,84 @@ class TestKosyncEndpoints(unittest.TestCase):
         self.assertEqual(missing["revision"], before["revision"])
         self.assertEqual(broken["books"][0]["shelves"], ["Favourites", "Next"])
 
+    def _collections_book(self, svc, admin_id):
+        """A CWA book (Calibre id 1) linked to a second device hash."""
+        svc.save_book(Book(abs_id="col-cwa", abs_title="CWA", ebook_filename="cwa.epub",
+                           ebook_source="CWA", ebook_source_id="1", kosync_doc_id="A" * 32,
+                           status="active", user_id=admin_id))
+        svc.ensure_linked_kosync_document("b" * 32, "col-cwa")
+
+    def test_device_collections_endpoint_keys_by_hash_and_uuid(self):
+        from src import web_server
+
+        library, _ = self._calibre_library()
+        svc = web_server.database_service
+        self._collections_book(svc, svc._default_user_id())
+        with self._calibre_env(library, DEVICE_SYNC_CALIBRE_COLLECTION_PREFIX="Cal: "):
+            response = self.client.get("/koreader/device-sync/collections", headers=self.auth_headers)
+        self.assertEqual(response.status_code, 200)
+        body = response.get_json()
+        shelves = ["Cal: Favourites", "Cal: Next"]
+        self.assertEqual(body, {
+            "source": "calibre",
+            "by_abs_id": {"col-cwa": shelves},
+            "by_hash": {"a" * 32: shelves, "b" * 32: shelves},
+            "by_uuid": {"uuid-one": shelves},
+        })
+
+    def test_device_collections_endpoint_source_off_is_empty(self):
+        library, _ = self._calibre_library()
+        with self._calibre_env(library, DEVICE_SYNC_COLLECTION_SOURCE="off"):
+            response = self.client.get("/device-sync/collections", headers=self.auth_headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json(), {"source": "off", "by_abs_id": {}, "by_hash": {}, "by_uuid": {}})
+
+    def test_device_collections_endpoint_isolated_for_regular_user(self):
+        from src.api import kosync_server
+        from src import web_server
+
+        library, _ = self._calibre_library()
+        svc = web_server.database_service
+        self._collections_book(svc, svc._default_user_id())
+        member = svc.create_user(f"col_reader_{time.time_ns()}", "pw", role="user")
+        with self._calibre_env(library), patch.object(
+                kosync_server, "_authenticate_kosync_limited", return_value=(True, member.id, False)):
+            response = self.client.get("/koreader/device-sync/collections", headers=self.auth_headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()["by_abs_id"], {})
+        self.assertEqual(response.get_json()["by_hash"], {})
+        self.assertEqual(response.get_json()["by_uuid"], {})
+
+    def test_device_collections_endpoint_503_when_calibre_unreadable(self):
+        library, db = self._calibre_library()
+        db.unlink()
+        with self._calibre_env(library):
+            response = self.client.get("/koreader/device-sync/collections", headers=self.auth_headers)
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.get_json(), {"error": "Collections unavailable"})
+
+    def test_device_collections_endpoint_other_sources_have_no_uuids(self):
+        from src.api import kosync_server
+        from src import web_server
+
+        svc = web_server.database_service
+        self._collections_book(svc, svc._default_user_id())
+        with patch.dict(os.environ, {"DEVICE_SYNC_COLLECTION_SOURCE": "grimmory", "DEVICE_SYNC_COLLECTIONS": "shelves"}), \
+                patch.object(kosync_server, "_build_booklore_shelf_mapping", return_value={"1": ["Shelf"]}), \
+                patch.object(kosync_server, "_is_booklore_manifest_book", return_value=True):
+            response = self.client.get("/koreader/device-sync/collections", headers=self.auth_headers)
+        self.assertEqual(response.status_code, 200)
+        body = response.get_json()
+        self.assertEqual(body["source"], "grimmory")
+        self.assertEqual(body["by_hash"], {"a" * 32: ["Shelf"], "b" * 32: ["Shelf"]})
+        self.assertEqual(body["by_uuid"], {})
+
+        with patch.dict(os.environ, {"DEVICE_SYNC_COLLECTION_SOURCE": "grimmory", "DEVICE_SYNC_COLLECTIONS": "shelves"}), \
+                patch.object(kosync_server, "_build_booklore_shelf_mapping", return_value=None):
+            response = self.client.get("/koreader/device-sync/collections", headers=self.auth_headers)
+        self.assertEqual(response.status_code, 503)
+
+
 class TestKosyncAuthStubs(unittest.TestCase):
     """Security regression: the KOReader login/create stubs must not disclose
     the configured KOSYNC_KEY or KOSYNC_USER to unauthenticated callers."""

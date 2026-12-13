@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from src.services import calibre_columns
-from src.services.calibre_columns import calibre_column_memberships
+from src.services.calibre_columns import calibre_book_uuids, calibre_column_memberships
 
 
 def build_library(path: Path) -> Path:
@@ -18,10 +18,11 @@ def build_library(path: Path) -> Path:
     db = path / "metadata.db"
     with closing(sqlite3.connect(db)) as conn:
         conn.executescript("""
-            CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT);
+            CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, uuid TEXT);
             CREATE TABLE custom_columns (id INTEGER PRIMARY KEY, label TEXT, name TEXT,
                 datatype TEXT, is_multiple TEXT, normalized INTEGER);
-            INSERT INTO books VALUES (1, 'One'), (2, 'Two'), (3, 'Three');
+            INSERT INTO books (id, title, uuid) VALUES
+                (1, 'One', 'UUID-ONE'), (2, 'Two', 'Uuid-Two'), (3, 'Three', 'uuid-three');
             INSERT INTO custom_columns VALUES
                 (1, 'readinglist', 'Reading list', 'text', '{}', 1),
                 (2, 'mood', 'Mood', 'text', NULL, 1),
@@ -52,6 +53,8 @@ class TestCalibreColumnMemberships(unittest.TestCase):
         self.addCleanup(patcher.stop)
         calibre_columns._cache.clear()
         self.addCleanup(calibre_columns._cache.clear)
+        calibre_columns._uuid_cache.clear()
+        self.addCleanup(calibre_columns._uuid_cache.clear)
 
     def test_tag_like_column_keeps_link_order(self):
         result = calibre_column_memberships(["readinglist"])
@@ -130,3 +133,22 @@ class TestCalibreColumnMemberships(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+    def test_uuids_lower_cased_by_book_id(self):
+        self.assertEqual(calibre_book_uuids(), {"1": "uuid-one", "2": "uuid-two", "3": "uuid-three"})
+
+    def test_null_and_blank_uuids_skipped(self):
+        with closing(sqlite3.connect(self.db)) as conn:
+            conn.execute("UPDATE books SET uuid = NULL WHERE id = 1")
+            conn.execute("UPDATE books SET uuid = '  ' WHERE id = 2")
+            conn.commit()
+        self.assertEqual(calibre_book_uuids(), {"3": "uuid-three"})
+
+    def test_last_good_read_served_when_library_disappears(self):
+        first = calibre_book_uuids()
+        self.db.unlink()
+        self.assertEqual(calibre_book_uuids(), first)
+
+    def test_none_without_library_or_cache(self):
+        self.db.unlink()
+        self.assertIsNone(calibre_book_uuids())

@@ -16,6 +16,8 @@ All notable changes to BookBridge will be documented in this file.
 
 - **Stock Kindle support.** Connect a Kindle from Account → Integrations, pair existing Send to Kindle documents, or send a local EPUB from its book page. A newly sent book gets your existing reading position once Amazon has prepared it, so the Kindle offers your place the first time you open it. If BookBridge can't place it ahead of time, open the book once on the Kindle and it gets your position at the next check or when you choose **Sync Now**. To skip the book pages, switch on **Send new matches to my Kindle** (books you add from then on go to the Kindle on their own), or press **Send my books to Kindle** to send the ones already in your library that aren't on it yet, after a preview, up to 20 at a time.
 
+- **KOReader collections reach books you didn't get through Bridge Sync.** Books Calibre sends over Wi-Fi, and books you copied yourself that KOReader has opened, now join their Calibre, Grimmory or Hardcover collections, with **Get books from BookBridge** on or off. Nothing is downloaded or moved; collections update with **Stats & status**. Update Bridge Sync to 0.9.29. (#684)
+
 ### Changed
 
 - Watch review marks the AI judge's pick on close calls when enabled and lists it first; its score is unchanged and it never pairs books by itself.

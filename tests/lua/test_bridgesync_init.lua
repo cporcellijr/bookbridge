@@ -1017,6 +1017,35 @@ do
     assert(#saved_managed == 1 and saved_managed[1] == "Kobo", "only BridgeSync's own collections are recorded")
 end
 
+-- Collections by hash: written only when the result changed, an error keeps what
+-- the device has, and a 404 (older bridge) is reported so _runSync falls back.
+do
+    local stored, writes, warned = {}, {}, {}
+    local response = { true, { by_hash = { ABC = { "Next" } }, by_uuid = {} } }
+    local sync = BridgeSync:new{
+        api = { getDeviceCollections = function() return table.unpack(response) end },
+        settings = {
+            readSetting = function(_, key) return stored[key] end,
+            saveSetting = function(_, key, value) stored[key] = value end,
+            flush = function() end,
+        },
+        _buildLibraryHashIndex = function() return { abc = "/books/a.epub" } end,
+        _loadStateItems = function() return {} end,
+        _writeCollections = function(_, map) writes[#writes + 1] = map end,
+        logInfo = function() end,
+        logWarn = function(_, ...) warned[#warned + 1] = table.concat({ ... }, " ") end,
+    }
+    assert(sync:_runCollectionSync({}) == "updated", "first result is written")
+    assert(#writes == 1 and writes[1]["/books/a.epub"][1] == "Next", "the matched book lands in its collection")
+    assert(sync:_runCollectionSync({}) == "unchanged" and #writes == 1, "an unchanged result must not rewrite collections")
+    response = { true, { by_hash = {}, by_uuid = {} } }
+    assert(sync:_runCollectionSync({}) == "updated" and #writes == 2, "an emptied result still clears managed collections")
+    response = { false, "HTTP 500", 500 }
+    assert(sync:_runCollectionSync({}) == "error" and #writes == 2 and #warned == 1, "an error keeps current collections")
+    response = { false, "HTTP 404", 404 }
+    assert(sync:_runCollectionSync({}) == "missing" and #writes == 2, "404 reports an older bridge")
+end
+
 -- A download cut off by power loss leaves a .part file; an old one is removed, a fresh one is not.
 do
     local lfs = package.loaded["libs/libkoreader-lfs"]

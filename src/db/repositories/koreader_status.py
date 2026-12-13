@@ -1,7 +1,7 @@
 import time
 from collections import defaultdict
 from datetime import date, datetime
-from typing import Optional
+from typing import Iterable, Optional
 
 from sqlalchemy import case
 
@@ -310,6 +310,11 @@ class KOReaderStatusMixin:
         }
         if not abs_ids:
             return {}
+        return KOReaderStatusMixin._hashes_for_abs_ids(session, abs_ids)
+
+    @staticmethod
+    def _hashes_for_abs_ids(session, abs_ids: Iterable[str]) -> dict[str, set[str]]:
+        """``{abs_id: linked document hashes + Book.kosync_doc_id}`` for ``abs_ids``."""
         hashes_by_book: dict[str, set[str]] = defaultdict(set)
         for doc_hash, abs_id in session.query(KosyncDocument.document_hash, KosyncDocument.linked_abs_id).filter(
             KosyncDocument.linked_abs_id.in_(abs_ids)
@@ -320,3 +325,13 @@ class KOReaderStatusMixin:
         ):
             hashes_by_book[abs_id].add(kosync_doc_id)
         return dict(hashes_by_book)
+
+    def get_linked_hashes_for_books(self, abs_ids: Iterable[str]) -> dict[str, set[str]]:
+        """``{abs_id: lower-cased hashes linked to it}``: KoSync document links plus the book's own hash."""
+        wanted = list({str(a) for a in abs_ids})
+        if not wanted:
+            return {}
+        with self.get_session() as session:
+            raw = self._hashes_for_abs_ids(session, wanted)
+        result = {a: {h.lower() for h in hashes if h} for a, hashes in raw.items()}
+        return {a: hashes for a, hashes in result.items() if hashes}
