@@ -71,6 +71,7 @@ def settings():
         bool_keys = [
             'KOSYNC_CREDENTIALS_FROM_GRIMMORY',
             'KOSYNC_USE_PERCENTAGE_FROM_SERVER',
+            'KOSYNC_WORD_LEVEL_XPATH',
             'KOSYNC_AUTO_MAP_ON_AGREEMENT',
             'KOSYNC_HASH_RECONCILE_ENABLED',
             'KOSYNC_XPATH_ORDER_ENABLED',

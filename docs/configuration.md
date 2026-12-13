@@ -192,6 +192,7 @@ The bridge **is** a KoSync server — KOReader devices sync directly with it. De
 | Take each reader's sync login from Grimmory | `KOSYNC_CREDENTIALS_FROM_GRIMMORY` | `false` | Global. At startup and each sync cycle, an active reader's KoSync username and password are taken from the KOReader login of their Grimmory account, and keep following it when it changes there. A reader who already has a different KoSync login set in BookBridge keeps it — clear their KoSync username to switch to the Grimmory one. A Grimmory username that another BookBridge user already has is skipped. Both cases are logged as warnings; readers without a Grimmory KOReader login are left alone. |
 | KOReader: wait after the last page turn | `KOSYNC_PUT_DEBOUNCE_SECONDS` | `300` | Under **Reading & Sync → When BookBridge syncs**. Wait this long after KOReader stops pushing before running the sync cycle. |
 | Use Percentage from Server | `KOSYNC_USE_PERCENTAGE_FROM_SERVER` | `false` | Uses raw percentage instead of text matching. |
+| Send KOReader the exact word | `KOSYNC_WORD_LEVEL_XPATH` | `false` | Narrows the block-level position written to KOReader to the word inside that same block (`…/p[25]/text().38` instead of `…/p[25].0`). Applied only when the word pointer stays in the validated block, uses KOReader's first-text-node form and its offset agrees with the target within 80 characters; otherwise the block anchor is written unchanged. |
 | Highlight Sync | `KOREADER_ANNOTATION_SYNC` | `true` | Enables bridge-side annotation exchange for the Bridge Sync KOReader plugin. Requires the current Bridge Sync plugin on each device. |
 | Highlights export | `HIGHLIGHTS_EXPORT_ENABLED` | `false` | Per-reader, under **My Integrations → Highlights export**. Writes the reader's highlights and notes to one Markdown file per book under `user-<id>`, on the **Sync highlights every** schedule. BookBridge only rewrites the part of each file between its `BookBridge highlights: start` and `end` markers, preserving all text outside them exactly. |
 | Highlights export: my folder | `HIGHLIGHTS_EXPORT_FOLDER` | empty | Per-reader. Optional subfolder inside that reader's private `user-<id>` folder. Absolute paths, traversal outside the reader folder, and symlinked folders are refused. |
@@ -942,6 +943,7 @@ settings read only at startup, which restart the app when saved in Settings.
 | [`KOSYNC_CREDENTIALS_FROM_GRIMMORY`](#koreader-kosync) | `false` | server |  |
 | [`KOSYNC_HASH_METHOD`](#koreader-kosync) | `content` | server | yes |
 | [`KOSYNC_USE_PERCENTAGE_FROM_SERVER`](#koreader-kosync) | `false` | server |  |
+| [`KOSYNC_WORD_LEVEL_XPATH`](#koreader-kosync) | `false` | server |  |
 | `KOSYNC_RECENT_EXTERNAL_PUT_SECONDS` | `600` | server |  |
 | `KOSYNC_AUTO_MAP_ON_AGREEMENT` | `true` | server |  |
 | `SYNC_OBSERVATION_TRAIL_SECONDS` | `600` | server |  |
