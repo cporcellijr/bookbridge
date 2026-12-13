@@ -268,7 +268,7 @@ class AcquisitionService:
             return False
         index, number = job.get("series_index"), SuggestionsService._volume_number(title)
         try:
-            return index in (None, "") or number is None or float(index) == float(number)
+            return index in (None, "") or number is None or not SuggestionsService._volumes_conflict(float(index), number)
         except (TypeError, ValueError):
             return False
 
