@@ -1,3 +1,4 @@
+import math
 import os
 import logging
 from typing import Optional
@@ -100,6 +101,25 @@ class BookOrbitSyncClient(SyncClient):
             return False
         return bool(self.client.find_book_by_filename(epub, allow_refresh=False))
 
+    @staticmethod
+    def _effective_service_updated_at(rich: dict) -> Optional[float]:
+        """Return the latest valid epoch timestamp across updated_at and text_updated_at.
+
+        BookOrbit stamps `textUpdatedAt` on KOReader/text syncs without advancing
+        `updatedAt`, and `PUT /api/v1/reading-progress` compares `editedAt` against
+        `greatest(updatedAt, textUpdatedAt)`. Taking the newer of the two prevents
+        perpetual `superseded` rejections and lets freshness guards see movement.
+        """
+        timestamps = []
+        for key in ("updated_at", "text_updated_at"):
+            raw = rich.get(key)
+            if isinstance(raw, bool):
+                continue
+            ts = parse_service_timestamp(raw)
+            if ts is not None and math.isfinite(ts):
+                timestamps.append(ts)
+        return max(timestamps) if timestamps else None
+
     def get_service_state(
         self,
         book: Book,
@@ -130,7 +150,7 @@ class BookOrbitSyncClient(SyncClient):
 
         current = {"pct": pct, "cfi": cfi}
         if rich is not None:
-            service_updated_at = parse_service_timestamp(rich.get("updated_at"))
+            service_updated_at = self._effective_service_updated_at(rich)
             if service_updated_at is not None:
                 current["service_updated_at"] = service_updated_at
             for source_key, target_key in (
@@ -174,13 +194,24 @@ class BookOrbitSyncClient(SyncClient):
 
         pct = request.locator_result.percentage
         edited_at = None
-        if request.current_state is not None:
+        if request.current_state is not None and isinstance(request.current_state.current, dict):
             edited_at = request.current_state.current.get("service_updated_at")
         from src.utils.provider_ebook_files import mapped_ebook_selection
         selection = mapped_ebook_selection(book)
         if selection:
             info = dict(info, bridgeEbookFilename=selection["ebook_filename"], bridgeEbookFileId=selection["ebook_file_id"])
         success = self.client.update_ebook_progress(info, pct, request.locator_result, edited_at=edited_at)
+        pop_outcome = getattr(self.client, "pop_last_ebook_write_outcome", None)
+        outcome = pop_outcome() if callable(pop_outcome) else None
+        if not isinstance(outcome, dict):
+            outcome = None
+
+        if not success and outcome and outcome.get("status") == "superseded":
+            # Policy skip: keep stored State at its pre-race baseline without
+            # queuing a stale-leader retry or stamping write-back provenance, so
+            # the next cycle detects BookOrbit's newer position and propagates it.
+            return SyncResult(None, True, {}, skipped=True)
+
         if success:
             try:
                 from src.services.write_tracker import record_write
@@ -191,4 +222,9 @@ class BookOrbitSyncClient(SyncClient):
         updated_state: dict = {"pct": pct}
         if request.locator_result and request.locator_result.cfi:
             updated_state["cfi"] = request.locator_result.cfi
+        effective_ts = outcome.get("service_updated_at") if (success and outcome) else None
+        if effective_ts is None and success:
+            effective_ts = parse_service_timestamp(edited_at)
+        if effective_ts is not None:
+            updated_state["service_updated_at"] = effective_ts
         return SyncResult(pct, success, updated_state)

@@ -8,7 +8,7 @@ shared convention, and the sync manager persists it onto ``State`` rows:
   position last changed (not when the bridge observed it). Parsed from each
   service's own field: CWA ``CurrentBookmark.LastModified`` (never the outer
   ``LastModified``, which moves on status changes and our own writes), Grimmory
-  ``lastReadTime``, BookOrbit ``updatedAt``, Storyteller's position timestamp,
+  ``lastReadTime``, BookOrbit ``updatedAt``/``textUpdatedAt``, Storyteller's position timestamp,
   KoSync's stored PUT timestamp, ABS ``lastUpdate``.
 - ``status`` — the service-native reading status string (e.g. ``Reading``,
   ``READING``, ``Finished``) when the service exposes one.
@@ -20,6 +20,7 @@ This module is capture-only: nothing here influences leader selection.
 
 import json
 import logging
+import math
 from datetime import datetime
 from typing import Optional
 
@@ -44,13 +45,17 @@ def parse_service_timestamp(value) -> Optional[float]:
     as UTC). Zero/empty/unparseable values return None — "no timestamp" and
     "epoch zero" are equally useless to freshness logic.
     """
-    if value is None:
+    if value is None or isinstance(value, bool):
         return None
 
     if isinstance(value, (int, float)):
-        if value <= 0:
+        try:
+            numeric_val = float(value)
+        except OverflowError:
             return None
-        return float(value) / 1000.0 if value >= _EPOCH_MS_THRESHOLD else float(value)
+        if not math.isfinite(numeric_val) or numeric_val <= 0:
+            return None
+        return numeric_val / 1000.0 if numeric_val >= _EPOCH_MS_THRESHOLD else numeric_val
 
     text = str(value).strip()
     if not text:
@@ -58,12 +63,12 @@ def parse_service_timestamp(value) -> Optional[float]:
 
     try:
         numeric = float(text)
-    except ValueError:
+    except (ValueError, OverflowError):
         numeric = None
     if numeric is not None:
         return parse_service_timestamp(numeric)
 
-    candidate = text.replace("Z", "+00:00")
+    candidate = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
     for parser in (
         lambda t: datetime.fromisoformat(t),
         lambda t: datetime.strptime(t, "%Y-%m-%d %H:%M:%S"),
@@ -72,7 +77,10 @@ def parse_service_timestamp(value) -> Optional[float]:
             parsed = parser(candidate)
         except ValueError:
             continue
-        return datetime_to_epoch(parsed)
+        epoch = datetime_to_epoch(parsed)
+        if not math.isfinite(epoch) or epoch <= 0:
+            return None
+        return epoch
 
     logger.debug("Unparseable service timestamp: %r", value)
     return None

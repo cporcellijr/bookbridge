@@ -21,6 +21,7 @@ API quirks (verified against a live instance, see the `bookorbit-api` memo):
 import os
 import hashlib
 import json
+import math
 import re
 import time
 import unicodedata
@@ -43,6 +44,7 @@ from src.utils.file_transfers import (
     fingerprint_response,
 )
 from src.utils.logging_utils import get_persistent_condition_logger, sanitize_log_data
+from src.utils.progress_metadata import parse_service_timestamp
 from src.utils.user_config import resolve_setting
 
 logger = logging.getLogger(__name__)
@@ -172,6 +174,7 @@ class BookOrbitClient:
         self._audiobook_playback_states: dict = {}
         self._cache_timestamp: float = 0
         self._cache_lock = threading.RLock()
+        self._last_ebook_write_local = threading.local()
         self._refresh_lock = threading.Lock()
         self._last_refresh_failed: bool = False
         self._last_refresh_attempt: float = 0
@@ -1965,19 +1968,87 @@ class BookOrbitClient:
             return None, None
         return rich["pct"], rich["cfi"]
 
+    def _ebook_write_local(self) -> threading.local:
+        local = self.__dict__.get("_last_ebook_write_local")
+        if local is None:
+            local = self.__dict__.setdefault("_last_ebook_write_local", threading.local())
+        return local
+
+    def _set_last_ebook_write_outcome(self, outcome: Optional[dict]) -> None:
+        self._ebook_write_local().outcome = outcome
+
+    def pop_last_ebook_write_outcome(self) -> Optional[dict]:
+        """Return and clear this thread's most recent update_ebook_progress outcome."""
+        local = self._ebook_write_local()
+        outcome = getattr(local, "outcome", None)
+        local.outcome = None
+        return outcome
+
+    @staticmethod
+    def _latest_timestamp_str(*values):
+        """Return the newest non-empty timestamp value among candidates, or None."""
+        best_val = None
+        best_ts = None
+        fallback = None
+        for value in values:
+            if value is None or isinstance(value, bool):
+                continue
+            if isinstance(value, (int, float)):
+                try:
+                    fval = float(value)
+                except OverflowError:
+                    continue
+                if not math.isfinite(fval):
+                    continue
+                if fallback is None and fval > 0:
+                    fallback = value
+            elif isinstance(value, str):
+                if not value.strip():
+                    continue
+                if fallback is None:
+                    fallback = value
+            else:
+                continue
+            try:
+                ts = parse_service_timestamp(value)
+            except OverflowError:
+                continue
+            if ts is not None and math.isfinite(ts):
+                if best_ts is None or ts > best_ts:
+                    best_ts = ts
+                    best_val = value
+        return best_val if best_val is not None else fallback
+
+    @staticmethod
+    def _extract_progress_timestamps(progress: dict) -> tuple[Optional[object], Optional[object]]:
+        """Extract (latest_ts_value, text_cfi) from a BookOrbit reading-progress entry."""
+        if not isinstance(progress, dict):
+            return None, None
+        text_block = progress.get("text")
+        nested_text_updated_at = text_block.get("updatedAt") if isinstance(text_block, dict) else None
+        latest_ts = BookOrbitClient._latest_timestamp_str(
+            progress.get("updatedAt"),
+            nested_text_updated_at,
+            progress.get("textUpdatedAt"),
+        )
+        cfi = (text_block.get("cfi") if isinstance(text_block, dict) else None) or progress.get("cfi")
+        return latest_ts, cfi
+
     def get_ebook_progress_rich(self, book_id, ebook_filename=None, ebook_file_id=None) -> Optional[dict]:
         """Ebook progress plus BookOrbit's own metadata, or None on failure.
 
         GET /books/:id/progress returns a LIST of per-file entries
-        ``[{fileId, cfi, pageNumber, percentage, updatedAt, koreaderProgress,
-        koboLocation*}]`` (percentage 0-100; updatedAt null until started;
-        koreaderProgress is a native KOReader xpointer when the book syncs via
-        BookOrbit's own kosync — all verified live 2026-07-02). An unstarted
-        book must read as the 0.0 baseline (a writable follower), NOT None
-        (which would drop BookOrbit from sync and deadlock its first write).
+        ``[{fileId, cfi, pageNumber, percentage, updatedAt, textUpdatedAt,
+        koreaderProgress, koboLocation*}]`` (percentage 0-100; updatedAt and
+        textUpdatedAt null until started, with textUpdatedAt advancing on
+        KOReader/text syncs even when updatedAt does not; koreaderProgress is
+        a native KOReader xpointer when the book syncs via BookOrbit's own
+        kosync). An unstarted book must read as the 0.0 baseline (a writable
+        follower), NOT None (which would drop BookOrbit from sync and deadlock
+        its first write).
         """
         baseline = {
-            "pct": 0.0, "cfi": None, "updated_at": None,
+            "pct": 0.0, "cfi": None, "updated_at": None, "text_updated_at": None,
             "file_id": None, "page_number": None, "koreader_progress": None,
         }
         selected_id = None
@@ -2035,6 +2106,7 @@ class BookOrbitClient:
             "pct": pct if pct is not None else 0.0,
             "cfi": chosen.get("cfi"),
             "updated_at": chosen.get("updatedAt"),
+            "text_updated_at": chosen.get("textUpdatedAt"),
             "file_id": chosen.get("fileId"),
             "page_number": chosen.get("pageNumber"),
             "koreader_progress": chosen.get("koreaderProgress"),
@@ -2054,11 +2126,13 @@ class BookOrbitClient:
         legacy file-progress POST requires App Attest on current servers. Pre-3.6
         servers 404 the route once and stay on the legacy POST.
 
-        `edited_at` is BookOrbit's own `updatedAt` (epoch seconds) from this cycle's
-        read. With it the write is a compare-and-set: a position saved in BookOrbit
-        after that read wins and the write is skipped (returns False). Without it
+        `edited_at` is BookOrbit's effective ebook timestamp (epoch seconds,
+        `max(updatedAt, textUpdatedAt)`) from this cycle's read. With it the
+        write is a compare-and-set: a position saved in BookOrbit after that
+        read wins and the write is skipped (returns False). Without it
         (never-started book) the write is unconditional.
         """
+        self._set_last_ebook_write_outcome(None)
         book_id = book_info.get("id")
         filename = book_info.get("bridgeEbookFilename")
         if filename:
@@ -2093,12 +2167,28 @@ class BookOrbitClient:
                 "percentage": round(percentage * 100.0, 4),
             }
             iso_edited = None
-            if edited_at is not None:
-                # BookOrbit refuses the write when its stored ms is strictly newer, so
-                # its own ms must come back exactly: round, never truncate.
-                edited = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(milliseconds=round(edited_at * 1000))
-                iso_edited = edited.isoformat(timespec="milliseconds").replace("+00:00", "Z")
-                write["editedAt"] = iso_edited
+            if (
+                edited_at is not None
+                and isinstance(edited_at, (int, float))
+                and not isinstance(edited_at, bool)
+                and edited_at > 0
+            ):
+                # BookOrbit truncates stored timestamps to milliseconds via
+                # date_trunc('milliseconds', ...). Round to the nearest microsecond
+                # to absorb float64 ULP noise, then floor to milliseconds so exact
+                # ms values round-trip identically without overshooting sub-ms rows.
+                try:
+                    if not math.isfinite(edited_at):
+                        edited = None
+                    else:
+                        edited_ms = round(edited_at * 1_000_000) // 1000
+                        edited = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(milliseconds=edited_ms)
+                except (OverflowError, OSError, ValueError):
+                    logger.warning("BookOrbit: ignoring out-of-range edited_at %r for book %s", edited_at, book_id)
+                    edited = None
+                if edited is not None:
+                    iso_edited = edited.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+                    write["editedAt"] = iso_edited
             if locator and locator.cfi:
                 write["text"] = {"cfi": locator.cfi}
             if locator and locator.perfect_ko_xpath:
@@ -2126,13 +2216,26 @@ class BookOrbitClient:
                 if item_status == "superseded":
                     with self._cache_lock:
                         self._reading_progress_api = True
-                    progress = result.get("progress") or {}
+                    progress = result.get("progress")
+                    if not isinstance(progress, dict):
+                        progress = {}
+                    server_updated_at, _ = self._extract_progress_timestamps(progress)
+                    raw_pct = progress.get("percentage")
+                    pct_display = 0.0
+                    if raw_pct is not None and not isinstance(raw_pct, bool):
+                        try:
+                            parsed_pct = float(raw_pct)
+                        except (TypeError, ValueError, OverflowError):
+                            parsed_pct = None
+                        if parsed_pct is not None and math.isfinite(parsed_pct):
+                            pct_display = parsed_pct
+                    self._set_last_ebook_write_outcome({"status": "superseded"})
                     logger.info(
                         "BookOrbit: kept the newer position for %s — BookOrbit saved %.1f%% at %s, "
                         "after this cycle read it at %s; skipping write",
                         book_info.get("title") or book_id,
-                        progress.get("percentage") or 0.0,
-                        progress.get("updatedAt"),
+                        pct_display,
+                        server_updated_at,
                         iso_edited,
                     )
                     return False
@@ -2144,6 +2247,12 @@ class BookOrbitClient:
                     return False
                 with self._cache_lock:
                     self._reading_progress_api = True
+                saved_progress = result.get("progress")
+                saved_ts_raw, _ = self._extract_progress_timestamps(saved_progress if isinstance(saved_progress, dict) else {})
+                self._set_last_ebook_write_outcome({
+                    "status": "saved",
+                    "service_updated_at": parse_service_timestamp(saved_ts_raw),
+                })
                 logger.info(
                     "BookOrbit: %s → %.1f%% (koreader_xpath=%s)",
                     book_info.get("title") or book_id, percentage * 100, "koreader" in write,
