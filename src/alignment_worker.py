@@ -458,7 +458,7 @@ class AlignmentWorker:
         self.client.download(lease_id, epub_entry, epub_dest, lost)
         epub_path = files_dir / self._safe_epub_name(epub_entry.get("name"))
         if epub_dest != epub_path:
-            epub_dest.rename(epub_path)
+            epub_dest.replace(epub_path)
 
         audio_dir = files_dir / "audio"
         audio_dir.mkdir(parents=True, exist_ok=True)

@@ -1118,7 +1118,7 @@ class AudioTranscriber:
                 try:
                     release()
                 except Exception as rel_err:
-                    logger.warning(f"⚠️ Failed to release transcription provider: {rel_err}")
+                    logger.warning(f"⚠️ Failed to release transcription provider: {rel_err}", exc_info=True)
 
     def _is_low_quality_text(self, text: str, min_word_count: int = 3) -> bool:
         """

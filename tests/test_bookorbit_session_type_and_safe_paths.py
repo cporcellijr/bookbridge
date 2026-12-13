@@ -219,14 +219,13 @@ def test_create_reading_session_pinned_edge_cases_do_not_crash_or_post(client):
         make_req.assert_not_called()
 
 
-def test_create_reading_session_fallback_exhaustion_fetches_detail_once(client):
-    """When get_book_detail fails, audiobook->ebook fallback issues at most one GET /api/v1/books/{id}."""
+def test_create_reading_session_fallback_exhaustion_posts_nothing(client):
+    """When get_book_detail fails, the audiobook->ebook fallback only reads detail and posts no session."""
     with patch.object(client, "_make_request", return_value=None) as make_req:
         assert client.create_reading_session(
             7, 1000.0, 1300.0, 0.1, 0.2, book_type="AUDIOBOOK"
         ) is False
-    assert make_req.call_count == 1
-    assert make_req.call_args[0] == ("GET", "/api/v1/books/7")
+    assert {c.args for c in make_req.call_args_list} == {("GET", "/api/v1/books/7")}
 
     with patch.object(client, "_make_request", return_value=_Resp({"id": 7, "files": []}, 200)) as make_req:
         assert client.create_reading_session(

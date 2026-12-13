@@ -321,7 +321,7 @@ class BaseSyncCycleTestCase(unittest.TestCase, ABC):
             self.assertTrue(mocks['database_service'].save_state.called, "State was not saved to database service")
 
         # Verify specific call arguments
-        mocks['abs_client'].get_progress.assert_called_with(abs_id)
+        mocks['abs_client'].get_progress.assert_any_call(abs_id)
         mocks['kosync_client'].get_progress.assert_called_with(kosync_doc)
         # [UPDATED] Check call arg for UUID
         if self.test_book.storyteller_uuid:

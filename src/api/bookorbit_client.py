@@ -2236,7 +2236,7 @@ class BookOrbitClient:
                         edited_ms = round(edited_at * 1_000_000) // 1000
                         edited = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(milliseconds=edited_ms)
                 except (OverflowError, OSError, ValueError):
-                    logger.warning("BookOrbit: ignoring out-of-range edited_at %r for book %s", edited_at, book_id)
+                    logger.warning("BookOrbit: ignoring out-of-range edited_at %r for book %s", edited_at, book_id, exc_info=True)
                     edited = None
                 if edited is not None:
                     iso_edited = edited.isoformat(timespec="milliseconds").replace("+00:00", "Z")
@@ -3274,15 +3274,6 @@ class BookOrbitClient:
             return resolved_id, "ebook"
         return resolved_id, requested_kind
 
-    def _resolve_session_file_for_kind(self, book_id, kind: str, detail: Optional[dict]) -> Optional[int]:
-        """Resolve a primary file id for a single kind using detail or book cache without re-fetching."""
-        if detail:
-            pf = self._primary_file(detail, kind=kind)
-            return pf.get("id") if pf else None
-        with self._cache_lock:
-            info = self._book_cache.get(self._normalize_book_id(book_id))
-        return (info or {}).get(_KIND_FILE_ID_KEYS.get(kind) or "primaryFileId")
-
     def _resolve_session_file_and_kind(
         self, book_id: int, requested_kind: str, book_file_id: Optional[int]
     ) -> tuple[Optional[int], str]:
@@ -3299,16 +3290,8 @@ class BookOrbitClient:
             return self._resolve_pinned_session_file_and_kind(book_id, kind, book_file_id)
 
         kinds = ("audiobook", "ebook") if kind == "audiobook" else (kind,)
-        if "_resolve_primary_file_id" in self.__dict__:
-            for candidate_kind in kinds:
-                file_id = self._resolve_primary_file_id(book_id, candidate_kind)
-                if file_id is not None:
-                    return file_id, candidate_kind
-            return None, kind
-
-        detail = self.get_book_detail(book_id)
         for candidate_kind in kinds:
-            file_id = self._resolve_session_file_for_kind(book_id, candidate_kind, detail)
+            file_id = self._resolve_primary_file_id(book_id, candidate_kind)
             if file_id is not None:
                 return file_id, candidate_kind
         return None, kind

@@ -2101,7 +2101,7 @@ class SyncManager:
                                 pending_job_spellings.update(cache_dir_spellings(job.abs_id))
                     except Exception as e:
                         jobs_loaded = False
-                        logger.warning(f"   ⚠️ Skipping audio_cache cleanup: failed to load pending jobs ({e})")
+                        logger.warning(f"   ⚠️ Skipping audio_cache cleanup: failed to load pending jobs ({e})", exc_info=True)
                 if jobs_loaded:
                     for entry in audio_cache_dir.iterdir():
                         if not entry.is_dir() or entry.is_symlink():
@@ -2131,7 +2131,7 @@ class SyncManager:
                                     reclaimed_bytes += dir_bytes
                                     logger.debug(f"   🗑️ Deleted orphaned audio_cache dir: {entry.name}")
                             except Exception as e:
-                                logger.warning(f"   ⚠️ Failed to delete orphaned audio_cache dir {entry.name}: {e}")
+                                logger.warning(f"   ⚠️ Failed to delete orphaned audio_cache dir {entry.name}: {e}", exc_info=True)
                         elif getattr(book_obj, "status", None) == "active":
                             if book_cache_in_use(book_obj.abs_id) or entry.name in pending_job_spellings:
                                 continue
@@ -2144,7 +2144,7 @@ class SyncManager:
                                         reclaimed_bytes += dir_bytes
                                         logger.debug(f"   🗑️ Pruned source_tracks for active book: {entry.name}")
                                 except Exception as e:
-                                    logger.warning(f"   ⚠️ Failed to prune source_tracks for {entry.name}: {e}")
+                                    logger.warning(f"   ⚠️ Failed to prune source_tracks for {entry.name}: {e}", exc_info=True)
 
             if deleted_count > 0:
                 mb = reclaimed_bytes / (1024 * 1024)

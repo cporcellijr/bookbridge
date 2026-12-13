@@ -2,6 +2,7 @@
 
 from types import SimpleNamespace
 
+import os
 import stat
 import tempfile
 import threading
@@ -144,7 +145,8 @@ class TestSyncManagerAtomicEpubWrite(unittest.TestCase):
 
             SyncManager._write_bytes_atomic(target, b"initial")
             self.assertEqual(target.read_bytes(), b"initial")
-            self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o644)
+            if os.name != "nt":  # Windows has no POSIX permission bits
+                self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o644)
 
             SyncManager._write_bytes_atomic(target, b"updated")
             self.assertEqual(target.read_bytes(), b"updated")
@@ -242,6 +244,19 @@ class TestABSSocketListenerUserUpdated(unittest.TestCase):
         })
         self.assertIn("book-1", listener._pending)
         mock_sync.queue_suggestion.assert_not_called()
+
+    def test_abs_2x_init_payload_still_isolates_other_users_updates(self):
+        """ABS 2.39 sends init as {userId, username, usersOnline}: no `user`, no mediaProgress."""
+        listener, mock_db, _, handlers = self._make_listener()
+        active_book = MagicMock(abs_id="book-1", abs_title="Active", status="active", user_id=None)
+        mock_db.get_book.side_effect = lambda item_id: active_book if item_id == "book-1" else None
+        handlers["init"]({"userId": "user-1", "username": "alice", "usersOnline": []})
+        progress = {"libraryItemId": "book-1", "progress": 0.2, "currentTime": 200.0, "isFinished": False}
+        handlers["user_updated"]({"id": "user-1", "mediaProgress": [progress]})  # seeds the baseline
+        handlers["user_updated"]({"id": "user-2", "mediaProgress": [dict(progress, progress=0.9, currentTime=900.0)]})
+        self.assertEqual(len(listener._pending), 0)
+        handlers["user_updated"]({"id": "user-1", "mediaProgress": [dict(progress, progress=0.3, currentTime=300.0)]})
+        self.assertIn("book-1", listener._pending)
 
     def test_progress_event_updates_snapshot_preventing_duplicate_user_updated_fire(self):
         listener, mock_db, _, handlers = self._make_listener()

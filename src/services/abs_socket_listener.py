@@ -260,7 +260,8 @@ class ABSSocketListener:
                 user = data.get("user", {})
                 if isinstance(user, dict):
                     username = user.get("username", "unknown")
-                    user_obj = user
+                    # ABS 2.x sends only userId/username at the top level, without mediaProgress.
+                    user_obj = user or {"id": data.get("userId")}
             self._seed_user_progress_snapshots(user_obj)
             logger.info(f"🔌 ABS Socket.IO: Authenticated as '{username}'")
             get_persistent_condition_logger().resolve(
@@ -306,7 +307,7 @@ class ABSSocketListener:
                         else:
                             self._sync_manager.sync_cycle(user_id=self._user_id, wait_for_lock=True)
                     except Exception as err:
-                        logger.warning(f"⚠️ ABS Socket.IO: Catch-up sync failed{self._scope_suffix}: {err}")
+                        logger.warning(f"⚠️ ABS Socket.IO: Catch-up sync failed{self._scope_suffix}: {err}", exc_info=True)
                     finally:
                         with self._lock:
                             self._catch_up_in_flight = False
@@ -316,7 +317,7 @@ class ABSSocketListener:
                 except Exception as err:
                     with self._lock:
                         self._catch_up_in_flight = False
-                    logger.warning(f"⚠️ ABS Socket.IO: Failed to start catch-up sync thread{self._scope_suffix}: {err}")
+                    logger.warning(f"⚠️ ABS Socket.IO: Failed to start catch-up sync thread{self._scope_suffix}: {err}", exc_info=True)
 
         @sio.on("auth_failed")
         def on_auth_failed(*args):

@@ -844,8 +844,11 @@ class ABSClient:
             logger.exception(f"Error fetching ABS progress for item {item_id}")
             return None, None
 
-    def get_progress(self, item_id: str) -> dict | None:
-        response, _status = self.get_progress_with_status(item_id)
+    def get_progress(self, item_id: str, *, strict: bool = False) -> dict | None:
+        """This user's progress for an item. ``strict`` raises when the read fails, so None means only that ABS answered 404."""
+        response, status = self.get_progress_with_status(item_id)
+        if strict and not ((status == 404 and response is None) or (status == 200 and isinstance(response, dict))):
+            raise RuntimeError(f"ABS progress could not be read (status={status})")
         return response
 
     def item_exists(self, item_id: str) -> Optional[bool]:

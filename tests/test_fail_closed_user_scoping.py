@@ -114,7 +114,7 @@ def test_scheduled_sync_still_unscoped_when_no_users_exist():
     mgr.database_service.list_users.return_value = []
     mgr.sync_cycle = MagicMock()
     mgr.run_sync_for_all_users()
-    mgr.sync_cycle.assert_called_once_with(target_abs_id=None)
+    mgr.sync_cycle.assert_called_once_with(target_abs_id=None, wait_for_lock=False)
 
 
 def test_cycle_shelf_watch_skipped_when_user_listing_fails():

@@ -3,8 +3,7 @@ import json
 import logging
 import math
 import os
-from typing import Any, Optional
-from unittest.mock import DEFAULT as _MOCK_DEFAULT, NonCallableMock
+from typing import Optional
 
 from src.api.api_clients import ABSClient
 from src.db.models import Book, State
@@ -277,95 +276,6 @@ class ABSSyncClient(SyncClient):
 
         return self.transcriber.get_previous_segment_text(book.transcript_file, abs_ts)
 
-    @staticmethod
-    def _mro_owner_index(cls: type, attr: str) -> int:
-        for idx, base in enumerate(cls.__mro__):
-            if attr in base.__dict__:
-                return idx
-        return len(cls.__mro__)
-
-    @staticmethod
-    def _is_mock_with_status_configured(client: Any) -> bool:
-        client_dict = getattr(client, '__dict__', {})
-        mock_children = getattr(client, '_mock_children', {})
-        if 'get_progress_with_status' not in client_dict and 'get_progress_with_status' not in mock_children:
-            return False
-        gws = getattr(client, 'get_progress_with_status', None)
-        if not callable(gws):
-            return False
-        if isinstance(gws, NonCallableMock) and getattr(gws, '_mock_side_effect', None) is None:
-            rv = getattr(gws, '_mock_return_value', None)
-            if rv is _MOCK_DEFAULT or isinstance(rv, NonCallableMock):
-                return False
-        return True
-
-    def _should_use_get_progress_with_status(self) -> bool:
-        """Return True when ``abs_client.get_progress_with_status`` should be called.
-
-        Honors instance/class/subclass overrides that replace only ``get_progress``
-        and avoids materializing ``get_progress_with_status`` on unconfigured mocks.
-        """
-        client = self.abs_client
-        if isinstance(client, NonCallableMock):
-            return self._is_mock_with_status_configured(client)
-        if not callable(getattr(client, 'get_progress_with_status', None)):
-            return False
-        client_dict = getattr(client, '__dict__', None)
-        if isinstance(client_dict, dict):
-            if 'get_progress_with_status' in client_dict:
-                return True
-            if 'get_progress' in client_dict:
-                return False
-        cls = type(client)
-        if (
-            isinstance(getattr(cls, 'get_progress', None), NonCallableMock)
-            and not isinstance(getattr(cls, 'get_progress_with_status', None), NonCallableMock)
-        ):
-            return False
-        return self._mro_owner_index(cls, 'get_progress_with_status') <= self._mro_owner_index(cls, 'get_progress')
-
-    def _fetch_progress_checked(self, item_id: str) -> tuple[Optional[dict], bool]:
-        """Fetch live ABS progress, distinguishing HTTP 404 (unstarted) from transient failures.
-
-        Returns ``(resp_dict, read_ok)``. When ``abs_client.get_progress_with_status``
-        is used, only HTTP 200 with a dict payload or HTTP 404 with ``None`` payload
-        (returned as ``({}, True)`` so callers do not fall back to stale state) is
-        treated as a verified read; 5xx/401/403/timeout/exceptions/malformed payloads
-        return ``(None, False)`` so callers abort writes instead of overwriting
-        finished or ahead ABS state. Legacy clients or mocks without a configured
-        ``get_progress_with_status`` fall back to ``get_progress(item_id)``.
-        """
-        if not isinstance(item_id, str) or not item_id.strip():
-            logger.warning("⚠️ ABS progress fetch skipped: invalid item_id %r", item_id)
-            return None, False
-        if self._should_use_get_progress_with_status():
-            try:
-                pair = self.abs_client.get_progress_with_status(item_id)
-            except Exception as exc:
-                logger.warning("⚠️ ABS progress fetch raised for '%s': %s; aborting progress update", item_id, exc)
-                return None, False
-            if not isinstance(pair, tuple) or len(pair) != 2:
-                logger.warning("⚠️ ABS progress fetch returned malformed response for '%s'; aborting progress update", item_id)
-                return None, False
-            response, http_status = pair
-            status_is_int = isinstance(http_status, int) and not isinstance(http_status, bool)
-            if status_is_int and http_status == 404 and response is None:
-                return {}, True
-            if not status_is_int or http_status != 200 or not isinstance(response, dict):
-                logger.warning(
-                    "⚠️ ABS progress fetch failed for '%s' (status=%s); aborting progress update",
-                    item_id, http_status,
-                )
-                return None, False
-            return response, True
-        try:
-            response = self.abs_client.get_progress(item_id)
-        except Exception as exc:
-            logger.warning("⚠️ ABS progress fetch raised for '%s': %s; aborting progress update", item_id, exc)
-            return None, False
-        resp_dict = response if isinstance(response, dict) else None
-        return resp_dict, True
-
     def update_progress(self, book: Book, request: UpdateProgressRequest) -> SyncResult:
         item_id = self._audio_item_id(book)
         if item_id is None:
@@ -409,29 +319,25 @@ class ABSSyncClient(SyncClient):
                 book_title=book_title
             )
         if ts_for_text is not None:
-            resp_dict, read_ok = self._fetch_progress_checked(item_id)
-            if not read_ok:
+            try:
+                response = self.abs_client.get_progress(item_id, strict=True)
+            except Exception as e:
+                logger.warning(f"⚠️ '{book_title}' Not updating ABS progress — could not read the current ABS position: {e}", exc_info=True)
                 return SyncResult(None, False)
+            # Strict: None is a verified 404 (no progress yet), fresher than this cycle's cached state.
+            resp_dict = response if isinstance(response, dict) else {}
             effective_duration = (
                 self._safe_positive_float(resp_dict.get('duration') if resp_dict else None)
                 or self._safe_positive_float(getattr(book, 'duration', None))
             )
-            abs_ts = None
-            abs_was_finished = False
-            if resp_dict is not None:
-                abs_was_finished = bool(resp_dict.get('isFinished'))
-                if abs_was_finished and not request.allow_rewind:
-                    fin_ts = effective_duration if effective_duration is not None else (resp_dict.get('currentTime') or 0.0)
-                    logger.info(f"🔄 '{book_title}' Not updating ABS progress — ABS marks book as finished")
-                    return SyncResult(fin_ts, True, {'ts': fin_ts, 'pct': 1.0}, skipped=True)
-                abs_ts = resp_dict.get('currentTime')
-                if abs_was_finished and effective_duration is not None:
-                    abs_ts = effective_duration
-            elif request.current_state is not None:
-                abs_ts = request.current_state.current.get('ts')
-                cached_pct = request.current_state.current.get('pct')
-                if isinstance(cached_pct, (int, float)) and not isinstance(cached_pct, bool) and cached_pct >= 1.0:
-                    abs_was_finished = True
+            abs_was_finished = bool(resp_dict.get('isFinished'))
+            if abs_was_finished and not request.allow_rewind:
+                fin_ts = effective_duration if effective_duration is not None else (resp_dict.get('currentTime') or 0.0)
+                logger.info(f"🔄 '{book_title}' Not updating ABS progress — ABS marks book as finished")
+                return SyncResult(fin_ts, True, {'ts': fin_ts, 'pct': 1.0}, skipped=True)
+            abs_ts = resp_dict.get('currentTime')
+            if abs_was_finished and effective_duration is not None:
+                abs_ts = effective_duration
 
             offset = float(getattr(self, 'abs_progress_offset', 0.0) or 0.0)
             adjusted_target_ts = max(round(ts_for_text + offset, 2), 0.0)

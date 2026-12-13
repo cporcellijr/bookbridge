@@ -155,7 +155,7 @@ def test_abs_percentage_zero_resets_to_start_even_with_target_audio_ts():
 
     alignment_service.get_time_for_text.assert_not_called()
     # 0% still routes through the rewind guard (get_progress) while winning over target_audio_ts
-    abs_client.get_progress.assert_called_once_with('abs-1')
+    abs_client.get_progress.assert_called_once_with('abs-1', strict=True)
     abs_client.update_progress.assert_called_once_with("abs-1", 0.0, 0)
     assert result.location == 0.0
     assert result.updated_state["pct"] == 0.0
