@@ -379,6 +379,7 @@ class ABSSocketManager:
         no longer has a token of its own ends the loop like a disabled scope.
         """
         backoff = self._restart_base_secs
+        had_authenticated_session = False
         while not self._stop_event.is_set():
             # Re-check whether this scope should still run (handles runtime toggle-off)
             # Fail open on any exception from the enable check — a transient error
@@ -415,6 +416,7 @@ class ABSSocketManager:
                 database_service=self._db,
                 sync_manager=self._sync_manager,
                 user_id=user_id,
+                catch_up_on_init=had_authenticated_session,
             )
             with self._lock:
                 if self._stop_event.is_set() or scope in self._retired_scopes:
@@ -435,6 +437,8 @@ class ABSSocketManager:
 
             elapsed = time.monotonic() - t0
             auth_ok_evt = getattr(listener, "_auth_ok_event", None)
+            if auth_ok_evt is not None and auth_ok_evt.is_set():
+                had_authenticated_session = True
             was_healthy = (
                 elapsed >= self._healthy_session_secs
                 and (auth_ok_evt is None or auth_ok_evt.is_set())
