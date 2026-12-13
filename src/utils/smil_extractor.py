@@ -1,5 +1,6 @@
 import json
 import logging
+import math
 import re
 import zipfile
 import urllib.parse
@@ -45,18 +46,84 @@ class SmilExtractor:
         self._xhtml_cache = {}
         self._overlay_ids = {}
 
+    _TAG_TOKEN_RE = re.compile(r'<(?![!?])/?(?:[^<>"\']|"[^"]*"|\'[^\']*\')*>')
+    _NAME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-:")
+
     def _strip_namespaces(self, xml_string: str) -> str:
-        # Remove default xmlns
-        xml_string = re.sub(r'\sxmlns="[^"]+"', '', xml_string)
-        # Remove named namespaces (xmlns:foo="bar")
-        xml_string = re.sub(r'\sxmlns:[a-zA-Z0-9-]+\s*=\s*"[^"]+"', '', xml_string)
-        # Remove tag prefixes (<epub:text> -> <text>)
-        xml_string = re.sub(r'<([a-zA-Z0-9-]+):', '<', xml_string)
-        xml_string = re.sub(r'</([a-zA-Z0-9-]+):', '</', xml_string)
-        # Remove attribute prefixes (epub:textref="foo" -> textref="foo")
-        # Match whitespace, then prefix:name=
-        xml_string = re.sub(r'(\s)[a-zA-Z0-9-]+:([a-zA-Z0-9-]+\s*=)', r'\1\2', xml_string)
-        return xml_string
+        name_chars = self._NAME_CHARS
+
+        def _clean_tag(match: re.Match) -> str:
+            tag = match.group(0)
+            n = len(tag)
+            is_close = tag.startswith('</')
+            i = 2 if is_close else 1
+
+            # Read tag name and strip any namespace prefix
+            name_start = i
+            while i < n and tag[i] in name_chars:
+                i += 1
+            raw_name = tag[name_start:i]
+            colon = raw_name.find(':')
+            clean_name = raw_name[colon + 1:] if colon != -1 else raw_name
+
+            if is_close:
+                return '</' + clean_name + tag[i:]
+
+            out = ['<', clean_name]
+            # Strictly O(N) linear scan of attributes inside the opening tag
+            while i < n:
+                ws_start = i
+                while i < n and tag[i].isspace():
+                    i += 1
+                ws = tag[ws_start:i]
+
+                if i >= n:
+                    out.append(ws)
+                    break
+
+                if not ws or tag[i] not in name_chars:
+                    out.append(ws)
+                    out.append(tag[i])
+                    i += 1
+                    continue
+
+                attr_start = i
+                while i < n and tag[i] in name_chars:
+                    i += 1
+                attr_name = tag[attr_start:i]
+
+                eq_pos = i
+                while eq_pos < n and tag[eq_pos].isspace():
+                    eq_pos += 1
+                if eq_pos < n and tag[eq_pos] == '=':
+                    val_pos = eq_pos + 1
+                    while val_pos < n and tag[val_pos].isspace():
+                        val_pos += 1
+                    if val_pos < n and tag[val_pos] in ('"', "'"):
+                        quote = tag[val_pos]
+                        close_q = tag.find(quote, val_pos + 1)
+                        if close_q != -1:
+                            val_end = close_q + 1
+                            if attr_name == 'xmlns' or attr_name.startswith('xmlns:'):
+                                i = val_end
+                                continue
+                            attr_colon = attr_name.find(':')
+                            if attr_colon != -1:
+                                out.append(ws)
+                                out.append(attr_name[attr_colon + 1:])
+                                out.append(tag[i:val_end])
+                            else:
+                                out.append(ws)
+                                out.append(tag[attr_start:val_end])
+                            i = val_end
+                            continue
+
+                out.append(ws)
+                out.append(attr_name)
+
+            return ''.join(out)
+
+        return self._TAG_TOKEN_RE.sub(_clean_tag, xml_string)
 
     def has_media_overlays(self, epub_path: str) -> bool:
         """Check if an EPUB has media overlay (SMIL) files."""
@@ -118,13 +185,14 @@ class SmilExtractor:
                 self._register_all_overlay_ids(zf, smil_files)
 
                 # Detect timestamp mode
-                file_offsets = None if verified_single_track else self._audio_file_offsets(zf, smil_files, abs_chapters)
+                file_lengths: Dict[str, float] = {}
+                file_offsets = None if verified_single_track else self._audio_file_offsets(zf, smil_files, abs_chapters, out_lengths=file_lengths)
                 timestamp_mode = 'absolute' if verified_single_track else 'per_audio_file' if file_offsets else self._detect_timestamp_mode(zf, smil_files)
                 logger.info(f"⚙️ Detected timestamp mode: {timestamp_mode}")
                 
                 if timestamp_mode == 'per_audio_file':
                     for smil_path in smil_files:
-                        transcript.extend(self._process_smil_with_offset(zf, smil_path, 0.0, file_offsets))
+                        transcript.extend(self._process_smil_with_offset(zf, smil_path, 0.0, file_offsets, file_lengths=file_lengths))
                 elif timestamp_mode == 'absolute':
                     # Process all SMIL files with absolute timestamps
                     for idx, smil_path in enumerate(smil_files):
@@ -187,7 +255,8 @@ class SmilExtractor:
             return []
 
     def _audio_file_offsets(self, zf: zipfile.ZipFile, smil_files: List[str],
-                            abs_chapters: Optional[List[Dict]]) -> Dict[str, float]:
+                            abs_chapters: Optional[List[Dict]],
+                            out_lengths: Optional[Dict[str, float]] = None) -> Dict[str, float]:
         """
         Map each audio file to its start in the audiobook.
         
@@ -202,6 +271,7 @@ class SmilExtractor:
         """
         names, folders, suffixes = set(), set(), set()
         clip_ends: Dict[str, float] = {}
+        max_omitted_begin: Dict[str, float] = {}
         for smil_path in smil_files:
             try:
                 root = ET.fromstring(self._strip_namespaces(zf.read(smil_path).decode('utf-8')))
@@ -215,7 +285,11 @@ class SmilExtractor:
                     names.add(name)
                     folders.add(str(Path(name).parent))
                     suffixes.add(Path(name).suffix.lower())
-                    clip_end = self._parse_timestamp(audio_elem.get('clipEnd', '0s'))
+                    clip_begin = self._parse_timestamp(audio_elem.get('clipBegin', '0s'))
+                    clip_end = self._parse_optional_timestamp(audio_elem.get('clipEnd'))
+                    if clip_end is None or clip_end < clip_begin:
+                        max_omitted_begin[name] = max(max_omitted_begin.get(name, -1.0), clip_begin)
+                        clip_end = clip_begin
                     clip_ends[name] = max(clip_ends.get(name, 0.0), clip_end)
         for entry in zf.namelist():
             if str(Path(entry).parent) in folders and Path(entry).suffix.lower() in suffixes:
@@ -242,9 +316,17 @@ class SmilExtractor:
 
         fitting = []
         for method, offsets, lengths in placements:
-            problems = self._placement_problems(audio_files, offsets, lengths, clip_ends, audiobook_end)
+            effective_clip_ends = {
+                name: (
+                    lengths[name]
+                    if name in max_omitted_begin and max_omitted_begin[name] >= end and end <= lengths[name]
+                    else end
+                )
+                for name, end in clip_ends.items()
+            }
+            problems = self._placement_problems(audio_files, offsets, lengths, effective_clip_ends, audiobook_end)
             if not problems:
-                fitting.append((method, offsets, sum(lengths.values()) - sum(clip_ends.values())))
+                fitting.append((method, offsets, lengths, sum(lengths.values()) - sum(effective_clip_ends.values())))
                 continue
             logger.info(f"⚠️ Not placing audio files by {method}: {'; '.join(problems[:3])}"
                         + (f" (and {len(problems) - 3} more)" if len(problems) > 3 else ""))
@@ -258,7 +340,9 @@ class SmilExtractor:
                 fitting = fitting[1:]
         if not fitting:
             return {}
-        method, offsets, untimed = fitting[0]
+        method, offsets, lengths, untimed = fitting[0]
+        if out_lengths is not None:
+            out_lengths.update(lengths)
         logger.info(f"📖 Placed {len(audio_files)} audio files by {method} ({untimed:.0f}s of audio has no clips)")
         return offsets
 
@@ -353,9 +437,10 @@ class SmilExtractor:
                             if file_audio_src is None:
                                 file_audio_src = audio_path
                         clip_begin = self._parse_timestamp(audio_elem.get('clipBegin', '0s'))
-                        clip_end = self._parse_timestamp(audio_elem.get('clipEnd', '0s'))
+                        clip_end = self._parse_optional_timestamp(audio_elem.get('clipEnd'))
                         timestamps.append(clip_begin)
-                        timestamps.append(clip_end)
+                        if clip_end is not None and clip_end >= clip_begin:
+                            timestamps.append(clip_end)
                 
                 if timestamps:
                     min_ts, max_ts = min(timestamps), max(timestamps)
@@ -424,13 +509,16 @@ class SmilExtractor:
             ends = []
             audio_src = None
             
-            for par in root.iter('par'):
-                audio = par.find('audio')
-                if audio is not None:
-                    if audio_src is None:
-                        audio_src = self._audio_file_path(smil_dir, audio) or audio.get('src')
-                    starts.append(self._parse_timestamp(audio.get('clipBegin', '0s')))
-                    ends.append(self._parse_timestamp(audio.get('clipEnd', '0s')))
+            audio_durations = self._recorded_audio_lengths(zf)
+            parsed_pars = self._collect_par_clips(root, smil_dir)
+            for idx, (_, audio, clip_begin, clip_end, audio_path) in enumerate(parsed_pars):
+                if audio_src is None:
+                    audio_src = audio_path or audio.get('src')
+                resolved_end = self._resolve_omitted_clip_end(
+                    parsed_pars, idx, clip_begin, clip_end, audio_path, audio_durations=audio_durations
+                )
+                starts.append(clip_begin)
+                ends.append(resolved_end)
             
             if starts:
                 return min(starts), max(ends), audio_src
@@ -452,23 +540,21 @@ class SmilExtractor:
             root = ET.fromstring(smil_content)
             self._register_overlay_ids(root, smil_dir)
             
-            for par in root.iter('par'):
-                text_elem = par.find('text')
-                audio_elem = par.find('audio')
-                
-                if text_elem is None or audio_elem is None:
+            audio_durations = self._recorded_audio_lengths(zf)
+            parsed_pars = self._collect_par_clips(root, smil_dir)
+            for idx, (text_elem, audio_elem, clip_begin, clip_end, audio_path) in enumerate(parsed_pars):
+                if text_elem is None:
                     continue
-                
-                clip_begin = self._parse_timestamp(audio_elem.get('clipBegin', '0s'))
-                clip_end = self._parse_timestamp(audio_elem.get('clipEnd', '0s'))
-                
+                resolved_end = self._resolve_omitted_clip_end(
+                    parsed_pars, idx, clip_begin, clip_end, audio_path, audio_durations=audio_durations
+                )
                 text_src = urllib.parse.unquote(text_elem.get('src', ''))
                 text_content = self._get_text_content(zf, smil_dir, text_src)
                 
                 if text_content:
                     segments.append({
                         'start': round(clip_begin, 3),
-                        'end': round(clip_end, 3),
+                        'end': round(resolved_end, 3),
                         'text': text_content
                     })
                 else:
@@ -642,7 +728,8 @@ class SmilExtractor:
         return transcript
 
     def _process_smil_with_offset(self, zf: zipfile.ZipFile, smil_path: str, 
-                                   offset: float, file_offsets: Optional[Dict[str, float]] = None) -> List[Dict]:
+                                   offset: float, file_offsets: Optional[Dict[str, float]] = None,
+                                   file_lengths: Optional[Dict[str, float]] = None) -> List[Dict]:
         """Process SMIL file adding an offset to all timestamps, or each audio file's own offset."""
         segments = []
         try:
@@ -655,16 +742,16 @@ class SmilExtractor:
             root = ET.fromstring(smil_content)
             self._register_overlay_ids(root, smil_dir)
             
-            for par in root.iter('par'):
-                text_elem = par.find('text')
-                audio_elem = par.find('audio')
-                
-                if text_elem is None or audio_elem is None:
+            audio_durations = dict(file_lengths or {})
+            audio_durations.update(self._recorded_audio_lengths(zf))
+            parsed_pars = self._collect_par_clips(root, smil_dir)
+            for idx, (text_elem, audio_elem, clip_begin, clip_end, audio_path) in enumerate(parsed_pars):
+                if text_elem is None:
                     continue
-                
-                clip_begin = self._parse_timestamp(audio_elem.get('clipBegin', '0s'))
-                clip_end = self._parse_timestamp(audio_elem.get('clipEnd', '0s'))
-                par_offset = file_offsets.get(self._audio_file_path(smil_dir, audio_elem), offset) if file_offsets else offset
+                resolved_end = self._resolve_omitted_clip_end(
+                    parsed_pars, idx, clip_begin, clip_end, audio_path, audio_durations=audio_durations
+                )
+                par_offset = file_offsets.get(audio_path, offset) if file_offsets else offset
                 
                 text_src = urllib.parse.unquote(text_elem.get('src', ''))
                 text_content = self._get_text_content(zf, smil_dir, text_src)
@@ -672,7 +759,7 @@ class SmilExtractor:
                 if text_content:
                     segments.append({
                         'start': round(clip_begin + par_offset, 3),
-                        'end': round(clip_end + par_offset, 3),
+                        'end': round(resolved_end + par_offset, 3),
                         'text': text_content
                     })
         
@@ -791,19 +878,81 @@ class SmilExtractor:
                 parts.append(part)
         return '/'.join(parts)
     
+    def _collect_par_clips(self, root, smil_dir: str):
+        parsed = []
+        for par in root.iter('par'):
+            audio_elem = par.find('audio')
+            if audio_elem is None:
+                continue
+            text_elem = par.find('text')
+            clip_begin = self._parse_timestamp(audio_elem.get('clipBegin', '0s'))
+            clip_end = self._parse_optional_timestamp(audio_elem.get('clipEnd'))
+            audio_path = self._audio_file_path(smil_dir, audio_elem)
+            parsed.append((text_elem, audio_elem, clip_begin, clip_end, audio_path))
+        return parsed
+
+    @staticmethod
+    def _resolve_omitted_clip_end(
+        parsed_pars,
+        idx: int,
+        clip_begin: float,
+        clip_end: Optional[float],
+        audio_path: Optional[str],
+        audio_durations: Optional[Dict[str, float]] = None,
+    ) -> float:
+        if clip_end is not None and clip_end >= clip_begin:
+            return clip_end
+        for _, _, next_begin, _, next_audio_path in parsed_pars[idx + 1:]:
+            if next_audio_path != audio_path:
+                break
+            if next_begin < clip_begin:
+                break
+            if next_begin > clip_begin:
+                return next_begin
+        if audio_durations and audio_path and audio_path in audio_durations:
+            dur = audio_durations[audio_path]
+            if isinstance(dur, (int, float)) and math.isfinite(dur) and dur >= clip_begin:
+                return float(dur)
+        return clip_begin
+
+    def _parse_optional_timestamp(self, ts_str: Optional[str]) -> Optional[float]:
+        if ts_str is None:
+            return None
+        raw = str(ts_str).strip()
+        if not raw:
+            return None
+        lower = raw.lower()
+        try:
+            if ':' in raw:
+                colon_body = raw[:-1].strip() if lower.endswith('s') else raw
+                parts = [p.strip() for p in colon_body.split(':')]
+                if len(parts) > 3:
+                    return None
+                if any(not p.isdigit() for p in parts[:-1]):
+                    return None
+                nums = [float(int(p)) for p in parts[:-1]] + [float(parts[-1])]
+                if any(not math.isfinite(n) or n < 0.0 for n in nums):
+                    return None
+                val = sum(n * (60 ** i) for i, n in enumerate(reversed(nums)))
+            elif lower.endswith('ms'):
+                val = float(raw[:-2].strip()) / 1000.0
+            elif lower.endswith('min'):
+                val = float(raw[:-3].strip()) * 60.0
+            elif lower.endswith('h'):
+                val = float(raw[:-1].strip()) * 3600.0
+            elif lower.endswith('s'):
+                val = float(raw[:-1].strip())
+            else:
+                val = float(raw)
+        except ValueError:
+            return None
+        if not math.isfinite(val) or val < 0.0:
+            return None
+        return 0.0 if val == 0.0 else val
+
     def _parse_timestamp(self, ts_str: str) -> float:
-        if not ts_str: return 0.0
-        ts_str = ts_str.strip()
-        if ts_str.endswith('ms'):
-            try: return float(ts_str.replace('ms', '')) / 1000.0
-            except ValueError: return 0.0
-        
-        ts_str = ts_str.replace('s', '')
-        if ':' in ts_str:
-            parts = ts_str.split(':')
-            return sum(float(p) * (60 ** i) for i, p in enumerate(reversed(parts)))
-        try: return float(ts_str)
-        except ValueError: return 0.0
+        parsed = self._parse_optional_timestamp(ts_str)
+        return 0.0 if parsed is None else parsed
     
     def _get_text_content(self, zf: zipfile.ZipFile, smil_dir: str, 
                           text_src: str) -> Optional[str]:
@@ -855,7 +1004,7 @@ class SmilExtractor:
             if isinstance(node, NavigableString):
                 if type(node) in string_types and node.strip():
                     pieces.append(node.strip())
-            elif isinstance(node, Tag) and (node.name or '').lower() not in {'rt', 'rp'} and node.get('id') not in nested_ids:
+            elif isinstance(node, Tag) and (node.name or '').lower() not in {'rt', 'rp', 'rtc'} and node.get('id') not in nested_ids:
                 stack.extend(reversed(node.contents))
         return pieces
 
