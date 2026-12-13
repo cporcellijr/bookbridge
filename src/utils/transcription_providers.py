@@ -4,6 +4,7 @@ Abstract interface and implementations for transcription services.
 Supports local Whisper and cloud providers like Deepgram.
 """
 
+import gc
 import importlib.util
 import logging
 import math
@@ -39,6 +40,10 @@ class TranscriptionProvider(ABC):
     @abstractmethod
     def get_name(self) -> str:
         """Return the provider name for logging."""
+        pass
+
+    def release(self) -> None:
+        """Release any loaded local model or provider resources."""
         pass
 
 
@@ -121,6 +126,12 @@ class LocalWhisperProvider(TranscriptionProvider):
                 **model_kwargs,
             )
         return self._model
+
+    def release(self) -> None:
+        """Drop the loaded faster-whisper model so native memory can be reclaimed."""
+        if self._model is not None:
+            self._model = None
+            gc.collect()
     
     def transcribe(self, audio_path: Path, progress_callback=None, language: Optional[str] = None) -> list[dict]:
         """Transcribe using local Whisper model.
@@ -130,55 +141,60 @@ class LocalWhisperProvider(TranscriptionProvider):
         music intro can pick English and Whisper then translates the narration (#617).
         """
         model = self._get_model()
+        segments = None
         segments_out = []
+        try:
         
-        logger.info(f"🧠 Transcribing with {self.get_name()}: {audio_path.name}")
-        hint = language
-        language = os.environ.get('WHISPER_LANGUAGE', '').strip().lower() or None
-        language_source = 'setting' if language else 'auto'
-        if not language and hint and hint in model.supported_languages:
-            language, language_source = hint, 'ebook'
-        vad_filter = env_truthy('WHISPER_VAD_FILTER', 'false')
-        self.last_vad_filter = vad_filter
-        segments, info = model.transcribe(
-            str(audio_path), beam_size=1, best_of=1, word_timestamps=True,
-            task='transcribe', language=language, vad_filter=vad_filter,
-        )
-        detected_language = info.language if isinstance(info.language, str) else 'unknown'
-        logger.info(
-            'Whisper language: requested=%s, detected=%s, confidence=%s, VAD=%s, source=%s',
-            language or 'auto', detected_language, info.language_probability, vad_filter, language_source,
-        )
-        check_cyrillic = (language or detected_language) in ('ru', 'uk', 'be', 'bg', 'mk')
-        mismatches = []
-        
-        for segment in segments:
-            seg_dict = {
-                "start": segment.start,
-                "end": segment.end,
-                "text": segment.text.strip()
-            }
-            if segment.words:
-                seg_dict["words"] = [
-                    {"word": w.word, "start": w.start, "end": w.end}
-                    for w in segment.words
-                ]
-            segments_out.append(seg_dict)
-            if check_cyrillic:
-                letters = [ch for ch in seg_dict['text'] if ch.isalpha()]
-                if letters and sum('A' <= ch <= 'Z' or 'a' <= ch <= 'z' for ch in letters) > len(letters) / 2:
-                    mismatches.append((segment.start, segment.end))
-
-        if mismatches:
-            logger.warning(
-                'Whisper script mismatch: %s/%s segments (%.1f%%) are mostly Latin for language=%s; '
-                'first %.1fs, last %.1fs in %s. Check for transcription errors around music/non-speech.',
-                len(mismatches), len(segments_out), 100 * len(mismatches) / len(segments_out),
-                language or detected_language, mismatches[0][0], mismatches[-1][1], audio_path.name,
+            logger.info(f"🧠 Transcribing with {self.get_name()}: {audio_path.name}")
+            hint = language
+            language = os.environ.get('WHISPER_LANGUAGE', '').strip().lower() or None
+            language_source = 'setting' if language else 'auto'
+            if not language and hint and hint in model.supported_languages:
+                language, language_source = hint, 'ebook'
+            vad_filter = env_truthy('WHISPER_VAD_FILTER', 'false')
+            self.last_vad_filter = vad_filter
+            segments, info = model.transcribe(
+                str(audio_path), beam_size=1, best_of=1, word_timestamps=True,
+                task='transcribe', language=language, vad_filter=vad_filter,
             )
+            detected_language = info.language if isinstance(info.language, str) else 'unknown'
+            logger.info(
+                'Whisper language: requested=%s, detected=%s, confidence=%s, VAD=%s, source=%s',
+                language or 'auto', detected_language, info.language_probability, vad_filter, language_source,
+            )
+            check_cyrillic = (language or detected_language) in ('ru', 'uk', 'be', 'bg', 'mk')
+            mismatches = []
         
-        logger.info(f"✅ Transcription complete: {len(segments_out)} segments")
-        return segments_out
+            for segment in segments:
+                seg_dict = {
+                    "start": segment.start,
+                    "end": segment.end,
+                    "text": segment.text.strip()
+                }
+                if segment.words:
+                    seg_dict["words"] = [
+                        {"word": w.word, "start": w.start, "end": w.end}
+                        for w in segment.words
+                    ]
+                segments_out.append(seg_dict)
+                if check_cyrillic:
+                    letters = [ch for ch in seg_dict['text'] if ch.isalpha()]
+                    if letters and sum('A' <= ch <= 'Z' or 'a' <= ch <= 'z' for ch in letters) > len(letters) / 2:
+                        mismatches.append((segment.start, segment.end))
+
+            if mismatches:
+                logger.warning(
+                    'Whisper script mismatch: %s/%s segments (%.1f%%) are mostly Latin for language=%s; '
+                    'first %.1fs, last %.1fs in %s. Check for transcription errors around music/non-speech.',
+                    len(mismatches), len(segments_out), 100 * len(mismatches) / len(segments_out),
+                    language or detected_language, mismatches[0][0], mismatches[-1][1], audio_path.name,
+                )
+
+            logger.info(f"✅ Transcription complete: {len(segments_out)} segments")
+            return segments_out
+        finally:
+            segments = None
+            model = None
 
 
 class DeepgramProvider(TranscriptionProvider):

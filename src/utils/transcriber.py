@@ -1112,6 +1112,13 @@ class AudioTranscriber:
             logger.error(f"❌ Transcription failed: {e}", exc_info=True)
             # Don't delete cache dir - allows resume on retry
             raise e
+        finally:
+            release = getattr(provider, "release", None)
+            if callable(release):
+                try:
+                    release()
+                except Exception as rel_err:
+                    logger.warning(f"⚠️ Failed to release transcription provider: {rel_err}")
 
     def _is_low_quality_text(self, text: str, min_word_count: int = 3) -> bool:
         """
