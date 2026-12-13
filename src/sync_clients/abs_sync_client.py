@@ -326,16 +326,21 @@ class ABSSyncClient(SyncClient):
                 or self._safe_positive_float(getattr(book, 'duration', None))
             )
             abs_ts = None
+            abs_was_finished = False
             if resp_dict is not None:
-                if resp_dict.get('isFinished') and not request.allow_rewind:
+                abs_was_finished = bool(resp_dict.get('isFinished'))
+                if abs_was_finished and not request.allow_rewind:
                     fin_ts = effective_duration if effective_duration is not None else (resp_dict.get('currentTime') or 0.0)
                     logger.info(f"🔄 '{book_title}' Not updating ABS progress — ABS marks book as finished")
                     return SyncResult(fin_ts, True, {'ts': fin_ts, 'pct': 1.0}, skipped=True)
                 abs_ts = resp_dict.get('currentTime')
-                if resp_dict.get('isFinished') and effective_duration is not None:
+                if abs_was_finished and effective_duration is not None:
                     abs_ts = effective_duration
             elif request.current_state is not None:
                 abs_ts = request.current_state.current.get('ts')
+                cached_pct = request.current_state.current.get('pct')
+                if isinstance(cached_pct, (int, float)) and not isinstance(cached_pct, bool) and cached_pct >= 1.0:
+                    abs_was_finished = True
 
             offset = float(getattr(self, 'abs_progress_offset', 0.0) or 0.0)
             adjusted_target_ts = max(round(ts_for_text + offset, 2), 0.0)
@@ -359,13 +364,45 @@ class ABSSyncClient(SyncClient):
                     f"{abs_ts:.2f}s — the bridge corroborated this rewind"
                 )
 
+            rewinding_from_finished = False
+            if abs_was_finished and request.allow_rewind:
+                if effective_duration is not None:
+                    at_end = adjusted_target_ts >= round(effective_duration, 2)
+                else:
+                    loc_pct = getattr(getattr(request, 'locator_result', None), 'percentage', None)
+                    at_end = isinstance(loc_pct, (int, float)) and not isinstance(loc_pct, bool) and loc_pct >= 1.0
+                if not at_end:
+                    rewinding_from_finished = True
+                    clear_finished = getattr(self.abs_client, 'clear_finished', None)
+                    if callable(clear_finished):
+                        if not clear_finished(item_id, current_time=adjusted_target_ts, duration=effective_duration):
+                            logger.warning(
+                                f"⚠️ '{book_title}' Failed to clear ABS finished flag before rewind to {adjusted_target_ts:.2f}s"
+                            )
+                            return SyncResult(
+                                None,
+                                False,
+                                error_code=self._stale_item_error_code(item_id, {"success": False}) if primary else None,
+                            )
+                        target_pct = 0.0 if adjusted_target_ts == 0.0 else None
+                        if effective_duration is not None and effective_duration > 0:
+                            target_pct = max(0.0, min(1.0, float(adjusted_target_ts) / float(effective_duration)))
+                        try:
+                            from src.services.write_tracker import record_write
+                            record_write('ABS', item_id, pct=target_pct)
+                        except ImportError:
+                            pass
+
             prev_ts = abs_ts if abs_ts is not None else 0.0
             # A lagging ABS position is old progress, not listening, so the forward
-            # move only caps the credit the cycle measured.
-            time_listened = min(request.listening_seconds, max(0.0, adjusted_target_ts - prev_ts))
+            # move only caps the credit the cycle measured. Rewinding from a finished
+            # item must never credit listening time or reading checkpoints.
+            time_listened = 0.0 if rewinding_from_finished else min(
+                request.listening_seconds, max(0.0, adjusted_target_ts - prev_ts)
+            )
             result, final_ts = self._update_abs_progress_with_offset(
                 item_id, ts_for_text, prev_ts, time_listened=time_listened,
-                duration=effective_duration,
+                duration=effective_duration, suppress_checkpoint=rewinding_from_finished,
             )
             # Calculate percentage from timestamp for state
             pct = self._abs_to_percentage(final_ts, book, duration_override=effective_duration)
@@ -382,7 +419,7 @@ class ABSSyncClient(SyncClient):
         logger.warning(f"⚠️ '{book_title}' Not updating ABS progress — could not find timestamp for provided text")
         return SyncResult(None, False)
 
-    def _update_abs_progress_with_offset(self, abs_id, ts, prev_abs_ts: float = 0, time_listened: float = 0, duration: Optional[float] = None):
+    def _update_abs_progress_with_offset(self, abs_id, ts, prev_abs_ts: float = 0, time_listened: float = 0, duration: Optional[float] = None, suppress_checkpoint: bool = False):
         """Apply offset to timestamp and update ABS progress.
 
         Args:
@@ -406,7 +443,8 @@ class ABSSyncClient(SyncClient):
         # ABS only retains listening history for nonzero timeListened. Keep the
         # artificial credit opt-in and exclude resets, rewinds and unchanged writes.
         if (
-            time_listened == 0
+            not suppress_checkpoint
+            and time_listened == 0
             and ts > prev_abs_ts
             and adjusted_ts > prev_abs_ts
             and user_preference_enabled("ABS_READING_CHECKPOINTS")

@@ -1,4 +1,5 @@
 import base64
+import math
 import os
 import requests
 import logging
@@ -360,6 +361,72 @@ class ABSClient:
             logger.warning(f"ABS Audio Search: Error getting {group} items: {e}", exc_info=True)
             return []
 
+    @staticmethod
+    def _coerce_optional_int(value) -> Optional[int]:
+        if isinstance(value, bool) or value is None:
+            return None
+        if isinstance(value, int):
+            return value
+        if isinstance(value, str):
+            stripped = value.strip()
+            if stripped and (stripped.isdigit() or (stripped.startswith("-") and stripped[1:].isdigit())):
+                try:
+                    return int(stripped)
+                except ValueError:
+                    return None
+        return None
+
+    @staticmethod
+    def _is_excluded_audio_file(value) -> bool:
+        if isinstance(value, bool):
+            return value
+        if value is None:
+            return False
+        if isinstance(value, (int, float)):
+            return value != 0
+        if isinstance(value, str):
+            norm = value.strip().lower()
+            if norm in ("", "0", "false", "no", "off", "none", "null"):
+                return False
+            if norm in ("1", "true", "yes", "on"):
+                return True
+        return bool(value)
+
+    @classmethod
+    def _audio_file_sort_key(cls, af: dict) -> tuple[int, int, bool, int]:
+        disc = None
+        for key in ("discNumFromMeta", "discNumFromFilename", "disc"):
+            disc = cls._coerce_optional_int(af.get(key))
+            if disc is not None:
+                break
+        track = None
+        for key in ("trackNumFromMeta", "trackNumFromFilename", "track"):
+            track = cls._coerce_optional_int(af.get(key))
+            if track is not None:
+                break
+        index = cls._coerce_optional_int(af.get("index"))
+        return (disc or 0, track or 0, index is None, index if index is not None else 0)
+
+    @staticmethod
+    def _extract_audio_file_ext(af: dict) -> str:
+        metadata = af.get("metadata")
+        candidates = []
+        if isinstance(metadata, dict):
+            candidates.append(metadata.get("ext"))
+        candidates.append(af.get("ext"))
+        if isinstance(metadata, dict):
+            for path_key in ("filename", "path"):
+                raw_path = metadata.get(path_key)
+                if isinstance(raw_path, str) and raw_path:
+                    clean_path = raw_path.split("?", 1)[0].split("#", 1)[0]
+                    candidates.append(os.path.splitext(clean_path)[1])
+        for raw in candidates:
+            if isinstance(raw, str):
+                cleaned = raw.strip().lstrip(".").strip().lower()
+                if cleaned and cleaned.isalnum():
+                    return cleaned
+        return "mp3"
+
     def get_audio_files(self, item_id):
         if not self.is_configured():
             logger.warning(
@@ -379,19 +446,29 @@ class ABSClient:
                 data = r.json()
                 files = []
                 # Return stream URLs and any matching mounted audio paths.
-                audio_files = data.get('media', {}).get('audioFiles', [])
-                audio_files.sort(key=lambda x: (x.get('disc', 0) or 0, x.get('track', 0) or 0))
-
-                if not audio_files:
-                    logger.warning(f"⚠️ ABS item '{item_id}' returned 200 but media.audioFiles was empty")
+                raw_audio_files = data.get('media', {}).get('audioFiles', [])
+                audio_files = [
+                    af for af in raw_audio_files
+                    if isinstance(af, dict) and not self._is_excluded_audio_file(af.get('exclude'))
+                ]
+                if audio_files and all(self._coerce_optional_int(af.get('index')) is not None for af in audio_files):
+                    audio_files.sort(key=lambda af: (self._coerce_optional_int(af.get('index')),) + self._audio_file_sort_key(af))
+                else:
+                    audio_files.sort(key=self._audio_file_sort_key)
 
                 root = os.environ.get("AUDIOBOOKS_DIR", "/audiobooks")
                 mounted_root = os.path.realpath(root) if root and os.path.isabs(root) else None
                 for af in audio_files:
-                    stream_url = f"{self.base_url}/api/items/{item_id}/file/{af['ino']}?token={self.token}"
+                    ino = af.get('ino')
+                    if ino is None or isinstance(ino, bool):
+                        continue
+                    ino_str = ino.strip() if isinstance(ino, str) else str(ino)
+                    if not ino_str:
+                        continue
+                    stream_url = f"{self.base_url}/api/items/{item_id}/file/{ino_str}?token={self.token}"
                     entry = {
                         "stream_url": stream_url,
-                        "ext": af.get("ext", "mp3")
+                        "ext": self._extract_audio_file_ext(af)
                     }
                     metadata = af.get("metadata") or {}
                     path = metadata.get("path") if isinstance(metadata, dict) else None
@@ -408,6 +485,8 @@ class ABSClient:
                         except (TypeError, ValueError, OSError):
                             pass
                     files.append(entry)
+                if not files:
+                    logger.warning(f"⚠️ ABS item '{item_id}' returned 200 but media.audioFiles was empty")
                 return files
             logger.warning(f"⚠️ ABS: Failed to fetch audio files for item '{item_id}' (status {r.status_code})")
             return []
@@ -885,12 +964,11 @@ class ABSClient:
                 abs_id,
             )
 
-        self._update_session_headers()
         url = f"{self.base_url}/api/me/progress/{abs_id}"
         payload = {"isFinished": True}
 
         try:
-            r = self.session.patch(url, json=payload, timeout=self.timeout)
+            r = self.session.patch(url, json=payload, headers=self.headers, timeout=self.timeout)
             if r.status_code in (200, 204):
                 logger.info(f"✅ Marked ABS item as finished: {abs_id}")
                 # If the session path could not establish completion (for example
@@ -905,6 +983,42 @@ class ABSClient:
             return False
         except Exception as e:
             logger.error(f"❌ Error marking ABS item finished '{abs_id}': {e}", exc_info=True)
+            return False
+
+    def clear_finished(self, abs_id, current_time: Optional[float] = None, duration: Optional[float] = None) -> bool:
+        """Clear an ABS item's finished state before rewriting progress backward."""
+        if not self.is_configured():
+            logger.error("❌ Cannot clear ABS finished state: ABS is not configured")
+            return False
+
+        url = f"{self.base_url}/api/me/progress/{abs_id}"
+        payload = {"isFinished": False, "hideFromContinueListening": False}
+        if (
+            current_time is not None
+            and not isinstance(current_time, bool)
+            and isinstance(current_time, (int, float))
+            and math.isfinite(current_time)
+            and current_time >= 0
+        ):
+            payload["currentTime"] = float(current_time)
+            if (
+                duration is not None
+                and not isinstance(duration, bool)
+                and isinstance(duration, (int, float))
+                and math.isfinite(duration)
+                and duration > 0
+            ):
+                payload["progress"] = max(0.0, min(1.0, float(current_time) / float(duration)))
+
+        try:
+            r = self.session.patch(url, json=payload, headers=self.headers, timeout=self.timeout)
+            if r.status_code in (200, 204):
+                logger.info(f"↩️ Cleared ABS finished state before rewind: {abs_id}")
+                return True
+            logger.error(f"❌ Failed to clear ABS finished state: {r.status_code} - {sanitize_log_data(r.text)}")
+            return False
+        except Exception as e:
+            logger.error(f"❌ Error clearing ABS finished state '{abs_id}': {e}", exc_info=True)
             return False
 
     def update_ebook_progress(self, item_id, progress, location):
