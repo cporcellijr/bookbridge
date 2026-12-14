@@ -1,3 +1,5 @@
+import secrets
+from datetime import timedelta
 from typing import List, Optional
 from ..models import (
     Book,
@@ -10,6 +12,7 @@ from ..models import (
     KoreaderAnnotationDeviceState,
     User,
     UserBook,
+    DashboardSession,
     Base,
 )
 from src.utils.time_utils import utcnow
@@ -17,6 +20,19 @@ from ._common import _username_key
 import logging
 
 logger = logging.getLogger('src.db.database_service')
+
+_DUMMY_PASSWORD_HASH: Optional[str] = None
+SESSION_LIFETIME = timedelta(days=31)
+_SESSION_TOUCH_INTERVAL = timedelta(hours=1)
+
+
+def _dummy_password_hash() -> str:
+    """A password hash nobody knows, made on first use, for constant-cost failed lookups."""
+    global _DUMMY_PASSWORD_HASH
+    if _DUMMY_PASSWORD_HASH is None:
+        from werkzeug.security import generate_password_hash
+        _DUMMY_PASSWORD_HASH = generate_password_hash(secrets.token_urlsafe(16))
+    return _DUMMY_PASSWORD_HASH
 
 class UsersMixin:
     """Database operations for users."""
@@ -220,10 +236,47 @@ class UsersMixin:
         from werkzeug.security import check_password_hash
         user = self.get_user_by_username(username)
         if not user or not user.active or not user.password_hash:
+            # Same scrypt cost as a real check, so response time does not reveal valid usernames.
+            check_password_hash(_dummy_password_hash(), password or "")
             return None
         if check_password_hash(user.password_hash, password or ""):
             return user
         return None
+
+    def create_dashboard_session(self, user_id: int) -> str:
+        """Record a new dashboard login for the user and return its session id.
+
+        Also purges sessions unused for longer than the cookie lifetime."""
+        sid = secrets.token_urlsafe(32)
+        now = utcnow()
+        with self.get_session() as session:
+            session.query(DashboardSession).filter(
+                DashboardSession.last_seen_at < now - SESSION_LIFETIME
+            ).delete(synchronize_session=False)
+            session.add(DashboardSession(sid=sid, user_id=user_id, created_at=now, last_seen_at=now))
+        return sid
+
+    def dashboard_session_valid(self, sid: Optional[str], user_id: int) -> bool:
+        """Whether `sid` is a live session of `user_id`; bumps last_seen_at at most hourly."""
+        if not sid:
+            return False
+        now = utcnow()
+        with self.get_session() as session:
+            row = session.query(DashboardSession).filter(
+                DashboardSession.sid == str(sid), DashboardSession.user_id == user_id
+            ).first()
+            if row is None or row.last_seen_at < now - SESSION_LIFETIME:
+                return False
+            if row.last_seen_at < now - _SESSION_TOUCH_INTERVAL:
+                row.last_seen_at = now
+            return True
+
+    def delete_dashboard_session(self, sid: str) -> None:
+        """Revoke one dashboard session."""
+        with self.get_session() as session:
+            session.query(DashboardSession).filter(DashboardSession.sid == str(sid)).delete(
+                synchronize_session=False
+            )
 
     def assign_orphan_rows_to_user(self, user_id: int) -> dict:
         """Backfill NULL user_id rows on per-user tables to `user_id`.

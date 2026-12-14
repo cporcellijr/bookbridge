@@ -29,6 +29,7 @@ from flask.typing import ResponseReturnValue
 from src.api.bookorbit_client import BookOrbitClient, BookOrbitHashUnresolved
 from src.api.booklore_client import BookloreClient
 from src.services.calibre_columns import calibre_book_uuids, calibre_column_memberships
+from src.utils.auth_limiter import AuthAttemptLimiter
 from src.utils.language_key import language_key
 from src.api.hardcover_client import HardcoverClient
 from src.utils.cache_paths import safe_cache_path
@@ -94,16 +95,8 @@ _discovery_executor = ThreadPoolExecutor(
 _queued_discovery_count = 0
 _queued_discovery_lock = threading.Lock()
 
-_AUTH_FAILURES: dict[tuple[str, str], list[float]] = {}
-_AUTH_FAILURES_LOCK = threading.Lock()
-_AUTH_FAILURE_LIMIT = 5
-_AUTH_FAILURE_WINDOW = 60
+_AUTH_LIMITER = AuthAttemptLimiter()
 _LOOPBACK_PROXY_NETWORKS = ('127.0.0.0/8', '::1/128')
-
-# Caps on the auth-failure table: an unauthenticated client controls the username,
-# so neither the key count nor a key's size may grow with what it sends.
-_AUTH_FAILURE_MAX_KEYS = 10_000
-_AUTH_USERNAME_KEY_CHARS = 256
 
 # Plugin self-update: resolved from src/api/ -> project root -> plugins/
 _PLUGIN_DIR = Path(__file__).parent.parent.parent / "plugins" / "bridgesync.koplugin"
@@ -1351,46 +1344,19 @@ def _kosync_client_address() -> str:
     return peer
 
 
-def _auth_failure_key(username) -> tuple[str, str]:
-    return (str(username or "").strip().lower()[:_AUTH_USERNAME_KEY_CHARS], _kosync_client_address())
-
-
-def _auth_is_limited(key: tuple[str, str], failed: bool = False) -> bool:
-    now = time.time()
-    with _AUTH_FAILURES_LOCK:
-        recent = [t for t in _AUTH_FAILURES.pop(key, []) if now - t < _AUTH_FAILURE_WINDOW]
-        if failed:
-            recent.append(now)
-        if recent:
-            _AUTH_FAILURES[key] = recent
-        # Re-inserting keeps dict order = last-touched order, so expired keys and,
-        # past the cap, the least recently touched ones are dropped from the front.
-        while _AUTH_FAILURES:
-            oldest = next(iter(_AUTH_FAILURES))
-            if (
-                len(_AUTH_FAILURES) <= _AUTH_FAILURE_MAX_KEYS
-                and now - _AUTH_FAILURES[oldest][-1] < _AUTH_FAILURE_WINDOW
-            ):
-                break
-            del _AUTH_FAILURES[oldest]
-        return len(recent) >= _AUTH_FAILURE_LIMIT
-
-
 def _authenticate_kosync_limited(username, key) -> tuple[bool, Optional[int], bool]:
-    """authenticate_kosync behind the per-(username, client) failure limiter.
+    """authenticate_kosync behind the attempt limiter.
 
-    Returns (authenticated, user_id, limited). A limited request is refused before
-    the credentials are checked; a failure is counted, a success clears the count.
+    Returns (authenticated, user_id, limited). The attempt is counted before the
+    credentials are checked, so parallel guesses cannot outrun the limit; a limited
+    request is refused unchecked and a success clears that username's attempts.
     """
-    failure_key = _auth_failure_key(username)
-    if _auth_is_limited(failure_key):
+    reservation = _AUTH_LIMITER.reserve(username, _kosync_client_address())
+    if reservation is None:
         return False, None, True
     authenticated, user_id = authenticate_kosync(username, key)
     if authenticated:
-        with _AUTH_FAILURES_LOCK:
-            _AUTH_FAILURES.pop(failure_key, None)
-    else:
-        _auth_is_limited(failure_key, failed=True)
+        _AUTH_LIMITER.succeeded(reservation)
     return authenticated, user_id, False
 
 

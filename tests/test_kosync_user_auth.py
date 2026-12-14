@@ -21,7 +21,7 @@ class TestKosyncUserAuth(unittest.TestCase):
         self._orig_env = {k: os.environ.get(k) for k in ("KOSYNC_USER", "KOSYNC_KEY")}
         os.environ.pop("KOSYNC_USER", None)
         os.environ.pop("KOSYNC_KEY", None)
-        ks._AUTH_FAILURES.clear()
+        ks._AUTH_LIMITER.clear()
 
     def tearDown(self):
         ks._database_service = self._orig_db

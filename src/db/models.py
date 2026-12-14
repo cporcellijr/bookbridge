@@ -151,6 +151,16 @@ class KosyncDeviceReport(Base):
     percentage = Column(Float, nullable=False)
 
 
+class DashboardSession(Base):
+    """A server-side record of one signed-in dashboard browser; logout deletes it."""
+    __tablename__ = 'dashboard_sessions'
+
+    sid = Column(String(64), primary_key=True)
+    user_id = Column(Integer, ForeignKey('users.id', ondelete='CASCADE'), nullable=False, index=True)
+    created_at = Column(DateTime, nullable=False, default=utcnow)
+    last_seen_at = Column(DateTime, nullable=False, default=utcnow)
+
+
 class KosyncXpathOrderCache(Base):
     """
     Persistent cache of already-resolved XPath <-> character-index pairs for one EPUB.

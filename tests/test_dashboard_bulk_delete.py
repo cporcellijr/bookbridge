@@ -46,6 +46,7 @@ class TestDashboardBulkDelete(unittest.TestCase):
             session['user_id'] = self.user.id
             with self.app.app_context():
                 session['session_marker'] = session_marker(self.user)
+                session['sid'] = self.db.create_dashboard_session(self.user.id)
         cleanup = patch('src.web_server.cleanup_mapping_resources')
         self.cleanup = cleanup.start()
         self.addCleanup(cleanup.stop)

@@ -210,11 +210,13 @@ class TestRoutes(_Base):
         self.container.mock_database_service.get_user.return_value = user
         self.container.mock_database_service.get_user_credentials.return_value = {}
         self.app.config['LOGIN_DISABLED'] = False
+        self.container.mock_database_service.dashboard_session_valid.return_value = True
         with self.client.session_transaction() as session:
             session['user_id'] = user.id
             with self.app.app_context():
                 from src.web.session_auth import session_marker
                 session['session_marker'] = session_marker(user)
+                session['sid'] = 'test-sid'
 
         history = self.client.get(
             '/api/diagnostics/submissions',
