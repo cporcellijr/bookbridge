@@ -18,6 +18,8 @@ All notable changes to BookBridge will be documented in this file.
 
 - **KOReader collections reach books you didn't get through Bridge Sync.** Books Calibre sends over Wi-Fi, and books you copied yourself that KOReader has opened, now join their Calibre, Grimmory or Hardcover collections, with **Get books from BookBridge** on or off. Nothing is downloaded or moved; collections update with **Stats & status**, and one you delete or change on the device is put back at the next sync. Update Bridge Sync to 0.9.31. (#684)
 
+- **KOReader can open at the exact word.** Turn on **Send KOReader the exact word, not the paragraph start** in the KOReader settings, and a position BookBridge sends to KOReader points at the word inside the paragraph instead of the paragraph's start, which in a long paragraph can be a page or more earlier. BookBridge only sends the word when it can check that it lands in the same paragraph; otherwise it sends the paragraph start as before. Off by default. Contributed by [@alexjamesgodfrey](https://github.com/alexjamesgodfrey) in #688.
+
 ### Changed
 
 - Watch review marks the AI judge's pick on close calls when enabled and lists it first; its score is unchanged and it never pairs books by itself.
@@ -29,6 +31,8 @@ All notable changes to BookBridge will be documented in this file.
 - **Hardcover editions are easier to tell apart.** The picker shows the edition title, language, and publisher when Hardcover supplies them and lists the most tracked editions first. Your linked edition stays selected in that order. If it is unavailable, choose an edition before saving. Contributed by [@tejassharma96](https://github.com/tejassharma96) in #656.
 
 ### Fixed
+
+- **A reader that moved forward is no longer ignored because its percentage is lower.** KOReader, Readest and BookBridge each count percentages their own way, so a reader that read a little further could report a lower number and be told someone was ahead. With **Compare text positions when percentages disagree** on, BookBridge now checks where the new position is in the text and accepts it when it isn't behind. Contributed by [@alexjamesgodfrey](https://github.com/alexjamesgodfrey) in #689.
 
 - **KOReader collections survive a Grimmory or Hardcover outage.** When Grimmory or Hardcover could not be read, Bridge Sync could move every book into an "Unsorted" collection for up to a day. Now your collections stay as they are until the service answers again. (#684)
 
