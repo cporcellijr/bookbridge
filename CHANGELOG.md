@@ -30,6 +30,8 @@ All notable changes to BookBridge will be documented in this file.
 
 - **Hardcover editions are easier to tell apart.** The picker shows the edition title, language, and publisher when Hardcover supplies them and lists the most tracked editions first. Your linked edition stays selected in that order. If it is unavailable, choose an edition before saving. Contributed by [@tejassharma96](https://github.com/tejassharma96) in #656.
 
+- **The whole interface is in Russian, the New interface included.** Library, book pages, stats, settings, the command palette, stock Kindle connect and send, and the request panels are now translated. Contributed by [@chuzhba1-art](https://github.com/chuzhba1-art) in #690.
+
 ### Fixed
 
 - **A reader that moved forward is no longer ignored because its percentage is lower.** KOReader, Readest and BookBridge each count percentages their own way, so a reader that read a little further could report a lower number and be told someone was ahead. With **Compare text positions when percentages disagree** on, BookBridge now checks where the new position is in the text and accepts it when it isn't behind. Contributed by [@alexjamesgodfrey](https://github.com/alexjamesgodfrey) in #689.
