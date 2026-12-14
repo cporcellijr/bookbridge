@@ -1834,6 +1834,48 @@ class EbookParser:
 
         return f"/body/DocFragment[{spine_index}]/{xpath_base}{suffix}.0"
 
+    def _build_word_offset_xpath(self, owner, carrier, is_tail, raw_text, offset_in_string,
+                                 spine_index) -> Optional[str]:
+        """Word-level KOReader XPointer into one of ``owner``'s direct text nodes.
+
+        ``raw_text`` is ``carrier.text`` (``is_tail`` False, carrier is owner) or
+        ``carrier.tail`` (``is_tail`` True, carrier is a child of owner). Only used
+        when ``owner`` is itself the crengine anchor, so the text node really is a
+        direct child of the element the path names; otherwise returns None and the
+        caller keeps the element-start pointer. The offset is snapped back to the
+        start of its word and counted with whitespace runs collapsed, the way
+        crengine stores text.
+        """
+        try:
+            if owner is None or not raw_text or not raw_text.strip():
+                return None
+            if self._nearest_crengine_anchor(owner) is not owner:
+                return None
+            index = None
+            for i, node in enumerate(owner.xpath("text()"), start=1):
+                if bool(node.is_tail) == is_tail and node.getparent() is carrier:
+                    index = i
+                    break
+            if index is None:
+                return None
+            stripped = raw_text.strip()
+            offset = min(max(0, int(offset_in_string)), len(stripped))
+            while offset > 0 and not stripped[offset - 1].isspace():
+                offset -= 1
+            if offset == 0 and index == 1:
+                return None  # element start: the existing builder already says this
+            cre_offset = len(re.sub(r"\s+", " ", stripped[:offset]))
+            if is_tail and raw_text[:1].isspace():
+                cre_offset += 1  # a tail keeps its (collapsed) leading space inline
+            suffix = "/text()" if index == 1 else f"/text()[{index}]"
+            xpath_base = self._build_xpath(owner)
+            if not xpath_base:
+                return None
+            return f"/body/DocFragment[{spine_index}]/{xpath_base}{suffix}.{cre_offset}"
+        except Exception as e:
+            logger.debug(f"Word-offset XPath fell back to element start: {e}")
+            return None
+
     def _structural_anchor_xpath(self, tree, spine_index) -> Optional[str]:
         """Anchor to the nearest structural ancestor of the first real text node.
 
@@ -2032,7 +2074,13 @@ class EbookParser:
                 if current_char_count <= local_pos:
                     current_char_count += 1
 
-            if target_string is None:
+            # Character offset of the position inside the target string (stripped
+            # coordinates), used to point KOReader at the word rather than the
+            # start of a long paragraph.
+            offset_in_string = 0
+            if target_string is not None:
+                offset_in_string = max(0, min(local_pos - current_char_count, len(target_string.strip())))
+            else:
                 target_string = last_non_empty_string or first_non_empty_string
 
             if not target_string:
@@ -2069,14 +2117,16 @@ class EbookParser:
             tree = html.fromstring(target_item['content'])
             current_occurrence = 0
             matched_el = None
+            matched_text = None  # (owner, carrier, is_tail) of the matched text node
 
             def _walk_canonical_anchor(el) -> bool:
-                nonlocal current_occurrence, matched_el
+                nonlocal current_occurrence, matched_el, matched_text
                 if not isinstance(el.tag, str) or self._local_tag_name(el) in self._CANONICAL_EXCLUDED_TAGS:
                     return False
                 if el.text and el.text == search_text:
                     if current_occurrence == occurrence_index:
                         matched_el = el
+                        matched_text = (el, el, False)
                         return True
                     current_occurrence += 1
                 for child in el:
@@ -2085,11 +2135,19 @@ class EbookParser:
                     if child.tail and child.tail == search_text:
                         if current_occurrence == occurrence_index:
                             matched_el = el
+                            matched_text = (el, child, True)
                             return True
                         current_occurrence += 1
                 return False
 
             if _walk_canonical_anchor(tree) and matched_el is not None:
+                if matched_text is not None:
+                    owner, carrier, is_tail = matched_text
+                    word_xpath = self._build_word_offset_xpath(
+                        owner, carrier, is_tail, search_text, offset_in_string,
+                        target_item['spine_index'])
+                    if word_xpath:
+                        return word_xpath
                 return self._build_crengine_safe_text_xpath(
                     matched_el,
                     target_item['spine_index'],

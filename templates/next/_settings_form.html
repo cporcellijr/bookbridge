@@ -226,6 +226,12 @@
                         <label for="kosync_pct">{{ _('Sync KOReader by percentage instead of exact position') }}</label>
                         <div class="help-text">{{ _('For books that are already linked, use the percentage KOReader reports instead of finding the exact sentence. Less precise, but skips text matching. A book still has to be linked before anything syncs.') }}</div>
                     </div>
+                    <div class="checkbox-wrapper full-width">
+                        <input type="checkbox" id="kosync_word_level" name="KOSYNC_WORD_LEVEL_XPATH" {% if
+                            get_bool('KOSYNC_WORD_LEVEL_XPATH') %}checked{% endif %}>
+                        <label for="kosync_word_level">{{ _('Send KOReader the exact word, not the paragraph start') }}</label>
+                        <div class="help-text">{{ _('Positions sent to KOReader normally point at the start of the paragraph, which in a long paragraph can be a page before where you were listening. When on, the position is narrowed to the word inside that same paragraph, and only when it can be checked; otherwise the paragraph start is kept.') }}</div>
+                    </div>
 
                     <details class="advanced-sub full-width">
                         <summary>{{ _('Advanced — behind a reverse proxy') }}</summary>

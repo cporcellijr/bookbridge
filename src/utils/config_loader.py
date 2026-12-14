@@ -33,7 +33,7 @@ ALL_SETTINGS = [
     # KOSync
     'KOSYNC_ENABLED', 'KOSYNC_SERVER', 'KOSYNC_USER', 'KOSYNC_KEY', 'KOSYNC_AUTH_METHOD',
     'KOSYNC_CREDENTIALS_FROM_GRIMMORY',
-    'KOSYNC_HASH_METHOD', 'KOSYNC_USE_PERCENTAGE_FROM_SERVER',
+    'KOSYNC_HASH_METHOD', 'KOSYNC_USE_PERCENTAGE_FROM_SERVER', 'KOSYNC_WORD_LEVEL_XPATH',
     'KOSYNC_RECENT_EXTERNAL_PUT_SECONDS', 'KOSYNC_AUTO_MAP_ON_AGREEMENT',
     'SYNC_OBSERVATION_TRAIL_SECONDS', 'SYNC_REWIND_CORROBORATION_COUNT',
     'SYNC_TRUST_CORROBORATED_REWIND',
@@ -574,6 +574,9 @@ DEFAULT_CONFIG = {
     'SUGGESTIONS_FULL_REFRESH_DAY': 'off',
     'SUGGESTIONS_FULL_REFRESH_TIME': '04:00',
     'KOSYNC_USE_PERCENTAGE_FROM_SERVER': 'false',
+    # Off: positions sent to KOReader are block anchors (paragraph starts). On:
+    # narrowed to the word inside that same block when it can be validated.
+    'KOSYNC_WORD_LEVEL_XPATH': 'false',
     'SYNC_ABS_EBOOK': 'false',
     # cfi | readium | auto. Measured on real devices: a CFI is readable by every ABS
     # client (exact in the official app), while a Readium locator opens at the cover
