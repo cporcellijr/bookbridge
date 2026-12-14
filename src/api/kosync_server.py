@@ -2431,24 +2431,69 @@ def _note_kosync_off_server_wide(user_id, device) -> None:
         )
 
 
-def _put_not_behind_in_text(book_or_doc, new_progress, baseline_progress) -> bool:
+def _xpath_order_max_pct_delta() -> float:
+    """How far apart two percentages may be for text order to overturn them."""
+    try:
+        return float(os.getenv("KOSYNC_XPATH_ORDER_MAX_PCT_DELTA", "0.10"))
+    except ValueError:
+        logger.warning(
+            "Invalid KOSYNC_XPATH_ORDER_MAX_PCT_DELTA=%r; using default",
+            os.getenv("KOSYNC_XPATH_ORDER_MAX_PCT_DELTA"),
+            exc_info=True,
+        )
+        return 0.10
+
+
+def _xpointer_block(xpointer: str) -> tuple[str, bool]:
+    """(block path, True when the pointer is at the block's start) for a KOReader XPointer."""
+    m = re.fullmatch(r"(.*?)(?:/text\(\)(?:\[\d+\])?)?\.(\d+)", xpointer)
+    if not m:
+        return xpointer, True
+    return m.group(1), int(m.group(2)) == 0
+
+
+def _put_not_behind_in_text(doc_hash, book_or_doc, new_progress, baseline_progress,
+                            new_pct: float, baseline_pct: float) -> bool:
     """True when a pushed XPointer sits at or after the stored one in the book's text.
 
     Percentages are each reader's own scale (KOReader pages, Readest locations,
     BookBridge's normalized timeline), so a reader that moved forward can report a lower
-    percentage than the stored position. When both positions are XPointers in a local
-    EPUB, their order in the text decides instead. Any doubt keeps the percentage rule.
+    percentage than the stored position. Under the same rules as the GET-side
+    comparison (KOSYNC_XPATH_ORDER_ENABLED, the percentage-gap bound, and the
+    document's file being the book's own file), their order in the text decides
+    instead. Any doubt keeps the percentage rule.
     """
     try:
+        if not env_truthy("KOSYNC_XPATH_ORDER_ENABLED"):
+            return False
         if not (isinstance(new_progress, str) and new_progress.startswith("/")
                 and isinstance(baseline_progress, str) and baseline_progress.startswith("/")):
+            return False
+        if abs(baseline_pct - new_pct) > _xpath_order_max_pct_delta():
+            return False
+        # A block-start baseline (BookBridge writes those) stands for anywhere in the
+        # block, so a push inside that block is not provably ahead of it.
+        base_block, base_is_start = _xpointer_block(baseline_progress)
+        new_block, _ = _xpointer_block(new_progress)
+        if base_is_start and (new_block == base_block or new_block.startswith(base_block + "/")):
+            return False
+        if _database_service is None or _container is None:
             return False
         book = book_or_doc
         if book is not None and not getattr(book, "ebook_filename", None):
             linked = getattr(book_or_doc, "linked_abs_id", None)
-            book = _database_service.get_book(linked) if linked and _database_service else None
-        filename = book and (getattr(book, "original_ebook_filename", None) or getattr(book, "ebook_filename", None))
-        if not filename or _container is None:
+            book = _database_service.get_book(linked) if linked else None
+        if book is None or is_cbz_book(book):
+            return False
+        # The pushed XPointer belongs to this hash's file. Only resolve when that file
+        # is the book's own, so a different EPUB layout cannot reverse the order.
+        document = _database_service.get_kosync_document(doc_hash)
+        filename = str(getattr(document, "filename", "") or "").strip() if document else ""
+        book_files = {
+            str(getattr(book, "ebook_filename", "") or "").strip(),
+            str(getattr(book, "original_ebook_filename", "") or "").strip(),
+        }
+        if not filename or filename not in book_files:
             return False
         parser = _container.ebook_parser()
         new_index = parser.resolve_xpath_to_index(filename, new_progress)
@@ -2652,7 +2697,8 @@ def kosync_put_progress():
     ):
         new_pct = float(percentage)
         if new_pct < baseline_pct - 0.0001 and _put_not_behind_in_text(
-            put_book or observation_doc, progress, getattr(baseline, "progress", None)
+            doc_hash, put_book or observation_doc, progress, getattr(baseline, "progress", None),
+            new_pct, baseline_pct,
         ):
             logger.info(
                 "KOSync: Accepting progress from '%s' for doc %s (%.2f%% vs stored %.2f%%): "
@@ -5147,15 +5193,7 @@ def _book_states_response(doc_id, book):
         # a scale artifact and the resolved text order is the better signal. A
         # large gap is more likely real movement or a mis-resolved XPath, where
         # the percentage is safer — so bound how much the comparison may overturn.
-        try:
-            pct_delta_bound = float(os.getenv("KOSYNC_XPATH_ORDER_MAX_PCT_DELTA", "0.10"))
-        except ValueError:
-            logger.warning(
-                "Invalid KOSYNC_XPATH_ORDER_MAX_PCT_DELTA=%r; using default",
-                os.getenv("KOSYNC_XPATH_ORDER_MAX_PCT_DELTA"),
-                exc_info=True,
-            )
-            pct_delta_bound = 0.10
+        pct_delta_bound = _xpath_order_max_pct_delta()
         within_pct_bound = abs(sibling_pct - synced_pct) <= pct_delta_bound
 
         if (
