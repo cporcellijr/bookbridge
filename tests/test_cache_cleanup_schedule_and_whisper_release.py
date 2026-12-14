@@ -171,7 +171,7 @@ class TestLocalWhisperProviderRelease(unittest.TestCase):
                 smil_extractor=Mock(),
                 polisher=Mock(),
             )
-            fake_chunk = data_dir / "audio_cache" / "book-1" / "part_000.wav"
+            fake_chunk = data_dir / "audio_cache" / "whisper-release-book" / "part_000.wav"
             fake_chunk.parent.mkdir(parents=True, exist_ok=True)
             fake_chunk.write_bytes(b"RIFF0000WAVE")
 
@@ -189,7 +189,7 @@ class TestLocalWhisperProviderRelease(unittest.TestCase):
                  patch.object(transcriber, "get_audio_duration", return_value=10.0), \
                  patch.object(transcriber, "_check_audio_coverage", return_value=None), \
                  patch.object(transcriber, "_prune_audio_cache", return_value=True):
-                result = transcriber.process_audio("book-1", [{"stream_url": "http://x/1.m4b"}])
+                result = transcriber.process_audio("whisper-release-book", [{"stream_url": "http://x/1.m4b"}])
 
             self.assertEqual(len(result), 1)
             ok_provider.release.assert_called_once_with()
