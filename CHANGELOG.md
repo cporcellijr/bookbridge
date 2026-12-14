@@ -34,6 +34,12 @@ All notable changes to BookBridge will be documented in this file.
 
 ### Fixed
 
+- **Signing out signs that browser out for good.** Before, a copy of the dashboard's sign-in cookie kept working after you signed out. Now signing out ends that browser's session on the server; your other devices stay signed in. Everyone signs in once after updating.
+
+- **Sign-in limits hold up against bursts of guesses.** The KOReader sync sign-in and the dashboard sign-in now count each attempt before checking it, so sending many guesses at once no longer gets past the five-a-minute limit. One address can try at most 10 different usernames in 15 minutes, and the dashboard no longer answers faster for usernames that don't exist. If the KOReader sync server sits behind a reverse proxy, set **Trusted proxy addresses** in the KOReader settings so each device is counted by its own address.
+
+- **The Goodreads signed-in browser helper no longer follows redirects**, so a helper address can't send BookBridge's requests on to another internal address.
+
 - **A reader that moved forward is no longer ignored because its percentage is lower.** KOReader, Readest and BookBridge each count percentages their own way, so a reader that read a little further could report a lower number and be told someone was ahead. With **Compare text positions when percentages disagree** on, BookBridge now checks where the new position is in the text and accepts it when it isn't behind. Contributed by [@alexjamesgodfrey](https://github.com/alexjamesgodfrey) in #689.
 
 - **KOReader collections survive a Grimmory or Hardcover outage.** When Grimmory or Hardcover could not be read, Bridge Sync could move every book into an "Unsorted" collection for up to a day. Now your collections stay as they are until the service answers again. (#684)
