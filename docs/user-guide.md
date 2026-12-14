@@ -342,6 +342,8 @@ your audiobook sources for a partner, and takes one of three actions:
 - **Uncertain match** — saves a **Suggestion** for you to review. The book stays put.
 - **No usable candidate** — creates an **ebook-only** mapping and moves the book on.
 
+On the dashboard, a saved suggestion shows **Review** and **Dismiss**. **Review** opens Discover's Search tab with the watched ebook already chosen and lists every saved audiobook candidate in ranked order, with its similarity score and where it comes from. A similarity score is not a confirmed match. Candidates with the same title show their subtitle and series number, and when other volumes were ruled out the list says so. With more than one candidate you have to choose one; any saved candidate can be approved, and the match stays tied to your watched ebook. Approving clears only the suggestion it came from. With **Let the AI decide close calls between candidates** on, the AI's pick on a close call is marked **AI pick** and listed first; it never pairs books by itself.
+
 Each book is only reconsidered once per rescan window (24 hours by default), so a book
 that stays in the collection is not reworked on every poll. Turn this on per service in
 **Settings → Services**.

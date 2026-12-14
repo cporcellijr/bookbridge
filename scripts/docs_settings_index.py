@@ -37,6 +37,8 @@ GROUPS = {
     "Read-along EPUB 3 generation": "BookOrbit",
     "Kavita": "Kavita",
     "BookFusion": "BookFusion",
+    "Stock Kindle (Send-to-Kindle documents; each reader connects their own Amazon device)": "Kindle",
+    "(the device credentials are per-user only, written by the connect flow: see CONNECT_MANAGED_KEYS)": "Kindle",
     "CWA (Calibre-Web Automated)": "Calibre-Web Automated",
     "Readest annotation sync (account is per-user; these are global engine defaults)": "Readest",
     "Progress Tracker": "Hardcover",

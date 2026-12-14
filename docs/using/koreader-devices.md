@@ -84,7 +84,7 @@ Both directions need the book's alignment map, and a copy is never copied back.
 ## Collections and delivery
 
 - **Settings → Library → Sync library now** in the plugin downloads your matched books to the device. They arrive identical to the library copy, so they link to BookBridge by themselves.
-- **KOReader Collections** (My Integrations) turns your Grimmory shelves, Hardcover lists or Calibre custom columns into KOReader collections. See [KOReader collections](../apps/koreader.md#koreader-collections-optional).
+- **KOReader Collections** (My Integrations) turns your Grimmory shelves, Hardcover lists or Calibre custom columns into KOReader collections. Books Calibre sent over Wi-Fi and books you copied yourself that KOReader has opened join their collections too, with **Get books from BookBridge** on or off, once **Stats & status** runs (Bridge Sync 0.9.31). A collection you delete or change on the device is put back at the next sync. See [KOReader collections](../apps/koreader.md#koreader-collections-optional).
 - **Only download books on these Grimmory shelves** (My Integrations) limits which books **Sync library now** puts on the device. Leave it blank for all of them.
 
 ??? info "When two devices disagree about your position"

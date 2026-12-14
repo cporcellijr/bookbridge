@@ -33,6 +33,8 @@ How soon progress is posted is under **Settings → Reading & Sync → Posting t
 
 Then **Save integrations**.
 
+**Choosing an edition.** On a book's page, linking Hardcover opens **Select Edition**. Each edition shows its title, language and publisher when Hardcover supplies them, and the most tracked editions come first. Your linked edition stays selected in that order. If it is unavailable, choose an edition before pressing **Link Book**.
+
 ??? info "Other options"
     - BookBridge uses the edition on your current Hardcover read or shelf to calculate pages or listening time. If Hardcover has no edition selected, BookBridge uses the edition linked on the book's page in BookBridge.
     - **Grimmory shelves to Hardcover lists** (My Integrations, with defaults on the Settings card) adds each matched

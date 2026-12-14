@@ -64,6 +64,15 @@ maps can be rebuilt from existing wordTimeline data without running Whisper agai
 Use the isolated excerpt comparison first; do not clear the whole library's cache
 just to evaluate this change.
 
+## Japanese and Chinese books
+
+Read-along EPUBs and transcribed audiobooks in Japanese or Chinese pass read-along validation and get a word-anchored alignment map, instead of falling back to transcription or a rough estimate.
+
+- Ruby annotations (furigana) are left out of the book text.
+- Slower narration is fitted chapter by chapter.
+- Sentences split at Japanese and Chinese punctuation.
+- Discover matches Japanese titles and author names written with or without spaces, and reads volume marks such as 第2巻, 上/下 and (3). Library search finds Japanese and Chinese titles from part of the title, with or without spaces.
+
 ## Optional MMS backend (non-English books)
 
 Forced alignment defaults to QuartzNet, which needs no build and runs on the CPU in
