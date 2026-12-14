@@ -854,7 +854,6 @@ Found under **Settings → Reading & Sync**, except the two job-retry rows, whic
 | Sync every (minutes) | `SYNC_PERIOD_MINS` | `5` | Main background sync interval. |
 | Smallest audio move that counts (seconds) | `SYNC_DELTA_ABS_SECONDS` | `60` | Minimum ABS timestamp change before it counts as real movement. |
 | Smallest ebook move that counts (%) | `SYNC_DELTA_KOSYNC_PERCENT` | `0.5` | Minimum ebook percentage change before it counts as real movement. |
-| Min Ebook Change (Words) | `SYNC_DELTA_KOSYNC_WORDS` | `400` | Extra guardrail for ebook movement. |
 | Treat apps this close as already in step (%) | `SYNC_DELTA_BETWEEN_CLIENTS_PERCENT` | `0.5` | Minimum gap between clients before propagation begins. |
 | Text matching strictness (0–100) | `FUZZY_MATCH_THRESHOLD` | `80` | Matching threshold used by several book and text lookups. |
 | Retry a failed job up to (times) | `JOB_MAX_RETRIES` | `5` | Retry count for failed background jobs. |
@@ -1254,7 +1253,6 @@ settings read only at startup, which restart the app when saved in Settings.
 | [`SYNC_DELTA_ABS_SECONDS`](#sync-tuning) | `60` | server | yes |
 | [`SYNC_DELTA_KOSYNC_PERCENT`](#sync-tuning) | `0.5` | server | yes |
 | [`SYNC_DELTA_BETWEEN_CLIENTS_PERCENT`](#sync-tuning) | `0.5` | server | yes |
-| [`SYNC_DELTA_KOSYNC_WORDS`](#sync-tuning) | `400` | server |  |
 | `SYNC_FRESHNESS_GUARDS` | `true` | server |  |
 | `SYNC_COMPLETION_PROPAGATION` | `false` | server default; each reader can override |  |
 | `SYNC_COMPLETION_THRESHOLD` | `99` | server |  |

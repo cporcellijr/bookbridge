@@ -264,7 +264,6 @@ def inject_global_vars():
             'SYNC_DELTA_ABS_SECONDS': '60',
             'SYNC_DELTA_KOSYNC_PERCENT': '0.5',
             'SYNC_DELTA_BETWEEN_CLIENTS_PERCENT': '0.5',
-            'SYNC_DELTA_KOSYNC_WORDS': '400',
             'FUZZY_MATCH_THRESHOLD': '80',
             'WHISPER_MODEL': 'tiny',
             'JOB_MAX_RETRIES': '5',
