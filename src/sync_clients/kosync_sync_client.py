@@ -295,7 +295,7 @@ class KoSyncSyncClient(SyncClient):
                 if not full_text:
                     return None
                 target = int((len(full_text) - 1) * max(0.0, min(1.0, float(pct))))
-            word_xpath = self.ebook_parser.get_perfect_ko_xpath(epub, int(target))
+            word_xpath = self.ebook_parser.get_perfect_ko_xpath(epub, int(target), word_level=True)
             m = re.fullmatch(r"(.+)/text\(\)\.(\d+)", word_xpath or "")
             if not m or int(m.group(2)) == 0:
                 return None

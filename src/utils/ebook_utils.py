@@ -1988,11 +1988,13 @@ class EbookParser:
             logger.error(f"Error generating sentence-level KOReader XPath: {e}", exc_info=True)
             return None
 
-    def get_perfect_ko_xpath(self, filename, position=0) -> Optional[str]:
+    def get_perfect_ko_xpath(self, filename, position=0, word_level: bool = False) -> Optional[str]:
         """
         Generate KOReader XPath for a specific character position in the book.
         Uses BeautifulSoup (Engine A) to perfectly align with the text extraction,
         eliminating parser drift compared to the old LXML offset logic.
+        ``word_level`` points at the word inside the block instead of its start
+        (KOSYNC_WORD_LEVEL_XPATH; only the KoSync writer asks for it).
         """
         try:
             # Get full text and spine mapping
@@ -2006,13 +2008,15 @@ class EbookParser:
             return self._compute_xpath_at_position(
                 filename, position,
                 book_path=book_path, full_text=full_text, spine_map=spine_map,
+                word_level=word_level,
             )
         except Exception as e:
             logger.error(f"❌ Error generating KOReader XPath: {e}", exc_info=True)
             return None
 
     def _compute_xpath_at_position(self, filename, position,
-                                    book_path=None, full_text=None, spine_map=None) -> Optional[str]:
+                                    book_path=None, full_text=None, spine_map=None,
+                                    word_level: bool = False) -> Optional[str]:
         """Core xpath computation shared by get_perfect_ko_xpath and
         get_locator_from_char_offset.
 
@@ -2141,7 +2145,7 @@ class EbookParser:
                 return False
 
             if _walk_canonical_anchor(tree) and matched_el is not None:
-                if matched_text is not None:
+                if word_level and matched_text is not None:
                     owner, carrier, is_tail = matched_text
                     word_xpath = self._build_word_offset_xpath(
                         owner, carrier, is_tail, search_text, offset_in_string,
