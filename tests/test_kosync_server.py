@@ -2925,6 +2925,21 @@ class TestKosyncEndpoints(unittest.TestCase):
         data = get_response.get_json()
         self.assertAlmostEqual(data['percentage'], 0.50)
 
+    def test_furthest_wins_accepts_lower_percentage_that_is_forward_in_the_text(self):
+        """Readers use different percentage scales; text order decides when it can."""
+        self.client.put('/syncs/progress', headers=self.auth_headers, json={
+            'document': 'q' * 32, 'percentage': 0.8811, 'progress': '/body/p[28]/text().1100',
+            'device': 'Kindle', 'device_id': 'K1'})
+        from src.api import kosync_server
+        with patch.object(kosync_server, '_put_not_behind_in_text', return_value=True) as order:
+            response = self.client.put('/syncs/progress', headers=self.auth_headers, json={
+                'document': 'q' * 32, 'percentage': 0.8803, 'progress': '/body/p[28]/text().1197',
+                'device': 'Readest', 'device_id': 'R1'})
+        self.assertEqual(response.status_code, 200)
+        order.assert_called()
+        data = self.client.get('/syncs/progress/' + 'q' * 32, headers=self.auth_headers).get_json()
+        self.assertEqual(data['progress'], '/body/p[28]/text().1197')
+
     def test_furthest_wins_allows_equal(self):
         """Test that equal progress values are accepted (not rejected as backwards)."""
         # First PUT at 50%
