@@ -35,6 +35,8 @@ All notable changes to BookBridge will be documented in this file.
 ### Fixed
 
 - **No error every sync from a KOSync server that answers with a list.** Some third-party sync servers answer an unknown book with an empty list. BookBridge logged "Error fetching KoSync progress" for it on every sync; it now treats that answer as no saved position.
+- **EPUBs whose contents page has no list open again.** An EPUB whose table of contents had a heading but no list of entries could not be read at all, so it could not be synced or aligned. It now opens normally.
+- **No false warning about the Audiobookshelf collection.** When Audiobookshelf answered that a book was already in the collection, BookBridge warned on every sync that the book could not be added. It now counts the book as present.
 - **A failed read-along audio split says why.** The error now includes ffmpeg's own message, such as a full disk, not just its exit code.
 - **Audiobookshelf EPUBs can be added in ebook-only mode.** BookBridge now downloads the selected EPUB even when the Audiobookshelf item has no audio. (#691)
 

@@ -1591,6 +1591,8 @@ class ABSClient:
                 r_add = self.session.post(add_url, json={"id": item_id}, timeout=self.timeout)
                 if r_add.status_code in [200, 201, 204]:
                     added += 1
+                elif r_add.status_code == 400 and (r_add.text or "").strip() == "Book already in collection":
+                    continue
                 else:
                     refused.append(
                         f"{item_id}: add returned {r_add.status_code} - {sanitize_log_data(r_add.text)}"

@@ -55,21 +55,22 @@ LINKABLE_EBOOK_EXTENSIONS = frozenset({'.epub', *COMIC_EBOOK_EXTENSIONS})
 
 
 class _TolerantEpubReader(epub.EpubReader):
-    """EpubReader that survives EPUB3 nav documents lacking a toc nav."""
+    """EpubReader that survives EPUB3 nav documents lacking a toc nav or its list."""
 
     def _parse_nav(self, *args, **kwargs):
         try:
             return super()._parse_nav(*args, **kwargs)
-        except IndexError:
-            # nav doc without a toc/page-list nav; the TOC is not needed by our readers
+        except (IndexError, AttributeError):
+            # nav doc without a toc/page-list nav (IndexError) or without its <ol> (AttributeError);
+            # the TOC is not needed by our readers
             return None
 
 
 def _read_epub(path: str) -> epub.EpubBook:
-    """``epub.read_epub``, retried with the tolerant reader on a nav doc without a toc nav."""
+    """``epub.read_epub``, retried with the tolerant reader on a nav doc without a toc nav or list."""
     try:
         return epub.read_epub(path)
-    except IndexError:
+    except (IndexError, AttributeError):
         reader = _TolerantEpubReader(path, None)
         book = reader.load()
         reader.process()
