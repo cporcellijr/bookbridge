@@ -41,6 +41,7 @@ from src.sync_clients.kavita_sync_client import KavitaSyncClient
 from src.sync_clients.storyteller_sync_client import StorytellerSyncClient
 from src.sync_clients.booklore_sync_client import BookloreSyncClient
 from src.sync_clients.bookfusion_sync_client import BookFusionSyncClient
+from src.sync_clients.kindle_sync_client import KindleSyncClient
 from src.sync_clients.booklore_audio_sync_client import BookLoreAudioSyncClient
 from src.sync_clients.bookorbit_sync_client import BookOrbitSyncClient
 from src.sync_clients.bookorbit_audio_sync_client import BookOrbitAudioSyncClient
@@ -181,6 +182,7 @@ class UserClientRegistry:
             "Storyteller": StorytellerSyncClient(storyteller_client, ep, db),
             "BookLore": BookloreSyncClient(booklore_client, ep),
             "BookFusion": BookFusionSyncClient(bookfusion_client, ep, database_service=db, user_id=user_id),
+            "Kindle": KindleSyncClient(ep, database_service=db, user_id=user_id),
             "BookLoreAudio": BookLoreAudioSyncClient(booklore_client, ep, alignment_service=align, database_service=db, user_id=user_id),
             "BookOrbit": BookOrbitSyncClient(bookorbit_client, ep, database_service=db, user_id=user_id),
             "BookOrbitAudio": BookOrbitAudioSyncClient(bookorbit_client, ep, alignment_service=align, database_service=db, user_id=user_id),

@@ -7,6 +7,7 @@ from collections import defaultdict
 from typing import Any, Callable, Iterable, Optional
 
 from src.services.ebook_discovery import (
+    PairedEbooks,
     _ignored_identity_index,
     _legacy_basename,
     _mapped_identity_index,
@@ -228,6 +229,7 @@ def project_suggestions(
     scan_cache_payload: Optional[dict] = None,
     ebook_snapshot: Optional[dict] = None,
     mapped_books: Iterable[Any] = (),
+    paired_ebooks: Optional[PairedEbooks] = None,
     queue: Iterable[dict] = (),
     ignored_pair_keys: Iterable[str] = (),
     ebook_ignored: Optional[dict] = None,
@@ -252,6 +254,7 @@ def project_suggestions(
         cached = payload.get("scan_cache_by_abs")
         cached = cached if isinstance(cached, dict) else {}
         mapped_audio = _pair_mapped_keys(mapped_books)
+        paired_ebooks = paired_ebooks or PairedEbooks(mapped_books)
         ignored_audio = {str(value).strip() for value in (ignored_pair_keys or ())}
         queued_audio = {
             str(_field(item, "bridge_key") or _field(item, "abs_id") or "").strip()
@@ -263,6 +266,9 @@ def project_suggestions(
                 continue
             bridge_key = str(suggestion.get("bridge_key") or suggestion.get("abs_id") or cache_key).strip()
             if not bridge_key or bridge_key in mapped_audio or bridge_key in ignored_audio:
+                continue
+            suggestion = paired_ebooks.filter_suggestion(suggestion)
+            if suggestion is None:
                 continue
             reason = bulk_block(suggestion)
             queued = bridge_key in queued_audio

@@ -13,6 +13,7 @@
                 'Storyteller': 'STORYTELLER_ENABLED',
                 'Grimmory': 'BOOKLORE_ENABLED',
                 'BookFusion': 'BOOKFUSION_ENABLED',
+                'Kindle': 'KINDLE_ENABLED',
                 'BookOrbit': 'BOOKORBIT_ENABLED',
                 'Kavita': 'KAVITA_ENABLED',
                 'Readest': 'READEST_ENABLED',
@@ -73,6 +74,7 @@
                 'Storyteller': 'STORYTELLER_ENABLED',
                 'Grimmory': 'BOOKLORE_ENABLED',
                 'BookFusion': 'BOOKFUSION_ENABLED',
+                'Kindle': 'KINDLE_ENABLED',
                 'BookOrbit': 'BOOKORBIT_ENABLED',
                 'Kavita': 'KAVITA_ENABLED',
                 'Readest': 'READEST_ENABLED',
@@ -194,7 +196,7 @@
                 </div>
                 {% endif %}
                 {% for key, label, ftype in fields %}
-                    {% if key == gate_key %}
+                    {% if key == gate_key or key == 'KINDLE_SEND_ON_MATCH' %}
                     {% elif ftype == 'bool' %}
                     <div class="toggle-row">
                         <input type="checkbox" id="{{ key }}" name="{{ key }}"
@@ -240,18 +242,18 @@
                     </select>
                     <button type="button" class="test-btn" onclick="loadScanLibraries(this)">{{ _('Find accessible BookOrbit libraries') }}</button>
                     <div class="help-text">{{ _('Select the BookOrbit library that already receives Shelfmark audiobooks. Bridge will scan it after delivery completes.') }}</div>
-                    {% elif key in ['ABS_LIBRARY_ID', 'BOOKLORE_LIBRARY_ID'] %}
+                    {% elif key in ['ABS_LIBRARY_ID', 'BOOKLORE_LIBRARY_ID', 'BOOKORBIT_LIBRARY_ID'] %}
                     <label for="{{ key }}">{{ _(label) }}</label>
                     <div style="display:flex; gap:8px; margin-bottom:14px;">
                         <input type="text" id="{{ key }}" name="{{ key }}" value="{{ creds.get(key, '') }}" autocomplete="off"
                             style="margin-bottom:0; flex:1;"
                             placeholder="{% if allow_master_fallback and master.get(key) %}{{ _('inherits master: %(value)s', value=master.get(key)) }}{% else %}{{ _('not set') }}{% endif %}">
                         <button type="button" class="test-btn" style="white-space:nowrap;"
-                            onclick="findLibraries(this, '{{ 'abs' if key == 'ABS_LIBRARY_ID' else 'booklore' }}', '{{ key }}')"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#search"></use></svg> {{ _('Find IDs') }}</button>
+                            onclick="findLibraries(this, {{ ('abs' if key == 'ABS_LIBRARY_ID' else 'bookorbit' if key == 'BOOKORBIT_LIBRARY_ID' else 'booklore')|tojson|forceescape }}, {{ key|tojson|forceescape }})"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#search"></use></svg> {{ _('Find IDs') }}</button>
                     </div>
                     <select id="{{ key }}_picker"
                         style="display:none; width:100%; margin-bottom:14px; padding:10px 12px; background:#0e0e0e; border:1px solid #2c2c2c; border-radius:8px; color:#fff; font-size:14px;"
-                        onchange="if(this.value){document.getElementById('{{ key }}').value=this.value;}">
+                        onchange="{% if key == 'BOOKORBIT_LIBRARY_ID' %}if(this.value){const field=document.getElementById({{ key|tojson|forceescape }}); const ids=field.value.split(',').map(v=>v.trim()).filter(Boolean); if(!ids.includes(this.value)) ids.push(this.value); field.value=ids.join(', '); this.value=''; field.dispatchEvent(new Event('input', {bubbles:true}));}{% else %}if(this.value){document.getElementById({{ key|tojson|forceescape }}).value=this.value;}{% endif %}">
                         <option value="">{{ _('Select a library…') }}</option>
                     </select>
                     {% else %}

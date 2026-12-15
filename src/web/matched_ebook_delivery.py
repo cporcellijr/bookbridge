@@ -115,7 +115,7 @@ def _reconcile_aligned_shelf():
         )
 
 
-def _shelve_matched_ebook(shelf_filename, ebook_source=None, ebook_source_id=None, book=None):
+def _shelve_matched_ebook(shelf_filename, ebook_source=None, ebook_source_id=None, book=None, *, strict_selection: bool = False):
     """Add a newly matched ebook to the Kobo shelf and clear it from the
     shelf-watch "Up Next" shelf, on whichever library hosts the ebook.
 
@@ -174,12 +174,16 @@ def _shelve_matched_ebook(shelf_filename, ebook_source=None, ebook_source_id=Non
 
     # Prefer the known BookOrbit book id (filenames like "Title - Author.epub"
     # don't reliably resolve via BookOrbit's title-based search).
-    use_id = (is_bookorbit or is_kavita) and ebook_source_id and hasattr(client, "add_book_id_to_shelf")
+    use_id = (is_bookorbit or is_kavita or strict_selection) and ebook_source_id and hasattr(client, "add_book_id_to_shelf")
+    if strict_selection and not use_id:
+        return
     try:
-        if use_id:
+        if use_id and not strict_selection:
             added = client.add_book_id_to_shelf(ebook_source_id, kobo_shelf)
         elif web.defer_shelf_add(web.database_service, book, web.get_current_user_id()):
             added = True
+        elif use_id:
+            added = client.add_book_id_to_shelf(ebook_source_id, kobo_shelf)
         else:
             added = client.add_to_shelf(shelf_filename, kobo_shelf)
     except Exception as e:
@@ -277,7 +281,7 @@ def _publish_saved_ebook_to_readest(book) -> None:
         web.logger.error("Readest publish failed for %s: %s", filename, e, exc_info=True)
 
 
-def _download_storyteller_artifact(storyteller_uuid, abs_title=None, *, original_ebook_filename=None):
+def _download_storyteller_artifact(storyteller_uuid, abs_title=None, *, original_ebook_filename=None, strict_selection: bool = False):
     """Resolve a Storyteller artifact path.
 
     When ``STORYTELLER_NO_EPUB_CACHE`` is enabled and an original EPUB can be
@@ -297,7 +301,7 @@ def _download_storyteller_artifact(storyteller_uuid, abs_title=None, *, original
     target_path = epub_cache / artifact_filename
 
     no_epub_cache = web.env_truthy("STORYTELLER_NO_EPUB_CACHE")
-    if no_epub_cache and original_ebook_filename:
+    if no_epub_cache and original_ebook_filename and not strict_selection:
         original_name = web.Path(str(original_ebook_filename)).name
         nocache_candidates = [epub_cache / original_name]
         try:
@@ -328,12 +332,19 @@ def _download_storyteller_artifact(storyteller_uuid, abs_title=None, *, original
 
     downloaded = False
     try:
-        downloaded = web.uc().storyteller_client.download_slim_book(storyteller_uuid, target_path)
+        clients = web._scan_user_clients() if strict_selection else web.uc()
+        downloaded = clients.storyteller_client.download_slim_book(
+            storyteller_uuid, target_path, **({"allow_local_fallback": False} if strict_selection else {}),
+        )
     except Exception as dl_err:
         web.logger.warning(f"Storyteller API download failed for '{storyteller_uuid}': {dl_err}", exc_info=True)
 
     if downloaded:
         return artifact_filename, target_path
+
+    # A UUID alone does not establish this reader's current access.
+    if strict_selection:
+        return None, None
 
     if target_path.exists():
         # This uuid's own earlier artifact (downloads are staged and swapped in, so

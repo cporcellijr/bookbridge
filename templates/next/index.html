@@ -61,11 +61,11 @@
     </section>
     {% if suggestions %}<section id="suggestions-section" class="matches-banner" hidden>
         <div id="suggestions-content" class="suggestions-content"><div class="matches-list">
-            {% for suggestion in suggestions %}<article class="match-item" id="suggestion-{{ suggestion.source_id }}">
+            {% for suggestion in suggestions %}<article class="match-item" id="suggestion-{{ suggestion.action_source_id }}">
                 <div><strong>{{ suggestion.title }}</strong><small>{{ suggestion.author }}</small></div>
                 <span>{{ ngettext('Found %(num)s potential match', 'Found %(num)s potential matches', suggestion.audiobook_count) }}</span>
-                <a class="btn" href="{{ url_for('suggestions', tab='search', q=suggestion.title, review=suggestion.source_id) if suggestion.origin in ('shelf_watch', 'reading_watch') else url_for('suggestions', tab='search', q=suggestion.title) }}">{{ _('Review') }}</a>
-                <button class="btn" type="button" onclick="dismissSuggestion(event, {{ suggestion.source_id|tojson|forceescape }})">{{ _('Dismiss') }}</button>
+                <a class="btn" href="{{ url_for('suggestions', tab='search', q=suggestion.title, review=suggestion.action_source_id) if suggestion.origin in ('shelf_watch', 'reading_watch') else url_for('suggestions', tab='search', q=suggestion.title) }}">{{ _('Review') }}</a>
+                <button class="btn" type="button" onclick="dismissSuggestion(event, {{ suggestion.action_source_id|tojson|forceescape }})">{{ _('Dismiss') }}</button>
             </article>{% endfor %}
         </div></div>
     </section>{% endif %}

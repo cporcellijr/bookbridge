@@ -6,12 +6,12 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from src.db.models import AudioBookmarkLink, Book, KoreaderAnnotation, State
+from src.db.models import AudioBookmarkLink, Book, KoreaderAnnotation, KosyncDocument, State
 from src.services.alignment_service import AlignmentService
 from src.services.audio_bookmark_sync import AudioBookmarkSync, abs_bookmark_id
 from src.services.hardcover_annotation_sync import HardcoverAnnotationSync
 from src.services.highlight_audio_bookmark_sync import (
-    HighlightAudioBookmarkSync, bookmark_client_id, bookmark_title, locate_quote,
+    HighlightAudioBookmarkSync, bookmark_client_id, bookmark_title, locate_quote, locate_unique_quote,
 )
 from src.utils.audio_bookmark_sources import AUDIO_BOOKMARK_SOURCES
 from src.utils.sentence_range import sentence_range
@@ -235,6 +235,80 @@ class TestReverseBookOrbit(Phase2Case):
             self.assertFalse(self.run_rev())
             self.parser.extract_text_and_map.assert_not_called()
             self.assertEqual(FakeBO.created, [])
+
+    def test_highlight_under_a_linked_copy_hash_is_exported(self):
+        # Discussion #654: BookOrbit stored the highlight under its rewritten file's hash, a
+        # linked copy of the book, and the export only read the primary hash.
+        copy = "e" * 32
+        self.db.save_kosync_document(KosyncDocument(copy, linked_abs_id="b1", user_id=self.user.id))
+        self.add_highlight(copy)
+        self.assertTrue(self.run_rev())
+        row = self.reader_rows(copy)[0]
+        self.assertEqual([c[:2] for c in FakeBO.created],
+                         [("77", bookmark_client_id(self.user.id, copy, row.ann_key))])
+        self.assertEqual(self.links("bookorbit", "77", "ebook_to_audio")[0]["doc_md5"], copy)
+        FakeBO.bookmarks = [{"id": FakeBO.created[0][1]}]
+        self.run_rev()
+        self.assertEqual(len(FakeBO.created), 1)
+
+    def test_highlight_carried_under_two_hashes_gets_one_bookmark(self):
+        copy = "e" * 32
+        self.db.save_kosync_document(KosyncDocument(copy, linked_abs_id="b1", user_id=self.user.id))
+        self.add_highlight(DOC)
+        self.add_highlight(copy)
+        self.assertEqual(self.reader_rows(DOC)[0].ann_key, self.reader_rows(copy)[0].ann_key)
+        self.assertTrue(self.run_rev())
+        self.assertEqual(len(FakeBO.created), 1)
+        first_doc = self.links("bookorbit", "77", "ebook_to_audio")[0]["doc_md5"]
+        FakeBO.bookmarks = [{"id": FakeBO.created[0][1]}]
+        self.run_rev()
+        self.assertEqual(len(FakeBO.created), 1)
+        self.assertEqual([lk["doc_md5"] for lk in self.links("bookorbit", "77", "ebook_to_audio")], [first_doc])
+
+    def _add_unresolvable_highlight(self, text):
+        # A read-along wraps sentences in spans, so its anchors name nodes the plain EPUB lacks.
+        self.db.exchange_koreader_annotations(self.user.id, "@bookorbit", [{
+            "hash": DOC, "keys": [], "keysComplete": False, "changes": [{
+                "datetime": "2026-12-01 09:00:00", "drawer": "lighten", "posFormat": "xpointer",
+                "pos0": "/body/DocFragment[2]/body/div/p[1]/span[7]/span[2]/text().0",
+                "pos1": "/body/DocFragment[2]/body/div/p[1]/span[7]/span[2]/text().9", "text": text}]}])
+
+    def test_unresolvable_anchor_is_placed_by_a_quote_found_once(self):
+        self._add_unresolvable_highlight("The café was quiet that evening, and nobody spoke.")
+        self.assertTrue(self.run_rev())
+        self.assertEqual(len(FakeBO.created), 1)
+        self.assertEqual(self.char_seen[0][1], self.full_text.index("The café"))
+
+    def test_unresolvable_anchor_with_a_repeated_quote_is_skipped(self):
+        from src.utils.logging_utils import get_persistent_condition_logger
+        get_persistent_condition_logger().reset()
+        self.addCleanup(get_persistent_condition_logger().reset)
+        self._add_unresolvable_highlight("the")
+        with self.assertLogs("src.services.highlight_audio_bookmark_sync", "INFO") as logs:
+            self.assertFalse(self.run_rev())
+        self.assertEqual(FakeBO.created, [])
+        self.assertIn("reason=highlight position not verified", logs.output[0])
+
+    def test_placeholder_map_says_why_the_book_is_skipped(self):
+        from src.utils.logging_utils import get_persistent_condition_logger
+        get_persistent_condition_logger().reset()
+        self.addCleanup(get_persistent_condition_logger().reset)
+        self.add_highlight(DOC)
+        self.map_methods["b1"] = "storyteller_linear"
+        with self.assertLogs("src.services.audio_bookmark_sync", "INFO") as logs:
+            self.assertFalse(self.run_rev())
+        self.assertEqual(FakeBO.created, [])
+        self.assertIn(f"🧭 Audio bookmarks skipped: user={self.user.id} book=b1 "
+                      "reason=placeholder alignment map (storyteller_linear)", logs.output[0])
+
+    def test_placeholder_map_is_not_reported_for_a_book_outside_the_pass(self):
+        from src.services.audio_bookmark_sync import ABS_PROVIDER, candidate_audio_books
+        from src.utils.logging_utils import get_persistent_condition_logger
+        get_persistent_condition_logger().reset()
+        self.addCleanup(get_persistent_condition_logger().reset)
+        self.map_methods["b1"] = "storyteller_linear"  # b1's audio is BookOrbit
+        with self.assertNoLogs("src.services.audio_bookmark_sync", "INFO"):
+            candidate_audio_books(self.db, self.user.id, (ABS_PROVIDER,))
 
     def test_second_cycle_does_not_post_again(self):
         self.add_highlight(DOC)
@@ -509,6 +583,16 @@ class TestLocateQuote(unittest.TestCase):
         text = "Chapter one.  The cat\nsat on the mat."
         self.assertEqual(locate_quote(text, 0, "The cat sat"), text.index("The"))
         self.assertIsNone(locate_quote(text, 0, "A dog barked"))
+
+    def test_unique_quote_needs_the_whole_quote_once_as_whole_words(self):
+        text = ("The cat sat on the old mat by the door. A dog\nbarked at the moon all night long. "
+                "The cat sat on the old mat by the door. Their education of the young was thorough.")
+        self.assertEqual(locate_unique_quote(text, "A dog barked at the moon all night"), text.index("A dog"))
+        self.assertIsNone(locate_unique_quote(text, "The cat sat on the old mat by the door"))
+        self.assertIsNone(locate_unique_quote(text, "A dog barked at the moon all night short"))
+        self.assertIsNone(locate_unique_quote(text, "cation of the young was thorough"))
+        self.assertIsNone(locate_unique_quote(text, "cat"))
+        self.assertIsNone(locate_unique_quote(text, "  "))
 
 
 class TestClients(unittest.TestCase):

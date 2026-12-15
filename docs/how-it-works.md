@@ -44,10 +44,11 @@ See [Supported apps](supported-apps.md) for what BookBridge syncs with each app:
 - **Split-port security** so the KOSync endpoint can be exposed separately from the dashboard.
 - **Smart conflict handling** with anti-regression guardrails, a deadband for tiny cross-format bounce-backs, and deliberate rewinds that stick once you continue from the new position.
 - **Highlight and note sync** for KOReader devices using the current Bridge Sync plugin, with optional Grimmory, BookOrbit, BookFusion, Readest, and Hardcover relay.
+- **Stock Kindle sync** (optional, per reader) for books sent with Send to Kindle, on Kindle e-readers and Kindle apps: reading position both ways, optional highlight and note sync, and sending books from your library to the Kindle. amazon.com accounts only. See [Kindle](apps/kindle.md).
 - **Book upload to Readest** (optional, per reader) that copies matched books, or just the
   ones you are currently reading, into your Readest cloud library and files them into a group.
 - **Rich locators** using timestamps, href/fragment data, XPath, and EPUB CFI where available.
-- **Built-in audio ↔ text alignment**: forced alignment matches each audiobook directly against its ebook and finds every chapter in the audio itself, running on the CPU in every image with no extra services required. Whisper transcription and EPUB SMIL timing data are the automatic fallback for books it can't follow. Other machines on your network can take books from the queue as [remote alignment workers](configuration.md#remote-alignment-workers-optional). Content-match protection catches wrong pairings, Alignment Health scores and restores maps, and Storyteller transcript assets remain a premium source when available.
+- **Built-in audio ↔ text alignment**: forced alignment matches each audiobook directly against its ebook and finds every chapter in the audio itself, running on the CPU in every image with no extra services required. Whisper transcription and EPUB SMIL timing data are the automatic fallback for books it can't follow. Japanese and Chinese read-along EPUBs and transcribed audiobooks get a word-anchored map too (see [Japanese and Chinese books](word-level-alignment.md#japanese-and-chinese-books)). Other machines on your network can take books from the queue as [remote alignment workers](configuration.md#remote-alignment-workers-optional). Content-match protection catches wrong pairings, Alignment Health scores and restores maps, and Storyteller transcript assets remain a premium source when available.
 - **Resumable jobs** for background processing and transcript work.
 
 ### Management Web UI
@@ -55,7 +56,7 @@ See [Supported apps](supported-apps.md) for what BookBridge syncs with each app:
 - **Multiple readers** with their own sign-in, their own service logins, and their own progress — each person sees only the books they are reading.
 - **Scripted reader setup** through an optional [admin API](configuration.md#admin-api-optional) for accounts and integrations.
 - **Listening stats without Audiobookshelf**, using retained BookBridge sessions for daily totals, the heatmap, recent sessions and yearly recap when your own ABS account is not configured.
-- **English or Russian interface**, chosen by each reader on the Account page.
+- **English or Russian interface** in both Classic and New, chosen by each reader on the Account page.
 - **A Job Queue page** showing waiting, processing and recently finished books, with staged work you can reorder.
 - **Self-service integrations** so each reader can manage their own usernames, passwords, tokens, API keys, and sync toggles from Account → My Integrations, while admins can still manage them centrally.
 - **Dashboard** for live sync status, reading session details, direct service links, source badges, author/series/format filters, richer sorting, optional one-card-per-series display, and a **Show position** excerpt of the text where you are currently synced.

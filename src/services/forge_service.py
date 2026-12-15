@@ -185,6 +185,7 @@ class ForgeService:
             kavita_client=getattr(client_bundle, "kavita_client", self.kavita_client),
             sync_clients=getattr(client_bundle, "sync_clients", self.sync_clients),
         )
+        worker._watch_user_id = getattr(client_bundle, "user_id", None)
         worker.active_tasks = self.active_tasks
         worker.lock = self.lock
         worker.readalong_epub_worker = self.readalong_epub_worker
@@ -193,6 +194,35 @@ class ForgeService:
         worker.ABS_API_TOKEN = getattr(worker.abs_client, "token", self.ABS_API_TOKEN)
         worker.ABS_API_URL = getattr(worker.abs_client, "base_url", self.ABS_API_URL)
         return worker
+
+    def _finish_watch_forge_approval(self, abs_id: str, book, job_id: int | None, shelf_filename: str) -> bool:
+        """Return whether this Forge job originated from an explicit watch approval.
+
+        Only that job and its reader may finish it. A later ordinary Forge job
+        on the same catalog pair must not inherit an old failed approval.
+        """
+        from src.web.shelf_watch_service import finish_watch_approval, watch_mapping_matches
+        rows = self.database_service.get_watch_forge_suggestions(abs_id)
+        if job_id is None:
+            return False
+        rows = [row for row in rows if row.origin_metadata['watch_forge'].get('watch_job_id') == job_id]
+        if not rows:
+            return False
+        from src.db.models import JOB_KIND_ALIGNMENT
+        latest = self.database_service.get_latest_job(abs_id, kind=JOB_KIND_ALIGNMENT)
+        if latest is None or latest.id != job_id:
+            return True
+        worker_uid = getattr(self, '_watch_user_id', None)
+        if worker_uid is None:
+            worker_uid = self.database_service._default_user_id()
+        for row in rows:
+            item = row.origin_metadata['watch_forge']
+            if (book and row.user_id == worker_uid
+                    and (book.user_id is None or book.user_id == worker_uid)
+                    and watch_mapping_matches(book, item)):
+                finish_watch_approval(self.database_service, row, item, book, worker_uid, self,
+                                      lambda matched: self._shelve_forged_ebook(matched, shelf_filename))
+        return True
 
     def _shelve_forged_ebook(self, book, shelf_filename: str) -> None:
         """Add the forged book's ebook to the Kobo shelf on whichever library
@@ -1700,6 +1730,9 @@ class ForgeService:
         in-flight/aligned book is never re-triggered)."""
         st_client = self.storyteller_client
         try:
+            from src.db.models import JOB_KIND_ALIGNMENT
+            forge_job = self.database_service.get_latest_job(abs_id, kind=JOB_KIND_ALIGNMENT)
+            forge_job_id = getattr(forge_job, 'id', None)
             # --- WAIT FOR COMPLETION ---
             MAX_WAIT = 3600
             POLL_INTERVAL = 30
@@ -2012,6 +2045,7 @@ class ForgeService:
                 logger.info(f"Auto-Forge: {transcript_source.upper()} alignment map stored for '{abs_id}'")
 
             # --- UPDATE DATABASE ---
+            saved_book = None
             book = self.database_service.get_book(abs_id)
             if book:
                 book.ebook_filename = target_filename
@@ -2052,7 +2086,7 @@ class ForgeService:
                     if source_id_key and text_item.get(source_id_key):
                         book.ebook_source = text_source
                         book.ebook_source_id = str(text_item.get(source_id_key))
-                self.database_service.save_book(book)
+                saved_book = self.database_service.save_book(book)
                 self._update_forge_match_job(abs_id, progress=1.0, last_error=None)
                 logger.info(f"✅ Auto-Forge: Book {abs_id} updated successfully!")
                 self._automatch_progress_trackers(book)
@@ -2072,11 +2106,14 @@ class ForgeService:
                     )
                 else:
                     abs_collection_name = user_setting("ABS_COLLECTION_NAME", "Synced with KOReader")
+                shelf_filename = original_filename if original_filename else target_filename
+                # Finalize only the explicit watch approval attached to this job.
+                # A normal Forge job retains its existing collection/shelf order.
+                handled_watch = self._finish_watch_forge_approval(abs_id, saved_book, forge_job_id, shelf_filename)
                 if not str(abs_id).startswith('booklore:'):
                     self.abs_client.add_to_collection(abs_id, abs_collection_name)
-
-                shelf_filename = original_filename if original_filename else target_filename
-                self._shelve_forged_ebook(book, shelf_filename)
+                if not handled_watch:
+                    self._shelve_forged_ebook(book, shelf_filename)
 
                 if self.storyteller_client:
                     if book_uuid and hasattr(self.storyteller_client, 'add_to_collection_by_uuid'):

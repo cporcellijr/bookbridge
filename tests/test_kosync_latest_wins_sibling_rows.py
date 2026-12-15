@@ -71,7 +71,7 @@ class TestLatestWinsSiblingRows(unittest.TestCase):
             p = patch.object(kosync_server, name, return_value=None)
             p.start()
             self.addCleanup(p.stop)
-        kosync_server._AUTH_FAILURES.clear()
+        kosync_server._AUTH_LIMITER.clear()
         self.user = self.db.get_user_by_username("julien") or self.db.create_user("julien", "pw", role="admin")
         self.db.set_user_credential(self.user.id, "KOSYNC_USER", "ju")
         self.db.set_user_credential(self.user.id, "KOSYNC_KEY", "key")

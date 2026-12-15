@@ -12,11 +12,15 @@ import os
 import threading
 import time
 from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING
 
 from src.services import observation_trail
 from src.utils.config_loader import env_truthy
 from src.utils.fixed_page_progress import coerce_page, is_cbz_book
 from src.utils.logging_utils import get_persistent_condition_logger
+
+if TYPE_CHECKING:
+    from src.sync_clients.kindle_sync_client import KindleSyncClient
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +38,7 @@ class ClientPoller:
         ('BookOrbitAudio', 'BOOKORBIT_AUDIO'),
         ('Kavita', 'KAVITA'),
         ('CWA', 'CWA_SYNC'),
+        ('Kindle', 'KINDLE'),
     ]
 
     def __init__(self, database_service, sync_manager, sync_clients_dict: dict,
@@ -67,6 +72,8 @@ class ClientPoller:
         self._recent_retry: dict = {}
         # When each book's recently-read row last moved: {(user_id, abs_id): time}
         self._recent_moved_at: dict = {}
+        self._kindle_last_check: dict[int, float] = {}
+        self.kindle_annotation_trigger = None
         self._running = False
         # Allow real user jumps through even inside self-write suppression windows.
         self._echo_tolerance = float(
@@ -85,6 +92,8 @@ class ClientPoller:
         "position",
         "match_index",
         "cfi",
+        "kindle_offset",
+        "kindle_doc",
     )
 
     @classmethod
@@ -154,6 +163,10 @@ class ClientPoller:
                 self._watch_bookorbit_recent()
             except Exception as e:
                 logger.debug(f"ClientPoller: BookOrbit recently-read check error: {e}")
+            try:
+                self._watch_kindle_account()
+            except Exception as e:
+                logger.debug(f"ClientPoller: Kindle account check error: {e}", exc_info=True)
             time.sleep(10)
 
     def stop(self) -> None:
@@ -176,9 +189,11 @@ class ClientPoller:
 
     def _get_interval(self, env_prefix: str, default: int = 300) -> int:
         try:
-            return int(os.environ.get(f'{env_prefix}_POLL_SECONDS', str(default)))
+            interval = int(os.environ.get(f'{env_prefix}_POLL_SECONDS', str(default)))
         except ValueError:
             return default
+        # Amazon's sidecar endpoint: never more than once a minute per linked book.
+        return max(interval, 60) if env_prefix == 'KINDLE' else interval
 
     def _is_settle_wait_enabled(self, client_name: str) -> bool:
         env_prefix = dict(self._POLLABLE).get(client_name)
@@ -432,6 +447,66 @@ class ClientPoller:
         self._recent_snapshot[user_id] = current
         return True
 
+    _KINDLE_HOT_INTERVAL = 30
+    _KINDLE_HOT_COUNT = 2
+
+    def _watch_kindle_account(self) -> None:
+        """Read the current Kindle books per connected reader."""
+        if not env_truthy('INSTANT_SYNC_ENABLED'):
+            return
+        conditions = get_persistent_condition_logger()
+        for user_id, sync_client in self._poll_targets('Kindle'):
+            if user_id is None:
+                continue
+            condition_key = f"kindle_account_watch_failed:{user_id}"
+            try:
+                ok = self._watch_kindle_account_for_user(user_id, sync_client)
+            except Exception as e:
+                logger.debug("ClientPoller: Kindle account check for user %s failed: %s",
+                             user_id, e, exc_info=True)
+                ok = False
+            if ok is True:
+                conditions.resolve(logger, condition_key,
+                                   "✅ Kindle account check works again for user %s", user_id)
+            elif ok is False:
+                conditions.warn(logger, condition_key,
+                                "⚠️ Kindle account check failed for user %s; Kindle changes "
+                                "wait for the scheduled sync", user_id)
+
+    def _watch_kindle_account_for_user(self, user_id: int, sync_client: "KindleSyncClient") -> bool | None:
+        """Poll at most two linked active books, ranked by this reader's state times."""
+        now = time.monotonic()
+        last = self._kindle_last_check.get(user_id)
+        if last is not None and now - last < self._KINDLE_HOT_INTERVAL:
+            return None
+        if sync_client._throttled():
+            return None
+        device = sync_client._device()
+        if device is None:
+            return None
+
+        # Charge the tick before selection, including failed attempts.
+        self._kindle_last_check[user_id] = now
+        linked = {link["abs_id"] for link in self._db.get_kindle_links(user_id, device["device_serial"])
+                  if link["status"] == "linked"}
+        books = [book for book in self._db.get_books_by_status('active') if book.abs_id in linked]
+        if not books:
+            return None
+        newest: dict[str, float] = {}
+        for state in self._db.get_all_states(user_id, abs_ids={book.abs_id for book in books}):
+            newest[state.abs_id] = max(newest.get(state.abs_id, 0.0), state.last_updated or 0.0)
+        books.sort(key=lambda book: (-newest.get(book.abs_id, 0.0), book.abs_id))
+        hot_books = books[:self._KINDLE_HOT_COUNT]
+        moved: set[str] = set()
+        self._poll_client_for_user(
+            'Kindle', sync_client, user_id, hot_books,
+            self._is_settle_wait_enabled('Kindle'), moved=moved,
+        )
+        trigger = self.kindle_annotation_trigger
+        if moved and trigger is not None:
+            threading.Thread(target=trigger, kwargs={'user_id': user_id}, daemon=True).start()
+        return True
+
     def _poll_client(self, client_name: str) -> None:
         """Poll this client for every target user (or globally) and trigger
         per-user sync on change."""
@@ -452,10 +527,29 @@ class ClientPoller:
             total_checked += self._poll_client_for_user(
                 client_name, sync_client, user_id, active_books, wait_for_settle
             )
+            if client_name == 'Kindle' and user_id is not None:
+                self._send_new_matches_to_kindle(user_id, sync_client)
 
         logger.debug(
             f"📡 {client_name} poll: checked {total_checked} across {len(targets)} target(s)"
         )
+
+    def _send_new_matches_to_kindle(self, user_id: int, sync_client) -> None:
+        """"Send new matches to my Kindle": send this reader's newly claimed books in the background."""
+        from src.services import kindle_discovery
+        from src.utils.user_context import reset_current_user_id, set_current_user_id
+
+        def run() -> None:
+            token = set_current_user_id(user_id)
+            try:
+                kindle_discovery.send_new_matches(self._db, sync_client.ebook_parser, user_id)
+            except Exception as e:
+                logger.debug(f"ClientPoller: Kindle new-match send failed for user {user_id}: {e}", exc_info=True)
+            finally:
+                reset_current_user_id(token)
+
+        # One send run per reader: a tick during a slow run returns at once.
+        threading.Thread(target=run, daemon=True).start()
 
     def _self_write_window(self, client_name: str) -> int:
         """Self-write lookback covering one full poll gap for this client.
@@ -490,7 +584,7 @@ class ClientPoller:
         return recent
 
     def _poll_client_for_user(self, client_name, sync_client, user_id, active_books, wait_for_settle,
-                              sync_unseen=(), failed=None, settle_ready=None) -> int:
+                              sync_unseen=(), failed=None, settle_ready=None, moved: set[str] | None = None) -> int:
         """Fetch current position for each active book for one user and trigger
         sync on change. Returns the number of books checked.
 
@@ -498,6 +592,7 @@ class ClientPoller:
         position syncs instead of only being cached. ``failed``: a set that collects
         abs_ids whose position could not be read. ``settle_ready``: when given, only
         these held books may be released as settled; the rest stay held.
+        ``moved``: when supplied, collects accepted movements after echo suppression.
         """
         if not sync_client or not sync_client.is_configured():
             return 0
@@ -536,6 +631,31 @@ class ClientPoller:
                 current_marker = self._state_fingerprint(current_state.current)
                 last_marker = self._last_known.get(cache_key)
                 last_pct = self._cached_pct(last_marker, fallback=current_pct)
+                last_binding = None
+                if isinstance(last_marker, tuple) and len(last_marker) == 3 and last_marker[0] == "state":
+                    last_binding = dict(last_marker[2]).get("kindle_doc")
+                current_binding = current_state.current.get("kindle_doc")
+                if (client_name == "Kindle" and current_state.follower_only
+                        and current_state.current.get("kindle_sent")
+                        and (last_marker is None or last_binding != current_binding)):
+                    # First readable position after opening a document BookBridge sent. This
+                    # schedules a fill-only cycle; it is not a reader movement observation.
+                    self._last_known[cache_key] = current_marker
+                    logger.info(
+                        "📡 Kindle poll: '%s' became readable after being sent; initializing its starting position",
+                        book.abs_title,
+                    )
+                    threading.Thread(
+                        target=self._sync_manager.sync_cycle,
+                        kwargs={'target_abs_id': book.abs_id, 'user_id': user_id},
+                        daemon=True,
+                    ).start()
+                    continue
+                if client_name == "Kindle" and last_marker is not None and last_binding != current_binding:
+                    self._last_known[cache_key] = current_marker
+                    logger.info("📡 Kindle poll: '%s' is linked to another Kindle document; its position is the "
+                                "starting point, not a move", book.abs_title)
+                    continue
                 marker_changed = self._state_changed(last_marker, current_marker, last_pct, current_pct)
                 echo_tolerance = self._echo_tolerance
                 if (is_cbz_book(book)
@@ -563,6 +683,8 @@ class ClientPoller:
                             f"📡 {client_name} poll: Ignoring self-triggered change for '{book.abs_title}'"
                         )
                     elif echo_verdict is False:
+                        if moved is not None and last_marker is not None:
+                            moved.add(book.abs_id)
                         self._trigger_or_defer_sync(
                             client_name, book, last_pct, current_pct,
                             wait_for_settle, during_suppression=True, user_id=user_id,
@@ -573,6 +695,8 @@ class ClientPoller:
                             recent_pct is not None
                             and abs(current_pct - recent_pct) > echo_tolerance
                         ):
+                            if moved is not None and last_marker is not None:
+                                moved.add(book.abs_id)
                             self._trigger_or_defer_sync(
                                 client_name, book, last_pct, current_pct,
                                 wait_for_settle, during_suppression=True, user_id=user_id,
@@ -582,6 +706,8 @@ class ClientPoller:
                                 f"📡 {client_name} poll: Ignoring self-triggered change for '{book.abs_title}'"
                             )
                     else:
+                        if moved is not None and last_marker is not None:
+                            moved.add(book.abs_id)
                         self._trigger_or_defer_sync(
                             client_name, book, last_pct, current_pct, wait_for_settle, user_id=user_id
                         )

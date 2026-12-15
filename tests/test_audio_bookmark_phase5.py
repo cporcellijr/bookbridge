@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from src.api import kosync_server
-from src.db.models import KoreaderAnnotation
+from src.db.models import KoreaderAnnotation, KosyncDocument
 from src.services.highlight_audio_bookmark_sync import bookmark_title
 from src.utils.sentence_range import sentence_range
 from tests.test_audio_bookmark_phase2 import REV_KEY, FakeBO, Phase2Case
@@ -166,6 +166,16 @@ class TestDogearToAudio(DogearCase):
         title, char = self.page_title()
         self.assertEqual(self.char_seen, [("b1", char, True)])
         self.assertEqual([c[3] for c in FakeBO.created], [title])
+
+    def test_dogear_from_a_linked_copy_is_not_placed_in_the_primary_epub(self):
+        copy = "e" * 32
+        self.db.save_kosync_document(KosyncDocument(copy, linked_abs_id="b1", user_id=self.user.id))
+        self.db.exchange_koreader_annotations(self.user.id, "kobo", [{
+            "hash": copy, "keys": [], "keysComplete": False, "pointsComplete": False,
+            "changes": [self.dogear()]}], points=True)
+        self.assertFalse(self.run_rev())
+        self.assertEqual(FakeBO.created, [])
+        self.assertEqual(self.char_seen, [])
 
     def test_title_stays_put_and_a_note_edit_updates(self):
         self.exchange("kobo", [self.dogear()])

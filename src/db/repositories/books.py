@@ -24,9 +24,11 @@ from ..models import (
     BookSyncMarker,
     UserBookFusionLink,
     UserBookOrbitLink,
+    UserKindleLink,
     KosyncUserProgress,
 )
 from src.services.map_quality import ALIGNMENT_QUALITY_REALIGN_THRESHOLD, quality_detail_json, score_map
+from src.utils.ebook_sources import normalize_ebook_source
 from src.utils.time_utils import utcnow
 from ._common import MANIFEST_RELEVANT_BOOK_FIELDS, _SQL_IN_CHUNK, _manifest_signature
 import logging
@@ -553,6 +555,22 @@ class BooksMixin:
                 session.expunge(book)
             return books
 
+    def get_pair_ebook_id_overrides(
+        self, user_id: int, private_books: dict[str, str],
+    ) -> dict[str, str | None]:
+        """Reader-local IDs for paired BookOrbit and BookFusion books, including missing links."""
+        overrides = {key: None for key, source in private_books.items() if source == "BookFusion"}
+        with self.get_session() as session:
+            others = session.query(UserBook.abs_id).filter(UserBook.user_id != user_id).distinct()
+            overrides.update({abs_id: None for abs_id, in others if private_books.get(abs_id) == "BookOrbit"})
+        for source, load, field in (
+            ("BookOrbit", self.get_user_bookorbit_links_for_books, "ebook_id"),
+            ("BookFusion", self.get_user_bookfusion_links_for_books, "bookfusion_id"),
+        ):
+            ids = [key for key, provider in private_books.items() if provider == source]
+            overrides.update({key: link.get(field) for key, link in load(user_id, ids).items()})
+        return overrides
+
     def get_linked_book_statuses(
         self, user_id: int | None, abs_ids: set[str],
     ) -> dict[str, str | None]:
@@ -858,7 +876,7 @@ class BooksMixin:
         different hashes (a library that re-stamps metadata on download gives a
         stored hash and a served hash, which the bridge already records as
         siblings), so an exact-hash check misses the pair. The source ebook id is
-        the stable identity.
+        the stable identity, qualified by the file for multi-file providers.
 
         Restricted to ``ebook_only`` rows on purpose. Two *audiobook* mappings
         sharing one source ebook is a mis-match, not a duplicate -- two distinct
@@ -874,13 +892,29 @@ class BooksMixin:
             return None
 
         with self.get_session() as session:
-            row = session.query(Book.abs_id).filter(
+            candidates = session.query(
+                Book.abs_id, Book.ebook_source_file_id, Book.ebook_filename, Book.original_ebook_filename,
+            ).filter(
                 func.lower(Book.ebook_source) == source.lower(),
                 Book.ebook_source_id == source_id,
                 Book.abs_id != keep_abs_id,
                 Book.sync_mode == "ebook_only",
-            ).first()
-            return row[0] if row else None
+            )
+            if normalize_ebook_source(source) not in {"BookOrbit", "Booklore"}:
+                row = candidates.first()
+                return row[0] if row else None
+
+            keep_file_id = getattr(keep_book, "ebook_source_file_id", None)
+            keep_name = getattr(keep_book, "original_ebook_filename", None) or getattr(keep_book, "ebook_filename", None)
+            for abs_id, file_id, filename, original_filename in candidates:
+                if keep_file_id and file_id:
+                    if str(keep_file_id) == str(file_id):
+                        return abs_id
+                    continue
+                name = original_filename or filename
+                if not keep_name or not name or keep_name == name:
+                    return abs_id
+            return None
 
     def find_duplicate_mapping(self, keep_book) -> Optional[str]:
         """The abs_id that absorb_duplicate_mapping would fold into ``keep_book``, or None.
@@ -926,8 +960,7 @@ class BooksMixin:
             logger.debug("No duplicate mapping to absorb for '%s'", keep_abs_id)
             return None
 
-        self.migrate_book_data(stale_abs_id, keep_abs_id)
-        self.delete_book(stale_abs_id)
+        self.migrate_book_data(stale_abs_id, keep_abs_id, delete_source=True)
         logger.info(
             "🔗 Absorbed duplicate mapping '%s' into '%s'", stale_abs_id, keep_abs_id
         )
@@ -936,45 +969,69 @@ class BooksMixin:
     def delete_book(self, abs_id: str) -> bool:
         """Delete a book and all its related data."""
         with self.get_session() as session:
-            # First, unlink any kosync documents explicitly
-            session.query(KosyncDocument).filter(
-                KosyncDocument.linked_abs_id == abs_id
-            ).update({KosyncDocument.linked_abs_id: None})
-
-            # SQLite foreign-key enforcement is not guaranteed on established
-            # installs, so remove membership rows explicitly instead of relying
-            # on their ON DELETE CASCADE declarations.
-            session.query(UserCompanionAudio).filter_by(abs_id=abs_id).delete(synchronize_session=False)
-            session.query(UserBookFusionLink).filter(
-                UserBookFusionLink.abs_id == abs_id
-            ).delete(synchronize_session=False)
-            session.query(UserBook).filter(
-                UserBook.abs_id == abs_id
-            ).delete(synchronize_session=False)
-            session.query(ReadingSessionBuffer).filter(
-                ReadingSessionBuffer.abs_id == abs_id
-            ).delete(synchronize_session=False)
-            session.query(TranscriptionPreflight).filter(
-                TranscriptionPreflight.abs_id == abs_id
-            ).delete(synchronize_session=False)
-            session.query(BookSyncMarker).filter(
-                BookSyncMarker.abs_id == abs_id
-            ).delete(synchronize_session=False)
-            # No ORM relationship cascades this one: deleted books left their
-            # backup maps behind (283 MB of orphans on one install).
-            session.query(BookAlignmentBackup).filter(
-                BookAlignmentBackup.abs_id == abs_id
-            ).delete(synchronize_session=False)
-
-            book = session.query(Book).filter(Book.abs_id == abs_id).first()
-            if book:
-                session.delete(book)  # Cascade handles states and jobs; reading sessions are kept as history
-                deleted = True
-            else:
-                deleted = False
+            deleted = self._delete_book_in_session(session, abs_id)
 
         if deleted:
             self._notify_catalog_change()
+        return deleted
+
+    def delete_book_with_kosync_data(
+        self, abs_id: str, kosync_doc_id: str | None = None, user_id: int | None = None
+    ) -> bool:
+        """Delete a book and its KoSync progress in one transaction, so a failure keeps both.
+
+        The KoSync hashes are gathered before the book delete unlinks its documents (#358).
+        """
+        with self.get_session() as session:
+            self._delete_kosync_data_in_session(session, abs_id, kosync_doc_id, user_id)
+            deleted = self._delete_book_in_session(session, abs_id)
+
+        if deleted:
+            self._notify_catalog_change()
+        return deleted
+
+    def _delete_book_in_session(self, session, abs_id: str) -> bool:
+        """Delete a book's rows inside the caller's session; True when the book existed."""
+        # First, unlink any kosync documents explicitly
+        session.query(KosyncDocument).filter(
+            KosyncDocument.linked_abs_id == abs_id
+        ).update({KosyncDocument.linked_abs_id: None})
+
+        # SQLite foreign-key enforcement is not guaranteed on established
+        # installs, so remove membership rows explicitly instead of relying
+        # on their ON DELETE CASCADE declarations.
+        session.query(UserCompanionAudio).filter_by(abs_id=abs_id).delete(synchronize_session=False)
+        session.query(UserBookFusionLink).filter(
+            UserBookFusionLink.abs_id == abs_id
+        ).delete(synchronize_session=False)
+        session.query(UserKindleLink).filter(UserKindleLink.abs_id == abs_id).delete(synchronize_session=False)
+        session.query(UserBookOrbitLink).filter(
+            UserBookOrbitLink.abs_id == abs_id
+        ).delete(synchronize_session=False)
+        session.query(UserBook).filter(
+            UserBook.abs_id == abs_id
+        ).delete(synchronize_session=False)
+        session.query(ReadingSessionBuffer).filter(
+            ReadingSessionBuffer.abs_id == abs_id
+        ).delete(synchronize_session=False)
+        session.query(TranscriptionPreflight).filter(
+            TranscriptionPreflight.abs_id == abs_id
+        ).delete(synchronize_session=False)
+        session.query(BookSyncMarker).filter(
+            BookSyncMarker.abs_id == abs_id
+        ).delete(synchronize_session=False)
+        # No ORM relationship cascades this one: deleted books left their
+        # backup maps behind (283 MB of orphans on one install).
+        session.query(BookAlignmentBackup).filter(
+            BookAlignmentBackup.abs_id == abs_id
+        ).delete(synchronize_session=False)
+
+        book = session.query(Book).filter(Book.abs_id == abs_id).first()
+        if book:
+            session.delete(book)  # Cascade handles states and jobs; reading sessions are kept as history
+            deleted = True
+        else:
+            deleted = False
         return deleted
 
     def cleanup_orphaned_book_references(self) -> dict[str, int]:
@@ -989,6 +1046,12 @@ class BooksMixin:
             bookfusion_links = session.query(UserBookFusionLink).filter(
                 ~UserBookFusionLink.abs_id.in_(valid_book_ids)
             ).delete(synchronize_session=False)
+            kindle_links = session.query(UserKindleLink).filter(
+                ~UserKindleLink.abs_id.in_(valid_book_ids)
+            ).delete(synchronize_session=False)
+            bookorbit_links = session.query(UserBookOrbitLink).filter(
+                ~UserBookOrbitLink.abs_id.in_(valid_book_ids)
+            ).delete(synchronize_session=False)
             kosync_links = session.query(KosyncDocument).filter(
                 KosyncDocument.linked_abs_id.isnot(None),
                 ~KosyncDocument.linked_abs_id.in_(valid_book_ids),
@@ -996,6 +1059,8 @@ class BooksMixin:
             return {
                 "user_books": int(user_book_links or 0),
                 "user_bookfusion_links": int(bookfusion_links or 0),
+                "user_kindle_links": int(kindle_links or 0),
+                "user_bookorbit_links": int(bookorbit_links or 0),
                 "kosync_documents": int(kosync_links or 0),
             }
 

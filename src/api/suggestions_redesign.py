@@ -10,7 +10,7 @@ from typing import Any, Optional
 from flask import jsonify, request
 from werkzeug.exceptions import HTTPException
 
-from src.services.ebook_discovery import _legacy_basename, _mapped_identity_index, ebook_identity_keys
+from src.services.ebook_discovery import _legacy_basename, _mapped_identity_index, ebook_identity_keys, PairedEbooks
 from src.utils.ebook_sources import normalize_ebook_source
 
 
@@ -98,7 +98,7 @@ def _series_index_value(value: Any) -> Optional[int | float]:
     return int(number) if number.is_integer() else number
 
 
-def suggestions_search():
+def suggestions_search() -> Any:
     """Search audiobooks, ebooks and Storyteller for the Suggestions Search tab."""
     web = _web_server()
     query = request.args.get("q", "").strip()
@@ -106,9 +106,10 @@ def suggestions_search():
     ebook_key = request.args.get("ebook_key", "").strip()
     if not (query or review or ebook_key):
         return _api_error("query_required", 400)
+    review_metadata: dict = {}
     try:
         audiobooks, ebooks, storyteller, st_failed, effective, mode = web._suggestions_search_results(
-            query, review, ebook_key, request.args.get("generation"),
+            query, review, ebook_key, request.args.get("generation"), review_metadata=review_metadata,
         )
         storyteller_enabled = bool(web._scan_user_clients().storyteller_client.is_configured())
     except PermissionError:
@@ -118,10 +119,15 @@ def suggestions_search():
             return _api_error("admin_required", 403)
         if exc.code == 409:
             return _api_error("stale_generation", 409)
+        if review and exc.code == 404:
+            return _api_error("watch_review_unavailable", 404)
+        if review and exc.code == 410:
+            return _api_error("watch_ebook_unavailable", 410)
         raise
     return jsonify({
         "query": effective,
         "mode": mode,
+        **({"review_source_id": review, **review_metadata} if mode == "review" else {}),
         "audiobooks": [
             {
                 "source": ab.source or "",
@@ -139,6 +145,8 @@ def suggestions_search():
                 "duration": ab.duration,
                 "provider_book_id": ab.provider_book_id or ab.source_id or "",
                 "provider_file_id": ab.provider_file_id or "",
+                **({"score": ab.score, "match_reason": ab.match_reason} if mode == "review" else {}),
+                **({"ai_pick": ab.ai_pick} if mode == "review" and getattr(ab, "ai_pick", None) else {}),
             }
             for ab in audiobooks
         ],
@@ -231,6 +239,7 @@ def _project(web, persisted, mapped_books, queue, ignored_pair_keys, *, tab, fil
         ebook_snapshot=persisted.get("ebook_discovery"),
         mapped_books=mapped_books,
         queue=queue,
+        paired_ebooks=PairedEbooks(mapped_books, web.database_service, _user_id(web)) if tab == "pairs" else None,
         ignored_pair_keys=ignored_pair_keys,
         ebook_ignored=persisted.get("ebook_ignored", {}),
         bulk_block=web._suggestion_bulk_block,
@@ -343,13 +352,7 @@ def _resolve_current_pair_selection(web, payload):
     except ValueError as exc:
         status = 409 if str(exc) == "stale_generation" else 400
         return None, None, None, _api_error(str(exc), status)
-    cache = persisted.get("scan_cache_by_abs", {}) or {}
-    by_bridge = {}
-    for cache_key, suggestion in cache.items():
-        if not isinstance(suggestion, dict):
-            continue
-        bridge_key = str(suggestion.get("bridge_key") or suggestion.get("abs_id") or cache_key)
-        by_bridge[bridge_key] = suggestion
+    by_bridge = {entry["bridge_key"]: entry for entry in projected["entries"]}
     result["selected_records"] = [
         by_bridge[bridge_key]
         for bridge_key in result["selected_bridge_keys"]
@@ -571,6 +574,8 @@ def suggestions_redesign_ebook_only_create() -> Any:
             precomputed_kosync_doc_id=kosync_id,
             ebook_source_path=resolved.get("ebook_source_path") or "",
             create_only=True,
+            **({"ebook_source_file_id": resolved["ebook_source_file_id"]}
+               if resolved["ebook_source"] == "ABS" and resolved.get("ebook_source_file_id") is not None else {}),
         )
     except TypeError:
         web.logger.exception("Suggestions ebook-only create mapping integration is not installed")

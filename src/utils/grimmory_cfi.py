@@ -198,7 +198,7 @@ class GrimmoryCFIResolver:
             anchor = anchor.getparent()
             if anchor is None:
                 raise ValueError(f"Missing structural ancestor in CFI: {cfi!r}")
-        xpath = self.ebook_parser._build_xpath(anchor)
+        xpath = "body" if inline and self._local_name(anchor) == "body" else self.ebook_parser._build_xpath(anchor)
         for child in reversed(inline):
             step = self.ebook_parser._build_inline_step(anchor, child)
             if not step:

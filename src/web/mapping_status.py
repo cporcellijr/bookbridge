@@ -19,6 +19,7 @@ def _mapping_identity_changes(
     storyteller_uuid=None,
     ebook_source=None,
     ebook_source_id=None,
+    ebook_source_file_id=None,
 ) -> tuple[list, bool]:
     """Which pairing fields a re-match would change on ``target_book``.
 
@@ -45,6 +46,7 @@ def _mapping_identity_changes(
         ("audio_source_id", audio_source_id),
         ("storyteller_uuid", storyteller_uuid),
         ("ebook_source_id", ebook_source_id),
+        ("ebook_source_file_id", ebook_source_file_id),
     )
 
     changed = []

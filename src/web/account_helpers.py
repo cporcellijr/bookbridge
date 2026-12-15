@@ -1,5 +1,6 @@
 """Per-reader integration save, test-credential and shared-library helpers, moved from web_server."""
 
+import time
 from importlib import import_module
 
 _WEB_MODULE = None
@@ -21,6 +22,7 @@ _TEST_CONNECTION_FIELDS = {
     'bookorbit': ['BOOKORBIT_ENABLED', 'BOOKORBIT_SERVER', 'BOOKORBIT_USER', 'BOOKORBIT_PASSWORD', 'BOOKORBIT_API_KEY'],
     'kavita': ['KAVITA_ENABLED', 'KAVITA_SERVER', 'KAVITA_API_KEY'],
     'bookfusion': ['BOOKFUSION_ENABLED', 'BOOKFUSION_API_URL', 'BOOKFUSION_ACCESS_TOKEN'],
+    'kindle': ['KINDLE_ENABLED', 'KINDLE_ADP_TOKEN', 'KINDLE_DEVICE_KEY'],
     'cwa': ['CWA_ENABLED', 'CWA_SERVER', 'CWA_USERNAME', 'CWA_PASSWORD', 'CWA_SYNC_TOKEN'],
     'readest': ['READEST_ANNOTATION_SYNC', 'READEST_EMAIL', 'READEST_PASSWORD', 'READEST_SUPABASE_URL'],
     'hardcover': ['HARDCOVER_ENABLED', 'HARDCOVER_TOKEN'],
@@ -41,10 +43,11 @@ def _display_settings_for(user) -> dict:
     return cached
 
 
-def _apply_user_integrations(user_id):
+def _apply_user_integrations(user_id, own_account: bool = True):
     """Save the posted per-user integration fields to a user's credential store
     and invalidate their cached client bundle. Secrets keep-if-blank, text
-    clears-if-blank, toggles save true/false.
+    clears-if-blank, toggles save true/false. ``own_account`` False (an admin
+    editing a reader) leaves "Send new matches to my Kindle" as the reader set it.
 
     Admin users can inherit master/global settings; regular users require
     explicit per-user account values so they do not accidentally sync admin
@@ -64,6 +67,15 @@ def _apply_user_integrations(user_id):
             else:  # text/select: blank clears => inherit master/default
                 values[key] = web.request.form.get(key, '')
 
+    # Validate the complete submission before persisting any credential field.
+    raw_libraries = str(values.get('BOOKORBIT_LIBRARY_ID') or '').strip()
+    if raw_libraries and any(
+        not token.strip().isascii() or not token.strip().isdecimal()
+        or not token.strip().lstrip('0')
+        for token in raw_libraries.split(',')
+    ):
+        return 'BookOrbit discovery library IDs must be positive integers separated by commas.'
+
     destination = values.get('SHELFMARK_AUDIOBOOK_LIBRARY_ID', '')
     saved_destination = str(web.database_service.get_user_credential(user_id, 'SHELFMARK_AUDIOBOOK_LIBRARY_ID', '') or '')
     if destination:
@@ -77,6 +89,14 @@ def _apply_user_integrations(user_id):
             return error
         if not any(str(item.get('id')) == destination for item in libraries):
             return 'Selected audiobook destination library is not accessible for scanning.'
+    # "Send new matches to my Kindle" sends only books claimed after it was switched on (cleared when off).
+    from src.services.kindle_discovery import send_on_match_since
+    if not own_account:
+        values.pop('KINDLE_SEND_ON_MATCH', None)
+    elif values.get('KINDLE_SEND_ON_MATCH') != 'true':
+        values['KINDLE_SEND_ON_MATCH_SINCE'] = ''
+    elif send_on_match_since(web.database_service, user_id) is None:
+        values['KINDLE_SEND_ON_MATCH_SINCE'] = str(time.time())
     web.database_service.set_user_credentials(user_id, values)
     _after_user_integrations_saved(user_id)
     return None
@@ -103,7 +123,7 @@ def _after_user_integrations_saved(user_id):
             val = web.database_service.get_user_credential(user_id, key)
             # Blank optional library IDs deliberately remove the global filter;
             # other blanks keep the configured value/default they inherit.
-            if val or (val == '' and key in {'ABS_LIBRARY_ID', 'BOOKLORE_LIBRARY_ID'}):
+            if val or (val == '' and key in {'ABS_LIBRARY_ID', 'BOOKLORE_LIBRARY_ID', 'BOOKORBIT_LIBRARY_ID'}):
                 web.database_service.set_setting(key, val)
                 web.os.environ[key] = val
 
@@ -227,6 +247,10 @@ def _share_library_with_new_user(new_user, returning: bool = False) -> int:
     kind = "re-enabled" if returning else "new"
     try:
         linked = web.database_service.backfill_user_books_for_user(new_user.id)
+        if linked:
+            # A bulk claim is not the reader adding books: don't send them all to the Kindle.
+            from src.services.kindle_discovery import restart_send_on_match
+            restart_send_on_match(web.database_service, new_user.id)
         web.logger.info(
             "🔗 Shared %d existing book(s) with %s user '%s' (share-all-books enabled)",
             linked, kind, web.sanitize_log_data(new_user.username),

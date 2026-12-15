@@ -362,6 +362,79 @@ class TestMultiUserAuth(unittest.TestCase):
         self.assertEqual(self.svc.get_user_credential(alice.id, 'KOSYNC_USER'), 'alice-ko')
         self.mock_container.mock_user_client_registry.invalidate.assert_called_with(alice.id)
 
+    def test_library_filter_form_rejects_invalid_ids_without_saving_any_field(self):
+        alice = self.svc.create_user("alice-library-filter", "pw", role="user")
+        self.svc.set_user_credential(alice.id, "BOOKORBIT_LIBRARY_ID", "3")
+        self.client.post('/login', data={'username': alice.username, 'password': 'pw'})
+        for invalid in ("Crafts", "3;4", "3 4", "0", "-1", "3,,4", "3, bad"):
+            with self.subTest(invalid=invalid):
+                response = self.client.post('/account/integrations', data={
+                    'BOOKORBIT_LIBRARY_ID': invalid, 'KOSYNC_USER': 'should-not-save'})
+                self.assertEqual(response.status_code, 400)
+                self.assertIn(b'must be positive integers', response.data)
+                self.assertEqual(self.svc.get_user_credential(alice.id, 'BOOKORBIT_LIBRARY_ID'), '3')
+                self.assertIsNone(self.svc.get_user_credential(alice.id, 'KOSYNC_USER'))
+        self.client.get('/logout')
+        self._login()
+        response = self.client.post(f'/admin/users/{alice.id}/integrations',
+                                    data={'BOOKORBIT_LIBRARY_ID': 'not-an-id',
+                                          'KOSYNC_USER': 'must-not-save'})
+        self.assertEqual(response.status_code, 400)
+        self.assertIn(b'must be positive integers', response.data)
+        self.assertEqual(self.svc.get_user_credential(alice.id, 'BOOKORBIT_LIBRARY_ID'), '3')
+        self.assertIsNone(self.svc.get_user_credential(alice.id, 'KOSYNC_USER'))
+
+    def test_reader_and_admin_can_clear_reader_library_filter(self):
+        alice = self.svc.create_user("alice-filter-clear", "pw", role="user")
+        self.svc.set_user_credential(alice.id, "BOOKORBIT_LIBRARY_ID", "3")
+        self.client.post('/login', data={'username': alice.username, 'password': 'pw'})
+        self.assertEqual(self.client.post('/account/integrations',
+                                          data={'BOOKORBIT_LIBRARY_ID': ''}).status_code, 200)
+        self.assertEqual(self.svc.get_user_credential(alice.id, 'BOOKORBIT_LIBRARY_ID'), '')
+        self.svc.set_user_credential(alice.id, "BOOKORBIT_LIBRARY_ID", "7")
+        self.client.get('/logout')
+        self._login()
+        self.assertEqual(self.client.post(f'/admin/users/{alice.id}/integrations',
+                                          data={'BOOKORBIT_LIBRARY_ID': ''}).status_code, 200)
+        self.assertEqual(self.svc.get_user_credential(alice.id, 'BOOKORBIT_LIBRARY_ID'), '')
+
+    def test_bookorbit_library_picker_uses_target_reader_only_and_returns_400_when_unconfigured(self):
+        alice = self.svc.create_user("alice-filter-picker", "pw", role="user")
+        admin = self.svc.get_user_by_username('admin')
+        self.svc.set_user_credential(admin.id, 'BOOKORBIT_API_KEY', 'admin-secret')
+        self.svc.set_user_credential(alice.id, 'BOOKORBIT_API_KEY', 'alice-secret')
+        self.client.post('/login', data={'username': alice.username, 'password': 'pw'})
+        with patch.dict(os.environ, {'BOOKORBIT_API_KEY': 'admin-secret'}),              patch('src.api.bookorbit_client.BookOrbitClient') as factory:
+            factory.return_value.is_configured.return_value = True
+            factory.return_value.get_libraries.return_value = [{'id': 3, 'name': 'Reading'}]
+            result = self.client.post('/api/account/bookorbit-libraries', json={})
+            self.assertEqual(result.status_code, 200)
+            self.assertEqual(result.get_json(), [{'id': 3, 'name': 'Reading'}])
+            creds = factory.call_args.kwargs['credentials']
+            self.assertEqual(creds['BOOKORBIT_API_KEY'], 'alice-secret')
+            self.assertFalse(creds['__allow_global_fallback__'])
+            factory.return_value.is_configured.return_value = False
+            self.assertEqual(self.client.post('/api/account/bookorbit-libraries',
+                                              json={}).status_code, 400)
+            # A regular reader cannot reach the administrator's picker.
+            self.assertEqual(self.client.post(
+                f'/api/admin/users/{alice.id}/bookorbit-libraries', json={}).status_code, 403)
+        self.client.get('/logout')
+        self._login()
+        with patch('src.api.bookorbit_client.BookOrbitClient') as factory:
+            factory.return_value.is_configured.return_value = True
+            factory.return_value.get_libraries.return_value = [{'id': 7, 'name': 'Request library'}]
+            result = self.client.post(f'/api/admin/users/{alice.id}/bookorbit-libraries',
+                                      json={'BOOKORBIT_API_KEY': 'unsaved-alice-secret'})
+            self.assertEqual(result.status_code, 200)
+            self.assertEqual(result.get_json(), [{'id': 7, 'name': 'Request library'}])
+            creds = factory.call_args.kwargs['credentials']
+            self.assertEqual(creds['BOOKORBIT_API_KEY'], 'unsaved-alice-secret')
+            self.assertFalse(creds['__allow_global_fallback__'])
+            factory.return_value.is_configured.return_value = False
+            self.assertEqual(self.client.post(
+                f'/api/admin/users/{alice.id}/bookorbit-libraries', json={}).status_code, 400)
+
     def test_shelfmark_audio_destination_is_reader_scoped_and_blank_clears(self):
         alice = self.svc.create_user("alice-scan", "pw", role="user")
         bob = self.svc.create_user("bob-scan", "pw", role="user")
@@ -648,7 +721,7 @@ class TestMultiUserAuth(unittest.TestCase):
     def test_primary_admin_can_clear_master_library_ids(self):
         """Blank library IDs remove the primary admin's master filters."""
         admin = self.svc.get_user_by_username('admin')
-        for key in ('ABS_LIBRARY_ID', 'BOOKLORE_LIBRARY_ID'):
+        for key in ('ABS_LIBRARY_ID', 'BOOKLORE_LIBRARY_ID', 'BOOKORBIT_LIBRARY_ID'):
             self.svc.set_user_credential(admin.id, key, '7')
             self.svc.set_setting(key, '7')
         self._login()
@@ -656,14 +729,15 @@ class TestMultiUserAuth(unittest.TestCase):
         with patch.dict(os.environ, {
             'ABS_LIBRARY_ID': '7',
             'BOOKLORE_LIBRARY_ID': '7',
+            'BOOKORBIT_LIBRARY_ID': '7',
         }, clear=False):
             response = self.client.post(
                 '/account/integrations',
-                data={'ABS_LIBRARY_ID': '', 'BOOKLORE_LIBRARY_ID': ''},
+                data={'ABS_LIBRARY_ID': '', 'BOOKLORE_LIBRARY_ID': '', 'BOOKORBIT_LIBRARY_ID': ''},
             )
 
             self.assertEqual(response.status_code, 200)
-            for key in ('ABS_LIBRARY_ID', 'BOOKLORE_LIBRARY_ID'):
+            for key in ('ABS_LIBRARY_ID', 'BOOKLORE_LIBRARY_ID', 'BOOKORBIT_LIBRARY_ID'):
                 self.assertEqual(self.svc.get_user_credential(admin.id, key), '')
                 self.assertEqual(self.svc.get_setting(key), '')
                 self.assertEqual(os.environ[key], '')
@@ -810,6 +884,19 @@ class TestMultiUserAuth(unittest.TestCase):
             self.client.post('/admin/users', data={'action': 'delete', 'user_id': str(target.id)})
         self.assertIsNone(self.svc.get_user(target.id))
         socket_manager.stop_user.assert_called_once_with(target.id)
+
+    def test_deleting_user_removes_their_kindle_downloads(self):
+        self.mock_container.user_client_registry = MagicMock(return_value=MagicMock())
+        target = self.svc.create_user('kindle-target', 'pw', role='user')
+        keep = self.svc.create_user('kindle-keep', 'pw', role='user')
+        with tempfile.TemporaryDirectory() as data_dir, patch.dict(os.environ, {'DATA_DIR': data_dir}):
+            for user in (target, keep):
+                (Path(data_dir) / 'kindle' / str(user.id) / 'SERIAL').mkdir(parents=True)
+            self._login()
+            self.client.post('/admin/users', data={'action': 'delete', 'user_id': str(target.id)})
+            self.assertIsNone(self.svc.get_user(target.id))
+            self.assertFalse((Path(data_dir) / 'kindle' / str(target.id)).exists())
+            self.assertTrue((Path(data_dir) / 'kindle' / str(keep.id) / 'SERIAL').is_dir())
 
     def test_admin_only_pages_forbidden_for_regular_users(self):
         self.svc.create_user("reg", "pw", role="user")
@@ -1022,6 +1109,35 @@ class TestMultiUserAuth(unittest.TestCase):
         self.assertTrue(resp.get_json()["found"])
         registry.get_clients.assert_called_with(reg.id)
         hardcover_client.is_configured.assert_called()
+
+    def test_storygraph_edition_page_is_reader_scoped_and_access_checked(self):
+        reg = self.svc.create_user("sg-reader", "pw", role="user")
+        admin = self.svc.get_user_by_username("admin")
+        self.svc.save_book(Book(abs_id="sg-claimed", abs_title="Claimed",
+                                ebook_filename="c.epub", status="active", user_id=reg.id))
+        self.svc.save_book(Book(abs_id="sg-unclaimed", abs_title="Unclaimed",
+                                ebook_filename="u.epub", status="active", user_id=admin.id))
+        storygraph = MagicMock()
+        storygraph.is_configured.return_value = True
+        storygraph.get_book_editions_page.return_value = {
+            "editions": [{"id": "edition-2"}], "has_more": False,
+        }
+        registry = MagicMock()
+        registry.get_clients.return_value = SimpleNamespace(storygraph_client=storygraph)
+        self.mock_container.user_client_registry = MagicMock(return_value=registry)
+        self.client.post("/login", data={"username": "sg-reader", "password": "pw"})
+        url = "/api/storygraph/editions?book_id=book-1&page=2&abs_id="
+        self.assertEqual(self.client.get(url + "sg-unclaimed").status_code, 403)
+        storygraph.get_book_editions_page.assert_not_called()
+        response = self.client.get(url + "sg-claimed")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json(), {"editions": [{"id": "edition-2"}], "has_more": False})
+        registry.get_clients.assert_called_with(reg.id)
+        storygraph.get_book_editions_page.assert_called_once_with("book-1", 2)
+        storygraph.get_book_editions_page.return_value = None
+        self.assertEqual(self.client.get(url + "sg-claimed").status_code, 502)
+        self.assertEqual(self.client.get("/api/storygraph/editions?book_id=book-1&page=0&abs_id=sg-claimed").status_code, 400)
+        self.assertEqual(self.client.get("/api/storygraph/editions?book_id=../x&page=2&abs_id=sg-claimed").status_code, 400)
 
     def test_regular_user_cannot_mutate_unclaimed_book_routes(self):
         admin = self.svc.get_user_by_username("admin")

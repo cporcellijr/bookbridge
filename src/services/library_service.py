@@ -8,6 +8,7 @@ import glob
 import logging
 import os
 import re
+import tempfile
 import zipfile
 import xml.etree.ElementTree as ET
 from typing import List, Optional
@@ -72,6 +73,10 @@ class LibraryService:
         # Priority 0 — Explicit mapping (runs before abs_item guard so a mapping
         # with no usable ABS item can still resolve its ebook from the source library)
         if book and book.ebook_source and book.ebook_source_id:
+            source_name = book.ebook_source
+            normalized_source = normalize_ebook_source(source_name)
+            explicit_abs_ebook = normalized_source == "ABS" and book.sync_mode == "ebook_only"
+            pinned_abs_ebook = explicit_abs_ebook and getattr(book, "ebook_source_file_id", None) is not None
             # Skip tri-linked mappings where ebook_filename names the Storyteller artifact
             # while ebook_source_id points at the source library book.
             if is_storyteller_filename(book.ebook_filename):
@@ -79,12 +84,10 @@ class LibraryService:
             else:
                 # Map source to client
                 client = None
-                source_name = book.ebook_source
-                normalized_source = normalize_ebook_source(source_name)
                 # Cache identity survives provider outages and source-side renames.
                 local_filename = local_ebook_filename(book)
                 cache_path = safe_cache_path(self.epub_cache_dir, local_filename) if local_filename else None
-                if cache_path and cache_path.is_file() and cache_path.stat().st_size > 1024:
+                if not pinned_abs_ebook and cache_path and cache_path.is_file() and cache_path.stat().st_size > 1024:
                     logger.info(f"   ✅ Priority 0 (Explicit mapping): Using cached ebook: {cache_path}")
                     return str(cache_path)
                 if normalized_source == "BookOrbit":
@@ -95,6 +98,8 @@ class LibraryService:
                     client = self.kavita_client
                 elif normalized_source == "CWA":
                     client = self.cwa_client
+                elif explicit_abs_ebook:
+                    client = self.abs_client
                 # Any other source is not supported here
                 
                 if client and getattr(client, "is_configured", lambda: True)():
@@ -106,8 +111,9 @@ class LibraryService:
                     if local_filename:
                         cache_path = safe_cache_path(self.epub_cache_dir, local_filename)
                         if cache_path:
-                            # Mounted library files take precedence over duplicate downloads.
-                            for filename in dict.fromkeys((local_filename, book.ebook_filename)):
+                            # ABS filenames do not identify the selected attachment.
+                            filenames = () if explicit_abs_ebook else (local_filename, book.ebook_filename)
+                            for filename in dict.fromkeys(filenames):
                                 if not filename or safe_cache_path(self.epub_cache_dir, filename) is None:
                                     continue
                                 for root in library_roots():
@@ -123,6 +129,21 @@ class LibraryService:
                             # Download from the source library
                             try:
                                 logger.info(f"   📥 Priority 0 (Explicit mapping): Downloading from {source_name} ({book.ebook_source_id})")
+                                if explicit_abs_ebook:
+                                    files = [f for f in client.get_ebook_files(book.ebook_source_id)
+                                             if str(f.get('ext') or '').lower().lstrip('.') == 'epub']
+                                    file_id = getattr(book, "ebook_source_file_id", None)
+                                    if file_id is not None:
+                                        files = [f for f in files if str(f.get('ino')) == str(file_id)]
+                                    if len(files) != 1 or not files[0].get('stream_url'):
+                                        return None
+                                    cache_path.parent.mkdir(parents=True, exist_ok=True)
+                                    with tempfile.TemporaryDirectory(dir=cache_path.parent) as directory:
+                                        staged = os.path.join(directory, 'selected.epub')
+                                        if client.download_file(files[0]['stream_url'], staged) and self._is_epub_file(staged):
+                                            os.replace(staged, cache_path)
+                                            return str(cache_path)
+                                    return None
                                 if normalized_source == "CWA":
                                     target = client.get_book_by_id(book.ebook_source_id)
                                     if (target and str(target.get('id')) == str(book.ebook_source_id)
@@ -161,10 +182,8 @@ class LibraryService:
                         logger.debug("   Priority 0 (Explicit mapping): Skipped — empty ebook_filename")
                 else:
                     logger.debug(f"   Priority 0 (Explicit mapping): Skipped — client for {source_name} not available or not configured")
-                if normalized_source == "CWA":
-                    # An unavailable chosen book must not become another ABS/CWA book.
-                    return None
-            if normalize_ebook_source(book.ebook_source) == "CWA":
+            if normalized_source == "CWA" or explicit_abs_ebook:
+                # An unavailable chosen book must not become another ABS/CWA book.
                 return None
 
         if not abs_item:

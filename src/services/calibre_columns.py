@@ -99,3 +99,31 @@ def calibre_column_memberships(
     with _cache_lock:
         _cache[wanted] = (str(db_path), state, result)
     return result
+
+
+_uuid_cache: dict[str, tuple] = {}  # "uuids" -> (db path, db state, {calibre id: uuid}); last good read, like _cache
+
+
+def calibre_book_uuids(library_dirs: Iterable[Path] = ()) -> Optional[dict[str, str]]:
+    """Map Calibre book id -> lower-cased uuid, or the last good read when metadata.db is unreadable."""
+    with _cache_lock:
+        cached = _uuid_cache.get("uuids")
+    db_path = _metadata_db_path(library_dirs)
+    if db_path is None:
+        return cached[2] if cached else None
+    try:
+        state = _library_state(db_path)
+        if cached and state is not None and cached[:2] == (str(db_path), state):
+            return cached[2]
+        with closing(sqlite3.connect(f"{db_path.absolute().as_uri()}?mode=ro", uri=True, timeout=5)) as conn:
+            result = {
+                str(book_id): str(uuid).strip().lower()
+                for book_id, uuid in conn.execute("SELECT id, uuid FROM books")
+                if uuid and str(uuid).strip()
+            }
+    except (sqlite3.Error, OSError) as e:
+        logger.warning("Calibre collections: could not read book uuids from %s: %s", db_path, e, exc_info=True)
+        return cached[2] if cached else None
+    with _cache_lock:
+        _uuid_cache["uuids"] = (str(db_path), state, result)
+    return result

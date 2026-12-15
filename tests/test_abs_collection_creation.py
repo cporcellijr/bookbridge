@@ -164,6 +164,14 @@ class TestABSCollectionCreation(unittest.TestCase):
             result = self.client.add_to_collection("item-1", "Synced with KOReader")
         self.assertTrue(result)
 
+    def test_reconcile_treats_duplicate400_as_present(self):
+        """Fleet finding 11167: "ABS collection ... is missing 1 matched audiobook(s) that
+        could not be added: <id>: add returned 400 - Book already in collection"."""
+        self.collections = [{"id": "col-1", "name": "Synced with KOReader", "libraryId": "lib-ebooks", "books": []}]
+        self.client.session.post.return_value = self._response(400, {}, text="Book already in collection")
+
+        self.assertEqual(self.client.add_missing_to_collection(["item-1"], "Synced with KOReader"), (0, []))
+
     def test_add_to_existing_collection_fails_on_other_400(self):
         self.collections = [{"id": "col-1", "name": "Synced with KOReader", "libraryId": "lib-ebooks"}]
         self.client.session.post.return_value = self._response(400, {}, text="Invalid request")

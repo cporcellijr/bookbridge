@@ -111,18 +111,25 @@ class TestDiscoverOpenToReaders(DiscoverBase):
         self.assertEqual([s.source_id for s in render.call_args.kwargs["suggestions"]], ["mine"])
 
     def test_regular_user_watch_review_and_ebook_handoff_are_their_own(self):
-        meta = {"grimmory_title": "T", "grimmory_id": "1", "source_name": "BookLore"}
-        self.svc.save_pending_suggestion(
-            _pending("w-mine", origin="shelf_watch", origin_metadata_json=json.dumps(meta)), user_id=self.reg.id)
-        self.svc.save_pending_suggestion(
-            _pending("w-theirs", origin="shelf_watch", origin_metadata_json=json.dumps(meta)), user_id=self.admin.id)
+        meta = {"grimmory_title": "T", "grimmory_filename": "t.epub",
+                "grimmory_id": "1", "source_name": "BookLore"}
+        for key, owner in (("w-mine", self.reg), ("w-theirs", self.admin)):
+            self.svc.save_pending_suggestion(
+                PendingSuggestion(source_id=key, title="T", origin="shelf_watch",
+                                  matches_json=json.dumps([{"audio_source": "ABS", "audio_source_id": key}]),
+                                  origin_metadata_json=json.dumps(meta)), user_id=owner.id)
         self.login()
-        with self.app.test_request_context(), \
-                patch.object(self.web, "get_current_user_id", return_value=self.reg.id), \
-                patch.object(self.web, "_search_ebooks_with_fallback", return_value=[]):
-            self.assertIsNotNone(self.web._watch_suggestion_review("w-mine"))
-            self.assertIsNone(self.web._watch_suggestion_review("w-theirs"))
-        with patch("src.web_server.uc", return_value=self.clients()):
+        clients = self.clients()
+        clients.booklore_client = MagicMock()
+        clients.booklore_client._make_request.return_value.status_code = 200
+        clients.booklore_client._parse_json_response.return_value = {"id": 1, "fileName": "t.epub"}
+        with patch("src.web_server.uc", return_value=clients):
+            own = self.client.get("/api/suggestions/search?review=w-mine")
+            other = self.client.get("/api/suggestions/search?q=T&review=w-theirs")
+            self.assertEqual(own.status_code, 200)
+            self.assertEqual(other.status_code, 404)
+            self.assertEqual(own.get_json()["ebooks"][0]["name"], "t.epub")
+            clients.booklore_client._make_request.assert_called_once()
             resp = self.client.get("/api/suggestions/search?ebook_key=k&generation=g")
         self.assertEqual(resp.status_code, 409)
         self.assertEqual(resp.get_json(), {"error": "stale_generation"})

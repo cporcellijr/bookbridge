@@ -5,6 +5,8 @@ import os
 import zipfile
 from importlib import import_module
 
+from src.utils.audio_duration import mapping_audio_duration
+
 _WEB_MODULE = None
 
 def _web_server():
@@ -53,6 +55,7 @@ def _create_or_update_library_audio_mapping(
     storyteller_uuid,
     ebook_source_path=None,
     ebook_source_file_id=None,
+    watch_review: bool = False,
 ):
     """Create/refresh a mapping whose audio lives on a library provider
     (Grimmory or BookOrbit) instead of ABS."""
@@ -71,11 +74,19 @@ def _create_or_update_library_audio_mapping(
     if existing_book and not original_ebook_filename:
         original_ebook_filename = existing_book.original_ebook_filename
 
+    watched_hash = None
+    if watch_review:
+        from src.web.kosync_ebook_identity import hash_watch_review_ebook
+        watched_hash = hash_watch_review_ebook(original_ebook_filename, ebook_source, ebook_source_id, ebook_source_file_id)
+        if not watched_hash:
+            return None, "Could not compute KOSync ID for watched ebook", 404
+
     if storyteller_uuid:
         artifact_filename, _artifact_path = web._download_storyteller_artifact(
             storyteller_uuid,
             audio_title,
             original_ebook_filename=original_ebook_filename,
+            **({'strict_selection': True} if watch_review else {}),
         )
         if not artifact_filename:
             return None, "Failed to download Storyteller artifact", 500
@@ -87,12 +98,14 @@ def _create_or_update_library_audio_mapping(
     booklore_ebook_id = None
     if web.is_grimmory_source(ebook_source):
         booklore_ebook_id = ebook_source_id
-    elif web.uc().booklore_client.is_configured():
+    elif not watch_review and web.uc().booklore_client.is_configured():
         bl_book = web.uc().booklore_client.find_book_by_filename(original_ebook_filename or resolved_ebook_filename)
         if bl_book:
             booklore_ebook_id = bl_book.get("id")
 
-    if storyteller_uuid:
+    if watch_review:
+        kosync_doc_id = watched_hash
+    elif storyteller_uuid:
         kosync_doc_id = web._compute_storyteller_trilink_kosync_id(
             original_ebook_filename,
             resolved_ebook_filename,
@@ -109,7 +122,9 @@ def _create_or_update_library_audio_mapping(
         )
 
     from src.utils.provider_ebook_files import same_ebook_selection
-    if existing_book and existing_book.kosync_doc_id and same_ebook_selection(
+    from src.web.kosync_ebook_identity import same_pinned_watch_ebook
+    same_selection = same_pinned_watch_ebook if watch_review else same_ebook_selection
+    if existing_book and existing_book.kosync_doc_id and same_selection(
         existing_book, original_ebook_filename, ebook_source, ebook_source_id, ebook_source_file_id,
     ):
         kosync_doc_id = existing_book.kosync_doc_id
@@ -140,12 +155,14 @@ def _create_or_update_library_audio_mapping(
         storyteller_uuid=storyteller_uuid,
         ebook_source=ebook_source,
         ebook_source_id=ebook_source_id,
+        ebook_source_file_id=ebook_source_file_id,
     )
     if access == "join":
         _set_bookorbit_link_for_current_user(existing_book, audio_source)
         return existing_book, None, None
     if access == "deny":
         return None, web._FOREIGN_MAPPING_MESSAGE, 403
+    audio_duration = mapping_audio_duration(audio_duration, audio_source, audio_source_id, lambda: web.uc().bookorbit_client)
     target_book = existing_book or Book(abs_id=bridge_key, sync_mode="audiobook")
     target_book.abs_title = audio_title or target_book.abs_title or bridge_key
     web._preserve_or_reset_mapping_status(
@@ -233,7 +250,7 @@ def _create_or_update_library_audio_mapping(
             web.logger.warning(f"Failed to add Storyteller UUID to collection: {st_err}", exc_info=True)
 
     shelf_filename = saved_book.original_ebook_filename or saved_book.ebook_filename
-    if shelf_filename and not web._is_storyteller_artifact_filename(shelf_filename):
+    if not watch_review and shelf_filename and not web._is_storyteller_artifact_filename(shelf_filename):
         try:
             web._shelve_matched_ebook(
                 shelf_filename,
@@ -314,6 +331,7 @@ def _create_or_update_audio_only_mapping(
     from src.db.models import Book
 
     title = audio_title or f"{web._audio_source_display_name(audio_source)} {audio_source_id}"
+    audio_duration = mapping_audio_duration(audio_duration, audio_source, audio_source_id, lambda: clients.bookorbit_client)
     target_book = existing_book or Book(abs_id=bridge_key, sync_mode="audiobook_only")
     target_book.abs_id = bridge_key
     target_book.abs_title = title or target_book.abs_title or bridge_key
@@ -517,6 +535,7 @@ def _create_or_update_bookfusion_progress_mapping(
         return existing_book, None, None
     if access == "deny":
         return None, web._FOREIGN_MAPPING_MESSAGE, 403
+    audio_duration = mapping_audio_duration(audio_duration, audio_source, audio_source_id, lambda: web.uc().bookorbit_client)
     target_book = existing_book or Book(abs_id=abs_id, sync_mode="audiobook")
     web._preserve_or_reset_mapping_status(
         target_book,

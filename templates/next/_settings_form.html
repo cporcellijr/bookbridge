@@ -226,6 +226,12 @@
                         <label for="kosync_pct">{{ _('Sync KOReader by percentage instead of exact position') }}</label>
                         <div class="help-text">{{ _('For books that are already linked, use the percentage KOReader reports instead of finding the exact sentence. Less precise, but skips text matching. A book still has to be linked before anything syncs.') }}</div>
                     </div>
+                    <div class="checkbox-wrapper full-width">
+                        <input type="checkbox" id="kosync_word_level" name="KOSYNC_WORD_LEVEL_XPATH" {% if
+                            get_bool('KOSYNC_WORD_LEVEL_XPATH') %}checked{% endif %}>
+                        <label for="kosync_word_level">{{ _('Send KOReader the exact word, not the paragraph start') }}</label>
+                        <div class="help-text">{{ _('Positions sent to KOReader normally point at the start of the paragraph, which in a long paragraph can be a page before where you were listening. When on, the position is narrowed to the word inside that same paragraph, and only when it can be checked; otherwise the paragraph start is kept.') }}</div>
+                    </div>
 
                     <details class="advanced-sub full-width">
                         <summary>{{ _('Advanced — behind a reverse proxy') }}</summary>
@@ -509,6 +515,50 @@
                             or an admin can link it for any user under
                             <a href="{{ settings_url }}#users" style="color:#aab4f5;">Settings → Users → (user) → Integrations</a>.
                             The API URL and engine settings here stay global.{% endtrans %}
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+
+            <!-- Kindle (Optional) -->
+{% if settings_next %}
+            <div class="settings-section" data-svc="kindle" data-service-page="kindle">
+{% else %}
+            <div class="settings-section" data-svc="kindle">
+{% endif %}
+                {% set kindle_enabled = get_bool('KINDLE_ENABLED') %}
+                <div class="section-header">
+                    <div class="svc-left">
+{% if not settings_next %}
+                        <span class="svc-chev">▶</span>
+{% endif %}
+                        <div class="svc-chip">KI</div>
+                        <div class="svc-title">
+                            <h3>Kindle</h3>
+                            <div class="svc-desc">{{ _('Stock Kindle reader, Send to Kindle books') }}</div>
+                        </div>
+                    </div>
+                    <div class="header-tail">
+                        <span class="pill off">{{ _('Per-user accounts') }}</span>
+                        <div class="toggle-switch-wrapper">
+                            <span class="toggle-label">{{ _('Enable') }}</span>
+                            <label class="toggle-switch">
+                                <input type="checkbox" id="toggle_kindle" name="KINDLE_ENABLED"
+                                    onchange="toggleSection('kindle_body', this.checked)" {% if kindle_enabled
+                                    %}checked{% endif %}>
+                                <span class="slider"></span>
+                            </label>
+                        </div>
+                    </div>
+                </div>
+                <div id="kindle_body" class="section-body {% if not kindle_enabled %}collapsed{% endif %}">
+                    <div class="form-group full-width">
+                        <div class="help-text" style="background:rgba(102,126,234,.08);border:1px solid rgba(102,126,234,.25);border-radius:8px;padding:10px 12px;">
+                            {% trans trimmed account_integrations_url=url_for('account_integrations') %}🔒 <strong>Per-user account.</strong> Each reader connects their own Amazon account under
+                            <a href="{{ account_integrations_url }}" style="color:#aab4f5;">Account → My Integrations</a>.
+                            Only books sent to Kindle by email or Send to Kindle sync; store purchases and USB copies do not.
+                            BookBridge uses Amazon's unofficial Kindle app interface, which Amazon may change.{% endtrans %}
                         </div>
                     </div>
                 </div>
@@ -1074,6 +1124,16 @@
                         <div class="help-text">{{ _('Hold the sync while your position is still moving between checks, and run it once it stops.') }}</div>
                     </div>
                     <div class="help-text full-width">{{ _('Covers Storyteller, Grimmory, BookOrbit (ebooks and audiobooks), Kavita, Calibre-Web Automated and BookFusion: whichever of them you use.') }}</div>
+                    <div class="form-group">
+                        <label>{{ _('Check the Kindle every (seconds)') }}</label>
+                        <input type="number" name="KINDLE_POLL_SECONDS" min="60" value="{{ get_val('KINDLE_POLL_SECONDS', '300') }}">
+                        <div class="help-text">{{ _('The stock Kindle has its own timer: one check per book linked to a Kindle document. Default 300.') }}</div>
+                    </div>
+                    <div class="checkbox-wrapper full-width">
+                        <input type="checkbox" id="kindle_poll_settle" name="KINDLE_POLL_WAIT_FOR_SETTLE"
+                            {% if get_bool('KINDLE_POLL_WAIT_FOR_SETTLE') %}checked{% endif %}>
+                        <label for="kindle_poll_settle">{{ _('Wait until you stop reading on the Kindle') }}</label>
+                    </div>
                 </div>
             </div>
 

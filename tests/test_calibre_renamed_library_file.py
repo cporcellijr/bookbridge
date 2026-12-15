@@ -237,6 +237,20 @@ class TestRecordedCalibreIds:
     def test_an_unknown_name_has_no_id(self, db):
         assert db.get_calibre_book_id("Other - Author.epub") is None
 
+    def test_many_names_are_looked_up_in_one_call(self, db):
+        """The collections endpoint resolves every book at once (#684)."""
+        db.remember_calibre_book_id("Shared - Author.epub", "1")
+        db.remember_calibre_book_id("Shared - Author.epub", "2")
+        for number in range(600):
+            db.remember_calibre_book_id(f"Book {number}.epub", str(number))
+
+        names = [f"Book {number}.epub" for number in range(600)] + ["Shared - Author.epub", "Unknown.epub", None, ""]
+        found = db.get_calibre_book_ids(names)
+
+        assert found["Book 0.epub"] == "0" and found["Book 599.epub"] == "599"
+        assert found["Shared - Author.epub"] is None
+        assert "Unknown.epub" not in found
+
 
 def test_a_library_mounted_twice_still_records_its_calibre_id(tmp_path, library, monkeypatch):
     """CALIBRE_LIBRARY_PATH and the scanned folder can be two mounts of one library.

@@ -26,6 +26,7 @@ def _grimmory_client():
     client.add_book_id_to_shelf.return_value = True
     client.add_to_shelf.return_value = True
     client.remove_from_shelf.return_value = True
+    client.remove_book_id_from_shelf.return_value = True
     client.move_between_shelves.return_value = True
     return client
 
@@ -253,10 +254,11 @@ class TestOtherShelvingPathsDefer:
         required.acting_as(reader)
         monkeypatch.setattr("src.web.shelf_watch_service._shelf_watch_clients_for", lambda meta: (client, "Up Next", "ABS Synced"))
 
-        assert web_server._complete_shelf_watch_approval({"grimmory_filename": "a1.epub"}, book=book)
+        assert web_server._complete_shelf_watch_approval({"grimmory_id": "45", "grimmory_filename": "a1.epub"}, book=book)
 
         client.move_between_shelves.assert_not_called()
-        client.remove_from_shelf.assert_called_once_with("a1.epub", "Up Next")
+        client.remove_book_id_from_shelf.assert_called_once_with("45", "Up Next")
+        client.add_book_id_to_shelf.assert_not_called()
         assert required.db.get_pending_shelf_adds() == [("a1", reader)]
 
     def test_shelf_watch_approval_moves_when_off(self, shelving, monkeypatch):
@@ -264,9 +266,11 @@ class TestOtherShelvingPathsDefer:
         client = shelving.global_client
         monkeypatch.setattr("src.web.shelf_watch_service._shelf_watch_clients_for", lambda meta: (client, "Up Next", "ABS Synced"))
 
-        assert web_server._complete_shelf_watch_approval({"grimmory_filename": "a1.epub"}, book=book)
+        assert web_server._complete_shelf_watch_approval({"grimmory_id": "45", "grimmory_filename": "a1.epub"}, book=book)
 
-        client.move_between_shelves.assert_called_once_with("a1.epub", "Up Next", "ABS Synced")
+        client.add_book_id_to_shelf.assert_called_once_with("45", "ABS Synced")
+        client.remove_book_id_from_shelf.assert_called_once_with("45", "Up Next")
+        client.move_between_shelves.assert_not_called()
 
     def _forge(self, shelving, client):
         return ForgeService(

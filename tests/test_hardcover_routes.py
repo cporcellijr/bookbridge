@@ -359,6 +359,22 @@ class TestGetBookEditionsYearExtraction(unittest.TestCase):
         self.assertIsNone(editions[2]['year'])
 
 
+    def test_picker_metadata_and_popularity_order(self):
+        from src.api.hardcover_client import HardcoverClient
+
+        client = HardcoverClient()
+        client.query = Mock(return_value={'editions': [
+            {'id': 2, 'title': 'Dune', 'language': {'language': 'English'}, 'publisher': {'name': 'Ace'}},
+            {'id': 1, 'language': None, 'publisher': None},
+        ]})
+        first, second = client.get_book_editions(42)
+        self.assertEqual((first['title'], first['language'], first['publisher']), ('Dune', 'English', 'Ace'))
+        self.assertEqual((second['title'], second['language'], second['publisher']), (None, None, None))
+        query, variables = client.query.call_args.args
+        self.assertIn('order_by: [{users_count: desc_nulls_last}, {id: asc}]', query)
+        self.assertEqual(variables, {'bookId': 42})
+
+
 class TestGetBookAuthor(unittest.TestCase):
     """Tests for get_book_author method."""
 

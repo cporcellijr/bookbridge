@@ -850,7 +850,7 @@ class TestNewLibrary(unittest.TestCase):
             return mappings, progress
 
         suggestion = SimpleNamespace(
-            source_id="test-suggestion", title="Match Candidate", author="Example Author",
+            source_id="test-suggestion", action_source_id="watch:bookorbit:6367", title="Match Candidate", author="Example Author",
             audiobook_count=1, origin="shelf_watch", matches=[{"id": "match"}],
         )
         with patch.object(web_server, "_build_dashboard_mappings", side_effect=with_attention), \
@@ -870,9 +870,9 @@ class TestNewLibrary(unittest.TestCase):
         self.assertIn("Library Example", header)
         self.assertIn("Alignment failed", header)
         self.assertIn('id="suggestions-section" class="matches-banner" hidden', text)
-        self.assertIn('id="suggestion-test-suggestion"', text)
+        self.assertIn('id="suggestion-watch:bookorbit:6367"', text)
         self.assertIn("dismissSuggestion(event", text)
-        self.assertIn("review=test-suggestion", text)
+        self.assertIn("review=watch:bookorbit:6367", text)
         self.assertLess(toolbar.index('id="dashboard-search"'), toolbar.index('id="library-filter-button"'))
         self.assertLess(toolbar.index('id="library-filter-button"'), toolbar.index('id="sort-select"'))
         self.assertIn('class="library-filter-state" hidden', toolbar)

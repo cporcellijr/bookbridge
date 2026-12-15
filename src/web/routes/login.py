@@ -2,6 +2,8 @@
 
 from typing import Any
 
+from flask_babel import gettext as _
+
 
 _WEB_MODULE = None
 
@@ -51,36 +53,15 @@ def login():
     if web.request.method == 'POST':
         username = (web.request.form.get('username') or '').strip()
         password = web.request.form.get('password') or ''
-        failure_key = (username.lower()[:web._LOGIN_USERNAME_KEY_CHARS], web._client_address())
-        now = web.time.time()
-        with web._LOGIN_FAILURES_LOCK:
-            failures = [t for t in web._LOGIN_FAILURES.get(failure_key, []) if now - t < web._LOGIN_FAILURE_WINDOW]
-            if failures:
-                web._LOGIN_FAILURES[failure_key] = failures
-            else:
-                web._LOGIN_FAILURES.pop(failure_key, None)
-        if len(failures) >= web._LOGIN_FAILURE_LIMIT:
+        reservation = web._LOGIN_LIMITER.reserve(username, web._client_address())
+        if reservation is None:
             return web.render_template('login.html', error="Too many login attempts. Try again shortly."), 429
         user = None
         if web.database_service is not None:
             user = web.database_service.verify_user_credentials(username, password)
         if user:
-            with web._LOGIN_FAILURES_LOCK:
-                web._LOGIN_FAILURES.pop(failure_key, None)
+            web._LOGIN_LIMITER.succeeded(reservation)
             return web._establish_session_and_redirect(user)
-        with web._LOGIN_FAILURES_LOCK:
-            web._LOGIN_FAILURES.pop(failure_key, None)
-            web._LOGIN_FAILURES[failure_key] = failures + [now]
-            # Re-inserting keeps dict order = last-touched, so expired keys and, past
-            # the cap, the least recently touched ones drop from the front.
-            while web._LOGIN_FAILURES:
-                oldest = next(iter(web._LOGIN_FAILURES))
-                if (
-                    len(web._LOGIN_FAILURES) <= web._LOGIN_FAILURE_MAX_KEYS
-                    and now - web._LOGIN_FAILURES[oldest][-1] < web._LOGIN_FAILURE_WINDOW
-                ):
-                    break
-                del web._LOGIN_FAILURES[oldest]
         error = "Invalid username or password"
         web.logger.warning("Failed login attempt for username '%s' from %s", username, web.request.remote_addr)
 
@@ -127,6 +108,18 @@ def setup():
 
 
 def logout():
+    """Revoke this device's dashboard session server-side, then drop the cookie."""
     web = _web_server()
+    sid = web.session.get('sid')
+    if sid and web.database_service is not None:
+        for _attempt in range(2):
+            try:
+                web.database_service.delete_dashboard_session(sid)
+                break
+            except Exception as e:
+                web.logger.warning("Could not revoke dashboard session at logout: %s", e, exc_info=True)
+        else:
+            # Keep the cookie: clearing it would hide that a copied cookie still works.
+            return _("Could not sign out. Try again."), 503
     web.session.clear()
     return web.redirect(web.url_for('login'))

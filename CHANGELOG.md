@@ -6,6 +6,84 @@ All notable changes to BookBridge will be documented in this file.
 
 ## [Unreleased]
 
+## [7.17.0] - 2026-12-15
+
+### Added
+
+- **Japanese and Chinese books align.** Read-along EPUBs and transcribed audiobooks in Japanese or Chinese now pass read-along validation and get a word-anchored alignment map instead of falling back to transcription or a rough estimate. Ruby annotations (furigana) are left out of the book text, slower narration fits per chapter, and sentences split at Japanese and Chinese punctuation. Discover also matches Japanese titles and author names written with or without spaces, and reads volume marks such as 第2巻, 上/下 and (3). Library search finds Japanese and Chinese titles from part of the title, with or without spaces. Contributed by [@poife](https://github.com/poife) in #666, #667, #668, #671, #672 and #676.
+
+- **Choose which BookOrbit libraries find new books.** In Account → Integrations, enter the library IDs you want BookBridge to search and watch. Leave the field blank to use all accessible libraries. Continue Reading, Continue Listening and Up Next respect the filter. Existing mappings and the books you explicitly request remain available. (#664)
+
+- **Sync Kindle highlights and notes.** In Account → Integrations, turn on Sync Kindle highlights and notes to exchange highlights (and their attached notes on creation) between BookBridge and linked Send to Kindle documents. Deletions sync both ways. New Kindle highlights are yellow; edits to existing notes from other readers are not pushed yet.
+
+- **Stock Kindle support.** Connect a Kindle from Account → Integrations, pair existing Send to Kindle documents, or send a local EPUB from its book page. A newly sent book gets your existing reading position once Amazon has prepared it, so the Kindle offers your place the first time you open it. If BookBridge can't place it ahead of time, open the book once on the Kindle and it gets your position at the next check or when you choose **Sync Now**. To skip the book pages, switch on **Send new matches to my Kindle** (books you add from then on go to the Kindle on their own), or press **Send my books to Kindle** to send the ones already in your library that aren't on it yet, after a preview, up to 20 at a time.
+
+- **KOReader collections reach books you didn't get through Bridge Sync.** Books Calibre sends over Wi-Fi, and books you copied yourself that KOReader has opened, now join their Calibre, Grimmory or Hardcover collections, with **Get books from BookBridge** on or off. Nothing is downloaded or moved; collections update with **Stats & status**, and one you delete or change on the device is put back at the next sync. Update Bridge Sync to 0.9.31. (#684)
+
+- **KOReader can open at the exact word.** Turn on **Send KOReader the exact word, not the paragraph start** in the KOReader settings, and a position BookBridge sends to KOReader points at the word inside the paragraph instead of the paragraph's start, which in a long paragraph can be a page or more earlier. BookBridge only sends the word when it can check that it lands in the same paragraph; otherwise it sends the paragraph start as before. Off by default. Contributed by [@alexjamesgodfrey](https://github.com/alexjamesgodfrey) in #688.
+
+### Changed
+
+- **Watch reviews explain audiobook candidates.** Shelf Watch and Continue Reading show why each candidate was offered, identify tied matches, and say when other volumes were ruled out. Similarity scores are not a confirmed match. When the AI judge is on, its pick on a close call is marked and listed first; its score is unchanged and it never pairs books by itself.
+
+- **StoryGraph editions are easier to find and tell apart.** The picker shows edition titles and available publisher, publication date and ISBN/UID details, and loads more editions without changing your selection. If your saved edition is not visible, load it or choose explicitly before linking.
+
+- **Hardcover editions are easier to tell apart.** The picker shows the edition title, language, and publisher when Hardcover supplies them and lists the most tracked editions first. Your linked edition stays selected in that order. If it is unavailable, choose an edition before saving. Contributed by [@tejassharma96](https://github.com/tejassharma96) in #656.
+
+- **The whole interface is in Russian, the New interface included.** Library, book pages, stats, settings, the command palette, stock Kindle connect and send, and the request panels are now translated. Contributed by [@chuzhba1-art](https://github.com/chuzhba1-art) in #690.
+
+### Fixed
+
+- **Signing out signs that browser out for good.** Before, a copy of the dashboard's sign-in cookie kept working after you signed out. Now signing out ends that browser's session on the server; your other devices stay signed in. Everyone signs in once after updating.
+
+- **Sign-in limits hold up against bursts of guesses.** The KOReader sync sign-in and the dashboard sign-in now count each attempt before checking it, so sending many guesses at once no longer gets past the five-a-minute limit. One address can try at most 10 different usernames in 15 minutes, and the dashboard no longer answers faster for usernames that don't exist. If the KOReader sync server sits behind a reverse proxy, set **Trusted proxy addresses** in the KOReader settings so each device is counted by its own address.
+
+- **The Goodreads signed-in browser helper no longer follows redirects**, so a helper address can't send BookBridge's requests on to another internal address.
+
+- **A reader that moved forward is no longer ignored because its percentage is lower.** KOReader, Readest and BookBridge each count percentages their own way, so a reader that read a little further could report a lower number and be told someone was ahead. With **Compare text positions when percentages disagree** on, BookBridge now checks where the new position is in the text and accepts it when it isn't behind. Contributed by [@alexjamesgodfrey](https://github.com/alexjamesgodfrey) in #689.
+
+- **KOReader positions land on the right word in split paragraphs.** When a paragraph's text is broken up by italics, links or ruby, KOReader reports the position inside one piece of it, and BookBridge now counts from that piece instead of from the start of the paragraph. Positions sent to KOReader for a paragraph that opens with styled text now point at the paragraph's start. Contributed by [@poife](https://github.com/poife) in #682.
+
+- **Positions written to EPUB readers land on the exact spot.** The EPUB locations (CFIs) BookBridge writes now point at the exact character. Before, they could land a paragraph or more away. Contributed by [@poife](https://github.com/poife) in #668.
+
+- **A failed read no longer costs you your place.** If BookOrbit returns an error page instead of progress, BookBridge no longer reads it as 0%. A service whose read fails during a sync is not written to in that sync, and Audiobookshelf is not written to when the check of its current position fails. Contributed by [@poife](https://github.com/poife) in #669, #670 and #686.
+
+- **Rewinding a book Audiobookshelf marks finished works.** When you go back in a finished book, BookBridge clears Audiobookshelf's finished flag first, so the book moves back to the new position. BookBridge also reads the right file type for m4b tracks, skips tracks Audiobookshelf excludes, and catches up after the Audiobookshelf connection drops. Contributed by [@poife](https://github.com/poife) in #677 and #678.
+
+- **Deleting a mapping clears its KOReader progress again.** Removing a book's mapping left its KOReader progress behind, so matching the same ebook again brought back the old position. Now it is cleared, and other readers' progress on the same ebook is kept. Merging a duplicate mapping also carries over every reader's links, sessions and bookmarks. Contributed by [@poife](https://github.com/poife) in #671.
+
+- **No error every sync from a KOSync server that answers with a list.** Some third-party sync servers answer an unknown book with an empty list. BookBridge logged "Error fetching KoSync progress" for it on every sync; it now treats that answer as no saved position.
+
+- **KOReader collections survive a Grimmory or Hardcover outage.** When Grimmory or Hardcover could not be read, Bridge Sync could move every book into an "Unsorted" collection for up to a day. Now your collections stay as they are until the service answers again. (#684)
+
+- **Read-alongs whose chapters span several audio files line up.** Media-overlay EPUBs that switch audio files inside a chapter, or name their files out of order, no longer get overlapping or misplaced timings. More SMIL time formats and clips without an end time are read correctly. Contributed by [@poife](https://github.com/poife) in #679 and #683.
+
+- **Read-along copies are marked again when you match a book.** A BookOrbit audiobook entry whose only ebook is BookBridge's read-along EPUB showed up in Discover as a second, identical ebook card, so it was easy to match the read-along (which carries the whole audiobook and is too big to send to a Kindle) instead of the standard EPUB. That card shows the 🔊 Read-along badge again.
+
+- **A failed read-along audio split says why.** The error now includes ffmpeg's own message, such as a full disk, not just its exit code.
+
+- **Discover stops suggesting ebooks you already paired.** Once you pair an ebook with an audiobook, Pairs no longer offers that same ebook for other audiobooks, while ebook-only entries and other editions of the book stay available. **Select all exact matches** queues the edition each card shows. Pairing one file of a multi-file BookOrbit or Grimmory book no longer removes your ebook-only entry for its other file. Your first scan after updating rebuilds the Pairs list. Contributed by [@tejassharma96](https://github.com/tejassharma96) in #661.
+
+- **Watch suggestions tell series volumes apart and show the saved matches.** Shelf Watch and Continue Reading use audiobook subtitles and series numbers to rule out conflicting volumes, rather than suggesting several books with the same title as equally good matches. BookBridge now keeps audiobook subtitles and ebook series details received from BookOrbit without extra library requests, and uses matching series numbers ahead of conflicting subtitle numbers. Books without enough volume information still need the same matching checks. Discover audiobook-to-ebook suggestions also use the restored subtitles, so some match scores may change and the next Discover Pairs scan may reclassify books once. Review from Shelf Watch or Continue Reading now shows every saved audiobook candidate in ranked order, with its score and provider identity, and keeps the original ebook selected. Multiple candidates require a choice. You can approve any saved audiobook candidate, and the match stays tied to your watched ebook. Candidates with the same title show their subtitle and series number so you can tell them apart. Approving a match clears only the suggestion it came from. Missing suggestions and unavailable ebooks show an error instead of silently starting another search.
+
+- **BookOrbit audiobooks keep their length when matched.** A match that came without a length saved the BookOrbit audiobook with none, so the book page could not show the length or time left, and a rematch could wipe a length already saved. BookBridge now asks BookOrbit for the book's total length and keeps the saved one when BookOrbit has none. Existing books get their length the next time you match them. (#693)
+
+- **Audiobookshelf EPUBs can be added in ebook-only mode.** BookBridge now downloads the selected EPUB even when the Audiobookshelf item has no audio. (#691)
+
+- **EPUBs whose contents page has no list open again.** An EPUB whose table of contents had a heading but no list of entries could not be read at all, so it could not be synced or aligned. It now opens normally.
+
+- **Ebook highlights reach audiobook bookmarks from every copy of a book.** Turn my ebook highlights into audiobook bookmarks skipped highlights saved on another copy of the book, such as a BookOrbit file whose metadata BookOrbit rewrote, even though they showed on the book page. Highlights made on a read-along that BookBridge delivered to your BookOrbit audiobook now sync too, and become bookmarks when their text is found once in the book. A book skipped because its audio has only a rough alignment is now logged.
+
+- **BookBridge signs in to Grimmory far less often.** BookBridge now keeps its Grimmory sign-in for as long as Grimmory says it is valid (two hours), and every part of BookBridge shares it. Before, it signed in again every five minutes and on each highlight or bookmark sync, which left Grimmory storing hundreds of new sign-in records a day and made its upgrades slow. Grimmory keeps the records it already has. (#673)
+
+- **No false warning about the Audiobookshelf collection.** When Audiobookshelf answered that a book was already in the collection, BookBridge warned on every sync that the book could not be added. It now counts the book as present.
+
+- **Audiobookshelf no longer logs "Library item not found" for ebook-only books.** Refreshing a KOReader copy of a book with no Audiobookshelf item no longer asks Audiobookshelf for it. Contributed by [@jeffhammett](https://github.com/jeffhammett) in #674.
+
+- **OpenAI-compatible recaps and match judges handle reasoning models and JSON modes.** BookBridge asks providers to turn reasoning off when supported. If reasoning still cuts a reply short, it can retry with a larger budget and remember what worked for that server and model. When a server says a JSON mode is unsupported and a simpler request succeeds, BookBridge remembers that for the server and model; errors specific to one request or schema still allow other requests to use structured output. Contributed by [@jeffhammett](https://github.com/jeffhammett) in #657 and #662.
+
+- **Old cached files are cleaned up.** BookBridge now clears cached ebooks and audio it no longer needs at startup and once a day, and frees the transcription model's memory when a transcription finishes. Contributed by [@poife](https://github.com/poife) in #675.
+
 ## [7.16.1] - 2026-12-09
 
 ### Fixed

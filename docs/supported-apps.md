@@ -1,5 +1,5 @@
 ---
-description: "Which apps BookBridge works with and what it syncs with each: Audiobookshelf, KOReader, Calibre-Web Automated, BookOrbit, Grimmory, Storyteller, Kavita, BookFusion, Readest, Hardcover, StoryGraph, Goodreads and Fable."
+description: "Which apps BookBridge works with and what it syncs with each: Audiobookshelf, KOReader, Kindle, Calibre-Web Automated, BookOrbit, Grimmory, Storyteller, Kavita, BookFusion, Readest, Hardcover, StoryGraph, Goodreads and Fable."
 ---
 
 # Supported apps
@@ -12,6 +12,7 @@ Every app is optional. Turn on the ones you use in **Settings**, and add more la
 | :--- | :--- | :--- | :--- | :--- |
 | [**Audiobookshelf**](configuration.md#audiobookshelf) | Audiobooks, plus its built-in ebook reader | Two-way (ebook side opt-in) | Bookmarks become ebook highlights, highlights become bookmarks (opt-in) | Listening stats; files matched books into a collection |
 | [**KOReader**](configuration.md#koreader-kosync) | Ebook reader on Kobo, PocketBook, Android or a jailbroken Kindle | Two-way | Two-way, with the Bridge Sync plugin | Reading status, History, reading stats, page bookmarks (dog-ears) between devices, book delivery and collections, all through the plugin |
+| [**Kindle**](apps/kindle.md) | Stock Kindle e-readers and Kindle apps, for books sent with Send to Kindle (amazon.com accounts) | Two-way | Two-way (opt-in) | Sends books from your library to the Kindle |
 | [**Calibre-Web Automated**](configuration.md#calibre-web-automated-cwa) | Ebook library; progress for stock Kobo readers through Kobo sync | Two-way (opt-in) | No | Ebook source; reading status |
 | [**BookOrbit**](configuration.md#bookorbit) | Audiobooks and ebooks | Two-way | Two-way (opt-in) | Reading sessions, watched shelf, read-along EPUBs, your KOReader star rating (with the Bridge Sync plugin), audiobook bookmarks as ebook highlights and back (opt-in) |
 | [**Grimmory**](configuration.md#grimmory) | Audiobooks and ebooks | Two-way | Two-way (opt-in) | Reading sessions, watched shelf, shelves as KOReader collections, audiobook bookmarks as ebook highlights and back (opt-in) |

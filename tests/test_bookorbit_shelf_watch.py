@@ -11,9 +11,13 @@ from src.services.shelf_watch_service import ShelfWatchService
 
 
 def _svc(source_name='BookOrbit', env_prefix='BOOKORBIT'):
+    db = MagicMock()
+    db.promote_watch_suggestion.return_value = False
+    db.get_watch_suggestion.return_value = None
+    db.save_watch_suggestion.return_value = True
     return ShelfWatchService(
         booklore_client=MagicMock(),
-        database_service=MagicMock(),
+        database_service=db,
         book_mapping_service=MagicMock(),
         source_name=source_name,
         env_prefix=env_prefix,
@@ -90,16 +94,47 @@ def test_missing_shelf_warning_names_bookorbit(caplog):
 def test_pending_suggestion_carries_source_name():
     svc = _svc()
     captured = {}
-    svc.database_service.save_pending_suggestion.side_effect = lambda s, **_kw: captured.update(s=s)
+    svc.database_service.save_watch_suggestion.side_effect = lambda s, **_kw: captured.update(s=s) or True
     matches = [{
         "bridge_key": "abs-1", "audio_source": "ABS", "audio_source_id": "abs-1",
         "audio_title": "T", "audio_author": "A", "audio_cover_url": "", "score": 70,
     }]
-    svc._create_pending_suggestion({"title": "Book"}, "Book.epub", "5", matches)
+    svc._create_pending_suggestion({"title": "Book", "sourceFileId": 42}, "Book.epub", "5", matches)
     import json
     meta = json.loads(captured["s"].origin_metadata_json)
     assert meta["source_name"] == "BookOrbit"
     assert meta["grimmory_id"] == "5"
+    assert meta["ebook_file_id"] == 42
+
+
+def test_watch_suggestion_records_provider_file_identity():
+    import json
+    for source, metadata in [
+        ("BookOrbit", {"sourceFileId": 42}),
+        ("BookLore", {"primaryFile": {"fileName": "Book.epub", "id": 42}}),
+        ("Kavita", {"file_id": 42}),
+    ]:
+        svc = _svc(source_name=source, env_prefix=source.upper())
+        svc._create_pending_suggestion(
+            {"title": "Book", **metadata}, "Book.epub", "5",
+            [{"bridge_key": "abs-1", "audio_source": "ABS", "audio_source_id": "abs-1", "score": 70}],
+        )
+        suggestion = svc.database_service.save_watch_suggestion.call_args.args[0]
+        assert json.loads(suggestion.origin_metadata_json)["ebook_file_id"] == 42
+
+
+def test_bookorbit_shelf_list_records_selected_file_id():
+    from src.api.bookorbit_client import BookOrbitClient
+    client = BookOrbitClient(credentials={"BOOKORBIT_LIBRARY_ID": "", "__allow_global_fallback__": False})
+    client._get_collection_id = MagicMock(return_value=1)
+    client._make_request = MagicMock(return_value=SimpleNamespace(status_code=200))
+    client._parse_json = MagicMock(return_value={"items": [{"id": 5, "title": "Book"}]})
+    client.get_book_detail = MagicMock(return_value={"id": 5, "files": [{"id": 42, "filename": "Book.epub"}]})
+    client._cached_edition_audio_ids = MagicMock(return_value=[])
+    client._card_language = MagicMock(return_value="eng")
+    rows = client.list_books_on_shelf("Up Next")
+    assert rows[0]["fileName"] == "Book.epub"
+    assert rows[0]["sourceFileId"] == 42
 
 
 # ---- #515 same-entry audio shortcut -------------------------------------
@@ -115,6 +150,10 @@ def _same_entry_svc(source_name='BookOrbit', env_prefix='BOOKORBIT', info=None, 
         book_mapping_service=bms, source_name=source_name, env_prefix=env_prefix,
         suggestions_service_factory=MagicMock(return_value=suggestions),
     )
+    svc.database_service.promote_watch_suggestion.return_value = False
+    svc.database_service.get_watch_suggestion.return_value = None
+    svc.database_service.promote_watch_suggestion.return_value = False
+    svc.database_service.get_watch_suggestion.return_value = None
     client = MagicMock()
     if info_exc:
         client.get_audiobook_info.side_effect = info_exc

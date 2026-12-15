@@ -327,6 +327,21 @@
                 </div>
                 {% endif %}
 
+                {% if integrations.kindle %}
+                <div class="service-item progress-item-hc" title="{% if mapping.kindle_linked %}{{ _('Syncs with your Kindle') }}{% elif mapping.kindle_suggested %}{{ _('On your Kindle · confirm the match under Integrations') }}{% else %}{{ _('Not linked') }}{% endif %}">
+                    <span class="service-icon {% if not mapping.kindle_linked %}grayscale-muted{% endif %}" aria-hidden="true">📱</span>
+                    <span class="service-name">{{ _('Kindle') }}</span>
+                    {% if mapping.kindle_linked %}
+                    <span class="service-value">{{ '%.1f' | format(mapping.states.kindle.percentage) if mapping.states.kindle is defined else '0.0' }}%</span>
+                    {% elif mapping.kindle_sendable %}
+                    <span class="service-value cursor-pointer color-inherit kindle-send-btn" role="button" tabindex="0"
+                        title="{{ _('Send to Kindle') }}" aria-label="{{ _('Send to Kindle') }}"
+                        onkeydown="if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); this.click(); }"
+                        onclick='sendToKindle({{ mapping.abs_id|tojson }}, this)'><span class="link-icon">+</span></span>
+                    {% endif %}
+                </div>
+                {% endif %}
+
                 {% if integrations.hardcover %}
                 <div class="service-item progress-item-hc">
                     <a href="{{ mapping.hardcover_url|default('https://hardcover.app') }}" target="_blank"
@@ -1756,6 +1771,9 @@
             gap: 0.35rem;
         }
 
+        #hc-editions .hc-edition-main, #sg-editions .hc-edition-main { flex-direction: column; align-items: flex-start; gap: 4px; min-width: 0; overflow-wrap: anywhere; }
+        #hc-editions .hc-edition-details, #sg-editions .hc-edition-details { flex-wrap: wrap; gap: 4px 12px; }
+        #sg-editions .hc-edition-format { flex-wrap: wrap; }
         .hc-edition-detail svg {
             width: 12px;
             height: 12px;
@@ -2384,7 +2402,7 @@
                     <div class="suggestions-grid"
                         style="display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 16px;">
                         {% for suggestion in suggestions %}
-                        <div class="suggestion-card" id="suggestion-{{ suggestion.source_id }}"
+                        <div class="suggestion-card" id="suggestion-{{ suggestion.action_source_id }}"
                             style="background: rgba(0, 0, 0, 0.2); border-radius: 8px; padding: 12px; transition: transform 0.2s; border: 1px solid rgba(255,255,255,0.05);">
                             <div class="suggestion-details">
                                 <h3 style="font-size: 0.95rem; margin: 0 0 4px 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;"
@@ -2399,10 +2417,10 @@
                                 </div>
 
                                 <div class="suggestion-actions" style="display: flex; gap: 8px;">
-                                    <a href="{{ url_for('suggestions', tab='search', q=suggestion.title, review=suggestion.source_id) if suggestion.origin in ('shelf_watch', 'reading_watch') else url_for('suggestions', tab='search', q=suggestion.title) }}"
+                                    <a href="{{ url_for('suggestions', tab='search', q=suggestion.title, review=suggestion.action_source_id) if suggestion.origin in ('shelf_watch', 'reading_watch') else url_for('suggestions', tab='search', q=suggestion.title) }}"
                                         class="btn btn-sm btn-primary"
                                         style="padding: 4px 10px; font-size: 0.8rem; text-decoration: none;">{{ _('Review') }}</a>
-                                    <button onclick="dismissSuggestion(event, {{ suggestion.source_id|tojson|forceescape }})"
+                                    <button onclick="dismissSuggestion(event, {{ suggestion.action_source_id|tojson|forceescape }})"
                                         class="btn btn-sm"
                                         style="padding: 4px 10px; font-size: 0.8rem; background: rgba(255,255,255,0.1); border: none; cursor: pointer; color: #fff;">{{ _('Dismiss') }}</button>
                                 </div>
@@ -3695,6 +3713,11 @@
             'Audiobook': _('Audiobook'),
             'Unknown format': _('Unknown format'),
             'No details': _('No details'),
+            'ISBN/UID: {isbn}': _('ISBN/UID: {isbn}'),
+            'Loading...': _('Loading...'),
+            'Load more': _('Load more'),
+            'Choose an edition before linking.': _('Choose an edition before linking.'),
+            'Failed to load StoryGraph editions': _('Failed to load StoryGraph editions'),
             'Track on StoryGraph without progress sync': _('Track on StoryGraph without progress sync'),
             'Linking...': _('Linking...'),
             'Link failed': _('Link failed'),
@@ -3748,6 +3771,9 @@
                         </div>
                         <div class="sg-editions-label" id="sg-editions-label">{{ _('Select Edition') }}</div>
                         <div id="sg-editions"></div>
+                        <p id="sg-selection-hint" class="hc-text-muted" role="status"></p>
+                        <button type="button" id="sg-load-more" class="hc-btn-cancel" onclick="loadMoreStorygraphEditions()" style="display:none;">{{ _('Load more') }}</button>
+                        <p id="sg-page-error" class="hc-text-error" role="status"></p>
                         <p class="hc-text-muted">
                             <a id="sg-found-url" href="#" target="_blank" rel="noopener noreferrer">{{ _('Open in StoryGraph') }}</a>
                         </p>
@@ -3932,6 +3958,44 @@
 
             function _setReadalongBadge(absId, ready) {
                 updateReadalongStatus(document.querySelector(`.book-card[data-abs-id="${absId}"]`), ready);
+            }
+
+            function sendToKindle(absId, el, retry = false) {
+                if (el.dataset.busy) {
+                    return;
+                }
+                const prompt = retry
+                    ? {{ _('Send again only if you checked your Kindle library and the book is absent. Send it again?')|tojson }}
+                    : {{ _('Send this book to your Kindle library? Open it once on your Kindle to start syncing.')|tojson }};
+                if (!confirm(prompt)) {
+                    return;
+                }
+                el.dataset.busy = '1';
+                el.setAttribute('aria-busy', 'true');
+                fetch('/api/kindle/send/' + encodeURIComponent(absId), {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ retry_uncertain: retry })
+                }).then(response => response.json().catch(() => ({})))
+                    .then(data => {
+                        if (data.status === 'uncertain' && data.can_retry && !retry) {
+                            delete el.dataset.busy;
+                            el.removeAttribute('aria-busy');
+                            sendToKindle(absId, el, true);
+                            return;
+                        }
+                        alert(data.message || {{ _('Sending to the Kindle failed')|tojson }});
+                        if (data.ok) {
+                            location.reload();
+                            return;
+                        }
+                        delete el.dataset.busy;
+                        el.removeAttribute('aria-busy');
+                    }).catch(() => {
+                        alert({{ _('Sending to the Kindle failed')|tojson }});
+                        delete el.dataset.busy;
+                        el.removeAttribute('aria-busy');
+                    });
             }
 
             function updateCtcAlignmentStatus(card, isCtc) {

@@ -19,9 +19,12 @@ API quirks (verified against a live instance, see the `bookorbit-api` memo):
 """
 
 import os
+import hashlib
 import json
+import math
 import re
 import time
+import unicodedata
 import logging
 import threading
 import uuid
@@ -41,6 +44,7 @@ from src.utils.file_transfers import (
     fingerprint_response,
 )
 from src.utils.logging_utils import get_persistent_condition_logger, sanitize_log_data
+from src.utils.progress_metadata import parse_service_timestamp
 from src.utils.user_config import resolve_setting
 
 logger = logging.getLogger(__name__)
@@ -48,6 +52,7 @@ logger = logging.getLogger(__name__)
 _CACHE_TTL = 3600
 _REFRESH_COOLDOWN = 300
 _DETAIL_TTL = 3600
+_INVALID_DISCOVERY_FILTER = "__no_valid_library_ids__"
 _MANIFEST_VERSION_CHECK_SECONDS = 600
 _MANIFEST_PAGE_SIZE = 200
 _MANIFEST_MAX_PAGES = 10000
@@ -161,6 +166,7 @@ class BookOrbitClient:
         # Memoized LLM rescue verdicts (query -> book id or None); never feeds
         # _filename_index, which is reserved for filename-confirmed matches.
         self._llm_match_cache: dict = {}
+        self._unknown_discovery_libraries: set = set()
         self._detail_cache: dict = {}      # id -> (timestamp, detail dict)
         self._audiobook_api: Optional[str] = None
         self._reading_progress_api: Optional[bool] = None
@@ -168,6 +174,7 @@ class BookOrbitClient:
         self._audiobook_playback_states: dict = {}
         self._cache_timestamp: float = 0
         self._cache_lock = threading.RLock()
+        self._last_ebook_write_local = threading.local()
         self._refresh_lock = threading.Lock()
         self._last_refresh_failed: bool = False
         self._last_refresh_attempt: float = 0
@@ -273,14 +280,14 @@ class BookOrbitClient:
     # HTTP helpers
     # ------------------------------------------------------------------
 
-    def _make_request(self, method: str, endpoint: str, json_data=None):
+    def _make_request(self, method: str, endpoint: str, json_data=None, *, timeout=None, stream: bool = False):
         token = self._get_fresh_token()
         if not token:
             return None
         headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
         url = f"{self._get_base_url()}{endpoint}"
         try:
-            resp = self._dispatch(method, url, headers, json_data)
+            resp = self._dispatch(method, url, headers, json_data, timeout=timeout, stream=stream)
             if resp is not None and self._get_api_key():
                 # Retrying a refused key only feeds BookOrbit's per-IP failure limiter.
                 conditions = get_persistent_condition_logger()
@@ -294,6 +301,10 @@ class BookOrbitClient:
                     conditions.resolve(logger, key, "BookOrbit API key accepted again")
                 return resp
             if resp is not None and resp.status_code == 401:
+                if stream:
+                    close_fn = getattr(resp, "close", None)
+                    if callable(close_fn):
+                        close_fn()
                 with self._token_lock:
                     self._token = None
                     self._token_timestamp = 0
@@ -301,24 +312,24 @@ class BookOrbitClient:
                 if not token:
                     return None
                 headers["Authorization"] = f"Bearer {token}"
-                resp = self._dispatch(method, url, headers, json_data)
+                resp = self._dispatch(method, url, headers, json_data, timeout=timeout, stream=stream)
             return resp
         except Exception as exc:
             logger.error("BookOrbit request failed (%s %s): %s", method, endpoint, exc, exc_info=True)
             return None
 
-    def _dispatch(self, method: str, url: str, headers: dict, json_data):
+    def _dispatch(self, method: str, url: str, headers: dict, json_data, *, timeout=None, stream: bool = False):
         m = method.upper()
         if m == "GET":
-            return self.session.get(url, headers=headers, timeout=15)
+            return self.session.get(url, headers=headers, timeout=timeout or 15, stream=stream)
         if m == "POST":
-            return self.session.post(url, headers=headers, json=json_data, timeout=20)
+            return self.session.post(url, headers=headers, json=json_data, timeout=timeout or 20)
         if m == "PUT":
-            return self.session.put(url, headers=headers, json=json_data, timeout=15)
+            return self.session.put(url, headers=headers, json=json_data, timeout=timeout or 15)
         if m == "PATCH":
-            return self.session.patch(url, headers=headers, json=json_data, timeout=15)
+            return self.session.patch(url, headers=headers, json=json_data, timeout=timeout or 15)
         if m == "DELETE":
-            return self.session.delete(url, headers=headers, json=json_data, timeout=15)
+            return self.session.delete(url, headers=headers, json=json_data, timeout=timeout or 15)
         return None
 
     @staticmethod
@@ -332,14 +343,71 @@ class BookOrbitClient:
     # Connection check
     # ------------------------------------------------------------------
 
+    MAX_EBOOK_MEMORY_BYTES = 100 * 1024 * 1024  # 100 MiB cap for in-memory download_book()
+
+    @staticmethod
+    def _safe_path_segment(value) -> Optional[str]:
+        """Validate and percent-encode an API path segment, rejecting path traversal or query/fragment chars."""
+        if isinstance(value, bool) or not isinstance(value, (int, str)):
+            return None
+        raw = str(value)
+        if any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in raw):
+            return None
+        s = raw.strip()
+        if (
+            not s
+            or s == "."
+            or ".." in s
+            or "%" in s
+            or any(ch in ("/", "\\", "?", "#") or ch.isspace() for ch in s)
+        ):
+            return None
+        return quote(s, safe="")
+
+    @staticmethod
+    def _coerce_int_id(value) -> Optional[int]:
+        """Strictly parse a non-boolean integer ID, returning None on invalid input."""
+        if isinstance(value, bool) or value is None:
+            return None
+        if isinstance(value, int):
+            return value
+        if isinstance(value, str):
+            s = value.strip()
+            if s.isascii() and s.isdigit():
+                return int(s)
+        return None
+
+    @staticmethod
+    def _coerce_limit(limit, default: int = 100) -> int:
+        """Coerce a positive integer query limit safely, falling back to default."""
+        parsed = BookOrbitClient._coerce_int_id(limit)
+        if parsed is None or parsed < 1:
+            return default
+        return parsed
+
+    @staticmethod
+    def _normalize_book_id(book_id):
+        """Normalize numeric string book IDs (e.g. '42' -> 42) so cache lookups match JSON int keys."""
+        if isinstance(book_id, str):
+            stripped = book_id.strip()
+            if stripped.isascii() and stripped.isdigit():
+                return int(stripped)
+        return book_id
+
     def check_connection(self) -> bool:
         if not self.is_configured():
             return False
-        if self._get_fresh_token():
-            logger.info("✅ Connected to BookOrbit at %s", self._get_base_url())
-            return True
-        logger.error("❌ BookOrbit connection failed: could not obtain auth token")
-        return False
+        if not self._get_fresh_token():
+            logger.error("❌ BookOrbit connection failed: could not obtain auth token")
+            return False
+        if self._get_api_key():
+            resp = self._make_request("GET", "/api/v1/auth/me")
+            if not resp or resp.status_code != 200:
+                status = resp.status_code if resp is not None else "no response"
+                logger.error("❌ BookOrbit API key connection probe failed: status=%s", status)
+                return False
+        logger.info("✅ Connected to BookOrbit at %s", self._get_base_url())
+        return True
 
     # ------------------------------------------------------------------
     # Normalisation helpers
@@ -349,7 +417,7 @@ class BookOrbitClient:
     def _normalize_string(s: str) -> str:
         if not s:
             return ""
-        return re.sub(r"[\W_]+", "", s.lower())
+        return re.sub(r"[\W_]+", "", unicodedata.normalize("NFKC", s).lower())
 
     @staticmethod
     def _format_authors(raw) -> str:
@@ -443,6 +511,7 @@ class BookOrbitClient:
 
         return {
             "id": book_id,
+            "libraryId": book.get("libraryId"),
             "title": (book.get("title") or "").strip(),
             "subtitle": (book.get("subtitle") or "").strip(),
             "authors": self._format_authors(book.get("authors")),
@@ -529,7 +598,7 @@ class BookOrbitClient:
                         continue
                     info = self._build_light_info(raw)
                     if info:
-                        new_cache[info["id"]] = info
+                        new_cache[self._normalize_book_id(info["id"])] = info
                 if len(new_cache) > total:
                     logger.warning("BookOrbit: book listing contained more books than its reported total")
                     partial = True
@@ -603,6 +672,104 @@ class BookOrbitClient:
         self._last_refresh_failed = False
         return self._refresh_book_cache()
 
+    def discovery_library_ids(self) -> set[str]:
+        """Resolve the reader's new-book library filter for this call."""
+        raw = str(resolve_setting(self._creds, "BOOKORBIT_LIBRARY_ID", "") or "")
+        ids = set()
+        invalid = False
+        for value in raw.split(","):
+            value = value.strip()
+            if not value:
+                continue
+            if value.isascii() and value.isdecimal() and value.lstrip("0"):
+                ids.add(value.lstrip("0"))
+            else:
+                invalid = True
+        if invalid:
+            logger.debug("BookOrbit: ignoring invalid discovery library IDs")
+        if raw.strip() and not ids:
+            scope = self._creds or {}
+            reader = str(scope.get("BOOKORBIT_USER") or scope.get("BOOKORBIT_API_KEY")
+                         or scope.get("BOOKORBIT_KOSYNC_OWNER") or "default")
+            identity = hashlib.sha256((reader + ":" + raw.strip()).encode("utf-8")).hexdigest()[:20]
+            get_persistent_condition_logger().warn(
+                logger, f"bookorbit_invalid_library_filter:{identity}",
+                "BookOrbit discovery library filter has no valid IDs; excluding all new books",
+                every=1000000000,
+            )
+            return {_INVALID_DISCOVERY_FILTER}
+        return ids
+
+    def _discovery_library_allows(self, book: dict, ids: set[str],
+                                  detail: Optional[dict] = None) -> bool:
+        if not ids:
+            return True
+        library = book.get("libraryId")
+        if library is None and detail is not None:
+            library = detail.get("libraryId")
+        if library is None and detail is None:
+            # The bulk catalog must not fetch one detail per entry. Reuse only
+            # an already cached detail when the list card omitted the ID.
+            with self._cache_lock:
+                cached = self._detail_cache.get(book.get("id")) or self._detail_cache.get(str(book.get("id")))
+            if cached and time.time() - cached[0] < _DETAIL_TTL:
+                library = cached[1].get("libraryId")
+        library = str(library) if library is not None else ""
+        if not (library.isascii() and library.isdecimal() and library.lstrip("0")):
+            book_id = str(book.get("id"))
+            with self._cache_lock:
+                if book_id not in self._unknown_discovery_libraries:
+                    self._unknown_discovery_libraries.add(book_id)
+                    logger.debug("BookOrbit: discovery excluded book %s with unknown library ID", book_id)
+            return False
+        return library.lstrip("0") in ids
+
+    def discovery_book_library_status(self, book_id: object, *,
+                                      cached: Optional[dict] = None,
+                                      fresh: bool = True) -> str:
+        """Return allowed, outside, or unavailable for a new BookOrbit mapping.
+
+        A failed detail read is not evidence that the book left the filter.
+        Scan/catalog metadata is preferred for bulk selections.
+        """
+        ids = self.discovery_library_ids()
+        if not ids:
+            return "allowed"
+        ids = set(ids) - {_INVALID_DISCOVERY_FILTER}
+        for setting in ("BOOKORBIT_REQUEST_LIBRARY_EBOOK", "BOOKORBIT_REQUEST_LIBRARY_AUDIOBOOK"):
+            raw = str(resolve_setting(self._creds, setting, "") or "").strip()
+            if raw.isascii() and raw.isdecimal() and raw.lstrip("0"):
+                ids.add(raw.lstrip("0"))
+        if not ids:
+            return "outside"
+        key = str(book_id or "")
+        if not key.isascii() or not key.isdecimal() or not key.lstrip("0"):
+            return "unavailable"
+        detail = cached if isinstance(cached, dict) else None
+        try:
+            if detail is None and not fresh:
+                with self._cache_lock:
+                    detail = self._book_cache.get(int(key)) or self._book_cache.get(key)
+                if not detail or detail.get("libraryId") is None:
+                    detail = self.get_book_detail(book_id)
+            elif detail is None:
+                detail = self.get_book_detail(book_id, force=True, fresh_only=True)
+        except Exception:
+            logger.warning("BookOrbit discovery library verification failed for book %s",
+                           key, exc_info=True)
+            return "unavailable"
+        if not isinstance(detail, dict) or (
+                detail.get("id") is not None and str(detail["id"]) != key):
+            return "unavailable"
+        library = str(detail.get("libraryId") or "").strip()
+        if not library.isascii() or not library.isdecimal() or not library.lstrip("0"):
+            return "unavailable"
+        return "allowed" if library.lstrip("0") in ids else "outside"
+
+    def discovery_book_allowed(self, book_id: object) -> bool:
+        """Recheck new mappings using fresh provider library information."""
+        return self.discovery_book_library_status(book_id) == "allowed"
+
     def _enrich_ebook(self, book_id, light: dict) -> Optional[dict]:
         """Resolve an ebook's primary filename (via cached detail) for candidate use.
         Returns normalized metadata for a picker candidate.
@@ -620,7 +787,7 @@ class BookOrbitClient:
         from src.utils.provider_ebook_files import ebook_files
 
         with self._cache_lock:
-            cached = self._book_cache.get(book_id) or {}
+            cached = self._book_cache.get(self._normalize_book_id(book_id)) or {}
         return {
             "id": book_id,
             "title": (light or {}).get("title") or detail.get("title") or "",
@@ -643,7 +810,7 @@ class BookOrbitClient:
                     allow_full: bool = False) -> list:
         """BookOrbit metadata search. Uses GET /books/search?q=. POST /books/query
         supports a `q` field; the old `search` field is a no-op. Returns hit dicts
-        shaped ``{id, title, authors, libraryName, formats:[...]}`` (no filename)."""
+        shaped ``{id, title, authors, libraryId, libraryName, formats:[...]}`` (no filename)."""
         if not query:
             return []
         limit = max(1, min(int(limit), self._SEARCH_MAX_LIMIT))
@@ -659,7 +826,7 @@ class BookOrbitClient:
             raise BookOrbitHashUnresolved("BookOrbit catalog search may have reached its result limit")
         return data if isinstance(data, list) else []
 
-    def _with_catalog_hits(self, hits: list, query: str, kind: str, limit: int) -> list:
+    def _with_catalog_hits(self, hits: list, query: str, kind: str, limit: int, ids: set[str]) -> list:
         """``hits`` plus cached-listing books of ``kind`` a typed search matches, best first.
 
         BookOrbit's own search wants the words as one phrase from one field, so
@@ -670,7 +837,11 @@ class BookOrbitClient:
         from src.utils.string_utils import catalog_search_score
 
         seen = {str(hit.get("id")) for hit in hits if isinstance(hit, dict)}
-        books = [info for info in self.get_all_books() if self._info_offers_kind(info, kind)]
+        if ids:
+            hits = [hit for hit in hits if isinstance(hit, dict) and (hit.get("libraryId") is None or self._discovery_library_allows(hit, ids))]
+            seen = {str(hit.get("id")) for hit in hits}
+        books = [info for info in self.get_all_books() if self._info_offers_kind(info, kind)
+                 and self._discovery_library_allows(info, ids)]
 
         def score(info: dict, typos: bool) -> float:
             return catalog_search_score(
@@ -701,7 +872,8 @@ class BookOrbitClient:
         return self._search_raw(search_term, limit)
 
     def search_ebooks(self, search_term: str, limit: int = 20, *, strict: bool = False,
-                      include_files: bool = False, fuzzy: bool = False) -> list:
+                      include_files: bool = False, fuzzy: bool = False,
+                      library_filter: bool = True) -> list:
         """Targeted server-side ebook search for the manual-match picker.
 
         Mirrors BookloreClient.search_books: query BookOrbit's metadata search,
@@ -710,12 +882,18 @@ class BookOrbitClient:
         ``fuzzy`` (searches a person types only) adds word, typo and ISBN matches
         from the cached listing; it is ignored with ``strict``.
         """
+        ids = self.discovery_library_ids() if library_filter else set()
         out = []
         hits = self._search_raw(search_term, limit, strict=True) if strict else self._search_raw(search_term, limit)
         if fuzzy and not strict:
-            hits = self._with_catalog_hits(hits, search_term, "ebook", limit)
+            hits = self._with_catalog_hits(hits, search_term, "ebook", limit, ids)
         for hit in hits:
             if not isinstance(hit, dict) or not self._hit_is_ebook(hit):
+                continue
+            if ids and hit.get("libraryId") is not None and not self._discovery_library_allows(hit, ids):
+                continue
+            if ids and hit.get("libraryId") is None and not self._discovery_library_allows(
+                    hit, ids, self.get_book_detail(hit.get("id"))):
                 continue
             enriched = self._enrich_ebook(
                 hit.get("id"),
@@ -731,7 +909,7 @@ class BookOrbitClient:
                     from src.utils.provider_ebook_files import ebook_files
                     for file in ebook_files(self.get_book_detail(hit.get("id")), "BookOrbit"):
                         out.append(dict(enriched, fileName=file["filename"],
-                                        sourceFileId=file["id"], ebookFileId=file["id"]))
+                                        sourceFileId=file["id"], ebookFileId=file["id"], primaryEbook=file["primary"]))
                 else:
                     out.append(enriched)
             elif strict:
@@ -739,7 +917,7 @@ class BookOrbitClient:
         return out
 
     def search_audiobooks(self, search_term: str, limit: int = 20, *, strict: bool = False,
-                          fuzzy: bool = False) -> list:
+                          fuzzy: bool = False, library_filter: bool = True) -> list:
         """Audiobook picker search: ``{id, title, authors, duration_seconds, num_files}``.
 
         With a query, runs the server-side metadata search, keeps audio-format
@@ -751,11 +929,13 @@ class BookOrbitClient:
         Returns dicts with keys: id, title, authors, duration_seconds, num_files,
         total_size_bytes, subtitle, language, seriesName, seriesIndex.
         """
+        ids = self.discovery_library_ids() if library_filter else set()
         safe_term = str(search_term or "").strip()
         if not safe_term:
             return [
                 {"id": info.get("id"), "title": info.get("title") or "",
                  "authors": info.get("authors") or "",
+                 "subtitle": info.get("subtitle") or "",
                  "language": info.get("language") or "",
                  "seriesName": info.get("seriesName"),
                  "seriesIndex": info.get("seriesIndex"),
@@ -765,17 +945,22 @@ class BookOrbitClient:
                  "sourceFileId": info.get("audioFileId"),
                  "duration_seconds": None, "num_files": None}
                 for info in self.get_all_books()
-                if self._info_offers_kind(info, "audiobook")
+                if self._info_offers_kind(info, "audiobook") and self._discovery_library_allows(info, ids)
             ]
 
         out = []
         hits = self._search_raw(safe_term, limit, strict=True) if strict else self._search_raw(safe_term, limit)
         if fuzzy and not strict:
-            hits = self._with_catalog_hits(hits, safe_term, "audiobook", limit)
+            hits = self._with_catalog_hits(hits, safe_term, "audiobook", limit, ids)
         for hit in hits:
             if not isinstance(hit, dict) or not self._hit_is_audiobook(hit):
                 continue
             if hit.get("id") is None:
+                continue
+            if ids and hit.get("libraryId") is not None and not self._discovery_library_allows(hit, ids):
+                continue
+            if ids and hit.get("libraryId") is None and not self._discovery_library_allows(
+                    hit, ids, self.get_book_detail(hit["id"])):
                 continue
             info = self.get_audiobook_info(hit["id"]) or {}
             # Fetch subtitle/series from book detail (cached per book id)
@@ -804,7 +989,7 @@ class BookOrbitClient:
             })
         return out
 
-    def get_all_ebooks(self) -> list:
+    def get_all_ebooks(self, *, library_filter: bool = True) -> list:
         """Light ebook-kind candidates for the suggestions pool: ``{id, title,
         authors}`` straight from the book cache — NO per-book detail calls.
 
@@ -812,9 +997,10 @@ class BookOrbitClient:
         would be too expensive on a large library, so we deliberately skip filenames here.
         Matching only needs title+author; the real filename is resolved cheaply
         elsewhere (local /books index for the pool, or by id at apply time)."""
+        ids = self.discovery_library_ids() if library_filter else set()
         out = []
         for info in self.get_all_books():
-            if not self._info_offers_kind(info, "ebook"):
+            if not self._info_offers_kind(info, "ebook") or not self._discovery_library_allows(info, ids):
                 continue
             out.append({
                 "id": info.get("id"),
@@ -844,14 +1030,17 @@ class BookOrbitClient:
 
         ``strict`` raises when the read fails, so None means only that BookOrbit answered 404.
         """
-        if book_id is None:
+        safe_id = self._safe_path_segment(book_id)
+        if safe_id is None:
+            if book_id is not None:
+                logger.warning("BookOrbit: rejected unsafe book_id %r in get_book_detail", book_id)
             return None
         with self._cache_lock:
-            cached = self._detail_cache.get(book_id)
+            cached = self._detail_cache.get(self._normalize_book_id(book_id))
         if cached and not force and (time.time() - cached[0]) < _DETAIL_TTL:
             return cached[1]
         fallback = None if fresh_only else (cached[1] if cached else None)
-        resp = self._make_request("GET", f"/api/v1/books/{book_id}")
+        resp = self._make_request("GET", f"/api/v1/books/{safe_id}")
         if strict and (resp is None or resp.status_code not in (200, 404)):
             raise RuntimeError("BookOrbit book detail could not be read")
         if resp is None or resp.status_code != 200:
@@ -868,7 +1057,7 @@ class BookOrbitClient:
                 raise RuntimeError("BookOrbit book detail returned an invalid response")
             return fallback
         with self._cache_lock:
-            self._detail_cache[book_id] = (time.time(), detail)
+            self._detail_cache[self._normalize_book_id(book_id)] = (time.time(), detail)
             if detail.get("id") is None or str(detail["id"]) == str(book_id):
                 self._replace_ebook_hashes(book_id, self.ebook_hash_files(detail))
             else:
@@ -1063,8 +1252,11 @@ class BookOrbitClient:
                 sanitize_log_data(mode),
             )
             return False
+        safe_book_id = self._safe_path_segment(book_id)
+        if not safe_book_id:
+            return False
         resp = self._make_request(
-            "PATCH", f"/api/v1/books/{book_id}/read-aloud-sync", {"mode": normalized}
+            "PATCH", f"/api/v1/books/{safe_book_id}/read-aloud-sync", {"mode": normalized}
         )
         if not resp or resp.status_code not in (200, 204):
             status = resp.status_code if resp else "no response"
@@ -1074,7 +1266,7 @@ class BookOrbitClient:
             )
             return False
         with self._cache_lock:
-            self._detail_cache.pop(book_id, None)
+            self._detail_cache.pop(self._normalize_book_id(book_id), None)
         return True
 
     # ------------------------------------------------------------------
@@ -1151,7 +1343,10 @@ class BookOrbitClient:
 
     def set_personal_rating(self, book_id, rating: float) -> bool:
         """Set this account's own star rating on a book (``PATCH /books/:id/personal-rating``)."""
-        endpoint = f"/api/v1/books/{int(book_id)}/personal-rating"
+        safe_book_id = self._safe_path_segment(book_id)
+        if not safe_book_id:
+            return False
+        endpoint = f"/api/v1/books/{safe_book_id}/personal-rating"
         resp = self._make_request("PATCH", endpoint, {"rating": rating})
         if resp is None or resp.status_code not in (200, 201, 204):
             logger.warning("BookOrbit: rating book %s failed: status=%s", book_id,
@@ -1227,13 +1422,19 @@ class BookOrbitClient:
 
     def get_request(self, request_id) -> Optional[dict]:
         """One request, or None when missing or unreachable."""
-        data = self._request_json("GET", f"/api/v1/book-requests/{request_id}", ok=(200,))
+        safe_id = self._safe_path_segment(request_id)
+        if not safe_id:
+            return None
+        data = self._request_json("GET", f"/api/v1/book-requests/{safe_id}", ok=(200,))
         return data if isinstance(data, dict) else None
 
     def cancel_request(self, request_id) -> bool:
         """Cancel a request; True when BookOrbit accepted it."""
+        safe_id = self._safe_path_segment(request_id)
+        if not safe_id:
+            return False
         return self._request_json(
-            "POST", f"/api/v1/book-requests/{request_id}/cancel", ok=(200, 201, 204),
+            "POST", f"/api/v1/book-requests/{safe_id}/cancel", ok=(200, 201, 204),
         ) is not None
 
     # ---- Release picking (book-request-fulfilment) ----------------------
@@ -1268,14 +1469,20 @@ class BookOrbitClient:
 
     def list_request_releases(self, request_id) -> tuple[Optional[dict], Optional[str]]:
         """The releases BookOrbit's indexers offer for one request: (result, None) or (None, error code)."""
+        safe_id = self._safe_path_segment(request_id)
+        if not safe_id:
+            return None, "request_state_changed"
         data, error = self._fulfilment_call(
-            "GET", f"/api/v1/book-request-fulfilment/{request_id}/releases?refresh=false")
+            "GET", f"/api/v1/book-request-fulfilment/{safe_id}/releases?refresh=false")
         return (data if isinstance(data, dict) else None), (error or (None if isinstance(data, dict) else "unreachable"))
 
     def grab_request_release(self, request_id, indexer_id: int, guid: str) -> tuple[Optional[dict], Optional[str]]:
         """Send one release to BookOrbit's download client: (updated request, None) or (None, error code)."""
+        safe_id = self._safe_path_segment(request_id)
+        if not safe_id:
+            return None, "request_state_changed"
         data, error = self._fulfilment_call(
-            "POST", f"/api/v1/book-request-fulfilment/{request_id}/grab",
+            "POST", f"/api/v1/book-request-fulfilment/{safe_id}/grab",
             {"indexerId": indexer_id, "releaseGuid": guid},
         )
         return (data if isinstance(data, dict) else None), (error or (None if isinstance(data, dict) else "unreachable"))
@@ -1367,9 +1574,10 @@ class BookOrbitClient:
         :meth:`get_book_detail` / :meth:`get_read_aloud_sync` with
         ``force=True`` afterward rather than trust this return value alone.
         """
-        if library_id is None:
+        safe_library_id = self._safe_path_segment(library_id)
+        if not safe_library_id:
             return False
-        resp = self._make_request("POST", f"/api/v1/scanner/libraries/{library_id}/scan")
+        resp = self._make_request("POST", f"/api/v1/scanner/libraries/{safe_library_id}/scan")
         if not resp or resp.status_code not in (200, 202, 204):
             status = resp.status_code if resp else "no response"
             logger.warning(
@@ -1389,9 +1597,10 @@ class BookOrbitClient:
         have the owning book id here; callers that immediately re-read detail
         for that book should pass ``force=True``.
         """
-        if file_id is None:
+        safe_file_id = self._safe_path_segment(file_id)
+        if not safe_file_id:
             return False
-        resp = self._make_request("DELETE", f"/api/v1/books/files/{file_id}")
+        resp = self._make_request("DELETE", f"/api/v1/books/files/{safe_file_id}")
         if not resp or resp.status_code not in (200, 204):
             status = resp.status_code if resp else "no response"
             logger.warning(
@@ -1407,8 +1616,11 @@ class BookOrbitClient:
         Streams from disk. Returns the 201 body (with the new file ``id``);
         raises :class:`BookOrbitUploadError` otherwise.
         """
+        safe_book_id = self._safe_path_segment(book_id)
+        if not safe_book_id:
+            raise BookOrbitUploadError("failed", None, "Invalid BookOrbit book id")
         file_path = Path(file_path)
-        endpoint = f"/api/v1/books/{book_id}/files"
+        endpoint = f"/api/v1/books/{safe_book_id}/files"
         resp = None
         for attempt in range(2):
             token = self._get_fresh_token()
@@ -1485,14 +1697,15 @@ class BookOrbitClient:
     def get_book_by_id(self, book_id, allow_refresh: bool = True) -> Optional[dict]:
         if book_id is None:
             return None
+        norm_id = self._normalize_book_id(book_id)
         with self._cache_lock:
-            info = self._book_cache.get(book_id)
+            info = self._book_cache.get(norm_id)
         if info:
             return info
         if allow_refresh:
             self._ensure_cache()
             with self._cache_lock:
-                return self._book_cache.get(book_id)
+                return self._book_cache.get(norm_id)
         return None
 
     def find_book_by_filename(self, ebook_filename: str, allow_refresh: bool = True,
@@ -1648,7 +1861,12 @@ class BookOrbitClient:
                             legacy_matches.append(candidate)
                     continue
                 for f in detail.get("files") or []:
-                    fname = (f.get("filename") or "") if isinstance(f, dict) else ""
+                    if not isinstance(f, dict):
+                        continue
+                    fmt = (f.get("format") or Path(f.get("filename") or "").suffix.lstrip(".")).lower()
+                    if fmt and fmt not in _EBOOK_FORMATS:
+                        continue
+                    fname = f.get("filename") or ""
                     if not fname:
                         continue
                     if fname.lower() == target_name or self._normalize_string(Path(fname).stem) == target_stem_norm:
@@ -1732,12 +1950,12 @@ class BookOrbitClient:
             return None
 
         memo_key = (query.lower(), ebook_only)
-        if memo_key in self._llm_match_cache:
-            book_id = self._llm_match_cache[memo_key]
-            if book_id is None:
-                return None
-            with self._cache_lock:
-                return self._book_cache.get(book_id)
+        with self._cache_lock:
+            if memo_key in self._llm_match_cache:
+                book_id = self._llm_match_cache[memo_key]
+                if book_id is None:
+                    return None
+                return self._book_cache.get(self._normalize_book_id(book_id))
 
         with self._cache_lock:
             items = list(self._book_cache.values())
@@ -1753,10 +1971,12 @@ class BookOrbitClient:
         min_conf = float(os.environ.get("OLLAMA_JUDGE_CONFIDENCE_MIN", 85))
         choice = rescue_from_catalog(client, query, entries, min_conf)
         if choice is None:
-            self._llm_match_cache[memo_key] = None
+            with self._cache_lock:
+                self._llm_match_cache[memo_key] = None
             return None
         info = items[choice]
-        self._llm_match_cache[memo_key] = info.get("id")
+        with self._cache_lock:
+            self._llm_match_cache[memo_key] = self._normalize_book_id(info.get("id"))
         return info
 
     # ------------------------------------------------------------------
@@ -1783,7 +2003,7 @@ class BookOrbitClient:
         detail = self.get_book_detail(book_id)
         if not detail:
             with self._cache_lock:
-                info = self._book_cache.get(book_id)
+                info = self._book_cache.get(self._normalize_book_id(book_id))
             cache_key = _KIND_FILE_ID_KEYS.get(kind)
             return (info or {}).get(cache_key or "primaryFileId")
         pf = self._primary_file(detail, kind=kind)
@@ -1800,19 +2020,87 @@ class BookOrbitClient:
             return None, None
         return rich["pct"], rich["cfi"]
 
+    def _ebook_write_local(self) -> threading.local:
+        local = self.__dict__.get("_last_ebook_write_local")
+        if local is None:
+            local = self.__dict__.setdefault("_last_ebook_write_local", threading.local())
+        return local
+
+    def _set_last_ebook_write_outcome(self, outcome: Optional[dict]) -> None:
+        self._ebook_write_local().outcome = outcome
+
+    def pop_last_ebook_write_outcome(self) -> Optional[dict]:
+        """Return and clear this thread's most recent update_ebook_progress outcome."""
+        local = self._ebook_write_local()
+        outcome = getattr(local, "outcome", None)
+        local.outcome = None
+        return outcome
+
+    @staticmethod
+    def _latest_timestamp_str(*values):
+        """Return the newest non-empty timestamp value among candidates, or None."""
+        best_val = None
+        best_ts = None
+        fallback = None
+        for value in values:
+            if value is None or isinstance(value, bool):
+                continue
+            if isinstance(value, (int, float)):
+                try:
+                    fval = float(value)
+                except OverflowError:
+                    continue
+                if not math.isfinite(fval):
+                    continue
+                if fallback is None and fval > 0:
+                    fallback = value
+            elif isinstance(value, str):
+                if not value.strip():
+                    continue
+                if fallback is None:
+                    fallback = value
+            else:
+                continue
+            try:
+                ts = parse_service_timestamp(value)
+            except OverflowError:
+                continue
+            if ts is not None and math.isfinite(ts):
+                if best_ts is None or ts > best_ts:
+                    best_ts = ts
+                    best_val = value
+        return best_val if best_val is not None else fallback
+
+    @staticmethod
+    def _extract_progress_timestamps(progress: dict) -> tuple[Optional[object], Optional[object]]:
+        """Extract (latest_ts_value, text_cfi) from a BookOrbit reading-progress entry."""
+        if not isinstance(progress, dict):
+            return None, None
+        text_block = progress.get("text")
+        nested_text_updated_at = text_block.get("updatedAt") if isinstance(text_block, dict) else None
+        latest_ts = BookOrbitClient._latest_timestamp_str(
+            progress.get("updatedAt"),
+            nested_text_updated_at,
+            progress.get("textUpdatedAt"),
+        )
+        cfi = (text_block.get("cfi") if isinstance(text_block, dict) else None) or progress.get("cfi")
+        return latest_ts, cfi
+
     def get_ebook_progress_rich(self, book_id, ebook_filename=None, ebook_file_id=None) -> Optional[dict]:
         """Ebook progress plus BookOrbit's own metadata, or None on failure.
 
         GET /books/:id/progress returns a LIST of per-file entries
-        ``[{fileId, cfi, pageNumber, percentage, updatedAt, koreaderProgress,
-        koboLocation*}]`` (percentage 0-100; updatedAt null until started;
-        koreaderProgress is a native KOReader xpointer when the book syncs via
-        BookOrbit's own kosync — all verified live 2026-07-02). An unstarted
-        book must read as the 0.0 baseline (a writable follower), NOT None
-        (which would drop BookOrbit from sync and deadlock its first write).
+        ``[{fileId, cfi, pageNumber, percentage, updatedAt, textUpdatedAt,
+        koreaderProgress, koboLocation*}]`` (percentage 0-100; updatedAt and
+        textUpdatedAt null until started, with textUpdatedAt advancing on
+        KOReader/text syncs even when updatedAt does not; koreaderProgress is
+        a native KOReader xpointer when the book syncs via BookOrbit's own
+        kosync). An unstarted book must read as the 0.0 baseline (a writable
+        follower), NOT None (which would drop BookOrbit from sync and deadlock
+        its first write).
         """
         baseline = {
-            "pct": 0.0, "cfi": None, "updated_at": None,
+            "pct": 0.0, "cfi": None, "updated_at": None, "text_updated_at": None,
             "file_id": None, "page_number": None, "koreader_progress": None,
         }
         selected_id = None
@@ -1830,28 +2118,39 @@ class BookOrbitClient:
             return dict(baseline)
         if resp.status_code != 200:
             return None
-        data = self._parse_json(resp)
+        try:
+            data = resp.json()
+        except Exception:
+            logger.warning("BookOrbit: malformed/non-JSON progress response for book %s", book_id, exc_info=True)
+            return None
+        if data is None:
+            return dict(baseline)
         if isinstance(data, dict):
             entries = [data]
         elif isinstance(data, list):
             entries = [e for e in data if isinstance(e, dict)]
         else:
-            entries = []
+            return None
         if not entries:
             return dict(baseline)
 
         ebook_file_id = selected_id if ebook_filename else self._resolve_primary_file_id(book_id, "ebook")
-        if ebook_file_id is not None:
-            chosen = next((e for e in entries if e.get("fileId") == ebook_file_id), None)
-            if chosen is None:
-                # The ebook file has no progress row of its own. Standing another
-                # file's row in for it is how an audiobook row came back as ebook
-                # progress (#417); an unstarted ebook is the 0.0 baseline.
-                return dict(baseline)
-        elif len(entries) == 1:
-            chosen = entries[0]
+        if ebook_file_id is None:
+            if len(entries) == 1:
+                chosen = entries[0]
+            else:
+                logger.warning(
+                    "BookOrbit: could not resolve ebook fileId for book %s; refusing to guess from %d progress rows",
+                    book_id, len(entries),
+                )
+                return None
         else:
-            chosen = max(entries, key=lambda e: e.get("percentage") or 0)
+            chosen = next((e for e in entries if e.get("fileId") == ebook_file_id), None)
+        if chosen is None:
+            # The ebook file has no progress row of its own. Standing another
+            # file's row in for it is how an audiobook row came back as ebook
+            # progress (#417); an unstarted ebook is the 0.0 baseline.
+            return dict(baseline)
 
         raw_pct = chosen.get("percentage")
         pct = self._to_pct_fraction(raw_pct) if raw_pct is not None else 0.0
@@ -1859,6 +2158,7 @@ class BookOrbitClient:
             "pct": pct if pct is not None else 0.0,
             "cfi": chosen.get("cfi"),
             "updated_at": chosen.get("updatedAt"),
+            "text_updated_at": chosen.get("textUpdatedAt"),
             "file_id": chosen.get("fileId"),
             "page_number": chosen.get("pageNumber"),
             "koreader_progress": chosen.get("koreaderProgress"),
@@ -1878,11 +2178,13 @@ class BookOrbitClient:
         legacy file-progress POST requires App Attest on current servers. Pre-3.6
         servers 404 the route once and stay on the legacy POST.
 
-        `edited_at` is BookOrbit's own `updatedAt` (epoch seconds) from this cycle's
-        read. With it the write is a compare-and-set: a position saved in BookOrbit
-        after that read wins and the write is skipped (returns False). Without it
+        `edited_at` is BookOrbit's effective ebook timestamp (epoch seconds,
+        `max(updatedAt, textUpdatedAt)`) from this cycle's read. With it the
+        write is a compare-and-set: a position saved in BookOrbit after that
+        read wins and the write is skipped (returns False). Without it
         (never-started book) the write is unconditional.
         """
+        self._set_last_ebook_write_outcome(None)
         book_id = book_info.get("id")
         filename = book_info.get("bridgeEbookFilename")
         if filename:
@@ -1917,12 +2219,28 @@ class BookOrbitClient:
                 "percentage": round(percentage * 100.0, 4),
             }
             iso_edited = None
-            if edited_at is not None:
-                # BookOrbit refuses the write when its stored ms is strictly newer, so
-                # its own ms must come back exactly: round, never truncate.
-                edited = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(milliseconds=round(edited_at * 1000))
-                iso_edited = edited.isoformat(timespec="milliseconds").replace("+00:00", "Z")
-                write["editedAt"] = iso_edited
+            if (
+                edited_at is not None
+                and isinstance(edited_at, (int, float))
+                and not isinstance(edited_at, bool)
+                and edited_at > 0
+            ):
+                # BookOrbit truncates stored timestamps to milliseconds via
+                # date_trunc('milliseconds', ...). Round to the nearest microsecond
+                # to absorb float64 ULP noise, then floor to milliseconds so exact
+                # ms values round-trip identically without overshooting sub-ms rows.
+                try:
+                    if not math.isfinite(edited_at):
+                        edited = None
+                    else:
+                        edited_ms = round(edited_at * 1_000_000) // 1000
+                        edited = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(milliseconds=edited_ms)
+                except (OverflowError, OSError, ValueError):
+                    logger.warning("BookOrbit: ignoring out-of-range edited_at %r for book %s", edited_at, book_id, exc_info=True)
+                    edited = None
+                if edited is not None:
+                    iso_edited = edited.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+                    write["editedAt"] = iso_edited
             if locator and locator.cfi:
                 write["text"] = {"cfi": locator.cfi}
             if locator and locator.perfect_ko_xpath:
@@ -1930,23 +2248,63 @@ class BookOrbitClient:
             body = {"writes": [write]}
             resp = self._make_request("PUT", "/api/v1/reading-progress", body)
             if resp is not None and resp.status_code == 404:
-                self._reading_progress_api = False
+                with self._cache_lock:
+                    if self._reading_progress_api is None:
+                        self._reading_progress_api = False
+                    elif self._reading_progress_api is True:
+                        logger.error("BookOrbit: transient 404 on /api/v1/reading-progress for %s", book_id)
+                        return False
             elif resp is not None and resp.status_code == 200:
-                self._reading_progress_api = True
                 data = self._parse_json(resp)
-                results = data.get("results") if isinstance(data, dict) else None
-                result = results[0] if isinstance(results, list) and results else None
-                if isinstance(result, dict) and result.get("status") == "superseded":
-                    progress = result.get("progress") or {}
+                if not isinstance(data, dict):
+                    logger.error("BookOrbit: non-JSON/invalid HTTP 200 body on reading-progress write for %s", book_id)
+                    return False
+                results = data.get("results")
+                if not isinstance(results, list) or not results or not isinstance(results[0], dict):
+                    logger.error("BookOrbit: empty/invalid results on reading-progress write for %s: %s", book_id, data)
+                    return False
+                result = results[0]
+                item_status = str(result.get("status") or "").strip().lower()
+                if item_status == "superseded":
+                    with self._cache_lock:
+                        self._reading_progress_api = True
+                    progress = result.get("progress")
+                    if not isinstance(progress, dict):
+                        progress = {}
+                    server_updated_at, _ = self._extract_progress_timestamps(progress)
+                    raw_pct = progress.get("percentage")
+                    pct_display = 0.0
+                    if raw_pct is not None and not isinstance(raw_pct, bool):
+                        try:
+                            parsed_pct = float(raw_pct)
+                        except (TypeError, ValueError, OverflowError):
+                            parsed_pct = None
+                        if parsed_pct is not None and math.isfinite(parsed_pct):
+                            pct_display = parsed_pct
+                    self._set_last_ebook_write_outcome({"status": "superseded"})
                     logger.info(
                         "BookOrbit: kept the newer position for %s — BookOrbit saved %.1f%% at %s, "
                         "after this cycle read it at %s; skipping write",
                         book_info.get("title") or book_id,
-                        progress.get("percentage") or 0.0,
-                        progress.get("updatedAt"),
+                        pct_display,
+                        server_updated_at,
                         iso_edited,
                     )
                     return False
+                if item_status not in ("applied", "updated", "created", "ok", "saved", "unchanged"):
+                    logger.error(
+                        "BookOrbit: reading-progress write rejected for %s (status=%s)",
+                        book_info.get("title") or book_id, item_status or "<missing>",
+                    )
+                    return False
+                with self._cache_lock:
+                    self._reading_progress_api = True
+                saved_progress = result.get("progress")
+                saved_ts_raw, _ = self._extract_progress_timestamps(saved_progress if isinstance(saved_progress, dict) else {})
+                self._set_last_ebook_write_outcome({
+                    "status": "saved",
+                    "service_updated_at": parse_service_timestamp(saved_ts_raw),
+                })
                 logger.info(
                     "BookOrbit: %s → %.1f%% (koreader_xpath=%s)",
                     book_info.get("title") or book_id, percentage * 100, "koreader" in write,
@@ -1981,8 +2339,8 @@ class BookOrbitClient:
     def _get_audiobook_manifest(self, book_id, force: bool = False) -> Optional[dict]:
         """Return BookOrbit's v2 audiobook manifest, cached by book id."""
         with self._cache_lock:
-            cached = self._audiobook_manifests.get(book_id)
-            state = self._audiobook_playback_states.get(book_id)
+            cached = self._audiobook_manifests.get(self._normalize_book_id(book_id))
+            state = self._audiobook_playback_states.get(self._normalize_book_id(book_id))
         # The playback state keeps the revision of its last write, so it can't flag a
         # newer manifest; one still missing durations is refetched until BookOrbit
         # measures the files, since that measurement bumps the revision (#602).
@@ -2001,7 +2359,7 @@ class BookOrbitClient:
         if not isinstance(data, dict) or not isinstance(data.get("assets"), list):
             return None
         with self._cache_lock:
-            self._audiobook_manifests[book_id] = data
+            self._audiobook_manifests[self._normalize_book_id(book_id)] = data
         return data
 
     def get_audiobook_info(self, book_id) -> Optional[dict]:
@@ -2084,7 +2442,10 @@ class BookOrbitClient:
 
     def get_audiobook_bookmarks(self, book_id: str | int) -> list[dict] | None:
         """The reader's audiobook bookmarks, or None when the list could not be read."""
-        resp = self._make_request("GET", f"/api/v1/audiobooks/{book_id}/bookmarks")
+        safe_book_id = self._safe_path_segment(book_id)
+        if not safe_book_id:
+            return None
+        resp = self._make_request("GET", f"/api/v1/audiobooks/{safe_book_id}/bookmarks")
         if resp is None or resp.status_code != 200:
             return None
         data = self._parse_json(resp)
@@ -2093,10 +2454,13 @@ class BookOrbitClient:
     def create_audiobook_bookmark(self, book_id: str | int, client_id: str, position_ms: int,
                                   title: str, note: Optional[str] = None) -> str:
         """Create a bookmark. Returns "created", "conflict" (position/id already taken or rejected) or "failed"."""
+        safe_book_id = self._safe_path_segment(book_id)
+        if not safe_book_id:
+            return "failed"
         body = {"clientId": client_id, "positionMs": int(position_ms), "title": title}
         if note:
             body["note"] = note
-        resp = self._make_request("POST", f"/api/v1/audiobooks/{book_id}/bookmarks", json_data=body)
+        resp = self._make_request("POST", f"/api/v1/audiobooks/{safe_book_id}/bookmarks", json_data=body)
         if resp is None:
             return "failed"
         if resp.status_code in (200, 201):
@@ -2106,13 +2470,21 @@ class BookOrbitClient:
     def update_audiobook_bookmark(self, book_id: str | int, client_id: str, title: str,
                                   note: Optional[str]) -> bool:
         """Rewrite a bookmark's title and note (a cleared note is sent as null)."""
-        resp = self._make_request("PATCH", f"/api/v1/audiobooks/{book_id}/bookmarks/{client_id}",
+        safe_book_id = self._safe_path_segment(book_id)
+        safe_client_id = self._safe_path_segment(client_id)
+        if not safe_book_id or not safe_client_id:
+            return False
+        resp = self._make_request("PATCH", f"/api/v1/audiobooks/{safe_book_id}/bookmarks/{safe_client_id}",
                                   json_data={"title": title, "note": note})
         return resp is not None and resp.status_code in (200, 204)
 
     def delete_audiobook_bookmark(self, book_id: str | int, client_id: str) -> bool:
         """Delete a bookmark; an already-missing one counts as deleted."""
-        resp = self._make_request("DELETE", f"/api/v1/audiobooks/{book_id}/bookmarks/{client_id}")
+        safe_book_id = self._safe_path_segment(book_id)
+        safe_client_id = self._safe_path_segment(client_id)
+        if not safe_book_id or not safe_client_id:
+            return False
+        resp = self._make_request("DELETE", f"/api/v1/audiobooks/{safe_book_id}/bookmarks/{safe_client_id}")
         return resp is not None and resp.status_code in (200, 204, 404)
 
     def get_audiobook_progress(self, book_id) -> Optional[dict]:
@@ -2122,16 +2494,29 @@ class BookOrbitClient:
         progress yet" two ways: 204 No Content (pre-1.9) and, since v1.9.0, HTTP 200
         with a JSON ``null`` body. Both map to the baseline, never None.
         """
+        safe_book_id = self._safe_path_segment(book_id)
+        if not safe_book_id:
+            return None
         if self._audiobook_api != "legacy":
-            resp = self._make_request("GET", f"/api/v1/audiobooks/{book_id}/playback-state")
+            resp = self._make_request("GET", f"/api/v1/audiobooks/{safe_book_id}/playback-state")
             if resp is None:
                 return None
             if resp.status_code in (200, 204):
+                if resp.status_code == 200:
+                    try:
+                        data = resp.json()
+                    except Exception:
+                        logger.warning("BookOrbit: malformed/non-JSON playback-state response for book %s", book_id, exc_info=True)
+                        return None
+                    if data is not None and not isinstance(data, dict):
+                        logger.warning("BookOrbit: unexpected playback-state payload type for book %s", book_id)
+                        return None
+                else:
+                    data = None
                 self._audiobook_api = "playback"
-                data = self._parse_json(resp) if resp.status_code == 200 else None
                 with self._cache_lock:
-                    self._audiobook_playback_states[book_id] = data
-                if not isinstance(data, dict):
+                    self._audiobook_playback_states[self._normalize_book_id(book_id)] = data
+                if data is None:
                     return dict(self._AUDIO_UNSTARTED)
                 try:
                     position_seconds = float(data.get("positionMs") or 0.0) / 1000.0
@@ -2148,7 +2533,7 @@ class BookOrbitClient:
             if self._audiobook_api == "playback":
                 return None
 
-        resp = self._make_request("GET", f"/api/v1/books/{book_id}/audio-progress")
+        resp = self._make_request("GET", f"/api/v1/books/{safe_book_id}/audio-progress")
         if resp is None:
             return None
         if resp.status_code != 404:
@@ -2157,10 +2542,16 @@ class BookOrbitClient:
             return dict(self._AUDIO_UNSTARTED)
         if resp.status_code != 200:
             return None
-        data = self._parse_json(resp)
-        if not isinstance(data, dict):
-            # 200 + null/empty body = unstarted (v1.9.0); treat as the 0.0 baseline.
+        try:
+            data = resp.json()
+        except Exception:
+            logger.warning("BookOrbit: malformed/non-JSON audio-progress response for book %s", book_id, exc_info=True)
+            return None
+        if data is None:
+            # 200 + JSON null = unstarted (v1.9.0); treat as the 0.0 baseline.
             return dict(self._AUDIO_UNSTARTED)
+        if not isinstance(data, dict):
+            return None
         pct = self._to_pct_fraction(data.get("percentage")) or 0.0
         try:
             position_seconds = float(data.get("positionSeconds") or 0.0)
@@ -2178,6 +2569,9 @@ class BookOrbitClient:
         current_file_id: Optional[object] = None,
     ) -> bool:
         """Push track-local audiobook progress through the server's supported API."""
+        safe_book_id = self._safe_path_segment(book_id)
+        if not safe_book_id:
+            return False
         if self._audiobook_api is None:
             self.get_audiobook_progress(book_id)
         if self._audiobook_api is None:
@@ -2211,7 +2605,7 @@ class BookOrbitClient:
                 or (assets[0].get("assetId") if assets else None)
             )
             with self._cache_lock:
-                state = self._audiobook_playback_states.get(book_id)
+                state = self._audiobook_playback_states.get(self._normalize_book_id(book_id))
             if not playback_id or not manifest or not manifest.get("revision"):
                 logger.error("BookOrbit audio: cannot update book %s — no playback asset", book_id)
                 return False
@@ -2225,12 +2619,12 @@ class BookOrbitClient:
                 "baseRevision": int((state or {}).get("revision") or 0),
                 "manifestRevision": manifest["revision"],
             }
-            resp = self._make_request("PUT", f"/api/v1/audiobooks/{book_id}/playback-state", payload)
+            resp = self._make_request("PUT", f"/api/v1/audiobooks/{safe_book_id}/playback-state", payload)
             if resp is not None and resp.status_code in (200, 201, 204):
                 data = self._parse_json(resp)
                 if isinstance(data, dict):
                     with self._cache_lock:
-                        self._audiobook_playback_states[book_id] = data
+                        self._audiobook_playback_states[self._normalize_book_id(book_id)] = data
                 logger.info(
                     "BookOrbit audio: book_id=%s → %.2fs (%.1f%%)",
                     book_id, position_seconds, percentage * 100,
@@ -2241,8 +2635,8 @@ class BookOrbitClient:
                 # Track layout changed: drop it so the next cycle places the position
                 # on the new layout; resending this one could land in the wrong track.
                 with self._cache_lock:
-                    self._audiobook_manifests.pop(book_id, None)
-                    self._detail_cache.pop(book_id, None)
+                    self._audiobook_manifests.pop(self._normalize_book_id(book_id), None)
+                    self._detail_cache.pop(self._normalize_book_id(book_id), None)
                 logger.error(
                     "BookOrbit audiobook update failed: book_id=%s status=%s "
                     "(manifest changed; refreshing it for the next sync)", book_id, status,
@@ -2253,15 +2647,19 @@ class BookOrbitClient:
 
         if current_file_id is None:
             current_file_id = self._resolve_primary_file_id(book_id, "audiobook")
-        if current_file_id is None:
-            logger.error("BookOrbit audio: cannot update book %s — no currentFileId", book_id)
+        coerced_file_id = self._coerce_int_id(current_file_id)
+        if coerced_file_id is None:
+            if current_file_id is None:
+                logger.error("BookOrbit audio: cannot update book %s — no currentFileId", book_id)
+            else:
+                logger.error("BookOrbit audio: cannot update book %s — no currentFileId (invalid value %r)", book_id, current_file_id)
             return False
         payload = {
-            "currentFileId": int(current_file_id),
+            "currentFileId": coerced_file_id,
             "positionSeconds": max(0.0, round(float(position_seconds), 3)),
             "percentage": round(float(percentage) * 100.0, 4),
         }
-        resp = self._make_request("PATCH", f"/api/v1/books/{book_id}/audio-progress", payload)
+        resp = self._make_request("PATCH", f"/api/v1/books/{safe_book_id}/audio-progress", payload)
         if resp and resp.status_code in (200, 201, 204):
             logger.info(
                 "BookOrbit audio: book_id=%s → %.2fs (%.1f%%)",
@@ -2287,12 +2685,60 @@ class BookOrbitClient:
         if file_id is None:
             logger.warning("BookOrbit: no primary ebook file to download for book %s", book_id)
             return None
-        resp = self._make_request("GET", f"/api/v1/books/files/{file_id}/download")
-        if resp and resp.status_code == 200:
-            return resp.content
-        status = resp.status_code if resp else "no response"
-        logger.error("BookOrbit ebook download failed: file %s status=%s", file_id, status)
-        return None
+        safe_file_id = self._safe_path_segment(file_id)
+        if safe_file_id is None:
+            logger.warning("BookOrbit: rejected unsafe file_id %r in download_book", file_id)
+            return None
+        resp = self._make_request("GET", f"/api/v1/books/files/{safe_file_id}/download", timeout=300, stream=True)
+        if resp is None:
+            logger.error("BookOrbit ebook download failed for file %s: HTTP no response", file_id)
+            return None
+        try:
+            if resp.status_code != 200:
+                logger.error("BookOrbit ebook download failed for file %s: HTTP %s", file_id, resp.status_code)
+                return None
+            headers = getattr(resp, "headers", None) or {}
+            raw_len = headers.get("Content-Length") or headers.get("content-length")
+            if raw_len is not None:
+                try:
+                    if int(raw_len) > self.MAX_EBOOK_MEMORY_BYTES:
+                        logger.error(
+                            "BookOrbit: ebook file %s exceeds in-memory limit (%s > %d bytes); use download_ebook_to_path",
+                            file_id, raw_len, self.MAX_EBOOK_MEMORY_BYTES,
+                        )
+                        return None
+                except (TypeError, ValueError):
+                    pass
+            if isinstance(resp, requests.Response):
+                chunks = []
+                total = 0
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > self.MAX_EBOOK_MEMORY_BYTES:
+                        logger.error(
+                            "BookOrbit: ebook file %s exceeded in-memory limit (%d bytes) during stream",
+                            file_id, self.MAX_EBOOK_MEMORY_BYTES,
+                        )
+                        return None
+                    chunks.append(chunk)
+                return b"".join(chunks)
+            content = resp.content
+            if len(content) > self.MAX_EBOOK_MEMORY_BYTES:
+                logger.error(
+                    "BookOrbit: ebook file %s exceeds in-memory limit (%d > %d bytes)",
+                    file_id, len(content), self.MAX_EBOOK_MEMORY_BYTES,
+                )
+                return None
+            return content
+        except Exception as exc:
+            logger.error("BookOrbit ebook download stream failed for file %s: %s", file_id, exc, exc_info=True)
+            return None
+        finally:
+            close_fn = getattr(resp, "close", None)
+            if callable(close_fn):
+                close_fn()
 
     def download_ebook_to_path(self, book_id, ebook_filename, output_path, *, ebook_file_id=None) -> bool:
         """Stream the exact selected publication, including large read-alongs."""
@@ -2314,6 +2760,10 @@ class BookOrbitClient:
         return self._read_book_file(file_id, fingerprint_response) or None
 
     def _read_book_file(self, file_id, consume):
+        safe_file_id = self._safe_path_segment(file_id)
+        if safe_file_id is None:
+            logger.warning("BookOrbit: rejected unsafe file_id %r in _read_book_file", file_id)
+            return False
         token = self._get_fresh_token()
         conditions = get_persistent_condition_logger()
         # Per account: one reader's successful download must not announce another's recovery.
@@ -2329,48 +2779,92 @@ class BookOrbitClient:
         conditions.resolve(
             logger, no_token_key, "BookOrbit file downloads signed in again",
         )
-        url = f"{self._get_base_url()}/api/v1/books/files/{file_id}/download"
+        url = f"{self._get_base_url()}/api/v1/books/files/{safe_file_id}/download"
         headers = {"Authorization": f"Bearer {token}", "Accept-Encoding": "identity"}
-        for attempt in range(1, _DOWNLOAD_ATTEMPTS + 1):
-            if attempt > 1:
-                time.sleep(_DOWNLOAD_RETRY_SECONDS * (attempt - 1))
+        api_key_cond = f"bookorbit_api_key_refused:{self._get_base_url()}"
+        auth_retried = False
+        attempt = 1
+        while attempt <= _DOWNLOAD_ATTEMPTS:
+            action = None
             try:
                 with self.session.get(url, headers=headers, stream=True, timeout=300) as resp:
-                    if resp.status_code >= 500 and attempt < _DOWNLOAD_ATTEMPTS:
-                        logger.warning(
-                            "BookOrbit file download got status=%s: file_id=%s, retrying (attempt %s of %s)",
-                            resp.status_code, file_id, attempt + 1, _DOWNLOAD_ATTEMPTS,
-                        )
-                        continue
-                    if resp.status_code != 200:
-                        logger.error(
-                            "BookOrbit file download failed: file_id=%s status=%s",
-                            file_id, resp.status_code,
-                        )
-                        return False
-                    try:
-                        return consume(resp)
-                    except IncompleteTransferError as e:
-                        logger.error(
-                            "BookOrbit file download incomplete: file_id=%s got=%s expected=%s",
-                            file_id,
-                            e.actual_size,
-                            e.expected_size if e.expected_size is not None else "unknown",
-                            exc_info=True,
-                        )
-                        return False
+                    if self._get_api_key():
+                        if resp.status_code == 401:
+                            conditions.warn(
+                                logger, api_key_cond,
+                                "BookOrbit API key refused (401) — revoked, expired, or API keys turned off on the server",
+                            )
+                            return False
+                        conditions.resolve(logger, api_key_cond, "BookOrbit API key accepted again")
+                    elif resp.status_code == 401:
+                        if not auth_retried:
+                            action = "refresh_auth"
+                        else:
+                            logger.error(
+                                "BookOrbit file download failed after token refresh: file_id=%s status=401",
+                                file_id,
+                            )
+                            return False
+                    if action is None:
+                        if resp.status_code >= 500 and attempt < _DOWNLOAD_ATTEMPTS:
+                            logger.warning(
+                                "BookOrbit file download got status=%s: file_id=%s, retrying (attempt %s of %s)",
+                                resp.status_code, file_id, attempt + 1, _DOWNLOAD_ATTEMPTS,
+                            )
+                            action = "retry_backoff"
+                        elif resp.status_code != 200:
+                            logger.error(
+                                "BookOrbit file download failed: file_id=%s status=%s",
+                                file_id, resp.status_code,
+                            )
+                            return False
+                        else:
+                            try:
+                                return consume(resp)
+                            except IncompleteTransferError as e:
+                                logger.error(
+                                    "BookOrbit file download incomplete: file_id=%s got=%s expected=%s",
+                                    file_id,
+                                    e.actual_size,
+                                    e.expected_size if e.expected_size is not None else "unknown",
+                                    exc_info=True,
+                                )
+                                return False
             except (requests.ConnectionError, requests.Timeout) as e:
                 if attempt < _DOWNLOAD_ATTEMPTS:
                     logger.warning(
                         "BookOrbit file download connection failed: file_id=%s, retrying (attempt %s of %s): %s",
                         file_id, attempt + 1, _DOWNLOAD_ATTEMPTS, e, exc_info=True,
                     )
-                    continue
-                logger.error("BookOrbit file download error: file_id=%s: %s", file_id, e, exc_info=True)
-                return False
+                    action = "retry_backoff"
+                else:
+                    logger.error("BookOrbit file download error: file_id=%s: %s", file_id, e, exc_info=True)
+                    return False
             except Exception as e:
                 logger.error("BookOrbit file download error: file_id=%s: %s", file_id, e, exc_info=True)
                 return False
+
+            # Perform token refresh or backoff sleep strictly AFTER closing the streamed response
+            # so the connection is returned to the pool before acquiring _token_lock or sleeping.
+            if action == "refresh_auth":
+                auth_retried = True
+                with self._token_lock:
+                    if self._token == token:
+                        self._token = None
+                        self._token_timestamp = 0
+                token = self._get_fresh_token()
+                if not token:
+                    logger.error(
+                        "BookOrbit file download aborted: unable to refresh token after 401 for file_id=%s",
+                        file_id,
+                    )
+                    return False
+                headers["Authorization"] = f"Bearer {token}"
+                continue
+            if action == "retry_backoff":
+                time.sleep(_DOWNLOAD_RETRY_SECONDS * attempt)
+                attempt += 1
+                continue
         return False
 
     def get_cover_bytes(self, book_id) -> tuple:
@@ -2705,6 +3199,8 @@ class BookOrbitClient:
             book_ids = [book_ids]
         wanted = []
         for raw in book_ids or ():
+            if isinstance(raw, bool):
+                continue
             try:
                 value = int(raw)
             except (TypeError, ValueError):
@@ -2748,6 +3244,61 @@ class BookOrbitClient:
         return matches
     # ------------------------------------------------------------------
 
+    def _resolve_pinned_session_file_and_kind(
+        self, book_id: int, requested_kind: str, book_file_id
+    ) -> tuple[Optional[int], str]:
+        """Validate a pinned book_file_id against fresh book detail and infer its session kind."""
+        safe_target_id = self._safe_path_segment(book_file_id)
+        if not safe_target_id:
+            return None, requested_kind
+        detail = self.get_book_detail(book_id, force=True, fresh_only=True)
+        files = detail.get("files") if isinstance(detail, dict) else None
+        if not isinstance(files, list):
+            return None, requested_kind
+        matched = next(
+            (
+                file for file in files
+                if isinstance(file, dict)
+                and self._safe_path_segment(file.get("id")) == safe_target_id
+            ),
+            None,
+        )
+        if matched is None:
+            return None, requested_kind
+        raw_fmt = matched.get("format")
+        if not raw_fmt:
+            raw_name = matched.get("filename") or matched.get("fileName")
+            raw_fmt = Path(raw_name).suffix if isinstance(raw_name, str) else ""
+        fmt = str(raw_fmt or "").strip().lstrip(".").strip().lower()
+        resolved_id = matched["id"]
+        if fmt in _AUDIO_FORMATS:
+            return resolved_id, "audiobook"
+        if fmt in _EBOOK_FORMATS:
+            return resolved_id, "ebook"
+        return resolved_id, requested_kind
+
+    def _resolve_session_file_and_kind(
+        self, book_id: int, requested_kind: str, book_file_id: Optional[int]
+    ) -> tuple[Optional[int], str]:
+        """Resolve the target file_id and its matching session kind (audiobook vs ebook).
+
+        When an audio-leader session falls back to an ebook file (either directly or
+        via a pinned ``book_file_id``), report ``"ebook"`` so BookOrbit receives
+        ``sessionType: "read"`` instead of posting ``"listen"`` against an EPUB file.
+        """
+        kind = "audiobook" if str(requested_kind or "").strip().lower() in ("audiobook", "audio") else "ebook"
+        if not self._safe_path_segment(book_id):
+            return None, kind
+        if book_file_id is not None:
+            return self._resolve_pinned_session_file_and_kind(book_id, kind, book_file_id)
+
+        kinds = ("audiobook", "ebook") if kind == "audiobook" else (kind,)
+        for candidate_kind in kinds:
+            file_id = self._resolve_primary_file_id(book_id, candidate_kind)
+            if file_id is not None:
+                return file_id, candidate_kind
+        return None, kind
+
     def create_reading_session(
         self,
         book_id: int,
@@ -2777,17 +3328,11 @@ class BookOrbitClient:
             duration_seconds = max_duration
 
         kind = "audiobook" if (book_type or "").lower() in ("audiobook", "audio") else "ebook"
-        file_id = book_file_id
-        if file_id is not None:
-            detail = self.get_book_detail(book_id, force=True, fresh_only=True)
-            if not any(str(file.get('id')) == str(file_id) for file in (detail or {}).get('files', [])):
-                return False
-        else:
-            file_id = self._resolve_primary_file_id(book_id, kind)
-        if file_id is None:
-            file_id = self._resolve_primary_file_id(book_id, "ebook")
-        if file_id is None:
-            logger.debug("BookOrbit: no file to attach reading session for book %s", book_id)
+        file_id, resolved_kind = self._resolve_session_file_and_kind(book_id, kind, book_file_id)
+        safe_file_id = self._safe_path_segment(file_id)
+        if not safe_file_id:
+            logger.debug("BookOrbit: no file to attach reading session for book %s%s", book_id,
+                         " (invalid file id)" if file_id else "")
             return False
 
         import uuid
@@ -2798,16 +3343,16 @@ class BookOrbitClient:
         payload = {
             "sessionId": session_id or str(uuid.uuid5(uuid.NAMESPACE_URL, json.dumps(
                 [self._get_base_url(), book_id, file_id, start_time, end_time,
-                 duration_seconds, start_progress, end_progress, kind], separators=(',', ':')
+                 duration_seconds, start_progress, end_progress, resolved_kind], separators=(',', ':')
             ))),
             "startedAt": datetime.fromtimestamp(start_time, tz=timezone.utc).isoformat(timespec='milliseconds'),
             "endedAt": datetime.fromtimestamp(end_time, tz=timezone.utc).isoformat(timespec='milliseconds'),
             "durationSeconds": duration_seconds,
             "progressDelta": round(end_pct - start_pct, 2) if start_pct is not None and end_pct is not None else None,
             "endProgress": end_pct,
-            "sessionType": "listen" if kind == "audiobook" else "read",
+            "sessionType": "listen" if resolved_kind == "audiobook" else "read",
         }
-        resp = self._make_request("POST", f"/api/v1/books/files/{file_id}/sessions", payload)
+        resp = self._make_request("POST", f"/api/v1/books/files/{safe_file_id}/sessions", payload)
         if resp and resp.status_code in (200, 201, 202, 204):
             logger.debug(
                 "BookOrbit: recorded reading session for book %s file %s (%ds, %s%%->%s%%)",
@@ -2881,25 +3426,32 @@ class BookOrbitClient:
     def list_books_on_shelf(self, shelf_name: str) -> list:
         """List books on a collection, enriched with the primary ebook filename.
 
-        Returns dicts shaped for ShelfWatchService: ``{id, title, author, fileName, language, editionAudioIds}``.
+        Returns dicts shaped for ShelfWatchService: ``{id, title, author, fileName, language, editionAudioIds, seriesName, seriesIndex}``.
         Resolving the filename per book also seeds the filename→id index so a
         subsequent ``move_between_shelves(filename, ...)`` can map back to the id.
         """
         cid = self._get_collection_id(shelf_name)
-        if cid is None:
+        safe_cid = self._safe_path_segment(cid)
+        if not safe_cid:
             return []
-        resp = self._make_request("GET", f"/api/v1/collections/{cid}/books")
+        resp = self._make_request("GET", f"/api/v1/collections/{safe_cid}/books")
         if not resp or resp.status_code != 200:
             return []
         data = self._parse_json(resp)
         items = data.get("items") if isinstance(data, dict) else (data if isinstance(data, list) else [])
+        ids = self.discovery_library_ids()
         out = []
         for raw in items or []:
             if not isinstance(raw, dict):
                 continue
             book_id = raw.get("id")
+            if ids and raw.get("libraryId") is not None and not self._discovery_library_allows(raw, ids):
+                continue
             detail = self.get_book_detail(book_id)
+            if not self._discovery_library_allows(raw, ids, detail):
+                continue
             filename = ""
+            pf = None
             if detail:
                 pf = self._primary_file(detail, kind="ebook") or self._primary_file(detail)
                 filename = (pf or {}).get("filename") or ""
@@ -2908,8 +3460,11 @@ class BookOrbitClient:
                 "title": (raw.get("title") or "").strip(),
                 "author": self._format_authors(raw.get("authors")),
                 "fileName": filename,
+                **({"sourceFileId": pf["id"]} if pf and pf.get("id") is not None else {}),
                 "language": self._card_language(raw, detail),
                 "editionAudioIds": self._cached_edition_audio_ids(raw),
+                "seriesName": (detail or {}).get("seriesName"),
+                "seriesIndex": (detail or {}).get("seriesIndex"),
             })
         return out
 
@@ -2924,15 +3479,17 @@ class BookOrbitClient:
         its detail — the same lookup ``list_books_on_shelf`` uses.
 
         Returns dicts shaped for ShelfWatchService's reading-watch pass:
-        ``{id, title, author, fileName, progress, language, editionAudioIds}``.
+        ``{id, title, author, fileName, progress, language, editionAudioIds, seriesName, seriesIndex}``.
         """
+        safe_limit = self._coerce_limit(limit)
         resp = self._make_request(
-            "GET", f"/api/v1/dashboard/scrollers/continue-reading?limit={limit}"
+            "GET", f"/api/v1/dashboard/scrollers/continue-reading?limit={safe_limit}"
         )
         if not resp or resp.status_code != 200:
             return []
         data = self._parse_json(resp)
         items = data.get("books") if isinstance(data, dict) else None
+        ids = self.discovery_library_ids()
         out = []
         for raw in items or []:
             if not isinstance(raw, dict):
@@ -2944,8 +3501,13 @@ class BookOrbitClient:
             if progress < min_progress:
                 continue
             book_id = raw.get("id")
+            if ids and raw.get("libraryId") is not None and not self._discovery_library_allows(raw, ids):
+                continue
             detail = self.get_book_detail(book_id)
+            if not self._discovery_library_allows(raw, ids, detail):
+                continue
             filename = ""
+            pf = None
             if detail:
                 pf = self._primary_file(detail, kind="ebook") or self._primary_file(detail)
                 filename = (pf or {}).get("filename") or ""
@@ -2954,9 +3516,12 @@ class BookOrbitClient:
                 "title": (raw.get("title") or "").strip(),
                 "author": self._format_authors(raw.get("authors")),
                 "fileName": filename,
+                **({"sourceFileId": pf["id"]} if pf and pf.get("id") is not None else {}),
                 "progress": progress,
                 "language": self._card_language(raw, detail),
                 "editionAudioIds": self._cached_edition_audio_ids(raw),
+                "seriesName": (detail or {}).get("seriesName"),
+                "seriesIndex": (detail or {}).get("seriesIndex"),
             })
         return out
 
@@ -2966,8 +3531,9 @@ class BookOrbitClient:
         Returns ``{id, title, language, editionEbookIds}``; the ebook ids come from the card's
         `linked` group, else from the list cache.
         """
+        safe_limit = self._coerce_limit(limit)
         resp = self._make_request(
-            "GET", f"/api/v1/dashboard/scrollers/continue-listening?limit={limit}"
+            "GET", f"/api/v1/dashboard/scrollers/continue-listening?limit={safe_limit}"
         )
         if not resp or resp.status_code != 200:
             return []
@@ -2996,26 +3562,30 @@ class BookOrbitClient:
 
     def add_book_id_to_shelf(self, book_id, shelf_name: str = None) -> bool:
         """Add a known BookOrbit book id to a collection (no filename lookup)."""
-        if book_id is None:
+        int_book_id = self._coerce_int_id(book_id)
+        if int_book_id is None:
             return False
         shelf_name = shelf_name or resolve_setting(self._creds, "BOOKORBIT_SHELF_NAME", "")
         cid = self.ensure_shelf_exists(shelf_name.strip() or "Kobo")
-        if cid is None:
+        safe_cid = self._safe_path_segment(cid)
+        if not safe_cid:
             return False
         resp = self._make_request(
-            "POST", f"/api/v1/collections/{cid}/books", {"bookIds": [int(book_id)]}
+            "POST", f"/api/v1/collections/{safe_cid}/books", {"bookIds": [int_book_id]}
         )
         return bool(resp and resp.status_code in (200, 201, 204))
 
     def remove_book_id_from_shelf(self, book_id, shelf_name: str = None) -> bool:
-        if book_id is None:
+        int_book_id = self._coerce_int_id(book_id)
+        if int_book_id is None:
             return False
         shelf_name = shelf_name or resolve_setting(self._creds, "BOOKORBIT_SHELF_NAME", "Kobo")
         cid = self._get_collection_id(shelf_name)
-        if cid is None:
+        safe_cid = self._safe_path_segment(cid)
+        if not safe_cid:
             return False
         resp = self._make_request(
-            "DELETE", f"/api/v1/collections/{cid}/books", {"bookIds": [int(book_id)]}
+            "DELETE", f"/api/v1/collections/{safe_cid}/books", {"bookIds": [int_book_id]}
         )
         return bool(resp and resp.status_code in (200, 201, 204))
 
@@ -3027,10 +3597,12 @@ class BookOrbitClient:
         shelf_name = shelf_name or resolve_setting(self._creds, "BOOKORBIT_SHELF_NAME", "Kobo")
         cid = self._get_collection_id(shelf_name)
         book_id = self._resolve_book_id_for_filename(ebook_filename)
-        if cid is None or book_id is None:
+        safe_cid = self._safe_path_segment(cid)
+        int_book_id = self._coerce_int_id(book_id)
+        if not safe_cid or int_book_id is None:
             return False
         resp = self._make_request(
-            "DELETE", f"/api/v1/collections/{cid}/books", {"bookIds": [int(book_id)]}
+            "DELETE", f"/api/v1/collections/{safe_cid}/books", {"bookIds": [int_book_id]}
         )
         return bool(resp and resp.status_code in (200, 201, 204))
 

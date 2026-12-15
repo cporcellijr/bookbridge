@@ -5,6 +5,7 @@ import unittest
 import json
 import time
 from pathlib import Path
+from contextlib import nullcontext
 from unittest.mock import Mock, patch
 
 # Add project root to Python path
@@ -39,6 +40,14 @@ class MockContainer:
         self.mock_database_service.get_book.return_value = None
         self.mock_database_service.get_book_by_kosync_id.return_value = None
         self.mock_database_service.get_pending_suggestion.return_value = None
+        self.mock_database_service.watch_approval_lock.side_effect = nullcontext
+        self.mock_database_service.watch_approval_scope.side_effect = nullcontext
+        self.mock_database_service.get_watch_suggestion.return_value = None
+        self.mock_database_service.get_book_by_ebook_source.return_value = None
+        self.mock_database_service.get_book_by_audio_source.return_value = None
+        self.mock_database_service._resolve_uid.side_effect = lambda uid: uid
+        self.mock_database_service.record_watch_forge.return_value = True
+        self.mock_database_service.save_job.return_value.id = 1
         # An unmocked Mock() reads as a document owned by a truthy stranger, which
         # would trip the fail-closed ownership guard in _adopt_kosync_progress_for_book.
         self.mock_database_service.get_kosync_document.return_value = None
@@ -256,6 +265,30 @@ class TestMatchPathsRegression(unittest.TestCase):
                 if expected == "active":
                     self.assertEqual(saved.transcript_file, "DB_MANAGED")
 
+    @patch("src.web_server.get_kosync_id_for_ebook", return_value="queued-file-hash")
+    def test_batch_queue_checks_the_file_pin_before_joining_a_foreign_mapping(self, _mock_hash):
+        self._as_user()
+        db = self.mock_container.mock_database_service
+        db.get_user.return_value.is_admin = False
+        db.is_user_linked.return_value = False
+        item = dict(abs_id="ab-1", audio_source="ABS", ebook_source="Booklore",
+                    ebook_source_id="42", ebook_source_file_id="20", ebook_filename="book.epub",
+                    abs_title="Example", duration=42)
+        for existing_pin, may_join in (("10", False), ("20", True), (None, True)):
+            with self.subTest(existing_pin=existing_pin):
+                db.get_book.return_value = Book(
+                    abs_id="ab-1", audio_source="ABS", audio_source_id="ab-1", ebook_source="Booklore",
+                    ebook_source_id="42", ebook_source_file_id=existing_pin, ebook_filename="book.epub",
+                    kosync_doc_id="existing-file-hash",
+                )
+                with patch.object(web_server, "_claim_book_for_user_id") as claim:
+                    web_server._process_batch_queue([item])
+                if may_join:
+                    claim.assert_called_once_with(7, "ab-1")
+                else:
+                    claim.assert_not_called()
+                db.save_book.assert_not_called()
+
     @patch("src.web_server.get_kosync_id_for_ebook", return_value="hash-match-1")
     def test_match_route_creates_mapping(self, _mock_kosync):
         response = self.client.post(
@@ -289,6 +322,31 @@ class TestMatchPathsRegression(unittest.TestCase):
             response = self.client.post("/match", data={"audiobook_id": "ab-1", "ebook_filename": "book.epub"})
         self.assertEqual(response.status_code, 302)
         return db.save_book.call_args[0][0]
+
+    def _rematch_with_merge(self, migrate_side_effect):
+        from src.db.models import Book
+
+        db = self.mock_container.mock_database_service
+        db.get_book.return_value = Book(abs_id="ab-1", abs_title="Book", audio_source="ABS",
+                                        audio_source_id="ab-1", ebook_filename="old.epub",
+                                        kosync_doc_id="old-hash", status="active")
+        db.get_book_by_kosync_id.return_value = Book(abs_id="ebook-e0262d5cceb927d0", abs_title="Book",
+                                                     ebook_filename="book.epub", kosync_doc_id="e0262d5cceb927d0aa",
+                                                     sync_mode="ebook_only")
+        db.migrate_book_data.side_effect = migrate_side_effect
+        with patch("src.web_server.get_kosync_id_for_ebook", return_value="e0262d5cceb927d0aa"):
+            response = self.client.post("/match", data={"audiobook_id": "ab-1", "ebook_filename": "book.epub"})
+        return response, db
+
+    def test_failed_merge_keeps_the_kindle_pairings_of_the_previous_ebook(self):
+        response, db = self._rematch_with_merge(RuntimeError("merge failed"))
+        self.assertEqual(response.status_code, 500)
+        db.forget_kindle_book.assert_not_called()
+
+    def test_successful_merge_drops_the_kindle_pairings_of_the_previous_ebook(self):
+        response, db = self._rematch_with_merge(None)
+        self.assertEqual(response.status_code, 302)
+        db.forget_kindle_book.assert_called_once_with("ab-1")
 
     def test_match_merge_never_stores_an_ebook_only_key_as_the_abs_ebook_item(self):
         """#597: merging an ebook-only row stored its `ebook-<hash>` key as the ABS ebook item."""
@@ -526,6 +584,77 @@ class TestMatchPathsRegression(unittest.TestCase):
         self.assertEqual(response.status_code, 302)
         saved_book = db.save_book.call_args[0][0]
         self.assertEqual(saved_book.abs_id, "uuid-legacy-1")
+
+    @patch("src.web_server.get_kosync_id_for_ebook", return_value="hash-bo-693")
+    def test_library_audio_match_without_a_duration_stores_the_bookorbit_total(self, _mock_kosync):
+        """#693: the manual /match form sent no duration, so the mapping saved none."""
+        db = self.mock_container.mock_database_service
+        db.save_book.side_effect = lambda book: book
+        self.mock_container.mock_bookorbit_client.get_audiobook_info.return_value = {"duration_seconds": 41234.5}
+
+        response = self.client.post("/match", data={
+            "audio_source": "BookOrbit", "audio_source_id": "7264", "audio_duration": "0",
+            "ebook_filename": "example.epub", "ebook_source": "BookOrbit", "ebook_source_id": "7263",
+        })
+
+        self.assertEqual(response.status_code, 302)
+        saved_book = db.save_book.call_args[0][0]
+        self.assertEqual((saved_book.audio_duration, saved_book.duration), (41234.5, 41234.5))
+
+    def test_audio_only_rematch_keeps_the_stored_duration_when_bookorbit_has_none(self):
+        """#693: a zero duration on rematch must not overwrite a good stored one."""
+        db = self.mock_container.mock_database_service
+        existing = Book(abs_id="bookorbit:7264", audio_source="BookOrbit", audio_source_id="7264",
+                        sync_mode="audiobook_only", status="active", audio_duration=5000.0, duration=5000.0)
+        db.get_book.return_value = existing
+        db.save_book.side_effect = lambda book: book
+        self.mock_container.mock_bookorbit_client.get_audiobook_info.return_value = {"duration_seconds": None}
+
+        with self.app.test_request_context():
+            saved, message, code = web_server._create_or_update_audio_only_mapping(
+                audio_source="BookOrbit", audio_source_id="7264", audio_title="Example", audio_duration=0.0)
+
+        self.assertIsNotNone(saved, message)
+        self.assertEqual((saved.audio_duration, saved.duration), (5000.0, 5000.0))
+
+    @patch("src.web_server.get_kosync_id_for_ebook", return_value="hash-bf-693")
+    def test_bookfusion_match_without_a_duration_stores_the_bookorbit_total(self, _mock_hash):
+        """#693: the BookFusion match flow saved a BookOrbit mapping with no duration."""
+        db = self.mock_container.mock_database_service
+        db.save_book.side_effect = lambda book: book
+        self.mock_container.mock_bookorbit_client.get_audiobook_info.return_value = {"duration_seconds": 41234.5}
+
+        with self.app.test_request_context(), \
+                patch("src.web.mapping_creation._link_bookfusion_ebook_source"):
+            saved, message, code = web_server._create_or_update_bookfusion_progress_mapping(
+                audio_source="BookOrbit", audio_source_id="7264", audio_title="Example", bookfusion_id="bf-693")
+
+        self.assertIsNotNone(saved, message)
+        self.assertEqual((saved.audio_duration, saved.duration), (41234.5, 41234.5))
+
+    @patch("src.web_server.get_kosync_id_for_ebook", return_value="hash-forge-693")
+    def test_forge_placeholders_store_the_bookorbit_total(self, _mock_kosync):
+        """#693: the single and batch forge paths stage the BookOrbit mapping with its total."""
+        db = self.mock_container.mock_database_service
+        self.mock_container.mock_storyteller_client.is_configured.return_value = True
+        self.mock_container.mock_bookorbit_client.get_audiobook_info.return_value = {"duration_seconds": 41234.5}
+        form = {"audio_source": "BookOrbit", "audio_source_id": "7264", "audio_title": "Example",
+                "ebook_filename": "source.epub", "source_type": "BookOrbit", "source_id": "7263", "source_path": ""}
+
+        response = self.client.post("/match", data={"action": "forge_match", **form})
+        self.assertEqual(response.status_code, 302)
+        staged = db.save_book.call_args[0][0]
+        self.assertEqual((staged.abs_id, staged.audio_duration, staged.duration), ("bookorbit:7264", 41234.5, 41234.5))
+
+        db.save_book.reset_mock()
+        with self.app.test_request_context():
+            web_server._process_forge_match_queue([{
+                "audio_source": "BookOrbit", "audio_source_id": "7264", "abs_id": "bookorbit:7264",
+                "audio_title": "Example", "ebook_filename": "source.epub", "audio_duration": "0",
+                "ebook_source": "BookOrbit", "ebook_source_id": "7263",
+            }])
+        staged = db.save_book.call_args[0][0]
+        self.assertEqual((staged.abs_id, staged.audio_duration, staged.duration), ("bookorbit:7264", 41234.5, 41234.5))
 
     @patch("src.web_server.get_kosync_id_for_ebook", return_value="hash-bo-2")
     def test_library_audio_rematch_writes_the_bookorbit_ebook_id_into_the_user_link(self, _mock_kosync):
@@ -1309,10 +1438,7 @@ class TestMatchPathsRegression(unittest.TestCase):
         self.mock_container.mock_forge_service.start_manual_forge.assert_not_called()
 
     def test_forge_only_completes_bookfusion_shelf_watch_approval(self):
-        # Forge only saves a real mapping on its BookFusion branch, so a shelf-watch
-        # approval behind it is finished and the watch-shelf copy must move — matching
-        # the batch and forge-match processors. The main forge path creates no mapping
-        # and leaves the suggestion pending, so it deliberately does not move anything.
+        # An ordinary BookFusion link has no explicit watched-ebook approval.
         pending = Mock(
             origin="shelf_watch",
             origin_metadata={
@@ -1329,7 +1455,7 @@ class TestMatchPathsRegression(unittest.TestCase):
         ), patch(
             "src.web_server._create_or_update_bookfusion_progress_mapping",
             return_value=(Mock(abs_id="ab-1"), None, None),
-        ):
+        ) as mapper:
             web_server._process_forge_only_queue([
                 {
                     "abs_id": "ab-1",
@@ -1342,9 +1468,9 @@ class TestMatchPathsRegression(unittest.TestCase):
                 }
             ])
 
-        self.mock_container.mock_bookorbit_client.move_between_shelves.assert_called_once_with(
-            "bookorbit-origin.epub", "Reading Next", "Kobo"
-        )
+        mapper.assert_called_once()
+        self.mock_container.mock_bookorbit_client.move_between_shelves.assert_not_called()
+        self.mock_container.mock_database_service.set_watch_suggestion_status.assert_not_called()
         self.mock_container.mock_forge_service.start_manual_forge.assert_not_called()
 
     @patch("src.web_server.get_kosync_id_for_ebook", return_value="hash-batch-forge-1")
@@ -1744,6 +1870,43 @@ class TestMatchPathsRegression(unittest.TestCase):
         )
         self.assertEqual(response.headers.get("X-Skipped-Manual"), "1")
         self.assertEqual({item["bridge_key"] for item in web_server._load_match_queue()}, {"ok", "local"})
+
+    def test_add_all_exact_queues_the_same_unpaired_edition_as_the_pairs_tab(self):
+        self._as_user()
+        self._bulk_guard_cache()
+        cache = web_server.SUGGESTIONS_STATE_STORE["state-guard"]["scan_cache_by_abs"]
+        first, second = cache["tie"]["matches"]
+        for match, file_id in ((first, "10"), (second, "20")):
+            match.update(source="Grimmory", source_id="42", ebook_filename="Book.epub", source_file_id=file_id)
+        web_server._save_persisted_suggestions_cache({"scan_cache_by_abs": cache, "scan_generation": "paired-ebook-test"})
+        db = self.mock_container.mock_database_service
+        db.get_all_books.return_value = [
+            Book(abs_id="other-audio", ebook_source="Booklore", ebook_source_id="42",
+                 ebook_source_file_id="10", ebook_filename="Book.epub", sync_mode="audiobook"),
+        ]
+        entry = next(row for row in self._discovery_entries() if row["bridge_key"] == "tie")
+        self.assertTrue(entry["bulk_eligible"])
+        self.assertEqual([m["source_file_id"] for m in entry["matches"]], ["20"])
+        response = self.client.post(
+            "/suggestions", data={"action": "add_many_to_queue", "bridge_keys": ["tie"],
+                                  "bulk_intent": "exact", "generation": "paired-ebook-test"},
+            headers={"X-Requested-With": "XMLHttpRequest"},
+        )
+        self.assertEqual(response.status_code, 200)
+        queued, = web_server._load_match_queue()
+        client = self.mock_container.mock_booklore_client
+
+        def download(book_id, filename, target, *, ebook_file_id):
+            self.assertEqual((book_id, filename, ebook_file_id), ("42", "Book.epub", "20"))
+            target.write_bytes(b"second edition")
+            return True
+
+        client.download_ebook_to_path.side_effect = download
+        self.mock_container.mock_ebook_parser.get_kosync_id.return_value = "second-hash"
+        web_server._process_batch_queue([queued])
+        client.download_ebook_to_path.assert_called_once()
+        saved = db.save_book.call_args.args[0]
+        self.assertEqual((saved.ebook_source_file_id, saved.kosync_doc_id), ("20", "second-hash"))
 
     def test_suggestion_cards_mark_what_add_all_exact_will_take(self):
         self._as_user()
@@ -2399,6 +2562,160 @@ class TestMatchPathsRegression(unittest.TestCase):
         self.assertEqual(dismissed, {"ab-1", "hash-suggestions-1", "device-hash"})
         self.assertEqual(self._load_queue_as_user(41), [])
 
+    def test_watch_review_match_all_hashes_exact_single_file_not_grimmory_namesake(self):
+        from types import SimpleNamespace
+
+        db = self.mock_container.mock_database_service
+        db.get_book_by_audio_source.return_value = None
+        db.find_duplicate_mapping.return_value = None
+        db.save_book.side_effect = lambda book, **_kwargs: book
+        bo = self.mock_container.mock_bookorbit_client
+        grimmory = self.mock_container.mock_booklore_client
+        bo.get_book_detail.return_value = {
+            "id": 2680, "files": [{"id": 26801, "filename": "Esoterica 1.epub", "role": "primary"}],
+        }
+        def download(book_id, filename, target, *, ebook_file_id):
+            self.assertEqual((book_id, filename, ebook_file_id), ("2680", "Esoterica 1.epub", "26801"))
+            Path(target).write_bytes(b"watched ebook")
+            return True
+
+        def hash_file(path):
+            self.assertEqual(Path(path).read_bytes(), b"watched ebook")
+            return "a" * 32
+
+        self._enable_no_cache_with_resolvable_original("Esoterica 1.epub")
+        storyteller = self.mock_container.mock_storyteller_client
+        storyteller.is_configured.return_value = True
+        def download_artifact(_uuid, path, *, allow_local_fallback):
+            self.assertFalse(allow_local_fallback)
+            path.write_bytes(b"chosen Storyteller artifact")
+            return True
+        storyteller.download_slim_book.side_effect = download_artifact
+        bo.download_ebook_to_path.side_effect = download
+        self.mock_container.mock_ebook_parser.get_kosync_id.side_effect = hash_file
+        for action, uuid in (("process_queue", ""), ("process_queue", "selected-uuid"),
+                             ("forge_and_match_queue", "selected-uuid"), ("forge_and_match_queue", "")):
+            for audio_source, source_id, bridge_key in (
+                    ("BookOrbit", "5387", "bookorbit:5387"), ("ABS", "ab-1", "ab-1")):
+                with self.subTest(audio_source=audio_source, action=action, uuid=uuid):
+                    db.save_book.reset_mock()
+                    self.mock_container.mock_forge_service.start_auto_forge_match.reset_mock()
+                    storyteller.download_slim_book.reset_mock()
+                    bo.download_ebook_to_path.reset_mock()
+                    grimmory.find_book_by_filename.reset_mock()
+                    db.get_watch_suggestion.return_value = SimpleNamespace(
+                        id=17, action_source_id="watch:bookorbit:2680", status="pending",
+                        title="Esoterica", origin="shelf_watch",
+                        matches=[{"audio_source": audio_source, "audio_source_id": source_id, "audio_title": "Esoterica",
+                                  "audio_provider_book_id": source_id, "score": 89}],
+                        origin_metadata={"source_name": "BookOrbit", "grimmory_id": "2680",
+                                         "grimmory_filename": "Esoterica 1.epub", "ebook_file_id": 26801},
+                    )
+                    form = {
+                        "action": "add_to_queue", "watch_review_source_id": "watch:bookorbit:2680",
+                        "audio_source": audio_source, "audio_source_id": source_id,
+                        "audio_title": "Esoterica", "audio_duration": "3600",
+                        "ebook_source": "BookOrbit", "ebook_source_id": "2680",
+                        "ebook_filename": "Esoterica 1.epub", "ebook_source_file_id": "26801",
+                        "storyteller_uuid": uuid,
+                    }
+                    self.assertEqual(self._post_as_user(41, "/suggestions", form).status_code, 302)
+                    item, = self._load_queue_as_user(41)
+                    self.assertEqual(item["ebook_source_file_id"], "26801")
+                    with patch("src.web_server.get_kosync_id_for_ebook") as fallback,                      patch("src.web_server._shelve_matched_ebook"),                      patch("src.web_server._adopt_kosync_progress_for_book"),                      patch("src.web_server._enqueue_tracker_automatch"),                      patch("src.web_server.ingest_storyteller_transcripts", return_value="wrong-narrator.json") as ingest:
+                        self.assertEqual(self._post_as_user(41, "/suggestions", {"action": action}).status_code, 302)
+                    bo.download_ebook_to_path.assert_called_once()
+                    fallback.assert_not_called()
+                    grimmory.find_book_by_filename.assert_not_called()
+                    grimmory.download_book.assert_not_called()
+                    db.save_book.assert_called_once()
+                    saved = db.save_book.call_args.args[0]
+                    self.assertEqual(saved.kosync_doc_id, "a" * 32)
+                    self.assertEqual(saved.ebook_source_file_id, "26801")
+                    if action == "forge_and_match_queue" and not uuid:
+                        staged = self.mock_container.mock_forge_service.start_auto_forge_match.call_args.kwargs["text_item"]
+                        self.assertEqual(staged["ebook_source_file_id"], "26801")
+                    if uuid:
+                        self.assertEqual(saved.ebook_filename, "storyteller_selected-uuid.epub")
+                        self.assertEqual(saved.storyteller_uuid, uuid)
+                        storyteller.download_slim_book.assert_called_once()
+                    else:
+                        self.assertEqual(saved.ebook_filename, "Esoterica 1.epub")
+                        storyteller.download_slim_book.assert_not_called()
+
+    def test_watch_rematch_preserves_hash_only_for_same_exact_file(self):
+        db = self.mock_container.mock_database_service
+        db.get_book_by_audio_source.return_value = None
+        db.find_duplicate_mapping.return_value = None
+        db.save_book.side_effect = lambda book, **_kwargs: book
+        for audio_source, key, audio_id, forge in (
+            ("ABS", "ab-1", "ab-1", False), ("BookOrbit", "bookorbit:5387", "5387", False),
+            ("ABS", "ab-1", "ab-1", True), ("BookOrbit", "bookorbit:5387", "5387", True),
+        ):
+            for source, book_id, pin, expected in (
+                ("BookOrbit", "2680", "26801", "manual-hash"),
+                ("BookOrbit", "2680", None, "verified-hash"),
+                ("BookOrbit", "2680", "26802", "verified-hash"),
+                ("Booklore", "2680", "26801", "verified-hash"),
+                ("BookOrbit", "9999", "26801", "verified-hash"),
+            ):
+                with self.subTest(audio=audio_source, source=source, book=book_id, pin=pin, forge=forge):
+                    db.get_book.return_value = Book(
+                        abs_id=key, audio_source=audio_source, audio_source_id=audio_id,
+                        ebook_filename="Esoterica 1.epub", ebook_source=source,
+                        ebook_source_id=book_id, ebook_source_file_id=pin, kosync_doc_id="manual-hash",
+                    )
+                    db.save_book.reset_mock()
+                    item = dict(abs_id=key, bridge_key=key, audio_source=audio_source,
+                                audio_source_id=audio_id, abs_title="Esoterica", duration=3600,
+                                ebook_filename="Esoterica 1.epub", ebook_source="BookOrbit",
+                                ebook_source_id="2680", ebook_source_file_id="26801",
+                                watch_review_source_id=key, storyteller_uuid="selected-uuid" if forge else "")
+                    with (
+                        patch("src.web.match_queue_processor.hash_watch_review_ebook", return_value="verified-hash"),
+                        patch("src.web.kosync_ebook_identity.hash_watch_review_ebook", return_value="verified-hash"),
+                        patch.object(web_server, "_existing_mapping_access", return_value="modify"),
+                        patch.object(web_server, "_download_storyteller_artifact", return_value=("storyteller_selected-uuid.epub", Path(self.temp_dir))),
+                        patch.object(web_server, "ingest_storyteller_transcripts", return_value=None),
+                        patch.object(web_server, "_shelve_matched_ebook"),
+                        patch.object(web_server, "_adopt_kosync_progress_for_book"),
+                        patch.object(web_server, "_enqueue_tracker_automatch"),
+                    ):
+                        (web_server._process_forge_match_queue if forge else web_server._process_batch_queue)([item], _watch_validated=True)
+                    db.save_book.assert_called_once()
+                    self.assertEqual(db.save_book.call_args.args[0].kosync_doc_id, expected)
+
+    def test_unavailable_watched_ebook_logs_which_mapping_was_skipped(self):
+        db = self.mock_container.mock_database_service
+        for forge, uuid in ((False, ""), (True, "selected-uuid"), (True, "")):
+            with self.subTest(forge=forge, uuid=uuid):
+                item = dict(abs_id="ab-1", bridge_key="ab-1", audio_source="ABS",
+                            audio_source_id="ab-1", abs_title="Esoterica", duration=3600,
+                            ebook_filename="Esoterica 1.epub", ebook_source="BookOrbit",
+                            ebook_source_id="2680", ebook_source_file_id="26801",
+                            watch_review_source_id="ab-1", storyteller_uuid=uuid)
+                with (
+                    patch("src.web.match_queue_processor.hash_watch_review_ebook", return_value=None),
+                    self.assertLogs(web_server.logger.name, level="WARNING") as logs,
+                ):
+                    (web_server._process_forge_match_queue if forge else web_server._process_batch_queue)([item], _watch_validated=True)
+                self.assertIn("Esoterica", " ".join(logs.output))
+                self.assertIn("BookOrbit:2680", " ".join(logs.output))
+                db.save_book.assert_not_called()
+
+    def test_strict_storyteller_link_does_not_reuse_cached_artifact_when_denied(self):
+        artifact = Path(self.temp_dir) / "storyteller_denied-uuid.epub"
+        artifact.write_bytes(b"other reader's cached artifact")
+        self.mock_container.mock_storyteller_client.download_slim_book.return_value = False
+        with self.app.test_request_context():
+            filename, path = web_server._download_storyteller_artifact(
+                "denied-uuid", "Same title", original_ebook_filename="same.epub", strict_selection=True,
+            )
+        self.assertIsNone(filename)
+        self.assertIsNone(path)
+        self.mock_container.mock_storyteller_client.download_slim_book.assert_called_once()
+        self.assertEqual(artifact.read_bytes(), b"other reader's cached artifact")
+
     def test_library_audio_captures_bookorbit_shelf_origin_before_mapping(self):
         add_response = self._post_as_user(
             42,
@@ -2441,7 +2758,6 @@ class TestMatchPathsRegression(unittest.TestCase):
 
         def save_mapping(**_kwargs):
             events.append("mapping")
-            pending.origin = "dismissed"
             return Mock(abs_id="booklore:42"), None, None
 
         self.mock_container.mock_database_service.get_pending_suggestion.side_effect = lookup_pending
@@ -2453,7 +2769,8 @@ class TestMatchPathsRegression(unittest.TestCase):
         ) as mock_mapping:
             self._post_as_user(42, "/suggestions", {"action": "process_queue"})
 
-        self.assertEqual(events[:2], ["lookup:booklore:42", "mapping"])
+        self.assertEqual(events, ["mapping"])
+        self.assertEqual(pending.origin, "shelf_watch")
         mock_mapping.assert_called_once()
         call_kwargs = mock_mapping.call_args.kwargs
         self.assertEqual(call_kwargs["audio_source_id"], "42")
@@ -2463,9 +2780,8 @@ class TestMatchPathsRegression(unittest.TestCase):
         self.assertEqual(call_kwargs["ebook_source_id"], "6798")
         self.assertEqual(call_kwargs["ebook_source_path"], "/books/BookLore/booklore-suggested.epub")
 
-        self.mock_container.mock_bookorbit_client.remove_from_shelf.assert_called_once_with(
-            "bookorbit-origin.epub", "Reading Next"
-        )
+        self.mock_container.mock_bookorbit_client.remove_from_shelf.assert_not_called()
+        self.mock_container.mock_database_service.set_watch_suggestion_status.assert_not_called()
         self.mock_container.mock_bookorbit_client.move_between_shelves.assert_not_called()
         self.mock_container.mock_database_service.link_user_book.assert_called_once_with(
             42, "booklore:42"
@@ -2490,7 +2806,6 @@ class TestMatchPathsRegression(unittest.TestCase):
 
         def dismiss_suggestion(key):
             events.append(f"dismiss:{key}")
-            pending.origin = "dismissed"
 
         self.mock_container.mock_database_service.get_pending_suggestion.side_effect = lookup_pending
         self.mock_container.mock_database_service.dismiss_suggestion.side_effect = dismiss_suggestion
@@ -2517,11 +2832,9 @@ class TestMatchPathsRegression(unittest.TestCase):
         ):
             web_server._process_forge_match_queue([item])
 
-        self.assertEqual(events[:3], ["lookup:ab-1", "forge", "move"])
-        self.assertLess(events.index("move"), events.index("dismiss:ab-1"))
-        self.mock_container.mock_bookorbit_client.move_between_shelves.assert_called_once_with(
-            "bookorbit-origin.epub", "Reading Next", "Kobo"
-        )
+        self.assertEqual(events, ["forge", "dismiss:ab-1", "dismiss:hash-forge-shelf-watch"])
+        self.mock_container.mock_database_service.set_watch_suggestion_status.assert_not_called()
+        self.mock_container.mock_bookorbit_client.move_between_shelves.assert_not_called()
 
     def test_forge_queue_library_audio_removes_shelf_watch_source_after_mapping(self):
         pending = Mock(
@@ -2554,9 +2867,8 @@ class TestMatchPathsRegression(unittest.TestCase):
                 }
             ])
 
-        self.mock_container.mock_bookorbit_client.remove_from_shelf.assert_called_once_with(
-            "bookorbit-origin.epub", "Reading Next"
-        )
+        self.mock_container.mock_bookorbit_client.remove_from_shelf.assert_not_called()
+        self.mock_container.mock_database_service.set_watch_suggestion_status.assert_not_called()
         self.mock_container.mock_bookorbit_client.move_between_shelves.assert_not_called()
 
     def test_add_to_queue_records_readalong_checkbox_for_bookorbit(self):
@@ -2708,8 +3020,6 @@ class TestMatchPathsRegression(unittest.TestCase):
 
         for processor, item, mapping_name in cases:
             with patch(
-                "src.web_server._queue_item_shelf_watch_metadata", return_value=metadata
-            ), patch(
                 f"src.web_server.{mapping_name}", return_value=Mock(abs_id="saved")
             ) as mock_mapping, patch(
                 "src.web_server._complete_shelf_watch_approval"
@@ -2720,8 +3030,11 @@ class TestMatchPathsRegression(unittest.TestCase):
                 processor([item])
 
             mock_mapping.assert_called_once_with(item)
-            mock_complete.assert_called_once_with(metadata)
-            mock_shelve.assert_not_called()
+            mock_complete.assert_not_called()
+            if mapping_name == "_create_ebook_only_mapping_from_queue_item":
+                mock_shelve.assert_called_once_with(mock_mapping.return_value)
+            else:
+                mock_shelve.assert_not_called()
 
     def test_ebook_only_queues_fall_back_after_failed_shelf_watch_completion(self):
         metadata = {
@@ -2735,8 +3048,6 @@ class TestMatchPathsRegression(unittest.TestCase):
         }
         for processor in (web_server._process_batch_queue, web_server._process_forge_match_queue):
             with patch(
-                "src.web_server._queue_item_shelf_watch_metadata", return_value=metadata
-            ), patch(
                 "src.web_server._create_ebook_only_mapping_from_queue_item",
                 return_value=Mock(abs_id="saved"),
             ) as mock_mapping, patch(
@@ -2747,7 +3058,7 @@ class TestMatchPathsRegression(unittest.TestCase):
                 processor([item])
 
             mock_mapping.assert_called_once_with(item)
-            mock_complete.assert_called_once_with(metadata)
+            mock_complete.assert_not_called()
             mock_shelve.assert_called_once_with(mock_mapping.return_value)
 
     def test_failed_ebook_only_queue_mapping_does_not_shelve(self):
@@ -2758,8 +3069,6 @@ class TestMatchPathsRegression(unittest.TestCase):
         }
         for processor in (web_server._process_batch_queue, web_server._process_forge_match_queue):
             with patch(
-                "src.web_server._queue_item_shelf_watch_metadata", return_value={"grimmory_filename": "origin.epub"}
-            ), patch(
                 "src.web_server._create_ebook_only_mapping_from_queue_item", return_value=None
             ) as mock_mapping, patch(
                 "src.web_server._complete_shelf_watch_approval"
@@ -2800,9 +3109,8 @@ class TestMatchPathsRegression(unittest.TestCase):
         with patch("src.web_server._shelve_matched_ebook") as mock_shelve:
             web_server._process_batch_queue([item])
 
-        self.mock_container.mock_bookorbit_client.move_between_shelves.assert_called_once_with(
-            "bookorbit-origin.epub", "Up Next", "Kobo"
-        )
+        self.mock_container.mock_bookorbit_client.move_between_shelves.assert_not_called()
+        self.mock_container.mock_database_service.set_watch_suggestion_status.assert_not_called()
         mock_shelve.assert_called_once_with("source.epub", "BookOrbit", "bo-17", book=unittest.mock.ANY)
 
     @patch(
@@ -3044,7 +3352,7 @@ class TestMatchPathsRegression(unittest.TestCase):
     def _little_eyes_watch_suggestion(self, origin="shelf_watch"):
         """Reported: the shelf watch suggested 'Little Eve' for the shelved 'Little Eyes'."""
         pending = Mock(
-            origin=origin,
+            origin=origin, status="pending", id=17, action_source_id="watch:bookorbit:6367",
             title="Little Eve",
             matches=[{
                 "bridge_key": "bookorbit:5512", "audio_source": "BookOrbit",
@@ -3057,8 +3365,8 @@ class TestMatchPathsRegression(unittest.TestCase):
                 "grimmory_title": "Little Eyes", "source_name": "BookOrbit",
             },
         )
-        self.mock_container.mock_database_service.get_pending_suggestion.side_effect = (
-            lambda key, **_kw: pending if key == "bookorbit:5512" else None
+        self.mock_container.mock_database_service.get_watch_suggestion.side_effect = (
+            lambda key, **_kw: pending if origin and key in ("bookorbit:5512", "watch:bookorbit:6367") else None
         )
         return [
             web_server.EbookResult("Little Eyes (2020).epub", title="Little Eyes",
@@ -3069,36 +3377,51 @@ class TestMatchPathsRegression(unittest.TestCase):
 
     def test_review_preselects_the_watched_ebook_and_suggested_audiobook(self):
         self.app.config["LOGIN_DISABLED"] = True
+        client = self.mock_container.mock_bookorbit_client
+        client.get_book_detail.return_value = {
+            "id": 6367, "files": [{"id": 101, "filename": "Little Eyes (2020).epub", "role": "primary"}],
+        }
         for origin in ("shelf_watch", "reading_watch"):
-            ebooks = self._little_eyes_watch_suggestion(origin)
-            with patch("src.web_server._search_ebooks_with_fallback", return_value=ebooks) as search,                     patch("src.web_server._search_audiobooks_with_fallback") as audio_search:
-                data = self.client.get(
-                    "/api/suggestions/search?q=Little+Eve&review=bookorbit:5512").get_json()
-
-            search.assert_called_once_with("Little Eyes")
+            self._little_eyes_watch_suggestion(origin)
+            with patch("src.web_server._search_ebooks_with_fallback") as search,                     patch("src.web_server._search_audiobooks_with_fallback") as audio_search:
+                response = self.client.get(
+                    "/api/suggestions/search?q=Little+Eve&review=bookorbit:5512")
+            self.assertEqual(response.status_code, 200)
+            data = response.get_json()
+            search.assert_not_called()
             audio_search.assert_not_called()
             self.assertEqual(data["mode"], "review")
             self.assertEqual([e["name"] for e in data["ebooks"]], ["Little Eyes (2020).epub"])
             self.assertEqual([a["source_id"] for a in data["audiobooks"]], ["5512"])
 
-    def test_review_of_a_non_watch_suggestion_keeps_the_title_search(self):
+    def test_explicit_review_of_a_non_watch_suggestion_does_not_search(self):
         self.app.config["LOGIN_DISABLED"] = True
         ebooks = self._little_eyes_watch_suggestion(origin=None)
         with patch("src.web_server._search_ebooks_with_fallback", return_value=ebooks) as search,                 patch("src.web_server._search_audiobooks_with_fallback", return_value=[]):
-            self.client.get("/api/suggestions/search?q=Little+Eve&review=bookorbit:5512")
-        search.assert_called_once_with("little eve", fuzzy=True)
+            response = self.client.get("/api/suggestions/search?q=Little+Eve&review=bookorbit:5512")
+            self.assertEqual(response.status_code, 404)
+            search.assert_not_called()
+            self.client.get("/api/suggestions/search?q=Little+Eve")
+            search.assert_called_once_with("little eve", fuzzy=True)
 
     def test_approving_another_book_from_the_watched_library_leaves_the_shelf_alone(self):
+        from src.web.shelf_watch_service import watch_queue_ebook
         self._little_eyes_watch_suggestion()
-        item = {"bridge_key": "bookorbit:5512", "abs_id": "bookorbit:5512",
-                "ebook_source": "BookOrbit", "ebook_source_id": "1577"}
-        self.assertIsNone(web_server._queue_item_shelf_watch_metadata(item))
-
-        item["ebook_source_id"] = "6367"
-        self.assertEqual(web_server._queue_item_shelf_watch_metadata(item)["grimmory_id"], "6367")
-        # A copy from another library still completes the watch.
-        item.update(ebook_source="BookFusion", ebook_source_id="bf-77")
-        self.assertEqual(web_server._queue_item_shelf_watch_metadata(item)["grimmory_id"], "6367")
+        self.mock_container.mock_bookorbit_client.get_book_detail.return_value = {
+            "id": 6367, "files": [{"id": 101, "filename": "Little Eyes (2020).epub", "role": "primary"}],
+        }
+        with self.app.test_request_context():
+            review = web_server._watch_suggestion_review("watch:bookorbit:6367", enrich=False)
+            item = {"bridge_key": "bookorbit:5512", "abs_id": "bookorbit:5512",
+                    "audio_source": "BookOrbit", "audio_source_id": "5512", "audio_provider_book_id": "5512",
+                    "ebook_source": "BookOrbit", "ebook_source_id": "1577",
+                    "ebook_filename": "Little Eyes (2020).epub", "ebook_source_file_id": "101"}
+            self.assertIsNone(watch_queue_ebook(item, review))
+            item["ebook_source_id"] = "6367"
+            self.assertIsNotNone(watch_queue_ebook(item, review))
+            # A copy from a different provider is not the original watched ebook.
+            item.update(ebook_source="BookFusion", ebook_source_id="bf-77")
+            self.assertIsNone(watch_queue_ebook(item, review))
 
 
 

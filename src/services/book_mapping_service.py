@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from typing import Any, Optional
 
 from src.db.models import Book
+from src.utils.audio_duration import mapping_audio_duration
 from src.utils.ebook_utils import is_comic_ebook_filename
 from src.utils.ebook_sources import is_grimmory_source
 from src.utils.logging_utils import get_persistent_condition_logger, sanitize_log_data
@@ -334,6 +335,10 @@ class BookMappingService:
         ):
             kosync_doc_id = existing_book.kosync_doc_id
 
+        audio_duration = mapping_audio_duration(
+            audio_duration, audio_source, audio_source_id,
+            lambda: self._resolve_library_client_for_user('BookOrbit', user_id),
+        )
         target_book.abs_title = audio_title or target_book.abs_title or bridge_key
         target_book.audio_source_id = audio_source_id
         target_book.audio_title = audio_title or target_book.audio_title or target_book.abs_title

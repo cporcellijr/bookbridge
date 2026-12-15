@@ -134,6 +134,37 @@ class TestUserBookOrbitLinkCRUD(unittest.TestCase):
         resolved = self.db.resolve_bookorbit_ebook_id(self.user_a.id, book)
         self.assertEqual(resolved, "legacy-ebook-id")
 
+    def test_pairs_use_the_readers_ebook_id_without_changing_the_shared_row(self):
+        book = self.db.save_book(Book(abs_id="pair", ebook_source="BookOrbit", ebook_source_id="alice-id",
+                                      ebook_source_file_id="alice-file", ebook_filename="book.epub"))
+        for user in (self.user_a, self.user_b):
+            self.db.link_user_book(user.id, book.abs_id)
+
+        from src.services.ebook_discovery import PairedEbooks
+
+        def paired():
+            return PairedEbooks([book], self.db, self.user_b.id)
+
+        alice = dict(source="BookOrbit", source_id="alice-id", name="book.epub")
+        self.assertFalse(paired().contains(alice))
+        self.db.set_user_bookorbit_link(self.user_b.id, book.abs_id, ebook_id="bob-id")
+        self.assertTrue(paired().contains(dict(alice, source_id="bob-id", source_file_id="bob-file")))
+        self.assertFalse(paired().contains(alice))
+        self.assertEqual(self.db.get_book(book.abs_id).ebook_source_id, "alice-id")
+
+    def test_pairs_use_bookfusion_links_even_for_a_sole_claimant(self):
+        from src.services.ebook_discovery import PairedEbooks
+
+        book = self.db.save_book(Book(abs_id="bf-pair", ebook_source="BookFusion", ebook_source_id="legacy"))
+        self.db.link_user_book(self.user_a.id, book.abs_id)
+        legacy = dict(source="BookFusion", source_id="legacy")
+
+        self.assertFalse(PairedEbooks([book], self.db, self.user_a.id).contains(legacy))
+        self.db.set_user_bookfusion_link(self.user_a.id, book.abs_id, "reader-id")
+        paired = PairedEbooks([book], self.db, self.user_a.id)
+        self.assertTrue(paired.contains(dict(legacy, source_id="reader-id")))
+        self.assertFalse(paired.contains(legacy))
+
     def test_resolve_bookorbit_audio_id_prefers_user_link(self):
         """resolve_bookorbit_audio_id prefers the per-user link over legacy fields."""
         self.db.set_user_bookorbit_link(

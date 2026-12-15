@@ -19,12 +19,17 @@ from src.utils.user_context import set_current_user_id, reset_current_user_id
 
 
 def make_epub(path, compression, *, changed=False):
+    chapter = "<html><body><p>" + ("Different text" if changed else "Hello world") * 100 + "</p></body></html>"
+    entries = [
+        ("mimetype", "application/epub+zip"),
+        ("META-INF/container.xml", '<container><rootfiles><rootfile full-path="book.opf"/></rootfiles></container>'),
+        ("book.opf", '<package><manifest><item id="c" href="c.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c"/></spine></package>'),
+        ("c.xhtml", chapter),
+    ]
     with zipfile.ZipFile(path, "w", compression=compression) as archive:
-        archive.writestr("mimetype", "application/epub+zip")
-        archive.writestr("META-INF/container.xml", '<container><rootfiles><rootfile full-path="book.opf"/></rootfiles></container>')
-        archive.writestr("book.opf", '<package><manifest><item id="c" href="c.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c"/></spine></package>')
-        chapter = "<html><body><p>" + ("Different text" if changed else "Hello world") * 100 + "</p></body></html>"
-        archive.writestr("c.xhtml", chapter)
+        for name, data in entries:
+            # fixed entry time: a rewrite seconds later must produce the same bytes (and content hash)
+            archive.writestr(zipfile.ZipInfo(name, date_time=(2026, 1, 1, 0, 0, 0)), data, compress_type=compression)
 
 
 @pytest.fixture

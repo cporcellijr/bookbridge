@@ -120,6 +120,7 @@ function createSvgIcon(type) {
 function displayBookWithEditions(data) {
     hardcoverModalState.bookData = data;
     hardcoverModalState.linkedEditionId = data.linked_edition_id || null;
+    hardcoverModalState.selectedEditionId = null;
     document.getElementById('hc-title').textContent = data.title || bbT('Unknown Title');
     document.getElementById('hc-author').textContent = data.author || bbT('Unknown Author');
 
@@ -127,23 +128,12 @@ function displayBookWithEditions(data) {
     container.replaceChildren();
 
     var hasEditions = data.editions && data.editions.length > 0;
+    var linkedId = data.linked_edition_id ? String(data.linked_edition_id) : null;
 
     if (hasEditions) {
-        // Determine which edition to pre-select (linked edition or first)
-        var linkedId = data.linked_edition_id ? String(data.linked_edition_id) : null;
         var preSelectId = linkedId || String(data.editions[0].id);
 
-        // Sort editions so linked edition appears first
-        var sortedEditions = data.editions.slice();
-        if (linkedId) {
-            sortedEditions.sort(function(a, b) {
-                if (String(a.id) === linkedId) return -1;
-                if (String(b.id) === linkedId) return 1;
-                return 0;
-            });
-        }
-
-        sortedEditions.forEach(function(ed) {
+        data.editions.forEach(function(ed) {
             var edId = String(ed.id);
             var isSelected = (edId === preSelectId);
             var isLinked = (edId === linkedId);
@@ -166,7 +156,7 @@ function displayBookWithEditions(data) {
 
             var formatSpan = document.createElement('span');
             formatSpan.className = 'hc-edition-format';
-            formatSpan.textContent = ed.format || bbT('Unknown');
+            formatSpan.textContent = ed.title || ed.format || bbT('Unknown');
 
             // Add "Currently linked" badge if this is the linked edition
             if (isLinked) {
@@ -178,6 +168,13 @@ function displayBookWithEditions(data) {
 
             var detailsDiv = document.createElement('div');
             detailsDiv.className = 'hc-edition-details';
+
+            [ed.title && ed.format, ed.language, ed.publisher].filter(Boolean).forEach(function(value) {
+                var detail = document.createElement('span');
+                detail.className = 'hc-edition-detail';
+                detail.textContent = value;
+                detailsDiv.appendChild(detail);
+            });
 
             // Add duration or pages
             if (ed.audio_seconds && ed.audio_seconds > 0) {
@@ -219,7 +216,7 @@ function displayBookWithEditions(data) {
 
     // "No specific edition" option — always appended at the end
     var noneDiv = document.createElement('div');
-    noneDiv.className = 'hc-edition-option hc-edition-none' + (!hasEditions ? ' selected' : '');
+    noneDiv.className = 'hc-edition-option hc-edition-none' + (!hasEditions && !linkedId ? ' selected' : '');
     noneDiv.dataset.editionId = '';
     noneDiv.dataset.pages = '';
     noneDiv.dataset.audioSeconds = '';
@@ -246,12 +243,9 @@ function displayBookWithEditions(data) {
     noneDiv.appendChild(noneMain);
     container.appendChild(noneDiv);
 
-    if (!hasEditions) {
-        hardcoverModalState.selectedEditionId = null;
-    }
-
-    document.getElementById('hc-link-btn').disabled = false;
     showHcState('found');
+    document.getElementById('hc-link-btn').disabled =
+        linkedId !== null && hardcoverModalState.selectedEditionId === null;
 }
 
 function selectEdition(div) {
@@ -260,6 +254,7 @@ function selectEdition(div) {
     });
     div.classList.add('selected');
     hardcoverModalState.selectedEditionId = div.dataset.editionId || null;
+    document.getElementById('hc-link-btn').disabled = false;
 }
 
 async function linkSelectedEdition() {

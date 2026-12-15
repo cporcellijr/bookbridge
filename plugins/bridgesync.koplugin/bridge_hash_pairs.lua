@@ -35,11 +35,12 @@ end
 -- @param history_items table  ReadHistory.hist-shaped list of { file = path }
 -- @param opts table|nil       { max = number of history entries to read }
 -- @treturn table pairs  { { content_hash, filename_hash, filename }, ... }
--- @treturn table index  content_hash -> path
+-- @treturn table index  content_hash -> path (the most recent copy)
+-- @treturn table paths  content_hash -> { every copy's path }
 function HashPairs.collect(history_items, opts)
     opts = opts or {}
     local max = tonumber(opts.max) or DEFAULT_MAX_HISTORY
-    local found, index, seen = {}, {}, {}
+    local found, index, paths, seen = {}, {}, {}, {}
     for position, item in ipairs(history_items or {}) do
         if position > max then break end
         local file = type(item) == "table" and item.file or nil
@@ -55,11 +56,13 @@ function HashPairs.collect(history_items, opts)
                         filename = filename,
                     })
                     index[content_hash] = index[content_hash] or file
+                    paths[content_hash] = paths[content_hash] or {}
+                    table.insert(paths[content_hash], file)
                 end
             end
         end
     end
-    return found, index
+    return found, index, paths
 end
 
 return HashPairs

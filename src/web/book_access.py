@@ -194,5 +194,13 @@ def _delete_or_unlink_book(user, abs_id, book) -> None:
         web.database_service.remove_pending_shelf_adds(abs_id, user.id)
         return
     worker_cancelled = web.manager.cancel_background_job(abs_id)
-    web.database_service.delete_book(abs_id)
-    web.cleanup_mapping_resources(book, defer_audio_cache=worker_cancelled)
+    web.database_service.delete_book_with_kosync_data(
+        abs_id,
+        kosync_doc_id=getattr(book, 'kosync_doc_id', None),
+        user_id=getattr(user, 'id', None),
+    )
+    uid = getattr(user, 'id', None)
+    if uid is not None:
+        web.cleanup_mapping_resources(book, defer_audio_cache=worker_cancelled, user_id=uid)
+    else:
+        web.cleanup_mapping_resources(book, defer_audio_cache=worker_cancelled)

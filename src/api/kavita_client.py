@@ -501,6 +501,32 @@ class KavitaClient:
         data = self._json(self._request("GET", "/api/Series/chapter", params={"chapterId": chapter_id}), None)
         return data if isinstance(data, dict) and data.get("volumeId") is not None else None
 
+    def get_exact_ebook(self, chapter_id: str | int, filename: str, file_id: str | int | None = None) -> Optional[dict]:
+        """Resolve a fresh, unambiguous chapter EPUB before review or download.
+
+        Kavita downloads by chapter, not file ID; a chapter containing several
+        files cannot be safely treated as a single EPUB.
+        """
+        chapter = self.get_chapter(chapter_id)
+        if not chapter or str(chapter.get("id")) != str(chapter_id):
+            return None
+        files = chapter.get("files")
+        if not isinstance(files, list) or len(files) != 1:
+            return None
+        book = self._normalise_book({}, chapter)
+        if not book or book["fileName"] != filename:
+            return None
+        if file_id is not None and str(book.get("file_id")) != str(file_id):
+            return None
+        return book
+
+    def download_ebook_to_path(self, book_id: str | int, ebook_filename: str, output_path: Path, *,
+                               ebook_file_id: str | int | None = None) -> bool:
+        """Download only a chapter whose exact EPUB identity is still valid."""
+        if not self.get_exact_ebook(book_id, ebook_filename, ebook_file_id):
+            return False
+        return self.download_ebook(book_id, output_path)
+
     def list_annotations(self, chapter_id: str | int) -> Optional[list[dict]]:
         """Every annotation this reader can see on one book (shared ones included).
 

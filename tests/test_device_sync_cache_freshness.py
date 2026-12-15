@@ -16,8 +16,9 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
+from src.api.api_clients import ABSClient
 from src.services.koreader_device_sync_service import KOReaderDeviceSyncService
 from src.utils.cache_paths import safe_cache_path
 
@@ -282,6 +283,55 @@ class TestDeviceSyncCacheFreshness(unittest.TestCase):
             self.service._download_from_cwa(unknown, "cwa_99.epub", self.cache_dir / "z.epub")
         )
         cwa_client.get_book_by_id.assert_called_once_with("99")
+
+    def test_abs_is_not_asked_for_an_ebook_only_books_minted_key(self):
+        """Revalidating an ebook-only CWA book never sends its `ebook-<hash>` key to ABS.
+
+        `_download_from_abs` falls back to the book's abs_id, which for an ebook-only
+        book is a key BookBridge minted, not an ABS item. Every scheduled hash
+        reconcile asked ABS for it, and ABS logged "Library item not found" once per
+        such book before CWA served the download.
+        """
+        os.environ["DEVICE_SYNC_EBOOK_CACHE_TTL_MINUTES"] = "60"
+        with patch.dict(os.environ, {"ABS_SERVER": "http://abs.example", "ABS_KEY": "token"}):
+            abs_client = ABSClient()
+            abs_client.session = MagicMock()
+            self.service.abs_client = abs_client
+
+            def write_download(_url, path):
+                Path(path).write_bytes(b"NEWBYTES")
+                return True
+
+            cwa_client = MagicMock()
+            cwa_client.is_configured.return_value = True
+            cwa_client.get_book_by_id.return_value = {"download_url": "http://cwa/x"}
+            cwa_client.download_ebook.side_effect = write_download
+            self.service.cwa_client = cwa_client
+
+            cwa_book = SimpleNamespace(
+                ebook_source="CWA", ebook_source_id="371", abs_ebook_item_id=None,
+                abs_id="ebook-0123456789abcdef", abs_title="A CWA Book", sync_mode="ebook_only",
+            )
+            cache_path = self._write_cache_file("cwa_371.epub", content=b"OLD")
+            self._backdate_mtime(cache_path, 7200)
+
+            result = self.service._resolve_source_path(
+                cwa_book, "cwa_371.epub", allow_revalidation=True
+            )
+
+        self.assertEqual(result, cache_path)
+        self.assertEqual(cache_path.read_bytes(), b"NEWBYTES")
+        abs_client.session.get.assert_not_called()
+        cwa_client.get_book_by_id.assert_called_once_with("371")
+
+    def test_abs_ebook_files_refuses_minted_keys_without_a_request(self):
+        with patch.dict(os.environ, {"ABS_SERVER": "http://abs.example", "ABS_KEY": "token"}):
+            abs_client = ABSClient()
+            abs_client.session = MagicMock()
+            for key in ("ebook-0123456789abcdef", "ebook:storyteller-1", "booklore:5", "bookorbit:7"):
+                self.assertEqual(abs_client.get_ebook_files(key), [], key)
+                self.assertEqual(abs_client.get_ebook_files(key, strict=True), [], key)
+        abs_client.session.get.assert_not_called()
 
     def test_destructive_download_cannot_clobber_the_cached_copy(self):
         """A download helper that deletes the path it is given must not lose the cache.

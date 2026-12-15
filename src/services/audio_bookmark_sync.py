@@ -127,15 +127,17 @@ def candidate_audio_books(db: Any, user_id: int, providers: tuple) -> list:
     Returns ``(book, provider, remote_book_id)`` newest activity first, capped.
     Books idle for more than 14 days are intentionally not rescanned.
     """
-    candidates = []
+    candidates, placeholders = [], []
     for book in db.get_books_by_status("active", user_id=user_id) or []:
         if not getattr(book, "kosync_doc_id", None) or not (
             getattr(book, "original_ebook_filename", None) or getattr(book, "ebook_filename", None)
         ):
             continue
         # Without a real map nothing can be converted; skip before any EPUB parse.
-        if db.get_alignment_method(book.abs_id) in (None, "linear", "storyteller_linear"):
+        method = db.get_alignment_method(book.abs_id)
+        if method is None:
             continue
+        entry = None
         source = getattr(book, "audio_source", None) or "ABS"
         if source == "BookOrbit" and PROVIDER in providers:
             remote_id = db.resolve_bookorbit_audio_id(user_id, book)
@@ -144,19 +146,28 @@ def candidate_audio_books(db: Any, user_id: int, providers: tuple) -> list:
             configured_id = (getattr(book, "audio_provider_book_id", None)
                              or getattr(book, "audio_source_id", None))
             if remote_id and str(remote_id) == str(configured_id):
-                candidates.append((book, PROVIDER, str(remote_id)))
+                entry = (book, PROVIDER, str(remote_id))
         elif source == "ABS" and ABS_PROVIDER in providers and not is_synthetic_book_key(book.abs_id):
-            candidates.append((book, ABS_PROVIDER, str(book.abs_id)))
+            entry = (book, ABS_PROVIDER, str(book.abs_id))
         elif source == "BookLore" and GRIMMORY_PROVIDER in providers:
             remote_id = (getattr(book, "audio_provider_book_id", None)
                          or getattr(book, "audio_source_id", None))
             if remote_id:
-                candidates.append((book, GRIMMORY_PROVIDER, str(remote_id)))
+                entry = (book, GRIMMORY_PROVIDER, str(remote_id))
+        if entry is not None:
+            (placeholders if method in ("linear", "storyteller_linear") else candidates).append((entry, method))
     # The cap is over the most recently active claimed books, independent
     # of database iteration order.
     activity = db.get_latest_state_activity_epochs(
-        user_id, [book.abs_id for book, _, _ in candidates], time.time() - _RECENT_SECONDS)
-    eligible = [item for item in candidates if item[0].abs_id in activity]
+        user_id, [entry[0].abs_id for entry, _ in candidates + placeholders], time.time() - _RECENT_SECONDS)
+    for (book, _, _), method in placeholders:
+        if book.abs_id in activity:
+            get_persistent_condition_logger().warn(
+                logger, f"audio-bookmark-placeholder-map:{user_id}:{book.abs_id}",
+                "🧭 Audio bookmarks skipped: user=%s book=%s reason=placeholder alignment map (%s)",
+                user_id, book.abs_id, method, level=logging.INFO,
+            )
+    eligible = [entry for entry, _ in candidates if entry[0].abs_id in activity]
     eligible.sort(key=lambda item: activity[item[0].abs_id], reverse=True)
     return eligible[:_MAX_BOOKS_PER_CYCLE]
 

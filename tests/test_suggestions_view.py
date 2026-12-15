@@ -100,6 +100,23 @@ def test_pair_projection_preserves_evidence_and_uses_live_mapped_ignored_queue_s
     }
 
 
+def test_pairs_distinguish_files_on_one_provider_book_and_paths_with_the_same_basename():
+    grouped = dict(_match("Book.epub"), source="Grimmory", source_id="42", source_path="/same/Book.epub")
+    local = dict(_match("Book.epub"), source="Local File", source_id=None)
+    matches = [
+        dict(grouped, source_file_id=1), dict(grouped, source_file_id=2), grouped,
+        dict(local, source_path="/a/Book.epub"), dict(local, source_path="/b/Book.epub"),
+    ]
+    mapped = [
+        dict(sync_mode="audiobook", ebook_source="Booklore", ebook_source_id=42,
+             ebook_source_file_id="1", ebook_filename="/same/Book.epub", original_ebook_filename="Book.epub"),
+        dict(sync_mode="audiobook", ebook_filename="/a/Book.epub"),
+    ]
+    entry, = _project_pairs([_pair("audio", "Book", matches=matches)], mapped_books=mapped)["entries"]
+    assert entry["matches"] == [dict(matches[1], ebook_source_file_id="2"), matches[4]]
+    assert len(matches) == 5
+
+
 def test_pair_projection_filters_exact_source_series_and_candidate_search_then_sorts_positions():
     pairs = [
         _pair("first", "Zulu", sequence=1, series="River Road"),

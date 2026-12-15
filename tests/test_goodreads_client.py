@@ -266,6 +266,32 @@ class TestGoodreadsClient(unittest.TestCase):
 
     @patch("src.api.goodreads_client.requests.post")
     @patch("src.api.goodreads_client.requests.get")
+    def test_browser_helper_calls_never_follow_redirects(self, get, post):
+        """A reader-supplied helper URL must not be able to bounce the server to another host."""
+        get.side_effect = [
+            Mock(json=lambda: {"value": {"nodes": [{"slots": [{"session": {"sessionId": "live"}}]}]}}),
+            Mock(json=lambda: {"value": "https://www.goodreads.com/"}),
+            Mock(json=lambda: {"value": self.fixture("book")}),
+            Mock(json=lambda: {"value": "https://www.goodreads.com/book/show/123"}),
+        ]
+        post.side_effect = [
+            Mock(json=lambda: {"value": {
+                "status": 202, "url": "https://www.goodreads.com/book/show/123",
+                "body": "challenge", "waf": "challenge",
+            }}),
+            Mock(status_code=200),
+        ]
+        client = GoodreadsClient({
+            "GOODREADS_ENABLED": "true", "GOODREADS_BROWSER_URL": "http://selenium:4444",
+        }, user_id=7, enforce_global_gate=False)
+        client._request("/book/show/123")
+        calls = get.call_args_list + post.call_args_list
+        self.assertEqual(len(calls), 6)
+        for call in calls:
+            self.assertIs(call.kwargs.get("allow_redirects"), False, call.args[0])
+
+    @patch("src.api.goodreads_client.requests.post")
+    @patch("src.api.goodreads_client.requests.get")
     def test_browser_navigation_waits_out_the_waf_challenge_page(self, get, post):
         interstitial = Mock(json=lambda: {"value": '<html><script>window.gokuProps = {"key":"k"};'
                                                    '</script><script src="challenge.js"></script></html>'})
@@ -546,7 +572,7 @@ class TestGoodreadsClient(unittest.TestCase):
         second_started = threading.Event()
         self.addCleanup(release_first.set)
 
-        def fake_get(url, timeout=None):
+        def fake_get(url, timeout=None, **kwargs):
             if url.endswith("/status"):
                 if threading.current_thread().name == "second":
                     second_started.set()

@@ -7,7 +7,14 @@ var storygraphModalState = {
     absId: null,
     bookData: null,
     selectedEditionId: null,
-    linkedEditionId: null
+    linkedEditionId: null,
+    selectionReady: false,
+    explicitChoice: false,
+    generation: 0,
+    page: 1,
+    hasMore: false,
+    loadingPage: false,
+    linking: false
 };
 
 function linkStorygraph(event) {
@@ -20,11 +27,17 @@ function linkStorygraph(event) {
 }
 
 function openStorygraphModal() {
+    storygraphModalState.generation++;
+    storygraphModalState.bookData = null;
+    storygraphModalState.linking = false;
+    document.getElementById('sg-link-btn').textContent = bbT('Link Book');
     document.getElementById('storygraph-modal').style.display = 'flex';
     showStorygraphState('loading');
 }
 
 function closeStorygraphModal() {
+    storygraphModalState.generation++;
+    storygraphModalState.bookData = null;
     document.getElementById('storygraph-modal').style.display = 'none';
 }
 
@@ -34,30 +47,36 @@ function showStorygraphState(state) {
         if (el) el.style.display = (s === state) ? 'block' : 'none';
     });
     const btn = document.getElementById('sg-link-btn');
-    if (btn) btn.disabled = (state !== 'found');
+    if (btn) btn.disabled = (state !== 'found' || !storygraphModalState.selectionReady);
 }
 
 async function autoResolveStorygraphBook() {
+    const generation = ++storygraphModalState.generation;
+    storygraphModalState.bookData = null;
     showStorygraphState('loading');
     try {
-        const resp = await fetch('/api/storygraph/resolve?abs_id=' + storygraphModalState.absId);
+        const resp = await fetch('/api/storygraph/resolve?abs_id=' + encodeURIComponent(storygraphModalState.absId));
         const data = await resp.json();
-        if (data && data.found) {
+        if (generation !== storygraphModalState.generation) return;
+        if (resp.ok && data && data.found) {
             displayStorygraphBook(data);
             return;
         }
         if (!resp.ok) {
-            document.getElementById('sg-error-msg').textContent = (data && data.message) || bbT('Search failed');
+            document.getElementById('sg-error-msg').textContent = (data && data.message) ? bbT(data.message) : bbT('Search failed');
             showStorygraphState('error');
             return;
         }
         showStorygraphState('manual');
     } catch (err) {
+        if (generation !== storygraphModalState.generation) return;
         showStorygraphState('manual');
     }
 }
 
 function showStorygraphManualInput() {
+    storygraphModalState.generation++;
+    storygraphModalState.bookData = null;
     showStorygraphState('manual');
     document.getElementById('sg-input').value = '';
     document.getElementById('sg-input').focus();
@@ -66,17 +85,21 @@ function showStorygraphManualInput() {
 async function resolveStorygraphManualInput() {
     const input = document.getElementById('sg-input').value.trim();
     if (!input) return;
+    const generation = ++storygraphModalState.generation;
+    storygraphModalState.bookData = null;
     showStorygraphState('loading');
     try {
-        const resp = await fetch('/api/storygraph/resolve?abs_id=' + storygraphModalState.absId + '&input=' + encodeURIComponent(input));
+        const resp = await fetch('/api/storygraph/resolve?abs_id=' + encodeURIComponent(storygraphModalState.absId) + '&input=' + encodeURIComponent(input));
         const data = await resp.json();
-        if (data && data.found) {
+        if (generation !== storygraphModalState.generation) return;
+        if (resp.ok && data && data.found) {
             displayStorygraphBook(data);
             return;
         }
-        document.getElementById('sg-error-msg').textContent = (data && data.message) || bbT('Book not found');
+        document.getElementById('sg-error-msg').textContent = (data && data.message) ? bbT(data.message) : bbT('Book not found');
         showStorygraphState('error');
     } catch (err) {
+        if (generation !== storygraphModalState.generation) return;
         document.getElementById('sg-error-msg').textContent = bbT('Search failed');
         showStorygraphState('error');
     }
@@ -104,8 +127,25 @@ function formatAudioDuration(seconds) {
 }
 
 function displayStorygraphBook(data) {
-    storygraphModalState.bookData = data;
-    storygraphModalState.linkedEditionId = data.linked_edition_id || null;
+    const state = storygraphModalState;
+    state.generation++;
+    state.bookData = data;
+    data.editions = uniqueSgEditions(data.editions || []);
+    state.linkedEditionId = data.linked_edition_id ? String(data.linked_edition_id) : null;
+    state.selectedEditionId = null;
+    state.explicitChoice = false;
+    state.selectionReady = !state.linkedEditionId;
+    state.page = 1;
+    state.hasMore = data.has_more === true;
+    state.loadingPage = false;
+    state.linking = false;
+    document.getElementById('sg-link-btn').textContent = bbT('Link Book');
+    document.getElementById('sg-page-error').textContent = '';
+    if (state.linkedEditionId) {
+        selectSavedSgEdition();
+    } else if (data.editions.length) {
+        state.selectedEditionId = String(data.editions[0].id);
+    }
     
     document.getElementById('sg-title').textContent = data.title || bbT('Unknown Title');
     document.getElementById('sg-author').textContent = data.author || bbT('Unknown Author');
@@ -116,18 +156,42 @@ function displayStorygraphBook(data) {
         link.textContent = data.linked ? bbT('Open current StoryGraph link') : bbT('Open in StoryGraph');
     }
 
+    renderStorygraphEditions();
+    showStorygraphState('found');
+}
+
+function uniqueSgEditions(editions) {
+    const seen = new Set();
+    return editions.filter(function(ed) {
+        if (!ed || !ed.id || seen.has(String(ed.id))) return false;
+        seen.add(String(ed.id));
+        return true;
+    });
+}
+
+function selectSavedSgEdition() {
+    const state = storygraphModalState;
+    if (!state.explicitChoice && state.linkedEditionId &&
+        state.bookData.editions.some(ed => String(ed.id) === state.linkedEditionId)) {
+        state.selectedEditionId = state.linkedEditionId;
+        state.selectionReady = true;
+    }
+}
+
+function renderStorygraphEditions() {
+    const state = storygraphModalState;
+    const data = state.bookData;
     var container = document.getElementById('sg-editions');
     if (container) {
         container.replaceChildren();
 
         var hasEditions = data.editions && data.editions.length > 0;
         if (hasEditions) {
-            var linkedId = data.linked_edition_id ? String(data.linked_edition_id) : null;
-            var preSelectId = linkedId || String(data.editions[0].id);
+            var linkedId = state.linkedEditionId;
 
             data.editions.forEach(function(ed) {
                 var edId = String(ed.id);
-                var isSelected = (edId === preSelectId);
+                var isSelected = state.selectionReady && edId === state.selectedEditionId;
                 var isLinked = (edId === linkedId);
 
                 var edIsAudio = (ed.is_audio === true) ||
@@ -135,7 +199,7 @@ function displayStorygraphBook(data) {
 
                 var div = document.createElement('div');
                 div.className = 'hc-edition-option' + (isSelected ? ' selected' : '');
-                div.dataset.editionId = ed.id;
+                div.dataset.editionId = edId;
                 div.dataset.pages = ed.pages || '';
                 div.dataset.audioSeconds = ed.audio_seconds || '';
                 div.dataset.isAudio = edIsAudio ? '1' : '0';
@@ -150,19 +214,14 @@ function displayStorygraphBook(data) {
 
                 var formatSpan = document.createElement('span');
                 formatSpan.className = 'hc-edition-format';
-                formatSpan.textContent = ed.format && ed.format !== 'Unknown'
+                var format = ed.format && ed.format !== 'Unknown'
                     ? ed.format
                     : (edIsAudio ? bbT('Audiobook') : bbT('Unknown format'));
+                formatSpan.textContent = ed.title || format;
 
                 if (isLinked) {
                     var linkedBadge = document.createElement('span');
                     linkedBadge.className = 'hc-edition-linked';
-                    linkedBadge.style.marginLeft = '8px';
-                    linkedBadge.style.fontSize = '0.7rem';
-                    linkedBadge.style.padding = '2px 6px';
-                    linkedBadge.style.background = 'rgba(76, 175, 80, 0.2)';
-                    linkedBadge.style.color = '#4CAF50';
-                    linkedBadge.style.borderRadius = '4px';
                     linkedBadge.textContent = bbT('Linked');
                     formatSpan.appendChild(linkedBadge);
                 }
@@ -171,30 +230,35 @@ function displayStorygraphBook(data) {
                 detailsDiv.className = 'hc-edition-details';
 
                 var detailParts = [];
+                if (ed.title) detailParts.push(format);
+                if (ed.language) detailParts.push(ed.language);
                 if (edIsAudio) {
                     var dur = formatAudioDuration(ed.audio_seconds);
                     if (dur) detailParts.push(dur);
                 } else if (ed.pages && ed.pages > 0) {
                     detailParts.push(bbPlural(bbT('{count} pages'), ed.pages));
                 }
-                if (ed.language) detailParts.push(ed.language);
-                detailsDiv.textContent = detailParts.join('  ·  ') || bbT('No details');
+                if (ed.publisher) detailParts.push(ed.publisher);
+                if (ed.publication_date) detailParts.push(ed.publication_date);
+                if (ed.isbn) detailParts.push(bbT('ISBN/UID: {isbn}', { isbn: ed.isbn }));
+                (detailParts.length ? detailParts : [bbT('No details')]).forEach(function(value) {
+                    var detail = document.createElement('span');
+                    detail.className = 'hc-edition-detail';
+                    detail.textContent = value;
+                    detailsDiv.appendChild(detail);
+                });
 
                 mainDiv.appendChild(formatSpan);
                 mainDiv.appendChild(detailsDiv);
                 div.appendChild(iconDiv);
                 div.appendChild(mainDiv);
                 container.appendChild(div);
-
-                if (isSelected) {
-                    storygraphModalState.selectedEditionId = ed.id;
-                }
             });
         }
 
         // "No specific edition" option
         var noneDiv = document.createElement('div');
-        noneDiv.className = 'hc-edition-option hc-edition-none' + (!hasEditions ? ' selected' : '');
+        noneDiv.className = 'hc-edition-option hc-edition-none' + (state.selectionReady && state.selectedEditionId === null ? ' selected' : '');
         noneDiv.dataset.editionId = '';
         noneDiv.onclick = function() { selectSgEdition(noneDiv); };
 
@@ -218,26 +282,77 @@ function displayStorygraphBook(data) {
         noneDiv.appendChild(noneIcon);
         noneDiv.appendChild(noneMain);
         container.appendChild(noneDiv);
-
-        if (!hasEditions) {
-            storygraphModalState.selectedEditionId = null;
-        }
     }
 
-    showStorygraphState('found');
+    updateSgPageControls();
+    document.getElementById('sg-link-btn').disabled = !state.selectionReady || state.linking;
+}
+
+function updateSgPageControls() {
+    const state = storygraphModalState;
+    const button = document.getElementById('sg-load-more');
+    button.style.display = state.hasMore ? '' : 'none';
+    button.disabled = state.loadingPage || state.linking;
+    button.textContent = state.loadingPage ? bbT('Loading...') : bbT('Load more');
+    document.getElementById('sg-selection-hint').textContent = state.selectionReady
+        ? '' : bbT('Choose an edition before linking.');
+}
+
+async function loadMoreStorygraphEditions() {
+    const state = storygraphModalState;
+    if (!state.bookData || !state.hasMore || state.loadingPage || state.linking) return;
+    const generation = state.generation;
+    const page = state.page + 1;
+    state.loadingPage = true;
+    document.getElementById('sg-page-error').textContent = '';
+    updateSgPageControls();
+    try {
+        const resp = await fetch('/api/storygraph/editions?abs_id=' + encodeURIComponent(state.absId)
+            + '&book_id=' + encodeURIComponent(state.bookData.book_id) + '&page=' + page);
+        const result = await resp.json();
+        if (generation !== state.generation) return;
+        if (!resp.ok || !result || !Array.isArray(result.editions)) {
+            throw new Error('edition page request failed');
+        }
+        const previousCount = state.bookData.editions.length;
+        state.bookData.editions = uniqueSgEditions(state.bookData.editions.concat(result.editions));
+        state.page = page;
+        state.hasMore = result.has_more === true && state.bookData.editions.length > previousCount;
+        selectSavedSgEdition();
+        renderStorygraphEditions();
+    } catch (err) {
+        if (generation !== state.generation) return;
+        document.getElementById('sg-page-error').textContent = bbT('Failed to load StoryGraph editions');
+    } finally {
+        if (generation === state.generation) {
+            state.loadingPage = false;
+            updateSgPageControls();
+        }
+    }
 }
 
 function selectSgEdition(div) {
+    if (storygraphModalState.linking) return;
     document.querySelectorAll('#sg-editions .hc-edition-option').forEach(function(el) {
         el.classList.remove('selected');
     });
     div.classList.add('selected');
     storygraphModalState.selectedEditionId = div.dataset.editionId || null;
+    storygraphModalState.explicitChoice = true;
+    storygraphModalState.selectionReady = true;
+    document.getElementById('sg-link-btn').disabled = false;
+    updateSgPageControls();
 }
 
 async function linkSelectedStorygraphBook() {
-    const data = storygraphModalState.bookData;
-    const editionId = storygraphModalState.selectedEditionId;
+    const state = storygraphModalState;
+    const data = state.bookData;
+    const editionId = state.selectedEditionId;
+    if (!data || !data.book_id || !state.selectionReady || state.linking) return;
+    const generation = ++state.generation;
+    state.linking = true;
+    state.loadingPage = false;
+    updateSgPageControls();
     
     var pages = null;
     var audioSeconds = null;
@@ -248,8 +363,6 @@ async function linkSelectedStorygraphBook() {
             audioSeconds = ed.audio_seconds;
         }
     }
-
-    if (!data || !data.book_id) return;
 
     const button = document.getElementById('sg-link-btn');
     button.disabled = true;
@@ -276,14 +389,19 @@ async function linkSelectedStorygraphBook() {
             throw new Error(payload.error || bbT('Link failed'));
         }
 
+        if (generation !== state.generation) return;
         closeStorygraphModal();
         window.location.reload();
     } catch (err) {
+        if (generation !== state.generation) return;
         const errEl = document.getElementById('sg-error-msg');
         if (errEl) errEl.textContent = err.message || bbT('Link failed');
         showStorygraphState('error');
     } finally {
-        button.disabled = false;
-        button.textContent = bbT('Link Book');
+        if (generation === state.generation) {
+            state.linking = false;
+            button.textContent = bbT('Link Book');
+            updateSgPageControls();
+        }
     }
 }

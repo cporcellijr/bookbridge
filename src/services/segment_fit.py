@@ -227,7 +227,8 @@ def _ransac_fit_boundary(points: List[Tuple[int, float]], char_start: int,
     return a, b, best_inliers
 
 
-def _fit_boundary(anchors: List[Dict], char_start: int, char_end: int) -> Optional[Segment]:
+def _fit_boundary(anchors: List[Dict], char_start: int, char_end: int,
+                  min_chars_per_sec: float = _MIN_CHARS_PER_SEC) -> Optional[Segment]:
     """Fit one ``(char_start, char_end)`` boundary to the audio timeline, or
     return ``None`` when it cannot be placed.
 
@@ -252,7 +253,7 @@ def _fit_boundary(anchors: List[Dict], char_start: int, char_end: int) -> Option
     if a <= 0:
         return None
     chars_per_sec = 1.0 / a
-    if not (_MIN_CHARS_PER_SEC <= chars_per_sec <= _MAX_CHARS_PER_SEC):
+    if not (min_chars_per_sec <= chars_per_sec <= _MAX_CHARS_PER_SEC):
         return None
 
     residual = sum(abs(a * char + b - ts) for char, ts in inlier_points) / inlier_count
@@ -390,7 +391,8 @@ def _assert_disjoint(segments: List[Segment]) -> None:
 
 
 def fit_segments(anchors: List[Dict], boundaries: List[Tuple[int, int]],
-                 total_chars: int) -> List[Segment]:
+                 total_chars: int,
+                 min_chars_per_sec: float = _MIN_CHARS_PER_SEC) -> List[Segment]:
     """Fit each ``(char_start, char_end)`` boundary to the audio timeline
     independently, then resolve any placements that claim overlapping audio.
 
@@ -418,7 +420,7 @@ def fit_segments(anchors: List[Dict], boundaries: List[Tuple[int, int]],
     for char_start, char_end in boundaries:
         if char_start < 0 or char_end <= char_start or char_end > total_chars:
             continue
-        segment = _fit_boundary(anchors, char_start, char_end)
+        segment = _fit_boundary(anchors, char_start, char_end, min_chars_per_sec=min_chars_per_sec)
         if segment is not None:
             placed.append(segment)
 

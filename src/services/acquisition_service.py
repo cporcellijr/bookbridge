@@ -17,6 +17,7 @@ from src.services.acquisition_library_catalog import (
 )
 from src.services.suggestions_service import SuggestionsService
 from src.utils.config_loader import env_truthy
+from src.utils.series_metadata import extract_series_from_library_detail
 from src.utils.time_utils import utcnow
 from src.utils.user_config import (
     _ALLOW_GLOBAL_FALLBACK_KEY,
@@ -41,6 +42,8 @@ PAIR_ABS_SETTING = "BOOKORBIT_PAIR_ABS_COPY"
 ABS_COPY_WAIT = timedelta(minutes=15)
 # The reader's client bundle for the refresh in progress; a context variable keeps concurrent readers apart.
 _READER_CLIENTS: ContextVar[Any] = ContextVar("acquisition_reader_clients", default=None)
+# Request refreshes must not block on the LLM; background refreshes may advise once.
+_ACQUISITION_JUDGE_BUDGET: ContextVar[list[int] | None] = ContextVar("acquisition_judge_budget", default=None)
 STALLED_AFTER = timedelta(minutes=30)
 OPEN_STATUSES = ("waiting", "in_progress", "needs_look")
 STATUS_MAP = {
@@ -173,7 +176,9 @@ class AcquisitionService:
             if client is not None and not client.is_configured():
                 client = None
         now = utcnow()
+        from flask import has_request_context
         clients_token = _READER_CLIENTS.set(library_clients)
+        judge_token = _ACQUISITION_JUDGE_BUDGET.set([0 if has_request_context() else 1])
         claimed = client is not None and self._claim_adoption(user_id, force=force)
         try:
             if claimed:
@@ -212,6 +217,7 @@ class AcquisitionService:
                 logger.warning("📥 Acquisition: user %s job reconciliation failed", user_id, exc_info=True)
             return self.database_service.get_acquisition_requests(user_id)
         finally:
+            _ACQUISITION_JUDGE_BUDGET.reset(judge_token)
             _READER_CLIENTS.reset(clients_token)
             if claimed:
                 with self._adoption_claim_lock:
@@ -262,7 +268,7 @@ class AcquisitionService:
             return False
         index, number = job.get("series_index"), SuggestionsService._volume_number(title)
         try:
-            return index in (None, "") or number is None or float(index) == float(number)
+            return index in (None, "") or number is None or not SuggestionsService._volumes_conflict(float(index), number)
         except (TypeError, ValueError):
             return False
 
@@ -1135,7 +1141,7 @@ class AcquisitionService:
         if not title or not authors:
             return None, "the request has no title or no authors"
         same = [
-            info for info in client.get_all_ebooks()
+            info for info in client.get_all_ebooks(library_filter=False)
             if self._delivered_title_matches(row, info) and _author_set(info.get("authors")) == authors
         ]
         eligible = []
@@ -1183,28 +1189,27 @@ class AcquisitionService:
     def _review_ambiguous_adoption(self, user_id: int, row: dict, candidates: list, client: Any) -> dict:
         """Offer each exact audiobook edition to Discover without selecting an uncertain arrival."""
         authors = _author_set(row["authors"])
-        offered = 0
-        seen: set[str] = set()
-        for hit in candidates:
-            audio_id = str(hit.get("id"))
-            if (audio_id in seen or hit.get("id") is None or not authors
-                    or not self._delivered_title_matches(row, hit)
-                    or _author_set(hit.get("authors")) != authors):
-                continue
-            seen.add(audio_id)
-            if self._review_adopted(user_id, row, {"id": audio_id}, client).get("status") == "needs_look":
-                offered += 1
-        if offered:
-            logger.info(
-                "📥 Acquisition: user %s request %s sent %d candidate BookOrbit audiobooks to Discover review",
-                user_id, row["id"], offered,
-            )
-            return {"status": "needs_look"}
+        audio_ids = {
+            str(hit["id"]) for hit in candidates
+            if hit.get("id") is not None and authors
+            and self._delivered_title_matches(row, hit)
+            and _author_set(hit.get("authors")) == authors
+        }
+        if audio_ids:
+            hits = [hit for hit in client.search_ebooks(row["title"], library_filter=False) or [] if hit.get("id") is not None]
+            view = {**row, "media_kind": "ebook", "partner_source": "BookOrbit"}
+            if hits and self._hand_off(user_id, view, client, hits, auto_pair=False,
+                                       review_audio_ids=audio_ids) == "review":
+                logger.info(
+                    "📥 Acquisition: user %s request %s sent %d candidate BookOrbit audiobooks to Discover review",
+                    user_id, row["id"], len(audio_ids),
+                )
+                return {"status": "needs_look"}
         return self._refuse(user_id, row, _UNIDENTIFIED)
 
     def _review_adopted(self, user_id: int, row: dict, arrival: dict, client: Any) -> dict:
         """Offer the arrived audiobook to Discover's review against the title's ebooks; never pairs by itself."""
-        hits = [hit for hit in client.search_ebooks(row["title"]) or [] if hit.get("id") is not None]
+        hits = [hit for hit in client.search_ebooks(row["title"], library_filter=False) or [] if hit.get("id") is not None]
         view = {**row, "media_kind": "ebook", "partner_source": "BookOrbit", "partner_source_id": arrival["id"]}
         if hits and self._hand_off(user_id, view, client, hits, auto_pair=False) == "review":
             logger.info(
@@ -1333,7 +1338,6 @@ class AcquisitionService:
                     user_id, job["id"], kind, "needs_review", reason, candidates=[],
                 )
             return
-        from src.utils.series_metadata import extract_series_from_library_detail
 
         series_name, series_index = extract_series_from_library_detail(detail)
         identity = {"source": "BookOrbit", "source_id": str(matched)}
@@ -1599,7 +1603,7 @@ class AcquisitionService:
                 return {"id": str(matched), "filename": book_file.get("filename") if kind == "ebook" else None}, "matchedBookId", []
             note = f", matchedBookId {matched} has no {kind} file"
         search = client.search_ebooks if kind == "ebook" else client.search_audiobooks
-        hits = [hit for hit in (search(row["title"]) or []) if hit.get("id") is not None]
+        hits = [hit for hit in (search(row["title"], library_filter=False) or []) if hit.get("id") is not None]
         authors = _author_set(row["authors"])
         exact = [
             hit for hit in hits
@@ -1633,7 +1637,8 @@ class AcquisitionService:
             logger.info("📥 Acquisition: user %s request %s not paired: %s", user_id, row["id"], reason)
         return {"status": "arrived", "status_detail": reason}
 
-    def _hand_off(self, user_id: int, row: dict, client: Any, candidates: list, auto_pair: bool = True):
+    def _hand_off(self, user_id: int, row: dict, client: Any, candidates: list, auto_pair: bool = True,
+                  review_audio_ids: set[str] | None = None):
         """Auto-pair a unique top match at the watcher's threshold, else save a review suggestion.
 
         ``auto_pair=False`` only ever saves a suggestion.
@@ -1647,46 +1652,73 @@ class AcquisitionService:
         if row["media_kind"] == "audiobook":
             if str(row["partner_source"]).lower() != "bookorbit" or not row["partner_filename"]:
                 return None
-            anchors = [(row["partner_filename"], row["title"], row["authors"] or "", row["partner_source_id"])]
+            anchors = [(row["partner_filename"], row["title"], row["authors"] or "", row["partner_source_id"], row)]
+            intended_source = "BookOrbit"
+            intended_ids = {str(hit["id"]) for hit in candidates if hit.get("id") is not None}
         else:
             anchors = [
-                (hit.get("fileName"), hit.get("title") or row["title"], hit.get("authors") or "", str(hit["id"]))
+                (hit.get("fileName"), hit.get("title") or row["title"], hit.get("authors") or "", str(hit["id"]), hit)
                 for hit in candidates[:3] if hit.get("fileName")
             ]
+            intended_source = _audio_source(row["partner_source"])
+            intended_ids = review_audio_ids if review_audio_ids is not None else {str(row["partner_source_id"])}
+
+        def intended(match: dict) -> bool:
+            return (intended_source is not None
+                    and _audio_source(match.get("audio_source")) == intended_source
+                    and str(match.get("audio_source_id")) in intended_ids)
+
         pool = shelf._build_candidate_pool(client)
         if not pool:
             return None
         scanner = shelf._get_suggestions_service()
-        for filename, title, authors, source_id in anchors:
-            anchor = {"filename": filename, "title": title, "authors": authors, "grimmory_id": source_id, "path": ""}
-            scanned = (scanner._scan_single_ebook(anchor, pool) or {}).get("matches") or []
-            if row["media_kind"] == "ebook":
-                intended_source = _audio_source(row["partner_source"])
-                matches = [
-                    m for m in scanned
-                    if intended_source is not None
-                    and _audio_source(m.get("audio_source")) == intended_source
-                    and str(m.get("audio_source_id")) == str(row["partner_source_id"])
-                ]
-                top_fits = bool(scanned) and scanned[0] in matches
-            else:
-                candidate_ids = {str(hit["id"]) for hit in candidates if hit.get("id") is not None}
-                matches = [
-                    m for m in scanned
-                    if _audio_source(m.get("audio_source")) == "BookOrbit"
-                    and str(m.get("audio_source_id")) in candidate_ids
-                ]
-                top_fits = bool(scanned) and scanned[0] in matches
+        earlier_legacy_match = False
+        judge_budget = _ACQUISITION_JUDGE_BUDGET.get()
+        if judge_budget is None:
+            from flask import has_request_context
+            judge_budget = [0 if has_request_context() else 1]
+        for filename, title, authors, source_id, metadata in anchors:
+            series_name, series_sequence = extract_series_from_library_detail(metadata)
+            anchor = {"filename": filename, "title": title, "authors": authors, "grimmory_id": source_id, "path": "",
+                      "series_name": series_name, "series_sequence": series_sequence}
+            scan_result = scanner._scan_single_ebook(anchor, pool) or {}
+            scanned = scan_result.get("matches") or []
+            matches = [m for m in scanned if intended(m)]
+            top_fits = bool(scanned) and intended(scanned[0])
+            legacy = []
+            if auto_pair and not earlier_legacy_match:
+                # The volume filter only removes candidates; unchanged rankings need no second scan.
+                if scanned and "volume_conflict_top_score" not in scan_result:
+                    legacy = scanned
+                else:
+                    legacy = (scanner._scan_single_ebook(
+                        anchor, pool, structured_volume=False) or {}).get("matches") or []
+            legacy_blocked = earlier_legacy_match
             if not matches:
+                # An emptied earlier anchor may previously have stopped the search for review.
+                earlier_legacy_match = earlier_legacy_match or any(intended(m) for m in legacy)
                 continue
             score = float(scanned[0].get("score") or 0.0)
-            if auto_pair and top_fits and score >= shelf._threshold() and shelf._unique_top(scanned, filename, "Acquisition"):
-                return self._auto_pair(user_id, row, client, scanned[0], filename, source_id, score)
+            if auto_pair and top_fits and not legacy_blocked:
+                threshold = shelf._threshold()
+                if score >= threshold and shelf._unique_top(scanned, filename, "Acquisition"):
+                    # The new volume filter can break an old tie. Keep the old auto-pair gate.
+                    if (legacy and intended(legacy[0])
+                            and legacy[0].get("bridge_key") == scanned[0].get("bridge_key")
+                            and float(legacy[0].get("score") or 0.0) >= threshold
+                            and (legacy is scanned or shelf._unique_top(legacy, filename, "Acquisition"))):
+                        return self._auto_pair(user_id, row, client, scanned[0], filename, source_id, score)
             if shelf._create_pending_suggestion(
-                {"title": title, "authors": authors}, filename, source_id, matches,
+                {"title": title, "authors": authors, "series_name": series_name,
+                 "series_sequence": series_sequence}, filename, source_id, matches,
                 origin="reading_watch", user_id=user_id, acquisition_request_id=row["id"],
+                volume_conflicts_excluded=scan_result.get("volume_conflicts_excluded", 0),
+                judge_budget=judge_budget,
             ):
                 return "review"
+            # A changed, dismissed suggestion must not bypass an earlier legacy match.
+            if legacy != scanned and any(intended(m) for m in legacy):
+                earlier_legacy_match = True
         return None
 
     def _auto_pair(self, user_id: int, row: dict, client: Any, winner: dict, ebook_filename: str,
@@ -1722,11 +1754,22 @@ class AcquisitionService:
             paired = {}
             for suggestion in self.database_service.get_acquisition_review_suggestions(user_id, row["id"]):
                 metadata = suggestion.origin_metadata
-                if (not suggestion.source_id.startswith("bookorbit:")
-                        or _audio_source(metadata.get("source_name")) != "BookOrbit"
+                if (_audio_source(metadata.get("source_name")) != "BookOrbit"
                         or metadata.get("grimmory_id") is None):
                     continue
-                audio_id = suggestion.source_id.partition(":")[2]
+                approval = metadata.get("watch_approval")
+                if isinstance(approval, dict):
+                    if approval.get("audio_source") != "BookOrbit":
+                        continue
+                    audio_id = str(approval.get("audio_source_id") or "")
+                    request_audio = (metadata.get("acquisition_review_audio") or {}).get(str(row["id"]))
+                    if request_audio and approval.get("bridge_key") not in request_audio and audio_id not in request_audio:
+                        continue
+                elif suggestion.source_id.startswith("bookorbit:"):
+                    # Legacy completed review, before explicit approval provenance.
+                    audio_id = suggestion.source_id.partition(":")[2]
+                else:
+                    continue
                 candidate = self._audio_book("BookOrbit", audio_id)
                 if (candidate is not None and candidate.audio_source == "BookOrbit"
                         and candidate.audio_source_id == audio_id
@@ -1734,6 +1777,10 @@ class AcquisitionService:
                         and str(candidate.ebook_source_id) == str(metadata["grimmory_id"])
                         and candidate.ebook_filename
                         and self.database_service.is_user_linked(user_id, candidate.abs_id)):
+                    if isinstance(approval, dict):
+                        from src.web.shelf_watch_service import watch_mapping_matches
+                        if not watch_mapping_matches(candidate, approval):
+                            continue
                     paired[audio_id] = candidate
             if len(paired) == 1:
                 audio_id, held = next(iter(paired.items()))
@@ -1741,7 +1788,7 @@ class AcquisitionService:
                 return {"status": "paired", "linked_abs_id": held.abs_id,
                         "arrived_source": "BookOrbit", "arrived_source_id": audio_id}
             return {"status": "needs_look"}
-        done = held is not None and (held.ebook_filename and held.audio_source_id)
+        done = held is not None and held.ebook_filename and held.audio_source_id and self.database_service.is_user_linked(user_id, held.abs_id)
         if not done:
             return {"status": "needs_look"}
         logger.info("📥 Acquisition: user %s request %s paired through Discover review (mapping %s)", user_id, row["id"], held.abs_id)

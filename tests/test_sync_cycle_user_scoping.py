@@ -857,7 +857,7 @@ class TestRunSyncForAllUsers(unittest.TestCase):
         mgr.database_service = _FakeDB(users)
         mgr.user_client_registry = _FakeRegistry(bundles) if registry else None
         mgr._calls = []
-        mgr.sync_cycle = lambda target_abs_id=None, user_id=None: mgr._calls.append((target_abs_id, user_id))
+        mgr.sync_cycle = lambda target_abs_id=None, user_id=None, wait_for_lock=False: mgr._calls.append((target_abs_id, user_id))
         return mgr
 
     def test_loops_eligible_users(self):

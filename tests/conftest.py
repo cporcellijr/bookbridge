@@ -124,6 +124,26 @@ def no_kosync_debounce_thread(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def fresh_llm_model_quirks():
+    """Tests reuse server URLs and model names, so none may inherit another's learned model quirks."""
+    from src.api.openai_compatible_client import forget_model_quirks
+
+    forget_model_quirks()
+    yield
+    forget_model_quirks()
+
+
+@pytest.fixture(autouse=True)
+def fresh_grimmory_logins():
+    """Tests reuse Grimmory credentials, so none may inherit another's shared access token."""
+    from src.api.booklore_client import forget_grimmory_logins
+
+    forget_grimmory_logins()
+    yield
+    forget_grimmory_logins()
+
+
+@pytest.fixture(autouse=True)
 def fresh_linked_readalong_cache():
     """Tests reuse EPUB names, so no test may see another's remembered read-along answer."""
     def clear():

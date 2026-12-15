@@ -713,11 +713,17 @@ class HardcoverClient:
         return None
 
     def get_book_editions(self, book_id: int) -> list:
-        """Fetch all editions for a book with format, pages, duration, and year."""
+        """Fetch edition picker metadata, most-tracked editions first."""
         query = """
         query ($bookId: Int!) {
-            editions(where: { book_id: { _eq: $bookId } }) {
+            editions(
+                where: { book_id: { _eq: $bookId } }
+                order_by: [{users_count: desc_nulls_last}, {id: asc}]
+            ) {
                 id
+                title
+                language { language }
+                publisher { name }
                 pages
                 audio_seconds
                 edition_format
@@ -758,6 +764,9 @@ class HardcoverClient:
                 editions.append(
                     {
                         "id": ed.get("id"),
+                        "title": ed.get("title"),
+                        "language": (ed.get("language") or {}).get("language"),
+                        "publisher": (ed.get("publisher") or {}).get("name"),
                         "format": format_label,
                         "pages": ed.get("pages"),
                         "audio_seconds": ed.get("audio_seconds"),
@@ -944,11 +953,11 @@ class HardcoverClient:
         rows = (result or {}).get("lists") or []
         return rows[0] if rows else None
 
-    def get_user_lists(self) -> List[Dict]:
-        """Return the current user's Hardcover lists."""
+    def get_user_lists(self) -> Optional[List[Dict]]:
+        """Return the current user's Hardcover lists, or None when they could not be read."""
         user_id = self.get_user_id()
         if not user_id:
-            return []
+            return None
         result = self.query(
             """
             query GetUserLists($userId: Int!) {
@@ -960,10 +969,11 @@ class HardcoverClient:
             """,
             {"userId": int(user_id)},
         )
-        return (result or {}).get("lists") or []
+        lists = result.get("lists") if isinstance(result, dict) else None
+        return lists if isinstance(lists, list) else None
 
-    def get_list_book_memberships(self, list_ids: list[int]) -> List[Dict]:
-        """Return list/book memberships for the given Hardcover list ids."""
+    def get_list_book_memberships(self, list_ids: list[int]) -> Optional[List[Dict]]:
+        """Return list/book memberships for the given Hardcover list ids, or None when unreadable."""
         ids = [int(list_id) for list_id in (list_ids or []) if list_id]
         if not ids:
             return []
@@ -979,7 +989,8 @@ class HardcoverClient:
             """,
             {"listIds": ids},
         )
-        return (result or {}).get("list_books") or []
+        rows = result.get("list_books") if isinstance(result, dict) else None
+        return rows if isinstance(rows, list) else None
 
     def create_list(self, name: str, description: str = "") -> Optional[Dict]:
         """Create a private unranked Hardcover list for the current user."""

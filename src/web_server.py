@@ -35,6 +35,7 @@ from dependency_injector import providers
 from flask import Flask, Response, render_template, render_template_string, request, redirect, url_for, jsonify, session, send_from_directory, make_response, g, current_app, flash, has_request_context, abort
 from jinja2 import TemplateNotFound
 from functools import wraps
+from src.utils.auth_limiter import AuthAttemptLimiter
 from src.utils.local_file_scope import acting_user_is_regular, suggestions_exclude_local_files
 from src.utils.user_context import (
     set_current_user_id, reset_current_user_id,
@@ -568,12 +569,7 @@ _AUTH_EXEMPT_ENDPOINTS = {
     'kosync_admin.admin_plugin_version',
     'kosync_admin.admin_plugin_download',
 }
-_LOGIN_FAILURES: dict[tuple[str, str], list[float]] = {}
-_LOGIN_FAILURES_LOCK = threading.Lock()
-_LOGIN_FAILURE_LIMIT = 5
-_LOGIN_FAILURE_WINDOW = 60
-_LOGIN_FAILURE_MAX_KEYS = 10_000
-_LOGIN_USERNAME_KEY_CHARS = 256
+_LOGIN_LIMITER = AuthAttemptLimiter()
 
 # Global engine configuration, library-wide maintenance and logs are admin-only.
 # Reader pages, including Stats, resolve the acting user's data and credentials.
@@ -799,6 +795,7 @@ def require_login_guard():
             session['username'] = remote_user.username
             session['role'] = remote_user.role
             session['session_marker'] = session_marker(remote_user)
+            session['sid'] = database_service.create_dashboard_session(remote_user.id)
             session.permanent = True
             g.current_user = remote_user
             user = remote_user
@@ -962,6 +959,7 @@ _USER_TEST_SERVICES = {
     "Storyteller": "storyteller",
     "Grimmory": "booklore",
     "BookFusion": "bookfusion",
+    "Kindle": "kindle",
     "BookOrbit": "bookorbit",
     "Kavita": "kavita",
     "Readest": "readest",
@@ -1290,9 +1288,7 @@ from src.web import shelf_watch_service as _shelf_watch_service
 _shelf_watch_service._WEB_MODULE = sys.modules[__name__]
 from src.web.shelf_watch_service import (
     _shelf_watch_clients_for,
-    _queue_item_shelf_watch_metadata,
     _watch_library_key,
-    _is_other_book_in_watched_library,
     _watch_suggestion_review,
     _complete_shelf_watch_approval,
 )
@@ -2275,6 +2271,8 @@ def create_app(test_container=None):
     integration_lookups_routes.register(app, sys.modules[__name__])
     from src.web.routes import bookfusion as bookfusion_routes
     bookfusion_routes.register(app, sys.modules[__name__])
+    from src.web.routes import kindle as kindle_routes
+    kindle_routes.register(app, sys.modules[__name__])
     from src.web.routes import diagnostics as diagnostics_routes
     diagnostics_routes.register(app, sys.modules[__name__])
 
@@ -2467,6 +2465,7 @@ if __name__ == '__main__':
             alignment_service=container.alignment_service(),
             display_metadata=_highlight_export_display_metadata,
         )
+        client_poller.kindle_annotation_trigger = annotation_sync_service.sync_kindle_user
         threading.Thread(
             target=run_annotation_sync_daemon,
             args=(annotation_sync_service, _annotation_sync_interval),

@@ -13,6 +13,8 @@ import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
+
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 from src.services.suggestions_service import SuggestionsService
@@ -183,6 +185,90 @@ def test_duplicate_of_already_matched_book_is_suppressed():
 
     assert result["stats"]["total_unmatched"] == 0
     assert result["suggestions"] == []
+
+
+@pytest.mark.parametrize("audio,source,stored_source", [
+    ("ABS", "Grimmory", "Booklore"), ("ABS", "Kavita", "Kavita"), ("BookOrbit", "CWA", "CWA"),
+])
+def test_scan_skips_the_paired_ebook_but_keeps_an_ebook_only_edition(audio, source, stored_source):
+    svc = _build_service([_ab(audio, "new", "Same Book", "Author X")])
+    ebooks = [_ebook("Same Book", "Author X", source, key) for key in ("1", "2")]
+    svc.get_searchable_ebooks = lambda term: ebooks
+    cached = svc.scan_library_suggestions()["cache_by_abs"]
+    svc.database_service.get_all_books.return_value = [
+        SimpleNamespace(abs_id="other-audio", sync_mode="audiobook", ebook_source=stored_source,
+                        ebook_source_id="1", ebook_filename=ebooks[0].name),
+        SimpleNamespace(abs_id="ebook-only", sync_mode="ebook_only", ebook_source=stored_source,
+                        ebook_source_id="2", ebook_filename=ebooks[1].name),
+    ]
+    for cache in ({}, cached):
+        suggestions = svc.scan_library_suggestions(cached_suggestions_by_abs=cache)["suggestions"]
+        assert len(suggestions) == 1
+        assert [m["source_id"] for m in suggestions[0]["matches"]] == ["2"]
+
+
+@pytest.mark.parametrize("search_only", [True, False])
+def test_paired_ebook_is_excluded_in_catalog_and_title_search(search_only):
+    svc = _build_service([_ab("ABS", "unpaired", "Same Book", "Author X")])
+    ebook = _ebook("Same Book", "Author X")
+    svc.database_service.get_all_books.return_value = [
+        SimpleNamespace(abs_id="other", sync_mode="audiobook", ebook_source="Grimmory",
+                        ebook_source_id=ebook.source_id, ebook_filename=ebook.name),
+    ]
+    svc.get_searchable_ebooks = MagicMock(side_effect=lambda term: [] if search_only and not term else [ebook])
+    assert svc.scan_library_suggestions()["suggestions"] == []
+    assert [call.args[0] for call in svc.get_searchable_ebooks.call_args_list] == (
+        ["", "Same Book"]
+    )
+
+
+@pytest.mark.parametrize("source", ["Booklore", "BookOrbit"])
+def test_fresh_scan_expands_paired_provider_books_before_scoring(monkeypatch, source):
+    from src import web_server as web
+
+    audio = _ab("ABS", "unpaired", "Same Book", "Author X")
+    svc = _build_service([audio])
+    svc.get_searchable_ebooks = web.get_searchable_ebooks
+    svc.database_service.get_all_books.return_value = [
+        SimpleNamespace(abs_id="other", sync_mode="audiobook", ebook_source=source,
+                        ebook_source_id="42", ebook_filename="Same Book.epub"),
+    ]
+    svc.database_service.get_pair_ebook_id_overrides.return_value = {}
+    book = dict(id=42, title="Same Book", authors="Author X", fileName="Same Book.epub", sourceFileId=10)
+    unrelated = dict(id=43, title="Unrelated", authors="Other Author", fileName="Unrelated.epub")
+    provider = MagicMock(catalog_complete=True)
+    if source == "Booklore":
+        book["_needs_detail"] = True
+        provider.get_all_books.return_value = [book, unrelated]
+        provider._fetch_and_cache_detail.return_value = dict(
+            book, primaryFile={"id": 10, "fileName": "Same Book.epub"},
+            alternativeFormats=[{"id": 20, "fileName": "OtherEdition.epub"}],
+        )
+        detail_lookup, search = provider._fetch_and_cache_detail, provider.search_books
+        clients = SimpleNamespace(booklore_client=provider)
+    else:
+        provider.get_all_ebooks.return_value = [book, unrelated]
+        provider.get_book_detail.return_value = dict(files=[
+            dict(id=10, filename="Same Book.epub", format="epub", role="primary"),
+            dict(id=20, filename="Same Book.epub", format="epub"),
+        ])
+        detail_lookup, search = provider.get_book_detail, provider.search_ebooks
+        clients = SimpleNamespace(bookorbit_client=provider)
+
+    monkeypatch.setattr(web, "_get_suggestions_service", lambda: svc)
+    monkeypatch.setattr(web, "_load_persisted_suggestions_cache", lambda: {})
+    monkeypatch.setattr(web, "get_current_user_id", lambda: 7)
+    monkeypatch.setattr(web, "get_suggestion_audiobooks", lambda **kwargs: [audio])
+    monkeypatch.setattr(web, "_scan_user_clients", lambda: clients)
+    monkeypatch.setattr(web, "uc", lambda: clients)
+    monkeypatch.setattr(web, "acting_user_is_regular", lambda db: True)
+    monkeypatch.setattr(web, "database_service", svc.database_service, raising=False)
+
+    suggestion, = web.scan_library_suggestions()["suggestions"]
+    match, = suggestion["matches"]
+    assert match["ebook_source_file_id"] == "20"
+    detail_lookup.assert_called_once_with(42)
+    search.assert_not_called()
 
 
 def test_two_pathless_bookorbit_records_are_never_collapsed_in_scan():

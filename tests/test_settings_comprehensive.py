@@ -243,6 +243,24 @@ class TestSettingsComprehensive(unittest.TestCase):
         self.assertEqual(os.environ[key], 'false')
 
     @patch('src.web_server.restart_server')
+    def test_kindle_settle_checkbox_survives_a_save_and_its_timer_stays_its_own(self, _mock_restart):
+        key = 'KINDLE_POLL_WAIT_FOR_SETTLE'
+        for checked in ('true', 'on'):
+            with self.subTest(checked=checked):
+                response = self.client.post('/settings', data={'SYNC_PERIOD_MINS': '5', key: checked,
+                                                               'KINDLE_POLL_SECONDS': '300'})
+                self.assertIn(response.status_code, (200, 302))
+                self.assertEqual(self.settings_store[key], 'true')
+                checkbox = self._render_settings_template_source().split(f'name="{key}"', 1)[1].split('>', 1)[0]
+                self.assertIn('checked', checkbox)
+        self.settings_store['KINDLE_POLL_MODE'] = 'custom'
+        response = self.client.post('/settings', data={'SYNC_PERIOD_MINS': '5', 'ALL_APPS_POLL_MODE': 'global',
+                                                       'ALL_APPS_POLL_SECONDS': '600'})
+        self.assertIn(response.status_code, (200, 302))
+        self.assertEqual(self.settings_store[key], 'false')
+        self.assertEqual(self.settings_store['KINDLE_POLL_MODE'], 'custom')
+
+    @patch('src.web_server.restart_server')
     def test_text_fields_save(self, mock_restart):
         """Verify text fields correspond to logic."""
         test_data = {

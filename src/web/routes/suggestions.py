@@ -2,6 +2,7 @@
 
 from typing import Any
 
+from src.services.ebook_discovery import PairedEbooks
 
 _WEB_MODULE = None
 
@@ -52,8 +53,20 @@ def suggestions_page():
     )
 
     if web.request.method == 'POST':
+        from src.web.shelf_watch_service import bookorbit_queue_library_allowed, bookorbit_queue_library_status
+        from flask_babel import gettext as _
+
+        def library_refusal():
+            message = _("This BookOrbit book is outside your library filter or its library could not be verified.")
+            if web.request.headers.get('X-Requested-With') == 'XMLHttpRequest' or web.request.form.get('watch_review_source_id'):
+                return web.jsonify({'error': 'bookorbit_library_excluded', 'message': message}), 409
+            web.flash(message, "warning")
+            return web.redirect(web.url_for('suggestions'))
+
         action = web.request.form.get('action')
         if clients is None:
+            if action == 'add_to_queue' and (web.request.form.get('watch_review_source_id') or '').strip():
+                return web.jsonify({'error': 'watch_review_queue_unavailable'}), 409
             web.flash("Your own library connections are unavailable, so this can't run right now.", "warning")
             return web.redirect(web.url_for('suggestions'))
         if action in ('forge_and_match_queue', 'forge_only_queue') and not storyteller_enabled:
@@ -155,9 +168,43 @@ def suggestions_page():
             return web.redirect(web.url_for('suggestions'))
 
         elif action == 'add_to_queue':
-            queue_item = web._queue_item_from_match_form(clients)
-            if queue_item:
-                web._match_queue_add(queue_item)
+            review_id = (web.request.form.get('watch_review_source_id') or '').strip()
+            if review_id:
+                from src.web.shelf_watch_service import watch_queue_ebook
+
+                pending = web.database_service.get_watch_suggestion(review_id, user_id=web.get_current_user_id())
+                review = web._watch_suggestion_review(review_id, enrich=False)
+                if not pending or pending.status != 'pending' or not review or not review[1]:
+                    return web.jsonify({'error': 'watch_review_queue_unavailable'}), 409
+                # Mismatched providers are a review conflict, not a generic form error.
+                submitted_source = web.request.form.get('ebook_source') or web.request.form.get('source_type')
+                if web.normalize_ebook_source(submitted_source) != review[1][0].source:
+                    return web.jsonify({'error': 'watch_review_queue_unavailable'}), 409
+                queue_item = web._queue_item_from_match_form(clients, watch_review=True)
+                ebook = watch_queue_ebook(queue_item, review)
+                if not ebook:
+                    return web.jsonify({'error': 'watch_review_queue_unavailable'}), 409
+                queue_item.update(
+                    watch_review_source_id=pending.action_source_id,
+                    watch_review_id=pending.id,
+                    ebook_source=ebook.source,
+                    ebook_source_id=str(ebook.source_id),
+                    ebook_source_path='',
+                    ebook_source_file_id=str(ebook.source_file_id) if ebook.source_file_id is not None else None,
+                )
+                if not bookorbit_queue_library_allowed(queue_item, clients):
+                    return library_refusal()
+                added = web._match_queue_add(queue_item, idempotent=True, watch_only_ebook=ebook.watch_only_ebook)
+                if added is None:
+                    return web.jsonify({'error': 'watch_review_queue_write_failed'}), 500
+                if not added:
+                    return web.jsonify({'error': 'watch_review_queue_conflict'}), 409
+            else:
+                queue_item = web._queue_item_from_match_form(clients)
+                if queue_item:
+                    if not bookorbit_queue_library_allowed(queue_item, clients):
+                        return library_refusal()
+                    web._match_queue_add(queue_item)
             return web._match_queue_response()
 
         elif action == 'remove_from_queue':
@@ -170,11 +217,10 @@ def suggestions_page():
             return web._match_queue_response()
 
         elif action == 'add_many_to_queue':
-            if web.request.form.get('bulk_kind') == 'ebook_only':
-                from src.api.suggestions_redesign import _current_inputs, _project
+            from src.api.suggestions_redesign import _current_inputs, _project
 
-                user_id = web.get_current_user_id()
-                persisted, mapped, queue, ignored = _current_inputs(web, user_id)
+            persisted, mapped, queue, ignored = _current_inputs(web, web.get_current_user_id())
+            if web.request.form.get('bulk_kind') == 'ebook_only':
                 projection = _project(
                     web, persisted, mapped, queue, ignored,
                     tab='ebook_only', filters={}, sort='series',
@@ -183,6 +229,8 @@ def suggestions_page():
                     return web.jsonify({'error': 'stale_generation'}), 409
                 candidates = {entry['ebook_key']: entry for entry in projection['entries']
                               if not entry.get('ignored')}
+                approved_items = []
+                skipped_library = 0
                 for key in dict.fromkeys(web.request.form.getlist('ebook_keys')):
                     entry = candidates.get(key)
                     if not entry or not entry.get('filename'):
@@ -211,17 +259,24 @@ def suggestions_page():
                         'storyteller_uuid': '', 'audio_only': False,
                         'readalong_epub_requested': False,
                     }
+                    if bookorbit_queue_library_status(item, clients, record=entry, fresh=False) != "allowed":
+                        skipped_library += 1
+                        continue
+                    approved_items.append(item)
+                for item in approved_items:
                     web._match_queue_add(item)
-                return web._match_queue_response()
+                response = web.make_response(web._match_queue_response())
+                response.headers['X-Skipped-Library'] = str(skipped_library)
+                return response
 
             keys = web.request.form.getlist('bridge_keys')
             seen_generation = web.request.form.get('generation')
-            if seen_generation is not None:
-                from src.services.suggestions_view import _pair_scan
-                if seen_generation != str(_pair_scan(web._load_persisted_suggestions_cache()).get("generation")):
-                    return web.jsonify({"error": "stale_generation"}), 409
-            suggestions_state = web._rehydrate_suggestions_state_from_cache(suggestions_state)
-            cache_by_abs = suggestions_state.get('scan_cache_by_abs', {}) or {}
+            if seen_generation is None:
+                persisted = web._rehydrate_suggestions_state_from_cache(suggestions_state)
+            pairs = _project(web, persisted, mapped, queue, ignored, tab="pairs", filters={}, sort="series")
+            if seen_generation is not None and seen_generation != str(pairs["generation"]):
+                return web.jsonify({"error": "stale_generation"}), 409
+            cache_by_abs = {entry["bridge_key"]: entry for entry in pairs["entries"]}
 
             # "Add all exact" is rechecked here rather than trusting the page's list.
             exact_only = web.request.form.get('bulk_intent') == 'exact'
@@ -232,13 +287,18 @@ def suggestions_page():
             skipped_no_item = 0
             already_queued = 0
             skipped_manual = 0
+            skipped_library = 0
 
+            approved_items = []
             for key in keys:
                 suggestion = cache_by_abs.get(key)
                 if not suggestion:
                     skipped_missing += 1
                     continue
-                block = web._suggestion_bulk_block(suggestion)
+                if suggestion["queued"]:
+                    already_queued += 1
+                    continue
+                block = suggestion["bulk_block_reason"]
                 # A tie needs the ebook picked on the card, even for a selected audiobook.
                 if block and (exact_only or block == 'tie'):
                     skipped_manual += 1
@@ -247,6 +307,11 @@ def suggestions_page():
                 if not item:
                     skipped_no_item += 1
                     continue
+                if bookorbit_queue_library_status(item, clients, record=suggestion, fresh=False) != "allowed":
+                    skipped_library += 1
+                    continue
+                approved_items.append(item)
+            for item in approved_items:
                 if web._match_queue_add(item):
                     added += 1
                 else:
@@ -262,6 +327,7 @@ def suggestions_page():
                 )
             response = web.make_response(web._match_queue_response())
             response.headers['X-Skipped-Manual'] = str(skipped_manual)
+            response.headers['X-Skipped-Library'] = str(skipped_library)
             return response
 
         elif action == 'forge_and_match_queue':
@@ -380,7 +446,9 @@ def suggestions_page():
     if isinstance(companion_keys, set):
         scan_results = [item for item in scan_results
                         if (item.get('bridge_key') or item.get('abs_id')) not in companion_keys]
-    for book in web.database_service.get_all_books(user_id=web.get_current_user_id()):
+    user_id = web.get_current_user_id()
+    mapped_books = web.database_service.get_all_books(user_id=user_id)
+    for book in mapped_books:
         abs_id = str(getattr(book, 'abs_id', '') or '').strip()
         if abs_id:
             active_suggestion_keys.add(abs_id)
@@ -464,6 +532,8 @@ def suggestions_page():
     from src.api.suggestions_redesign import suggestions_tab_counts
 
     template_name = web.ui_template('suggestions.html')
+    paired_ebooks = PairedEbooks(mapped_books, web.database_service, user_id)
+    scan_results = [filtered for item in scan_results if (filtered := paired_ebooks.filter_suggestion(item))]
     return web.render_template(
         template_name,
         discover_process_summary=(web.session.pop('discover_process_summary', None)
@@ -527,7 +597,7 @@ def get_suggestions():
     companion_keys = web.database_service.get_companion_suggestion_keys(uid)
     result = []
     for s in suggestions:
-        if isinstance(companion_keys, set) and s.source_id in companion_keys:
+        if not s.watch_key and isinstance(companion_keys, set) and s.source_id in companion_keys:
             continue
         try:
             matches = web.json.loads(s.matches_json) if s.matches_json else []
@@ -536,7 +606,7 @@ def get_suggestions():
 
         result.append({
             "id": s.id,
-            "source_id": s.source_id,
+            "source_id": s.action_source_id,
             "title": s.title,
             "author": s.author,
             "cover_url": s.cover_url,
@@ -548,14 +618,20 @@ def get_suggestions():
 
 def dismiss_suggestion(source_id):
     web = _web_server()
-    if web.database_service.dismiss_suggestion(source_id, user_id=web.get_current_user_id()):
+    uid = web.get_current_user_id()
+    updated = (web.database_service.set_watch_suggestion_status(source_id, 'dismissed', user_id=uid)
+               if source_id.startswith('watch:') else web.database_service.dismiss_suggestion(source_id, user_id=uid))
+    if updated:
         return web.jsonify({"success": True})
     return web.jsonify({"success": False, "error": "Not found"}), 404
 
 
 def ignore_suggestion(source_id):
     web = _web_server()
-    if web.database_service.ignore_suggestion(source_id, user_id=web.get_current_user_id()):
+    uid = web.get_current_user_id()
+    updated = (web.database_service.set_watch_suggestion_status(source_id, 'ignored', user_id=uid)
+               if source_id.startswith('watch:') else web.database_service.ignore_suggestion(source_id, user_id=uid))
+    if updated:
         return web.jsonify({"success": True})
     return web.jsonify({"success": False, "error": "Not found"}), 404
 

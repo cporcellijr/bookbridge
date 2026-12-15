@@ -50,7 +50,7 @@ the corrected alignment accounts for timestamp gaps between audio chapters.
 
 ### KOReader sends progress under the wrong book
 
-Install the current **Bridge Sync** plugin (0.9.28) on each device. Close affected managed books, then run
+Install the current **Bridge Sync** plugin (0.9.31) on each device. Close affected managed books, then run
 **Bridge Sync → Settings → Reading stats & status → Sync stats now** to repair their saved book identities.
 Positions and highlights are retained; do not delete the books' metadata to repair
 the checksum. The plugin also uses KOReader's metadata handling when managed books
@@ -225,6 +225,12 @@ it shows a message pointing you back to My Integrations instead of pretending to
 - If you already did this and still see an error, work through
   [KOReader cannot connect](#koreader-cannot-connect-unknown-server-error) below — it is
   usually the address or the network path, not the account.
+
+### Signed out after updating, or "Too many login attempts"
+
+- **After updating to 7.17.0, everyone signs in to the dashboard once again.** Signing out now ends that browser's session on the server, so an old sign-in cookie stops working. Your other devices stay signed in until you sign out of them.
+- **"Too many login attempts."** The dashboard counts every sign-in attempt before checking the password. Five attempts a minute are allowed for one username from one address, and one address can try at most 10 different usernames in 15 minutes. Wait and try again. The KOReader sync sign-in (KoSync) uses the same limits and answers "Too many authentication attempts".
+- **Behind a reverse proxy,** every client looks like the proxy's address unless BookBridge is told to trust it, so a few wrong passwords from one person can lock out everyone. Set **Trusted proxy addresses** (`KOSYNC_TRUSTED_PROXIES`, **Settings → Services → KOReader / KoSync → Advanced — behind a reverse proxy**) for the sync port, and **Trusted Proxy Addresses** (`REMOTE_AUTH_TRUSTED_PROXIES`, under **Reverse Proxy Auto-Login** in **Settings → Server**) for the dashboard, so each client is counted by its own address. List only your proxy: addresses listed there can claim to be any client. The log line "Auth limiter refused client" names the address being counted.
 
 ### KOReader cannot connect: "Unknown server error"
 

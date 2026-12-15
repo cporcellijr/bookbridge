@@ -275,6 +275,7 @@ def _watch(client, scanner=None, mapped_audio=None, audio_source_lookup=None):
     db.get_book_by_ebook_filename.return_value = None
     db.get_book_by_ebook_source.return_value = None
     db.get_shelf_watch_scan.return_value = None
+    db.get_watch_suggestion.return_value = None
     mapping = MagicMock()
     mapping.create_audio_mapping_from_match.return_value = MagicMock(
         abs_id="bookorbit:5114", audio_source="BookOrbit", audio_source_id="5114")

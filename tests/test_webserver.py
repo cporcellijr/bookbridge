@@ -8,7 +8,7 @@ import tempfile
 import os
 import json
 from pathlib import Path
-from unittest.mock import MagicMock, Mock, call, patch
+from unittest.mock import ANY, MagicMock, Mock, call, patch
 import sys
 
 # Add project root to Python path
@@ -795,9 +795,10 @@ class CleanFlaskIntegrationTest(unittest.TestCase):
             self.assertEqual(saved_book.abs_ebook_item_id, 'abs-ebook-123')
             self.mock_database_service.migrate_book_data.assert_called_once_with(
                 'ebook-abs-ebook-kosy',
-                'abs-ebook-123'
+                'abs-ebook-123',
+                delete_source=True,
             )
-            self.mock_database_service.delete_book.assert_called_once_with('ebook-abs-ebook-kosy')
+            self.mock_database_service.delete_book.assert_not_called()
         finally:
             src.web_server.get_kosync_id_for_ebook = original_get_kosync
 
@@ -907,7 +908,7 @@ class CleanFlaskIntegrationTest(unittest.TestCase):
             'uuid-del',
             'Synced with KOReader'
         )
-        self.mock_database_service.delete_book.assert_called_once_with('delete-st-1')
+        self.mock_database_service.delete_book_with_kosync_data.assert_called_once()
 
     def test_delete_mapping_preserves_storyteller_resources_used_by_another_mapping(self):
         """Deleting one user's duplicate mapping must not break the survivor."""
@@ -964,7 +965,7 @@ class CleanFlaskIntegrationTest(unittest.TestCase):
         self.mock_manager.cancel_background_job.return_value = True
         sequence = MagicMock()
         sequence.attach_mock(self.mock_manager.cancel_background_job, 'cancel')
-        sequence.attach_mock(self.mock_database_service.delete_book, 'delete')
+        sequence.attach_mock(self.mock_database_service.delete_book_with_kosync_data, 'delete')
 
         with patch('src.web_server.cleanup_mapping_resources') as mock_cleanup:
             sequence.attach_mock(mock_cleanup, 'cleanup')
@@ -975,7 +976,7 @@ class CleanFlaskIntegrationTest(unittest.TestCase):
             sequence.mock_calls,
             [
                 call.cancel('delete-active-worker'),
-                call.delete('delete-active-worker'),
+                call.delete('delete-active-worker', kosync_doc_id=None, user_id=ANY),
                 call.cleanup(test_book, defer_audio_cache=True),
             ],
         )
@@ -1004,7 +1005,7 @@ class CleanFlaskIntegrationTest(unittest.TestCase):
             inferred_uuid,
             'Synced with KOReader'
         )
-        self.mock_database_service.delete_book.assert_called_once_with('delete-st-2')
+        self.mock_database_service.delete_book_with_kosync_data.assert_called_once()
 
     def test_delete_mapping_removes_bookorbit_shelf_by_id(self):
         """Deleting a BookOrbit-sourced mapping should remove it from the BookOrbit Kobo collection."""
@@ -1030,7 +1031,7 @@ class CleanFlaskIntegrationTest(unittest.TestCase):
         self.assertEqual(response.status_code, 302)
         self.mock_bookorbit_client.remove_book_id_from_shelf.assert_called_once_with('42', 'Kobo')
         self.mock_booklore_client.remove_from_shelf.assert_not_called()
-        self.mock_database_service.delete_book.assert_called_once_with('delete-bo-1')
+        self.mock_database_service.delete_book_with_kosync_data.assert_called_once()
 
     @patch('src.web_server.ingest_storyteller_transcripts', return_value=None)
     def test_api_storyteller_link_preserves_storyteller_source_when_ingest_missing(self, _mock_ingest):
@@ -1599,14 +1600,16 @@ class CleanFlaskIntegrationTest(unittest.TestCase):
         self.mock_database_service.get_all_hardcover_details.return_value = []
         self.mock_database_service.get_all_pending_suggestions.return_value = [
             PendingSuggestion(source_id="bookorbit:5512", title="Little Eve", matches_json=match,
-                              origin="shelf_watch"),
+                              origin="shelf_watch", origin_metadata_json=json.dumps({
+                                  "source_name": "BookOrbit", "grimmory_id": "6367",
+                                  "grimmory_filename": "Little Eyes.epub"})),
             PendingSuggestion(source_id="ab-9", title="Plain Suggestion", matches_json=match),
         ]
         self.mock_booklore_client.is_configured.return_value = False
         self._set_dashboard_integrations(storyteller=False)
 
         html = self._render_index_template_source()
-        self.assertIn("/suggestions?tab=search&amp;q=Little+Eve&amp;review=bookorbit:5512", html)
+        self.assertIn("/suggestions?tab=search&amp;q=Little+Eve&amp;review=watch:bookorbit:6367", html)
         self.assertIn('/suggestions?tab=search&amp;q=Plain+Suggestion"', html)
 
     def test_index_endpoint_uses_cached_storygraph_and_goodreads_ratings(self):
@@ -2775,6 +2778,7 @@ class CleanFlaskIntegrationTest(unittest.TestCase):
         self.mock_abs_client.get_item_details.return_value = {
             'media': {'metadata': {'title': 'Bridge Book', 'authorName': 'Bridge Author', 'isbn': '1234567890'}}
         }
+        self.mock_storygraph_client.get_book_editions_page.return_value = {"editions": [], "has_more": False}
         self.mock_storygraph_client.resolve_book.return_value = {
             'book_id': 'sg-1',
             'title': 'Bridge Book',
@@ -2794,6 +2798,34 @@ class CleanFlaskIntegrationTest(unittest.TestCase):
             author='Bridge Author',
             isbn='1234567890',
         )
+
+    def test_storygraph_first_edition_page_failure_is_not_an_empty_success(self):
+        client = self.mock_storygraph_client
+        client.is_configured.return_value = True
+        client.resolve_book_from_input.return_value = {"book_id": "sg-1", "title": "Book"}
+        client.get_book_editions_page.return_value = None
+        self.mock_database_service.get_storygraph_details.return_value = None
+
+        response = self.client.get("/api/storygraph/resolve?abs_id=abs-storygraph-1&input=sg-1")
+
+        self.assertEqual(response.status_code, 502)
+        self.assertEqual(response.get_json(), {
+            "found": False, "message": "Failed to load StoryGraph editions",
+        })
+        client.get_book_editions_page.assert_called_once_with("sg-1", 1)
+
+    def test_storygraph_manual_resolve_does_not_select_other_books_edition(self):
+        from src.db.models import StorygraphDetails
+        client = self.mock_storygraph_client
+        client.is_configured.return_value = True
+        client.resolve_book_from_input.return_value = {"book_id": "other", "title": "Other", "url": "https://app.thestorygraph.com/books/other"}
+        client.get_book_editions_page.return_value = {"editions": [], "has_more": False}
+        self.mock_database_service.get_storygraph_details.return_value = StorygraphDetails(
+            abs_id="abs-storygraph-1", storygraph_book_id="original", storygraph_edition_id="saved")
+        response = self.client.get("/api/storygraph/resolve?abs_id=abs-storygraph-1&input=other")
+        self.assertEqual(response.status_code, 200)
+        self.assertIsNone(response.get_json()["linked_edition_id"])
+        self.assertFalse(response.get_json()["has_more"])
 
     def test_link_storygraph_saves_details_and_sets_status(self):
         from src.db.models import Book

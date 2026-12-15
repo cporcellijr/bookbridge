@@ -157,7 +157,12 @@ class BookFusionOffsetMapper:
                                       start_units=cursor, end_units=cursor + length))
             cursor += length
 
+        excluded_tags = frozenset({"script", "style", "template", "head", "rt", "rp"})
+
         def walk(element) -> None:
+            tag = element.tag.rsplit("}", 1)[-1].lower() if isinstance(element.tag, str) else ""
+            if tag in excluded_tags:
+                return
             add(element.text, element)
             for child in element:
                 if isinstance(child.tag, str):  # comments and processing instructions carry no text

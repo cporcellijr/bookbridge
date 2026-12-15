@@ -4,6 +4,7 @@
         const ABS_LIB_URL = {{ url_for('admin_user_abs_libraries', user_id=target_user.id)|tojson }};
         const BOOKLORE_LIB_URL = {{ url_for('admin_user_booklore_libraries', user_id=target_user.id)|tojson }};
         const SCAN_LIB_URL = {{ url_for('admin_user_bookorbit_scan_libraries', user_id=target_user.id)|tojson }};
+        const BOOKORBIT_LIB_URL = {{ url_for('admin_user_bookorbit_libraries', user_id=target_user.id)|tojson }};
         const BF_DEVICE_START_URL = {{ url_for('admin_user_bookfusion_device_start', user_id=target_user.id)|tojson }};
         const BF_DEVICE_POLL_URL = {{ url_for('admin_user_bookfusion_device_poll', user_id=target_user.id)|tojson }};
 
@@ -122,7 +123,7 @@
             const original = btn.textContent;
             btn.disabled = true;
             btn.textContent = '⌛';
-            const url = service === 'abs' ? ABS_LIB_URL : BOOKLORE_LIB_URL;
+            const url = service === 'abs' ? ABS_LIB_URL : service === 'bookorbit' ? BOOKORBIT_LIB_URL : BOOKLORE_LIB_URL;
             fetch(url, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },

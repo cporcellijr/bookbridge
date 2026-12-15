@@ -274,6 +274,42 @@ class KoSyncSyncClient(SyncClient):
             return None
         return self._locator_from_index(epub, index)
 
+    # Word-level refinement is accepted only inside the already-validated block
+    # anchor, only in KOReader's own first-text-node form ("<block>/text().N"), and
+    # only when this parser resolves it back within this many characters of the target.
+    WORD_LEVEL_MAX_ERROR_CHARS = 80
+
+    def _word_level_xpath(self, epub, locator, pct, block_xpath) -> Optional[str]:
+        """Narrow a validated block-level XPointer to the word (KOSYNC_WORD_LEVEL_XPATH).
+
+        Block anchors are robust but send KOReader to the start of the paragraph,
+        which in a long paragraph is up to a page before the spoken words. Returns
+        None (keep the block anchor) whenever the word pointer leaves that block,
+        needs a text()[N] index, or does not round-trip.
+        """
+        try:
+            target = getattr(locator, "match_index", None)
+            if target is None:
+                full_text, _ = self.ebook_parser.extract_text_and_map(
+                    self.ebook_parser.resolve_book_path(epub))
+                if not full_text:
+                    return None
+                target = int((len(full_text) - 1) * max(0.0, min(1.0, float(pct))))
+            word_xpath = self.ebook_parser.get_perfect_ko_xpath(epub, int(target), word_level=True)
+            m = re.fullmatch(r"(.+)/text\(\)\.(\d+)", word_xpath or "")
+            if not m or int(m.group(2)) == 0:
+                return None
+            if f"{m.group(1)}.0" != block_xpath:
+                return None
+            # Round trip: the pointer must resolve back to (nearly) the same place.
+            resolved = self.ebook_parser.resolve_xpath_to_index(epub, word_xpath)
+            if resolved is None or abs(int(resolved) - int(target)) > self.WORD_LEVEL_MAX_ERROR_CHARS:
+                return None
+            return word_xpath
+        except Exception as exc:
+            logger.debug("KoSync word-level XPath refinement skipped: %s", exc)
+            return None
+
     def _sanitize_kosync_xpath(self, xpath: Optional[str], pct: float) -> Optional[str]:
         # Clear-progress flows intentionally send no XPath.
         if xpath is None or (isinstance(xpath, str) and not xpath.strip()):
@@ -589,6 +625,11 @@ class KoSyncSyncClient(SyncClient):
                         epub,
                     )
                     safe_xpath = None
+
+        if safe_xpath and epub and pct is not None and pct > 0 and env_truthy("KOSYNC_WORD_LEVEL_XPATH"):
+            refined = self._word_level_xpath(epub, request.locator_result, pct, safe_xpath)
+            if refined:
+                safe_xpath = refined
 
         if safe_xpath is None and pct is not None and pct <= 0:
             safe_xpath = self._reset_progress_xpath()

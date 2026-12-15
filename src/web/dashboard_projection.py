@@ -282,6 +282,28 @@ def _public_link_base(web_url_key: str, server_fallback: str) -> str:
     return (web.os.environ.get(web_url_key, '') or '').strip().rstrip('/') or (server_fallback or '').rstrip('/')
 
 
+def _prefetch_kindle_links(integrations: dict | None) -> dict:
+    """``{abs_id: [{"doc_id", "title", "status"}, ...]}`` for the current reader's connected Kindle documents."""
+    web = _web_server()
+    if not integrations or not integrations.get('kindle'):
+        return {}
+    try:
+        from src.services import kindle_discovery
+
+        user_id = web.get_current_user_id()
+        device = kindle_discovery.connected_device(web.database_service, user_id)
+        if device is None:
+            return {}
+        docs: dict = {}
+        for link in web.database_service.get_kindle_links(user_id, device["device_serial"]):
+            docs.setdefault(link["abs_id"], []).append(
+                {"doc_id": link["doc_id"], "title": link["title"] or link["doc_id"], "status": link["status"]})
+        return docs
+    except Exception as exc:
+        web.logger.debug("Kindle dashboard link prefetch failed: %s", exc, exc_info=True)
+        return {}
+
+
 def _prefetch_bookfusion_links(books: list, integrations: dict | None) -> dict:
     """Resolve every book's BookFusion link in one query instead of one per book.
 
@@ -698,6 +720,7 @@ def _build_dashboard_mappings(
     companions = web.database_service.get_active_companion_audio(web.get_current_user_id())
     companions = companions if isinstance(companions, dict) else {}
     sync_markers = web.database_service.get_sync_markers()
+    kindle_links = _prefetch_kindle_links(integrations)
     mappings = []
     total_duration = 0
     total_listened = 0
@@ -718,6 +741,14 @@ def _build_dashboard_mappings(
             fable_by_book=fable_by_book,
         )
         mapping["ctc_aligned"] = book.abs_id in ctc_aligned_book_ids
+        mapping["kindle_docs"] = kindle_links.get(book.abs_id, [])
+        kindle_statuses = {doc["status"] for doc in mapping["kindle_docs"]}
+        mapping["kindle_linked"] = "linked" in kindle_statuses
+        mapping["kindle_suggested"] = "suggested" in kindle_statuses and not mapping["kindle_linked"]
+        # Same rule as kindle_discovery.send_book's file choice; whether the file exists is checked on send.
+        send_file = book.original_ebook_filename or book.ebook_filename or ""
+        mapping["kindle_sendable"] = (mapping.get("status") == "active" and send_file.lower().endswith(".epub")
+                                      and not mapping["kindle_linked"] and not mapping["kindle_suggested"])
         links = companions.get(book.abs_id, {})
         mapping['linked_audio_providers'] = links
         for provider, item_id in links.items():

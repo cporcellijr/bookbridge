@@ -2048,6 +2048,67 @@ class TestKosyncEndpoints(unittest.TestCase):
             mode="all", excludes=[], target_book_ids=["42"],
         )
 
+    def test_device_collections_endpoint_503_when_settings_unreadable(self):
+        """Unreadable settings are not "off": off would clear the device's collections."""
+        from src import web_server
+
+        library, _ = self._calibre_library()
+        svc = web_server.database_service
+        with self._calibre_env(library), \
+                patch.object(svc, "get_user_credentials", side_effect=RuntimeError("db down")):
+            response = self.client.get("/koreader/device-sync/collections", headers=self.auth_headers)
+        self.assertEqual(response.status_code, 503)
+
+    def test_device_collections_endpoint_503_when_fallback_policy_unreadable(self):
+        """An unreadable user is not a regular user: isolating the admin would read their
+        collection source as "off" and clear the device's collections."""
+        from src.api import kosync_server
+        from src import web_server
+
+        library, _ = self._calibre_library()
+        svc = web_server.database_service
+        with self._calibre_env(library), \
+                patch.object(svc, "get_user", side_effect=RuntimeError("db down")):
+            response = self.client.get("/koreader/device-sync/collections", headers=self.auth_headers)
+            isolated = kosync_server._manifest_fallback_allowed(svc._default_user_id())
+        self.assertEqual(response.status_code, 503)
+        # resolve_setting isolates only on `is False`; None would leak the admin's credentials.
+        self.assertIs(isolated, False)
+
+    def test_device_collections_endpoint_503_when_calibre_uuids_unreadable(self):
+        from src.api import kosync_server
+        from src import web_server
+
+        library, _ = self._calibre_library()
+        svc = web_server.database_service
+        self._collections_book(svc, svc._default_user_id())
+        with self._calibre_env(library), patch.object(kosync_server, "calibre_book_uuids", return_value=None):
+            response = self.client.get("/koreader/device-sync/collections", headers=self.auth_headers)
+        self.assertEqual(response.status_code, 503)
+
+    def test_device_collections_endpoint_hardcover_outage_is_not_cached_as_empty(self):
+        """A Hardcover failure answers 503 and is not cached as "no lists", which
+        would put every book in Unsorted for a day."""
+        from src.api import kosync_server
+
+        fake_client = MagicMock()
+        fake_client.is_configured.return_value = True
+        fake_client.get_user_lists.return_value = None
+        env = {"DEVICE_SYNC_COLLECTION_SOURCE": "hardcover", "DEVICE_SYNC_HARDCOVER_LISTS": "all",
+               "DEVICE_SYNC_HARDCOVER_LIST_NAMES": "", "HARDCOVER_TOKEN": "global-token"}
+        with patch.dict(os.environ, env, clear=False), \
+                patch.dict(kosync_server._hardcover_list_mapping_cache, clear=True), \
+                patch.object(kosync_server, "HardcoverClient", return_value=fake_client):
+            lists_down = self.client.get("/koreader/device-sync/collections", headers=self.auth_headers)
+            fake_client.get_user_lists.return_value = [{"id": 1, "name": "Owned"}]
+            fake_client.get_list_book_memberships.return_value = None
+            members_down = self.client.get("/koreader/device-sync/collections", headers=self.auth_headers)
+            fake_client.get_list_book_memberships.return_value = [{"list_id": 1, "book_id": 101}]
+            recovered = self.client.get("/koreader/device-sync/collections", headers=self.auth_headers)
+        self.assertEqual(lists_down.status_code, 503)
+        self.assertEqual(members_down.status_code, 503)
+        self.assertEqual(recovered.status_code, 200)
+
     def test_device_sync_manifest_hardcover_falls_back_to_global_for_admin(self):
         """The Hardcover-list collection source also honors admin global fallback."""
         from src.api import kosync_server
@@ -2128,6 +2189,28 @@ class TestKosyncEndpoints(unittest.TestCase):
 
         self.assertNotIn("shelves", scoped["books"][0])
         fake_client.get_book_shelf_mapping.assert_not_called()
+
+    def test_grimmory_global_sync_shelf_excluded_only_for_inheriting_readers(self):
+        """The admin's global sync shelf name must not hide a regular reader's own
+        Grimmory shelf of the same name (#684)."""
+        from src.api import kosync_server
+        from src.utils.user_config import _ALLOW_GLOBAL_FALLBACK_KEY
+
+        def excludes_for(fallback_allowed):
+            fake_client = MagicMock()
+            fake_client.is_configured.return_value = True
+            fake_client.get_book_shelf_mapping.return_value = {}
+            credentials = {"DEVICE_SYNC_COLLECTIONS": "all", "BOOKLORE_SHELF_NAME": "Mine",
+                           _ALLOW_GLOBAL_FALLBACK_KEY: fallback_allowed}
+            with patch.dict(os.environ, {"BOOKLORE_SHELF_NAME": "Reading"}, clear=False), \
+                    patch.dict(kosync_server._booklore_shelf_mapping_cache, clear=True), \
+                    patch.object(kosync_server, "_booklore_credentials_for_manifest", return_value=credentials), \
+                    patch.object(kosync_server, "BookloreClient", return_value=fake_client):
+                kosync_server._build_booklore_shelf_mapping(42)
+            return fake_client.get_book_shelf_mapping.call_args.kwargs["excludes"]
+
+        self.assertEqual(excludes_for(False), ["Mine"])
+        self.assertEqual(excludes_for(True), ["Mine", "Reading"])
 
     def test_device_sync_manifest_uses_hardcover_lists_for_user_collections(self):
         from src.api import kosync_server
@@ -2841,6 +2924,21 @@ class TestKosyncEndpoints(unittest.TestCase):
         )
         data = get_response.get_json()
         self.assertAlmostEqual(data['percentage'], 0.50)
+
+    def test_furthest_wins_accepts_lower_percentage_that_is_forward_in_the_text(self):
+        """Readers use different percentage scales; text order decides when it can."""
+        self.client.put('/syncs/progress', headers=self.auth_headers, json={
+            'document': 'q' * 32, 'percentage': 0.8811, 'progress': '/body/p[28]/text().1100',
+            'device': 'Kindle', 'device_id': 'K1'})
+        from src.api import kosync_server
+        with patch.object(kosync_server, '_put_not_behind_in_text', return_value=True) as order:
+            response = self.client.put('/syncs/progress', headers=self.auth_headers, json={
+                'document': 'q' * 32, 'percentage': 0.8803, 'progress': '/body/p[28]/text().1197',
+                'device': 'Readest', 'device_id': 'R1'})
+        self.assertEqual(response.status_code, 200)
+        order.assert_called()
+        data = self.client.get('/syncs/progress/' + 'q' * 32, headers=self.auth_headers).get_json()
+        self.assertEqual(data['progress'], '/body/p[28]/text().1197')
 
     def test_furthest_wins_allows_equal(self):
         """Test that equal progress values are accepted (not rejected as backwards)."""
@@ -3895,7 +3993,7 @@ class TestKosyncEndpoints(unittest.TestCase):
             db.unlink()
             missing = kosync_server._scope_manifest_to_user(manifest, admin_id)
             # A bridge DB error leaves items as they came instead of failing the request.
-            with patch.object(svc, "get_calibre_book_id", side_effect=RuntimeError("db down")):
+            with patch.object(svc, "get_calibre_book_ids", side_effect=RuntimeError("db down")):
                 broken = kosync_server._scope_manifest_to_user(
                     {**manifest, "books": [dict(manifest["books"][0], shelves=["Favourites", "Next"])]},
                     admin_id,
@@ -3904,6 +4002,84 @@ class TestKosyncEndpoints(unittest.TestCase):
         self.assertEqual(missing["books"][0]["shelves"], ["Favourites", "Next"])
         self.assertEqual(missing["revision"], before["revision"])
         self.assertEqual(broken["books"][0]["shelves"], ["Favourites", "Next"])
+
+    def _collections_book(self, svc, admin_id):
+        """A CWA book (Calibre id 1) linked to a second device hash."""
+        svc.save_book(Book(abs_id="col-cwa", abs_title="CWA", ebook_filename="cwa.epub",
+                           ebook_source="CWA", ebook_source_id="1", kosync_doc_id="A" * 32,
+                           status="active", user_id=admin_id))
+        svc.ensure_linked_kosync_document("b" * 32, "col-cwa")
+
+    def test_device_collections_endpoint_keys_by_hash_and_uuid(self):
+        from src import web_server
+
+        library, _ = self._calibre_library()
+        svc = web_server.database_service
+        self._collections_book(svc, svc._default_user_id())
+        with self._calibre_env(library, DEVICE_SYNC_CALIBRE_COLLECTION_PREFIX="Cal: "):
+            response = self.client.get("/koreader/device-sync/collections", headers=self.auth_headers)
+        self.assertEqual(response.status_code, 200)
+        body = response.get_json()
+        shelves = ["Cal: Favourites", "Cal: Next"]
+        self.assertEqual(body, {
+            "source": "calibre",
+            "by_abs_id": {"col-cwa": shelves},
+            "by_hash": {"a" * 32: shelves, "b" * 32: shelves},
+            "by_uuid": {"uuid-one": shelves},
+        })
+
+    def test_device_collections_endpoint_source_off_is_empty(self):
+        library, _ = self._calibre_library()
+        with self._calibre_env(library, DEVICE_SYNC_COLLECTION_SOURCE="off"):
+            response = self.client.get("/device-sync/collections", headers=self.auth_headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json(), {"source": "off", "by_abs_id": {}, "by_hash": {}, "by_uuid": {}})
+
+    def test_device_collections_endpoint_isolated_for_regular_user(self):
+        from src.api import kosync_server
+        from src import web_server
+
+        library, _ = self._calibre_library()
+        svc = web_server.database_service
+        self._collections_book(svc, svc._default_user_id())
+        member = svc.create_user(f"col_reader_{time.time_ns()}", "pw", role="user")
+        with self._calibre_env(library), patch.object(
+                kosync_server, "_authenticate_kosync_limited", return_value=(True, member.id, False)):
+            response = self.client.get("/koreader/device-sync/collections", headers=self.auth_headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()["by_abs_id"], {})
+        self.assertEqual(response.get_json()["by_hash"], {})
+        self.assertEqual(response.get_json()["by_uuid"], {})
+
+    def test_device_collections_endpoint_503_when_calibre_unreadable(self):
+        library, db = self._calibre_library()
+        db.unlink()
+        with self._calibre_env(library):
+            response = self.client.get("/koreader/device-sync/collections", headers=self.auth_headers)
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.get_json(), {"error": "Collections unavailable"})
+
+    def test_device_collections_endpoint_other_sources_have_no_uuids(self):
+        from src.api import kosync_server
+        from src import web_server
+
+        svc = web_server.database_service
+        self._collections_book(svc, svc._default_user_id())
+        with patch.dict(os.environ, {"DEVICE_SYNC_COLLECTION_SOURCE": "grimmory", "DEVICE_SYNC_COLLECTIONS": "shelves"}), \
+                patch.object(kosync_server, "_build_booklore_shelf_mapping", return_value={"1": ["Shelf"]}), \
+                patch.object(kosync_server, "_is_booklore_manifest_book", return_value=True):
+            response = self.client.get("/koreader/device-sync/collections", headers=self.auth_headers)
+        self.assertEqual(response.status_code, 200)
+        body = response.get_json()
+        self.assertEqual(body["source"], "grimmory")
+        self.assertEqual(body["by_hash"], {"a" * 32: ["Shelf"], "b" * 32: ["Shelf"]})
+        self.assertEqual(body["by_uuid"], {})
+
+        with patch.dict(os.environ, {"DEVICE_SYNC_COLLECTION_SOURCE": "grimmory", "DEVICE_SYNC_COLLECTIONS": "shelves"}), \
+                patch.object(kosync_server, "_build_booklore_shelf_mapping", return_value=None):
+            response = self.client.get("/koreader/device-sync/collections", headers=self.auth_headers)
+        self.assertEqual(response.status_code, 503)
+
 
 class TestKosyncAuthStubs(unittest.TestCase):
     """Security regression: the KOReader login/create stubs must not disclose

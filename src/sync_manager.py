@@ -2,6 +2,7 @@ import glob
 import logging
 import math
 import os
+import tempfile
 import threading
 import time
 import traceback
@@ -124,6 +125,8 @@ _COMPLETION_PROPAGATION_EXCLUDED_CLIENTS: frozenset[str] = frozenset({
     "Goodreads",
     "Fable",
     "ABSEbook",
+    # A Kindle position is a passage in the document; there is no verified "end" to write.
+    "Kindle",
 })
 
 # A write-only tracker post that fails (no match, no usable edition, book missing
@@ -304,6 +307,7 @@ class SyncManager:
         # (user_id, abs_id) -> monotonic time of the last attempt to fill a KoSync
         # follower; an attempt that never completes is not retried for the cooldown.
         self._follower_init_attempts: dict[tuple[int | None, str], float] = {}
+        self._follower_init_marks: dict[tuple[int | None, str], dict[str, str]] = {}
         self._follower_init_lock = threading.Lock()
         # One follow-up timer per user/book; both trackers are evaluated by the
         # targeted cycle, so matching deadlines must not launch duplicate cycles.
@@ -594,12 +598,18 @@ class SyncManager:
                     if success:
                         try:
                             from src.services.write_tracker import record_write
-                            record_write('ABS', item_id)
+                            record_write('ABS', item_id, pct=1.0)
                         except ImportError:
                             pass
+                        abs_done_state = {'pct': 1.0}
+                        dur = getattr(book, 'duration', None)
+                        if dur is not None and dur > 0:
+                            abs_done_state['ts'] = float(dur)
+                        self._persist_state_snapshot(book, client_name, abs_done_state, current_time)
                         logger.info(f"🏁 '{abs_id}' '{title_snip}' completion propagated to '{client_name}'")
                     else:
                         logger.warning(f"⚠️ Completion propagation failed for '{client_name}': mark_finished returned False")
+                        failed[client_name] = SyncResult(None, False)
                 else:
                     request = UpdateProgressRequest(
                         LocatorResult(percentage=1.0), "Book finished", previous_location=None,
@@ -623,8 +633,7 @@ class SyncManager:
                         failed[client_name] = SyncResult(None, False)
             except Exception as e:
                 logger.warning(f"⚠️ Completion propagation failed for '{client_name}': {e}", exc_info=True)
-                if client_name.lower() != 'abs':
-                    failed[client_name] = SyncResult(None, False)
+                failed[client_name] = SyncResult(None, False)
         return failed
 
     def _should_initialize_followers(self, config: dict, abs_id: str, title_snip: str) -> bool:
@@ -633,7 +642,8 @@ class SyncManager:
         Each attempt is recorded up front and cleared only by a completed write, so
         a failure or an attempt that cannot produce a position (no locator, no
         text, an unresolvable XPath) waits out the cooldown instead of repeating
-        every cycle.
+        every cycle. A follower that is new or whose own placeholder changed since the
+        attempt is retried; one missing from this cycle changes nothing.
         """
         if not any(state.follower_only for state in config.values()):
             return False
@@ -642,9 +652,13 @@ class SyncManager:
             return False
         key = (get_current_user_id(), abs_id)
         now = time.monotonic()
+        marks = {name: repr(sorted((k, repr(v)) for k, v in state.current.items()))
+                 for name, state in config.items() if state.follower_only}
         with self._follower_init_lock:
             last = self._follower_init_attempts.get(key)
-            if last is not None and now - last < _FOLLOWER_INIT_COOLDOWN_SECONDS:
+            seen = self._follower_init_marks.get(key)
+            changed = seen is not None and any(seen.get(name) != mark for name, mark in marks.items())
+            if last is not None and now - last < _FOLLOWER_INIT_COOLDOWN_SECONDS and not changed:
                 get_persistent_condition_logger().warn(
                     logger, f"follower-init:{key[0]}:{abs_id}",
                     "'%s' '%s' A previous attempt to fill a client with no position did not complete; "
@@ -653,6 +667,7 @@ class SyncManager:
                 )
                 return False
             self._follower_init_attempts[key] = now
+            self._follower_init_marks[key] = {**(seen or {}), **marks}
         return True
 
     def _finish_follower_init(self, book: Book, results: dict, abs_id: str, title_snip: str) -> None:
@@ -680,6 +695,7 @@ class SyncManager:
         if written:
             with self._follower_init_lock:
                 self._follower_init_attempts.pop(key, None)
+                self._follower_init_marks.pop(key, None)
             get_persistent_condition_logger().resolve(
                 logger, f"follower-init:{key[0]}:{abs_id}",
                 f"'{abs_id}' '{title_snip}' Client with no position filled",
@@ -1984,52 +2000,161 @@ class SyncManager:
         except Exception as e:
             logger.error(f"❌ Error cleaning up stale jobs: {e}", exc_info=True)
 
+    @staticmethod
+    def _dir_size_bytes(directory: Path) -> int:
+        total = 0
+        try:
+            for root, _dirs, files in os.walk(directory):
+                for fname in files:
+                    fpath = Path(root) / fname
+                    try:
+                        if not fpath.is_symlink():
+                            total += fpath.stat().st_size
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        return total
+
     def cleanup_cache(self):
-        """Delete files from ebook cache that are not referenced in the DB."""
-        if not self.epub_cache_dir.exists():
+        """Delete files from ebook cache and audio cache that are not referenced in the DB."""
+        epub_exists = bool(getattr(self, "epub_cache_dir", None) and self.epub_cache_dir.exists())
+        audio_cache_dir = Path(self.data_dir) / "audio_cache" if getattr(self, "data_dir", None) else None
+        audio_exists = bool(audio_cache_dir and audio_cache_dir.exists())
+        if not epub_exists and not audio_exists:
             return
 
         logger.info("🧹 Starting ebook cache cleanup...")
         
         try:
-            # 1. Collect all valid filenames from DB
-            valid_filenames = set()
-            
-            # From Active Books
-            books = self.database_service.get_all_books()
-            for book in books:
-                if book.ebook_filename:
-                    valid_filenames.add(book.ebook_filename)
-                if book.original_ebook_filename:
-                    valid_filenames.add(book.original_ebook_filename)
-            
-            # From Pending Suggestions (covers auto-discovery matches)
-            suggestions = self.database_service.get_all_pending_suggestions(all_users=True)
-            for suggestion in suggestions:
-                # matches property automatically parses the JSON
-                for match in suggestion.matches:
-                    if match.get('filename'):
-                        valid_filenames.add(match['filename'])
-
-            # 2. Iterate cache and delete orphans
             deleted_count = 0
             reclaimed_bytes = 0
-            
-            for file_path in self.epub_cache_dir.iterdir():
-                # Only check files, and ensure we don't delete if it's in our valid list
-                if file_path.is_file() and file_path.name not in valid_filenames:
+
+            if epub_exists:
+                # 1. Collect all valid filenames from DB
+                valid_filenames = set()
+
+                # From Active Books
+                books = self.database_service.get_all_books()
+                for book in books:
+                    if book.ebook_filename:
+                        valid_filenames.add(book.ebook_filename)
+                    if book.original_ebook_filename:
+                        valid_filenames.add(book.original_ebook_filename)
+
+                # From Pending Suggestions (covers auto-discovery matches)
+                suggestions = self.database_service.get_all_pending_suggestions(all_users=True)
+                for suggestion in suggestions:
+                    # matches property automatically parses the JSON
+                    for match in suggestion.matches:
+                        if match.get('filename'):
+                            valid_filenames.add(match['filename'])
+
+                # 2. Iterate cache and delete orphans
+                for file_path in self.epub_cache_dir.iterdir():
+                    # Only check files, and ensure we don't delete if it's in our valid list
+                    if file_path.is_file() and file_path.name not in valid_filenames:
+                        try:
+                            st = file_path.stat()
+                            if (
+                                file_path.name.startswith(".tmp_epub_")
+                                and file_path.name.endswith(".tmp")
+                                and (time.time() - st.st_mtime) < 3600
+                            ):
+                                continue
+                            # An ABS download is not named after the book until its job stores it.
+                            if (
+                                file_path.name.endswith(("_direct.epub", "_abs_search.epub"))
+                                and (time.time() - st.st_mtime) < 86400
+                            ):
+                                continue
+                            size = st.st_size
+                            file_path.unlink()
+                            deleted_count += 1
+                            reclaimed_bytes += size
+                            logger.debug(f"   🗑️ Deleted orphaned cache file: {file_path.name}")
+                        except Exception as e:
+                            logger.warning(f"   ⚠️ Failed to delete {file_path.name}: {e}", exc_info=True)
+
+            # 3. Also prune audio_cache source_tracks for already-aligned books and orphaned book dirs
+            if audio_exists:
+                from src.services.audio_cache_ownership import (
+                    TOMBSTONE_PREFIX,
+                    book_cache_in_use,
+                    cache_dir_spellings,
+                    remove_owned,
+                )
+                # Refresh books/jobs right before audio_cache sweep to narrow TOCTOU window
+                fresh_books = self.database_service.get_all_books()
+                books_by_spelling = {}
+                for b in fresh_books:
+                    for spelling in cache_dir_spellings(b.abs_id):
+                        books_by_spelling.setdefault(spelling, []).append(b)
+                pending_job_spellings = set()
+                jobs_loaded = True
+                if hasattr(self.database_service, "get_all_jobs"):
                     try:
-                        size = file_path.stat().st_size
-                        file_path.unlink()
-                        deleted_count += 1
-                        reclaimed_bytes += size
-                        logger.debug(f"   🗑️ Deleted orphaned cache file: {file_path.name}")
+                        for job in self.database_service.get_all_jobs() or []:
+                            if not getattr(job, "abs_id", None):
+                                continue
+                            progress = getattr(job, "progress", 0.0)
+                            lease_id = getattr(job, "lease_id", None)
+                            try:
+                                is_incomplete = progress is None or float(progress) < 1.0
+                            except (TypeError, ValueError):
+                                is_incomplete = True
+                            if lease_id or is_incomplete:
+                                pending_job_spellings.update(cache_dir_spellings(job.abs_id))
                     except Exception as e:
-                        logger.warning(f"   ⚠️ Failed to delete {file_path.name}: {e}", exc_info=True)
-            
+                        jobs_loaded = False
+                        logger.warning(f"   ⚠️ Skipping audio_cache cleanup: failed to load pending jobs ({e})", exc_info=True)
+                if jobs_loaded:
+                    for entry in audio_cache_dir.iterdir():
+                        if not entry.is_dir() or entry.is_symlink():
+                            continue
+                        if entry.name.startswith(TOMBSTONE_PREFIX):
+                            continue
+                        matched_books = books_by_spelling.get(entry.name) or []
+                        if len(matched_books) > 1:
+                            # Ambiguous normalized spelling shared by multiple books — never delete
+                            continue
+                        book_obj = matched_books[0] if len(matched_books) == 1 else None
+                        if book_obj is None:
+                            if entry.name in pending_job_spellings or book_cache_in_use(entry.name):
+                                continue
+                            # Re-check DB right before deleting an unowned directory
+                            if hasattr(self.database_service, "get_book"):
+                                try:
+                                    live_book = self.database_service.get_book(entry.name)
+                                    if live_book is not None and isinstance(getattr(live_book, "abs_id", None), str):
+                                        continue
+                                except Exception:
+                                    continue
+                            try:
+                                dir_bytes = self._dir_size_bytes(entry)
+                                if remove_owned(entry, audio_cache_dir, direct_child=True, book_id=entry.name):
+                                    deleted_count += 1
+                                    reclaimed_bytes += dir_bytes
+                                    logger.debug(f"   🗑️ Deleted orphaned audio_cache dir: {entry.name}")
+                            except Exception as e:
+                                logger.warning(f"   ⚠️ Failed to delete orphaned audio_cache dir {entry.name}: {e}", exc_info=True)
+                        elif getattr(book_obj, "status", None) == "active":
+                            if book_cache_in_use(book_obj.abs_id) or entry.name in pending_job_spellings:
+                                continue
+                            src_tracks = entry / "source_tracks"
+                            if src_tracks.is_dir() and not src_tracks.is_symlink():
+                                try:
+                                    dir_bytes = self._dir_size_bytes(src_tracks)
+                                    if remove_owned(src_tracks, audio_cache_dir, book_id=book_obj.abs_id):
+                                        deleted_count += 1
+                                        reclaimed_bytes += dir_bytes
+                                        logger.debug(f"   🗑️ Pruned source_tracks for active book: {entry.name}")
+                                except Exception as e:
+                                    logger.warning(f"   ⚠️ Failed to prune source_tracks for {entry.name}: {e}", exc_info=True)
+
             if deleted_count > 0:
                 mb = reclaimed_bytes / (1024 * 1024)
-                logger.info(f"✨ Cache cleanup complete: Removed {deleted_count} files ({mb:.2f} MB)")
+                logger.info(f"✨ Cache cleanup complete: Removed {deleted_count} item(s) ({mb:.2f} MB)")
             else:
                 logger.info("✨ Cache is clean (no orphaned files found)")
                 
@@ -2245,7 +2370,7 @@ class SyncManager:
             )
 
     def _fetch_states_parallel(self, book, prev_states_by_client, title_snip, bulk_states_per_client=None, clients_to_use=None,
-                               executor=None):
+                               executor=None, failed_reads=None):
         """Fetch states from specified clients (or all if not specified) in parallel.
 
         `executor` is the sync cycle's shared pool; without it, one is created for this call.
@@ -2284,19 +2409,30 @@ class SyncManager:
                     )
                 try:
                     state = future.result()
+                    prev_state = prev_states_by_client.get(client_name.lower())
                     if state is not None:
                         # Stamp the previously persisted service timestamp so the
                         # freshness guards can ask "does the service itself say the
                         # position changed since we last saved it?" — a same-clock
                         # comparison, immune to cross-service clock skew. Private
                         # key: excluded from locator_json persistence.
-                        prev_state = prev_states_by_client.get(client_name.lower())
                         state.current['_service_prev_updated_at'] = getattr(
                             prev_state, 'service_updated_at', None
                         )
                         self._persist_corrected_duration(book, state)
                         config[client_name] = state
+                    elif (
+                        failed_reads is not None
+                        and prev_state is not None
+                        and prev_state.percentage is not None
+                        and float(prev_state.percentage) > 0.0
+                    ):
+                        # Previously synced client returned None (e.g. HTTP 5xx/timeout) —
+                        # distinguish from genuinely unstarted books (no prior progress).
+                        failed_reads.add(client_name)
                 except Exception as e:
+                    if failed_reads is not None:
+                        failed_reads.add(client_name)
                     logger.warning(f"⚠️ '{client_name}' state fetch failed: {e}", exc_info=True)
 
         return config
@@ -2388,8 +2524,7 @@ class SyncManager:
             return None
 
         try:
-            with open(cached_path, "wb") as f:
-                f.write(content)
+            self._write_bytes_atomic(cached_path, content)
         except Exception as e:
             logger.warning(
                 "⚠️ Failed to write cached EPUB for '%s': %s",
@@ -2401,6 +2536,33 @@ class SyncManager:
 
         logger.info(f"✅ Downloaded EPUB to cache: '{cached_path}'")
         return cached_path
+
+    @staticmethod
+    def _write_bytes_atomic(target_path, content: bytes) -> None:
+        """Write bytes to a sibling temporary file and atomically replace target_path."""
+        target = os.fspath(target_path)
+        target_dir = os.path.dirname(os.path.abspath(target))
+        os.makedirs(target_dir, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(dir=target_dir, prefix=".tmp_epub_", suffix=".tmp")
+        try:
+            f = os.fdopen(fd, "wb")
+            fd = None
+            with f:
+                f.write(content)
+                f.flush()
+            os.chmod(tmp_path, 0o644)
+            os.replace(tmp_path, target)
+        except BaseException:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
 
     def _resolve_local_epub_uncached(self, ebook_filename):
         """
@@ -2472,20 +2634,22 @@ class SyncManager:
         # Note: We use hasattr to prevent crashes if BookloreClient wasn't updated with these methods yet
         booklore_client = self.active_booklore_client
         if hasattr(booklore_client, 'is_configured') and booklore_client.is_configured():
-            book = booklore_client.find_book_by_filename(ebook_filename)
-            if book:
-                logger.info(f"⚡ Downloading EPUB from Grimmory: {sanitize_log_data(ebook_filename)}")
-                if hasattr(booklore_client, 'download_book'):
-                    content = booklore_client.download_book(book['id'])
-                    if content:
-                        with open(cached_path, 'wb') as f:
-                            f.write(content)
-                        logger.info(f"✅ Downloaded EPUB to cache: '{cached_path}'")
-                        return cached_path
-                    else:
-                        logger.error(f"❌ Failed to download EPUB content from Grimmory")
-            else:
-                logger.error(f"❌ EPUB not found in Grimmory: {sanitize_log_data(ebook_filename)}")
+            try:
+                book = booklore_client.find_book_by_filename(ebook_filename)
+                if book:
+                    logger.info(f"⚡ Downloading EPUB from Grimmory: {sanitize_log_data(ebook_filename)}")
+                    if hasattr(booklore_client, 'download_book'):
+                        content = booklore_client.download_book(book['id'])
+                        if content:
+                            self._write_bytes_atomic(cached_path, content)
+                            logger.info(f"✅ Downloaded EPUB to cache: '{cached_path}'")
+                            return cached_path
+                        else:
+                            logger.error(f"❌ Failed to download EPUB content from Grimmory")
+                else:
+                    logger.error(f"❌ EPUB not found in Grimmory: {sanitize_log_data(ebook_filename)}")
+            except Exception as e:
+                logger.warning(f"⚠️ Grimmory EPUB download failed: {e}", exc_info=True)
 
         # Try to download from BookOrbit API (library-hosted; mirrors Grimmory).
         # Lets a BookOrbit-sourced book hydrate when the shared /books volume
@@ -2504,8 +2668,7 @@ class SyncManager:
                     logger.info(f"⚡ Downloading EPUB from BookOrbit: {sanitize_log_data(ebook_filename)}")
                     content = bookorbit_client.download_book(bo_book.get('id'))
                     if content:
-                        with open(cached_path, 'wb') as f:
-                            f.write(content)
+                        self._write_bytes_atomic(cached_path, content)
                         logger.info(f"✅ Downloaded EPUB to cache: '{cached_path}'")
                         return cached_path
                     logger.error("❌ Failed to download EPUB content from BookOrbit")
@@ -2525,8 +2688,7 @@ class SyncManager:
                     logger.info("Downloading EPUB from Kavita: %s", sanitize_log_data(ebook_filename))
                     content = kavita_client.download_book(kavita_book.get('id'))
                     if content:
-                        with open(cached_path, 'wb') as f:
-                            f.write(content)
+                        self._write_bytes_atomic(cached_path, content)
                         logger.info("Downloaded Kavita EPUB to cache: '%s'", cached_path)
                         return cached_path
             except Exception as e:
@@ -2912,6 +3074,8 @@ class SyncManager:
             # Dismiss existing pending suggestions for books now >70% complete
             existing_suggestions = self.database_service.get_all_pending_suggestions(user_id=owner_id)
             for suggestion in existing_suggestions:
+                if getattr(suggestion, 'origin', None) in ('shelf_watch', 'reading_watch'):
+                    continue
                 item_data = abs_progress_map.get(suggestion.source_id)
                 if not item_data:
                     continue
@@ -3231,7 +3395,7 @@ class SyncManager:
         )
         from src.services import map_quality
         diagnostics = {}
-        overlap = map_quality.transcript_text_overlap(
+        overlap = map_quality.cjk_aware_text_overlap(
             transcript_text, ebook_text, diagnostics=diagnostics,
         )
         if diagnostics.get("sampled", 0) <= 0 or overlap < 0.25:
@@ -3757,6 +3921,9 @@ class SyncManager:
             epub_path = library_service.acquire_ebook(item_details, book)
 
         # Fallback to legacy logic (Local Filesystem / Cache / Grimmory Classic)
+        if (not epub_path and book.sync_mode == "ebook_only" and getattr(book, "ebook_source_file_id", None) is not None
+                and normalize_ebook_source(book.ebook_source) == "ABS"):
+            return None
         if not epub_path:
             epub_path = self._get_local_epub(book.ebook_filename)
 
@@ -4183,7 +4350,15 @@ class SyncManager:
             # this text. With SMIL_SKIP_CTC on, timings with no slips are the map, so
             # neither CTC pass runs; CTC would spend hours of CPU deriving the same timings.
             # It only chooses between the SMIL timings and CTC, so without CTC it changes nothing.
-            smil_first = AlignmentService.ctc_enabled() and AlignmentService.smil_skip_ctc_enabled()
+            ctc_text_ok = True
+            if not direct_aligned and self.alignment_service and AlignmentService.ctc_enabled():
+                ctc_text_ok = bool(self.alignment_service.ctc_supports_text(book_text))
+                if not ctc_text_ok:
+                    logger.info(
+                        "⚙️ CTC: skipping CTC pre-pass for '%s' — selected model (%s) does not support this book's script",
+                        abs_id, AlignmentService.ctc_model(),
+                    )
+            smil_first = AlignmentService.ctc_enabled() and ctc_text_ok and AlignmentService.smil_skip_ctc_enabled()
             smil_trusted = False
             if smil_first and not verified_smil_clock and not direct_aligned and hasattr(self.transcriber, 'transcribe_from_smil'):
                 raw_transcript = self.transcriber.transcribe_from_smil(
@@ -4200,7 +4375,7 @@ class SyncManager:
             # ebook text — no transcript. Preferred when enabled; falls back to
             # SMIL/Whisper on any failure, or when the audio is not fully local (CTC
             # needs local files to decode).
-            if not direct_aligned and not smil_trusted and AlignmentService.ctc_enabled():
+            if not direct_aligned and not smil_trusted and AlignmentService.ctc_enabled() and ctc_text_ok:
                 try:
                     ctc_local_paths = ctc_local_paths or self._ctc_local_audio_paths(audio_adapter, audio_source_id, abs_id)
                     if ctc_local_paths:
@@ -4306,7 +4481,7 @@ class SyncManager:
                 # long book. Now that transcription built a lexical map, reuse it as chunk
                 # boundaries to upgrade to CTC (issue #426) — new long books get CTC on
                 # first mapping (not only via a manual Remap), regardless of Storyteller.
-                if success and not smil_trusted and AlignmentService.ctc_enabled():
+                if success and not smil_trusted and AlignmentService.ctc_enabled() and ctc_text_ok:
                     upgrade_paths = ctc_local_paths
                     if not (upgrade_paths and all(os.path.exists(p) for p in upgrade_paths)):
                         upgrade_paths = self._ctc_local_audio_paths(audio_adapter, audio_source_id, abs_id)
@@ -4751,7 +4926,7 @@ class SyncManager:
         except Exception as e:
             logger.warning(f"⚠️ '{getattr(book, 'abs_id', '?')}' {client_key} cooldown handler failed: {e}", exc_info=True)
 
-    def _determine_leader(self, config, book, abs_id, title_snip):
+    def _determine_leader(self, config, book, abs_id, title_snip, *, allow_echo_fallback=False):
         """
         Determines which client should be the leader based on:
         1. Most recent change (delta > threshold)
@@ -4919,7 +5094,8 @@ class SyncManager:
             # text position through the audio timeline and rewound the reader (#416).
             # When nothing has genuinely moved and every candidate lands on the same
             # point of the normalized timeline, there is no disagreement to resolve.
-            if not clients_with_delta and normalized_positions and len(normalized_positions) > 1:
+            if (not allow_echo_fallback and not clients_with_delta
+                    and normalized_positions and len(normalized_positions) > 1):
                 candidate_ts = [
                     ts for name, ts in normalized_positions.items()
                     if name in vals and ts is not None
@@ -5138,11 +5314,15 @@ class SyncManager:
                         )
                     candidates = genuine_candidates
                 else:
+                    if not allow_echo_fallback:
+                        logger.info(
+                            f"🪞 '{abs_id}' '{title_snip}' No leader: every candidate holds "
+                            f"BookBridge's own write-back, not user movement - nothing to sync"
+                        )
+                        return None, None
                     logger.info(
-                        f"🪞 '{abs_id}' '{title_snip}' No leader: every candidate holds "
-                        f"BookBridge's own write-back, not user movement - nothing to sync"
+                        f"🪞 '{abs_id}' '{title_snip}' Using an echoed peer only to initialize the sent Kindle"
                     )
-                    return None, None
             
             # For cross-format sync (audiobook vs ebook), use normalized timestamps
             if normalized_positions and len(normalized_positions) > 1:
@@ -5517,7 +5697,7 @@ class SyncManager:
         logger.info("⏸️ Skipping sync for user %s: account is disabled or deleted", user_id)
         return False
 
-    def sync_cycle(self, target_abs_id=None, user_id=None, sessions_only: bool = False):
+    def sync_cycle(self, target_abs_id=None, user_id=None, sessions_only: bool = False, wait_for_lock: bool = False):
         """
         Run a sync cycle.
 
@@ -5559,17 +5739,22 @@ class SyncManager:
         try:
             # Prevent race condition: If daemon is running, skip. If Instant Sync, wait.
             acquired = False
-            if target_abs_id:
-                 # Instant Sync: Block and wait for lock (up to 10s)
+            if target_abs_id or wait_for_lock:
+                 # Instant Sync waits up to 10s (a timeout is queued); a reconnect catch-up has
+                 # no queue entry, so it waits out a long cycle instead of being dropped.
                  lock_wait_t0 = time.monotonic()
-                 acquired = self._sync_lock.acquire(timeout=10)
+                 acquired = self._sync_lock.acquire(timeout=10 if target_abs_id else 900)
                  lock_wait = time.monotonic() - lock_wait_t0
                  if not acquired:
-                     self._queue_pending_sync(target_abs_id, user_id=user_id)
-                     logger.warning(f"⚠️ Sync lock timeout for '{target_abs_id}' after {lock_wait:.1f}s - queued follow-up sync")
+                     if target_abs_id:
+                         self._queue_pending_sync(target_abs_id, user_id=user_id)
+                         logger.warning(f"⚠️ Sync lock timeout for '{target_abs_id}' after {lock_wait:.1f}s - queued follow-up sync")
+                     else:
+                         logger.warning(f"⚠️ Sync lock timeout for catch-up sync after {lock_wait:.1f}s")
                      return
                  if lock_wait > 1.0:
-                     logger.info(f"⏳ Instant sync for '{target_abs_id}' waited {lock_wait:.1f}s for the sync lock")
+                     label = f"Instant sync for '{target_abs_id}'" if target_abs_id else "Catch-up sync"
+                     logger.info(f"⏳ {label} waited {lock_wait:.1f}s for the sync lock")
             else:
                  # Daemon: Non-blocking attempt
                  acquired = self._sync_lock.acquire(blocking=False)
@@ -5660,7 +5845,7 @@ class SyncManager:
                 logger.warning("Skipping user %s (client build failed): %s", getattr(user, "id", None), e, exc_info=True)
         return eligible
 
-    def run_sync_for_all_users(self, target_abs_id=None):
+    def run_sync_for_all_users(self, target_abs_id=None, wait_for_lock: bool = False):
         """Run a sync cycle for every eligible user (shared catalog, per-user
         progress/clients). Falls back to one default cycle when multi-user isn't
         available, preserving single-user behavior."""
@@ -5668,11 +5853,11 @@ class SyncManager:
         if users is None:
             return
         if not users:
-            self.sync_cycle(target_abs_id=target_abs_id)
+            self.sync_cycle(target_abs_id=target_abs_id, wait_for_lock=wait_for_lock)
             return
         for user in users:
             try:
-                self.sync_cycle(target_abs_id=target_abs_id, user_id=user.id)
+                self.sync_cycle(target_abs_id=target_abs_id, user_id=user.id, wait_for_lock=wait_for_lock)
             except Exception as e:
                 logger.error("Sync cycle failed for user %s: %s", getattr(user, "id", None), e, exc_info=True)
 
@@ -6058,8 +6243,10 @@ class SyncManager:
                     logger.debug(f"'{abs_id}' '{title_snip}' Ebook-only mode - using clients: {list(active_clients.keys())}")
 
                 # Build config using active_clients - parallel fetch
+                failed_reads: set[str] = set()
                 config = self._fetch_states_parallel(
-                    book, prev_states_by_client, title_snip, book_bulk_states, active_clients, executor=state_fetch_pool
+                    book, prev_states_by_client, title_snip, book_bulk_states, active_clients,
+                    executor=state_fetch_pool, failed_reads=failed_reads,
                 )
 
                 # Filtered config now only contains non-None states
@@ -6083,28 +6270,12 @@ class SyncManager:
                 decision_config = {k: v for k, v in config.items() if not v.follower_only}
                 if not decision_config:
                     continue
+                sent_kindle_waiting = any(
+                    name == 'Kindle' and state.follower_only and state.current.get('kindle_sent')
+                    for name, state in config.items()
+                )
                 init_followers_only = False
-
-                # Write-only trackers are driven by an idle cooldown rather than the
-                # per-cycle dispatch. Evaluate them for every active book each cycle
-                # (including idle books that early-skip below) so the trailing-edge post
-                # can fire.
-                tracker_followup = bool(target_abs_id) or any(
-                    self._state_percentage_delta(state) > 0
-                    for state in decision_config.values()
-                )
-                self._handle_storygraph_cooldown(
-                    book, decision_config, time.time(), schedule_followup=tracker_followup
-                )
-                self._handle_hardcover_cooldown(
-                    book, decision_config, time.time(), schedule_followup=tracker_followup
-                )
-                self._handle_goodreads_cooldown(
-                    book, decision_config, time.time(), schedule_followup=tracker_followup
-                )
-                self._handle_fable_cooldown(
-                    book, decision_config, time.time(), schedule_followup=tracker_followup
-                )
+                kindle_fill_only = False
 
                 # The primary may be offline while companions or ebook readers are available.
                 if not (hasattr(book, 'sync_mode') and book.sync_mode == 'ebook_only'):
@@ -6210,6 +6381,36 @@ class SyncManager:
                     self._has_significant_delta(k, decision_config, book) 
                     for k in decision_config.keys()
                 )
+                kindle_fill_only = (
+                    sent_kindle_waiting and not any_significant_delta
+                    and not page_delta_triggered and not char_delta_triggered
+                )
+                if kindle_fill_only and not self._should_initialize_followers(config, abs_id, title_snip):
+                    # The first open is not reader movement: it must not resolve other apps' discrepancies.
+                    logger.debug(f"'{abs_id}' '{title_snip}' Kindle first-open fill not due yet; nothing else synced")
+                    continue
+                init_followers_only = kindle_fill_only
+
+                # Write-only trackers are driven by an idle cooldown rather than the
+                # per-cycle dispatch. Evaluate them for every active book each cycle
+                # except the fill-only Kindle bootstrap, which must not fan out writes.
+                if not kindle_fill_only:
+                    tracker_followup = bool(target_abs_id) or any(
+                        self._state_percentage_delta(state) > 0
+                        for state in decision_config.values()
+                    )
+                    self._handle_storygraph_cooldown(
+                        book, decision_config, time.time(), schedule_followup=tracker_followup
+                    )
+                    self._handle_hardcover_cooldown(
+                        book, decision_config, time.time(), schedule_followup=tracker_followup
+                    )
+                    self._handle_goodreads_cooldown(
+                        book, decision_config, time.time(), schedule_followup=tracker_followup
+                    )
+                    self._handle_fable_cooldown(
+                        book, decision_config, time.time(), schedule_followup=tracker_followup
+                    )
 
                 # If nothing changed AND clients are effectively in sync, skip
                 if deltas_zero and not significant_diff:
@@ -6219,8 +6420,9 @@ class SyncManager:
                     # delta, so gating this on movement would mean it only ever
                     # got a status the next time you happened to open it.
                     # only_if_absent makes this a one-time fill, not per-cycle work.
-                    self._maybe_mark_koreader_reading_from_config(book, decision_config, abs_id, title_snip)
-                    if not self._should_initialize_followers(config, abs_id, title_snip):
+                    if not kindle_fill_only:
+                        self._maybe_mark_koreader_reading_from_config(book, decision_config, abs_id, title_snip)
+                    if not init_followers_only and not self._should_initialize_followers(config, abs_id, title_snip):
                         logger.debug(f"'{abs_id}' '{title_snip}' No changes and clients in sync, skipping")
                         continue
                     init_followers_only = True
@@ -6249,6 +6451,7 @@ class SyncManager:
                 force_write_retry = False
                 if (significant_diff and not any_significant_delta and not char_delta_triggered and not page_delta_triggered
                         and not new_client_in_config and not is_instant_target
+                        and not kindle_fill_only
                         and retry_key in self._write_retry_state()):
                     spent = self._write_retry_state()[retry_key]["spent"]
                     if spent < _MAX_WRITE_RETRIES:
@@ -6263,7 +6466,8 @@ class SyncManager:
                             self._write_retry_state()[retry_key].get("failed") or "unknown",
                         )
                 if (significant_diff and not any_significant_delta and not char_delta_triggered and not page_delta_triggered
-                        and not new_client_in_config and not is_instant_target and not force_write_retry):
+                        and not new_client_in_config and not is_instant_target and not force_write_retry
+                        and not kindle_fill_only and not init_followers_only):
                     logger.debug(f"'{abs_id}' '{title_snip}' Discrepancy exists ({max_progress*100:.1f}% vs {min_progress*100:.1f}%) but no recent client activity detected. Waiting for a new read event to determine true leader")
                     continue
                 if (is_instant_target and significant_diff and not any_significant_delta
@@ -6288,7 +6492,8 @@ class SyncManager:
                         delta_str = cfg.value_seconds_formatter(delta) if cfg.value_seconds_formatter else cfg.value_formatter(delta)
                         small_changes.append(f"✋ [{abs_id}] [{title_snip}] {label} delta {delta_str} (Below threshold)")
 
-                if small_changes and not any(cfg.delta >= cfg.threshold for cfg in decision_config.values()):
+                if (small_changes and not any(cfg.delta >= cfg.threshold for cfg in decision_config.values())
+                        and not init_followers_only):
                     # If we have significant discrepancies between clients, we MUST NOT skip,
                     # even if individual deltas are small (e.g. from DB pre-update).
                     if significant_diff:
@@ -6316,10 +6521,13 @@ class SyncManager:
                     logger.info(line)
 
                 # Determine leader
-                leader, leader_pct = self._determine_leader(decision_config, book, abs_id, title_snip)
+                leader, leader_pct = self._determine_leader(
+                    decision_config, book, abs_id, title_snip, allow_echo_fallback=kindle_fill_only
+                )
                 if not leader:
                     continue
-                retry_leader = self._write_retry_state().get(retry_key, {}).get("leader") if force_write_retry else None
+                retry_leader = (self._write_retry_state().get(retry_key, {}).get("leader")
+                                if force_write_retry and not kindle_fill_only else None)
                 if (retry_leader and leader != retry_leader
                         and not self._same_timeline_position(decision_config, leader, retry_leader)):
                     # Idle cycles fall back to furthest-wins; re-pushing from another client
@@ -6555,7 +6763,16 @@ class SyncManager:
                             getattr(client_state, "previous_pct", None)
                             if client_name == "KoSync" else None
                         )
+                        if kindle_fill_only and client_name != "Kindle":
+                            continue
                         if init_followers_only and not is_follower:
+                            continue
+                        if client_name in failed_reads:
+                            logger.warning(
+                                f"⚠️ '{abs_id}' '{title_snip}' Skipping '{client_name}' write — "
+                                f"state read failed this cycle (avoiding blind overwrite without CAS/completion guard)"
+                            )
+                            results[client_name] = SyncResult(None, False)
                             continue
                         if is_follower:
                             # Its state is a placeholder, not a prior read to reuse.
@@ -6698,11 +6915,24 @@ class SyncManager:
                     )
                     continue
 
+                abs_completion_persisted = False
                 if propagating_completion:
                     # A failed 100% write replaced the follower's ordinary write, so it retries like one.
-                    results.update(self._propagate_completion(
-                        book, active_clients, leader, abs_id, title_snip, config,
-                    ))
+                    completion_clients = {
+                        k: v for k, v in active_clients.items() if k not in failed_reads
+                    }
+                    completion_failed = self._propagate_completion(
+                        book, completion_clients, leader, abs_id, title_snip, config,
+                    )
+                    results.update(completion_failed)
+                    # _propagate_completion already persisted ABS pct=1.0 on success; skip
+                    # overwriting it in the post-sync save loop while keeping results intact
+                    # for retry cleanup and sync-marker recording.
+                    abs_completion_persisted = (
+                        "ABS" in completion_clients
+                        and "ABS" not in completion_failed
+                        and leader != "ABS"
+                    )
 
                 # Genuine failures only: a policy no-write is success=True, skipped=True.
                 retry_key = (get_current_user_id(), abs_id)
@@ -6714,7 +6944,7 @@ class SyncManager:
                         f"{name} ({result.error_code})" if result.error_code else name
                         for name, result in results.items() if not result.success
                     ))
-                elif results and self._write_retry_state().pop(retry_key, None) is not None:
+                elif (results or propagating_completion) and self._write_retry_state().pop(retry_key, None) is not None:
                     get_persistent_condition_logger().resolve(
                         logger, f"write-retry:{retry_key[0]}:{abs_id}",
                         "'%s' Follower writes succeeded again", abs_id,
@@ -6755,6 +6985,12 @@ class SyncManager:
 
                 # Save sync results from other clients
                 for client_name, result in results.items():
+                    if (result.success and getattr(result, 'skipped', False) is True
+                            and result.location is None and not result.updated_state):
+                        # Skipped with nothing read: the stored state (e.g. a Kindle placeholder) stays.
+                        continue
+                    if abs_completion_persisted and client_name == "ABS":
+                        continue
                     if result.success:
                         # The position in a skipped result is a genuine fresh read of the
                         # service (from a live get_progress() call inside update_progress()).

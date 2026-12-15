@@ -322,18 +322,22 @@ class BookLoreAudioSyncClient(SyncClient):
             track_index=resume_fields["track_index"],
             track_position_ms=resume_fields["track_position_ms"],
         )
+        # Store and record the audio's own percentage, the scale get_service_state reads back;
+        # the ebook leader's percentage would read as a move on the next cycle.
+        duration = self._get_duration_seconds(book)
+        audio_pct = min(max(target_ts / duration, 0.0), 1.0) if duration else percentage
         if success:
             try:
                 from src.services.write_tracker import record_write
 
-                record_write("BookLoreAudio", book.abs_id, percentage)
+                record_write("BookLoreAudio", book.abs_id, audio_pct)
             except ImportError:
                 pass
         return SyncResult(
             target_ts,
             success,
             {
-                "pct": percentage,
+                "pct": audio_pct,
                 "ts": target_ts,
             },
         )

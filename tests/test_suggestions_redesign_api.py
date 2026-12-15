@@ -2,6 +2,7 @@
 
 import copy
 import threading
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from flask import Flask
@@ -140,10 +141,14 @@ def test_pair_selection_rejects_stale_generation():
 
 
 def test_queue_selection_is_revalidated_and_written_once_preserving_other_users():
-    app, web, _db, patches = _app_and_patches()
+    app, web, db, patches = _app_and_patches()
     foreign = {"bridge_key": "other-user", "user_id": 99}
     writes = []
     try:
+        db.get_all_books.return_value = [dict(abs_id="other", sync_mode="audiobook",
+                                               ebook_source="Kavita", ebook_source_id="paired")]
+        matches = web._load_persisted_suggestions_cache.return_value["scan_cache_by_abs"]["abs-1"]["matches"]
+        matches.insert(0, dict(matches[0], source="Kavita", source_id="paired", ebook_filename="paired.epub"))
         web.MATCH_QUEUE_LOCK = threading.RLock()
         web._read_match_queue_unlocked = lambda: [foreign]
         web._match_queue_scope = lambda: (7, False)
@@ -167,6 +172,7 @@ def test_queue_selection_is_revalidated_and_written_once_preserving_other_users(
         assert writes[0][0] == foreign
         assert writes[0][1]["user_id"] == 7
         assert writes[0][1]["bridge_key"] == "abs-1"
+        assert writes[0][1]["ebook_filename"] == "/books/the-book.epub"
     finally:
         _close(patches)
 
@@ -384,6 +390,58 @@ def test_bookorbit_create_resolves_one_file_without_filename_or_hash_fallback(tm
     entry["source_file_id"] = "changed"
     assert web._resolve_suggestions_redesign_ebook_create(entry) is None
     assert len(seen) == 2
+
+
+def test_abs_create_keeps_the_selected_epub_inode(monkeypatch):
+    import src.web.suggestions_discovery as discovery
+
+    client = MagicMock()
+    client.get_ebook_files.return_value = [
+        {"ext": "epub", "ino": "1", "stream_url": "first"},
+        {"ext": "epub", "ino": "2", "stream_url": "second"},
+    ]
+    def download(url, target):
+        target.write_bytes(b"selected")
+        return True
+    client.download_file.side_effect = download
+    parser = SimpleNamespace(get_kosync_id=lambda path: "selected-hash" if path.read_bytes() == b"selected" else None)
+    web = SimpleNamespace(
+        Path=Path, container=SimpleNamespace(ebook_parser=lambda: parser),
+        _scan_user_clients=lambda: SimpleNamespace(abs_client=client),
+        _first_not_none=lambda *values: next((v for v in values if v is not None), None),
+    )
+    monkeypatch.setattr(discovery, "_web_server", lambda: web)
+    monkeypatch.setattr(discovery, "_suggestions_ebook_result", lambda entry: SimpleNamespace(
+        source="ABS", source_id="item", name="item_abs.epub", path=""
+    ))
+    result = discovery._resolve_suggestions_redesign_ebook_create({"source_file_id": "2"})
+    assert result["ebook_source_file_id"] == "2"
+    assert result["precomputed_kosync_doc_id"] == "selected-hash"
+    assert client.download_file.call_args.args[0] == "second"
+    assert discovery._resolve_suggestions_redesign_ebook_create({}) is None
+
+
+def test_abs_create_passes_the_selected_inode_to_mapping():
+    app, web, db, patches = _app_and_patches()
+    entry = {"key": "ebook:abs:item", "classification": "no_audio", "source": "ABS",
+             "source_id": "item", "title": "Selected"}
+    payload = _pair_payload()
+    payload["ebook_discovery"] = {"generation": "ebook-1", "state": "complete", "entries": {entry["key"]: entry}}
+    try:
+        web._load_persisted_suggestions_cache.return_value = payload
+        db.get_book_by_kosync_id.return_value = None
+        resolved = {"ebook_source": "ABS", "ebook_source_id": "item", "ebook_source_file_id": "2",
+                    "ebook_filename": "item_abs.epub", "precomputed_kosync_doc_id": "hash"}
+        with patch.object(web, "_resolve_suggestions_redesign_ebook_create", return_value=resolved), \
+             patch.object(web, "_upsert_storyteller_mapping", return_value=(MagicMock(abs_id="item"), None, None)) as save, \
+             patch.object(web, "_claim_book_for_user_id"):
+            response = app.test_client().post("/api/suggestions/ebook-only/create", json={
+                "ebook_key": entry["key"], "generation": "ebook-1",
+            })
+        assert response.status_code == 200, response.get_json()
+        assert save.call_args.kwargs["ebook_source_file_id"] == "2"
+    finally:
+        _close(patches)
 
 
 def test_invalid_selection_fields_return_client_error():

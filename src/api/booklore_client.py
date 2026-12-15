@@ -1,3 +1,4 @@
+import base64
 import os
 import time
 import logging
@@ -29,6 +30,35 @@ from src.utils.user_config import resolve_setting
 from src.utils.series_metadata import extract_series_from_library_detail
 
 logger = logging.getLogger(__name__)
+
+# One Grimmory login per account, shared by every client instance: services build
+# a fresh client each cycle, and every Grimmory login stores a 30-day refresh
+# token server-side, so per-instance tokens piled up thousands of rows (#673).
+_SHARED_TOKENS: dict[tuple, tuple[str, float]] = {}
+_SHARED_TOKENS_LOCK = threading.Lock()
+_LOGIN_LOCKS: dict[tuple, threading.Lock] = {}
+_TOKEN_FALLBACK_TTL = 300
+_TOKEN_EXPIRY_MARGIN = 60
+
+
+def forget_grimmory_logins() -> None:
+    """Drop every shared Grimmory access token (next request logs in again)."""
+    with _SHARED_TOKENS_LOCK:
+        _SHARED_TOKENS.clear()
+        _LOGIN_LOCKS.clear()
+
+
+def _token_lifetime(token: str) -> float:
+    """Seconds to reuse an access token, from its own iat/exp claims (both Grimmory's clock)."""
+    try:
+        payload = token.split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        lifetime = float(claims["exp"]) - float(claims.get("iat") or time.time())
+    except Exception:
+        return _TOKEN_FALLBACK_TTL
+    if lifetime <= 0:
+        return _TOKEN_FALLBACK_TTL
+    return lifetime - min(_TOKEN_EXPIRY_MARGIN, lifetime / 2)
 
 BULK_DETAIL_FETCH_LIMIT = 5000
 STALE_REFRESH_BATCH_SIZE = 1000
@@ -99,10 +129,6 @@ class BookloreClient:
         self._shelf_mapping_cache_key: Optional[tuple] = None
         self._shelf_mapping_cache_ttl: int = 300  # 5 minutes
 
-        self._token = None
-        self._token_timestamp = 0
-        self._token_max_age = 300
-        self._token_lock = threading.Lock()
         self._token_login_retry_delay = float(
             os.getenv("BOOKLORE_LOGIN_RETRY_DELAY_SECONDS", "1.1")
         )
@@ -252,17 +278,34 @@ class BookloreClient:
             or ("duplicate entry" in text and "refresh_token" in text)
         )
 
-    def _current_token_is_fresh(self) -> bool:
-        return bool(self._token) and (time.time() - self._token_timestamp) < self._token_max_age
+    def _token_key(self) -> tuple:
+        return (self.base_url, self.username, self.password)
+
+    def _cached_token(self) -> Optional[str]:
+        entry = _SHARED_TOKENS.get(self._token_key())
+        if entry and time.time() < entry[1]:
+            return entry[0]
+        return None
+
+    def _drop_token(self, token: str) -> None:
+        """Forget a rejected token unless another caller already replaced it."""
+        with _SHARED_TOKENS_LOCK:
+            entry = _SHARED_TOKENS.get(self._token_key())
+            if entry and entry[0] == token:
+                del _SHARED_TOKENS[self._token_key()]
 
     def _get_fresh_token(self):
-        if self._current_token_is_fresh():
-            return self._token
+        token = self._cached_token()
+        if token:
+            return token
         if not all([self.base_url, self.username, self.password]):
             return None
-        with self._token_lock:
-            if self._current_token_is_fresh():
-                return self._token
+        with _SHARED_TOKENS_LOCK:
+            login_lock = _LOGIN_LOCKS.setdefault(self._token_key(), threading.Lock())
+        with login_lock:
+            token = self._cached_token()
+            if token:
+                return token
             try:
                 for attempt in range(1, self._token_login_max_attempts + 1):
                     # Use session for login to handle cookies if needed
@@ -276,9 +319,11 @@ class BookloreClient:
                         if not isinstance(data, dict):
                             return None
                         # Grimmory v1.17+ uses accessToken instead of token
-                        self._token = data.get("accessToken") or data.get("token")
-                        self._token_timestamp = time.time()
-                        return self._token
+                        token = data.get("accessToken") or data.get("token")
+                        if token:
+                            with _SHARED_TOKENS_LOCK:
+                                _SHARED_TOKENS[self._token_key()] = (token, time.time() + _token_lifetime(token))
+                        return token
 
                     duplicate_conflict = self._is_duplicate_refresh_token_failure(response)
                     if duplicate_conflict and attempt < self._token_login_max_attempts:
@@ -322,9 +367,7 @@ class BookloreClient:
             else: return None
 
             if response.status_code == 401:
-                with self._token_lock:
-                    self._token = None
-                    self._token_timestamp = 0
+                self._drop_token(token)
                 token = self._get_fresh_token()
                 if not token:
                     logger.warning(f"Grimmory: _make_request returning None after 401 retry (no token) for {method} '{endpoint}'")
@@ -3315,18 +3358,19 @@ class BookloreClient:
         "fileType": "bookType",
     }
 
-    def _fetch_all_books_for_filter(self) -> list[dict]:
-        """Fetch the full book list with metadata intact for filter evaluation."""
+    def _fetch_all_books_for_filter(self) -> Optional[list[dict]]:
+        """Fetch the full book list with metadata intact for filter evaluation; None on failure."""
         response = self._make_request("GET", "/api/v1/books")
         if not response or response.status_code != 200:
             logger.warning("Grimmory: Failed to fetch books for magic shelf evaluation")
-            return []
+            return None
         data = self._parse_json_response(response, "Grimmory all books for filter")
+        if isinstance(data, dict):
+            data = data.get("content", data.get("books"))
         if isinstance(data, list):
             return data
-        if isinstance(data, dict):
-            return data.get("content", data.get("books", []))
-        return []
+        logger.warning("Grimmory: Unexpected book list for magic shelf evaluation")
+        return None
 
     @staticmethod
     def _resolve_filter_field(book: dict, field: str):
@@ -3547,6 +3591,10 @@ class BookloreClient:
 
         Returns:
             dict mapping str(book_id) to a list of shelf name strings.
+
+        Raises:
+            RuntimeError: when Grimmory could not be read. A partial mapping would
+            read as books leaving their shelves.
         """
         excludes = set(excludes or [])
         target_ids = {str(book_id) for book_id in (target_book_ids or []) if str(book_id)}
@@ -3567,19 +3615,20 @@ class BookloreClient:
         regular_shelves = []
         magic_shelves = []
 
-        # Process regular shelves
-        for shelf in self.get_all_shelves():
-            shelf_name = shelf.get("name", "")
-            if shelf_name in excludes:
-                continue
-            regular_shelves.append(shelf)
+        raw_shelves = self._get_json_or_none("/api/v1/shelves", "Grimmory shelves list")
+        if raw_shelves is None and mode in ("all", "shelf"):
+            raise RuntimeError("Grimmory shelves could not be read")
+        for shelf in self._normalize_shelves_payload(raw_shelves or []):
+            if shelf.get("name", "") not in excludes:
+                regular_shelves.append(shelf)
 
-        # Process magic shelves
-        for shelf in self.get_all_magic_shelves():
-            shelf_name = shelf.get("name", "")
-            if shelf_name in excludes:
-                continue
-            magic_shelves.append(shelf)
+        raw_magic = self._get_json_or_none("/api/magic-shelves", "Grimmory magic shelves list")
+        if raw_magic is None and mode in ("all", "magic"):
+            raise RuntimeError("Grimmory magic shelves could not be read")
+        for shelf in self._normalize_shelves_payload(raw_magic or []):
+            shelf["magicShelf"] = True
+            if shelf.get("name", "") not in excludes:
+                magic_shelves.append(shelf)
 
         # Regular shelves: fetch book membership per shelf
         if mode in ("all", "shelf"):
@@ -3588,11 +3637,9 @@ class BookloreClient:
                 shelf_name = shelf.get("name", "")
                 if not shelf_id or not shelf_name:
                     continue
-                response = self._make_request("GET", f"/api/v1/shelves/{shelf_id}/books")
-                if not response or response.status_code != 200:
-                    logger.debug("Grimmory: Could not fetch books for shelf '%s' (id=%s)", shelf_name, shelf_id)
-                    continue
-                data = self._parse_json_response(response, f"Grimmory shelf {shelf_name} books")
+                data = self._get_json_or_none(f"/api/v1/shelves/{shelf_id}/books", f"Grimmory shelf {shelf_name} books")
+                if data is None:
+                    raise RuntimeError(f"Grimmory shelf {shelf_id} books could not be read")
                 books = data if isinstance(data, list) else data.get("content", data.get("books", [])) if isinstance(data, dict) else []
                 logger.debug("Grimmory: Shelf '%s' contains %d book(s)", shelf_name, len(books))
                 for book in books:
@@ -3609,6 +3656,8 @@ class BookloreClient:
         # Magic shelves: evaluate filterJson client-side against all books
         if mode in ("all", "magic") and magic_shelves:
             all_books = self._fetch_all_books_for_filter()
+            if all_books is None:
+                raise RuntimeError("Grimmory books for magic shelves could not be read")
             if target_ids:
                 all_books = [
                     book for book in all_books

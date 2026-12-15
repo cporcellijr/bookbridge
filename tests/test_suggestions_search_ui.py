@@ -2,6 +2,8 @@
 
 import os
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -92,6 +94,21 @@ class SearchTabPageTests(SearchPageTestCase):
         self.assertIn('id="kosync-documents"', html)
         self.assertIn("/api/me/kosync-documents", html)
         self.assertRegex(html, r'class="reader-docs-wrap" data-only-tab="search"')
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js required")
+    def test_watch_review_frontend_in_both_interfaces(self):
+        root = Path(__file__).resolve().parents[1]
+        for template in ("suggestions.html", "next/suggestions.html"):
+            with self.subTest(template=template):
+                html = self._render(template)
+                scripts = re.findall(r"<script(?:\s[^>]*)?>(.*?)</script>", html, re.S)
+                script = next(script for script in scripts if "async function runSearch()" in script)
+                syntax = subprocess.run([shutil.which("node"), "--check", "-"],
+                                        input=script, capture_output=True, encoding="utf-8", timeout=30)
+                self.assertEqual(syntax.returncode, 0, syntax.stderr)
+                result = subprocess.run([shutil.which("node"), str(root / "tests/watch_review_frontend.js")],
+                                        input=script, capture_output=True, encoding="utf-8", timeout=30)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_review_form_carries_audio_only_but_no_per_book_readalong(self):
         # The read-along EPUB is asked once, on the queue at Match All.

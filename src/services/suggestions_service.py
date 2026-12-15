@@ -3,7 +3,7 @@ import re
 import unicodedata
 from typing import Callable, Iterable, List, Set, Any, Dict, Optional
 
-from src.services.ebook_discovery import AudioCandidateIndex, ebook_key
+from src.services.ebook_discovery import AudioCandidateIndex, PairedEbooks, ebook_key
 from src.utils.language_key import language_key
 from src.services.llm_matching import craft_search_terms
 from src.utils.ebook_sources import normalize_ebook_source
@@ -11,6 +11,7 @@ from src.utils.config_loader import env_truthy
 from src.utils.local_file_scope import suggestions_exclude_local_files
 from src.utils.local_ebook_metadata import read_local_ebook_metadata, read_local_ebook_series
 from src.utils.series_metadata import (
+    _coerce_sequence,
     extract_series_from_abs_metadata,
     extract_series_from_library_detail,
     normalize_series_key,
@@ -48,6 +49,7 @@ class SuggestionsService:
         self.logger = logger
         self.calibre_identifier_resolver = calibre_identifier_resolver
         self.ollama_client = ollama_client
+        self._paired_ebooks = PairedEbooks()
         # Per-scan embedding cache (text -> vector); a fresh service is built per scan.
         # Backed by the persistent embedding_cache table across scans.
         self._ollama_embed_cache: Dict[str, Any] = {}
@@ -164,10 +166,25 @@ class SuggestionsService:
         if not names or not candidate_names:
             return 0.0
 
+        def _strip_latin_accents(s: str) -> str:
+            # Preserve Japanese dakuten (U+3099) and handakuten (U+309A) so が/ば/ぱ stay distinct from か/は
+            decomposed = unicodedata.normalize("NFKD", s or "")
+            kept = "".join(
+                c for c in decomposed
+                if not unicodedata.combining(c) or c in ("\u3099", "\u309a")
+            )
+            return unicodedata.normalize("NFC", kept)
+
         def ratio(a, b):
-            a, b = ("".join(c for c in unicodedata.normalize("NFKD", s) if not unicodedata.combining(c))
-                    for s in (a, b))
-            return fuzz.token_sort_ratio(a, b, processor=utils.default_process)
+            na, nb = _strip_latin_accents(a), _strip_latin_accents(b)
+            score = fuzz.token_sort_ratio(na, nb, processor=utils.default_process)
+            # For CJK author names (e.g. '村上春樹' vs '村上 春樹'), compare whitespace-collapsed forms too
+            if any("\u3040" <= ch <= "\u9fff" for ch in na + nb):
+                ca = re.sub(r"[\s\u3000・·]+", "", na)
+                cb = re.sub(r"[\s\u3000・·]+", "", nb)
+                if ca and cb:
+                    score = max(score, fuzz.ratio(ca, cb))
+            return score
 
         best = ratio(" & ".join(names), " & ".join(candidate_names))
         for name in names:
@@ -206,6 +223,8 @@ class SuggestionsService:
         exclude_local_files = suggestions_exclude_local_files(self.database_service)
 
         for candidate in candidates or []:
+            if self._paired_ebooks.contains(candidate):
+                continue
             candidate_source = (getattr(candidate, 'source', None) or '').strip()
             if exclude_local_files and candidate_source == "Local File":
                 continue
@@ -277,6 +296,8 @@ class SuggestionsService:
                 "language": candidate_language,
                 "source": candidate_source,
                 "source_id": source_id,
+                "source_file_id": getattr(candidate, "source_file_id", None),
+                "primary_ebook": getattr(candidate, "primary_ebook", None),
                 "search_text": f"{candidate_title} {candidate_author}".strip(),
                 "name": getattr(candidate, 'name', ''),
                 "display_name": getattr(candidate, 'display_name', None) or getattr(candidate, 'name', ''),
@@ -456,17 +477,7 @@ class SuggestionsService:
         for candidate_info in candidate_pool:
             ident = candidate_info.get("abs_identifier")
             if ident and str(ident).strip() == target:
-                return {
-                    "ebook_filename": candidate_info["name"],
-                    "display_name": candidate_info["display_name"],
-                    "author": candidate_info.get("author", ""),
-                    "language": candidate_info.get("language", ""),
-                    "source": candidate_info.get("source", ""),
-                    "source_id": candidate_info.get("source_id"),
-                    "source_path": candidate_info.get("path") or "",
-                    "score": 100.0,
-                    "match_reason": "authoritative",
-                }
+                return dict(self._match_from_pool(candidate_info, 100.0), match_reason="authoritative")
         return None
 
     def _find_bookorbit_edition_match(self, candidate_pool: List[dict], ab: dict) -> Optional[dict]:
@@ -571,21 +582,33 @@ class SuggestionsService:
         trailing edition credits ('Centenary Edition', ', 3rd Edition'), ', Book N' tails,
         and a reordered trailing article ('Title, The' -> 'The Title').
         Smart quotes/dashes are normalized to ASCII."""
-        s = unicodedata.normalize("NFC", (text or "").strip())
+        s = unicodedata.normalize("NFC", (text or "").strip()[:512])
         if not s:
             return ""
         for a, b in (("’", "'"), ("‘", "'"), ("“", '"'),
                      ("”", '"'), ("–", "-"), ("—", "-")):
             s = s.replace(a, b)
         s = re.sub(r"^\s*\d{1,3}\s*[\.\)\-:]?\s+", "", s)  # leading "01. " / "02 " / "1) "
+        stripped_volume_paren = False
         for _ in range(3):  # trailing "(...)" / "[...]" and edition credits
-            new = re.sub(r"\s*[\(\[][^\)\]]*[\)\]]\s*$", "", s).strip()
+            if strip_volume:
+                if cls._JA_VOL_OR_SPLIT_PAREN_RE.search(s):
+                    stripped_volume_paren = True
+                candidate = re.sub(r"[\(\[（【][^\(\[（【\)\]）】]*[\)\]）】]\s*$", "", s).strip()
+            else:
+                # Preserve trailing volume parens like "(2)" / "（２）" / "(2.5)" / "(第2巻)" / "（上）" / "(前編)" when strip_volume=False
+                candidate = re.sub(
+                    r"[\(\[（【](?!\s*(?:(?:第\s{0,4})?[0-9０-９]{1,3}(?:[\.．][0-9０-９]{1,2})?(?:\s{0,4}巻)?|(?:上|中|下)巻?|(?:前|中|後)編)\s*[\)\]）】])[^\(\[（【\)\]）】]*[\)\]）】]\s*$",
+                    "",
+                    s,
+                ).strip()
+            new = candidate or s
             if strip_editions:
-                new = cls._strip_edition_credit(new)
+                new = cls._strip_edition_credit(new) or new
             if new == s:
                 break
             s = new
-        if strip_volume:
+        if strip_volume and not stripped_volume_paren:
             s = cls._strip_volume_credit(s)
         m = re.match(r"^(.*?),\s*(the|a|an)$", s, flags=re.I)
         if m:
@@ -594,16 +617,50 @@ class SuggestionsService:
 
     @classmethod
     def _strip_volume_credit(cls, s: str) -> str:
-        """Drop a trailing "Book 2", "Volume II", or "Vol.3" credit, unless it is the whole title."""
+        """Drop a trailing "Book 2", "Volume II", "Vol.3", or Japanese volume credit, unless it is the whole title."""
         words = "|".join([*cls._VOLUME_WORDS, *cls._VOLUME_ROMAN])
         # Some editions are titled "Series: Book N", and Calibre writes the colon as "_" in file names.
         # A number word or numeral after "Book" needs the separator, since "The Jungle
         # Book II" is a title.
-        stripped = re.sub(r"\s*[,.:;_-]?\s*(?<![^\W\d_])(?:book\s+|volume\s+|vol\.?\s*)\d+(?:\.\d+)?\s*$",
-                          "", s, flags=re.I).strip()
-        stripped = re.sub(rf"\s*[,.:;_-]\s*book\s+(?:{words})\s*$", "", stripped, flags=re.I).strip()
-        stripped = re.sub(rf"\s*[,.:;_-]?\s*(?<![^\W\d_])(?:volume\s+|vol\.\s*|vol\s+)(?:{words})\s*$",
-                          "", stripped, flags=re.I).strip()
+        for pattern, flags in (
+            (r"\s*[,.:;_-]?\s*(?<![^\W\d_])(?:book\s+|volume\s+|vol\.?\s*)\d+(?:\.\d+)?\s*$", re.I),
+            (rf"\s*[,.:;_-]\s*book\s+(?:{words})\s*$", re.I),
+            (rf"\s*[,.:;_-]?\s*(?<![^\W\d_])(?:volume\s+|vol\.\s*|vol\s+)(?:{words})\s*$", re.I),
+        ):
+            stripped = re.sub(pattern, "", s, flags=flags).strip()
+            if stripped != s:
+                return stripped or s
+
+        # Japanese explicit volume suffix ("第3巻", "12巻"), excluding omnibus "全3巻" / "全 3巻".
+        if not re.search(r"全\s{0,4}[0-9０-９]{1,4}(?:[\.．][0-9０-９]{1,2})?\s{0,4}巻\s*$", s):
+            stripped = re.sub(
+                r"(?:\s{0,4}第\s{0,4}[0-9０-９]{1,4}(?:[\.．][0-9０-９]{1,2})?\s{0,4}巻|\s{0,4}(?<![0-9０-９])[0-9０-９]{1,4}(?:[\.．][0-9０-９]{1,2})?\s{0,4}巻)\s*$",
+                "", s,
+            ).strip()
+            if stripped != s:
+                return stripped or s
+
+        # Japanese split-volume suffix ("上", "下巻", "前編"), excluding omnibus ("上下巻", "前後編").
+        stripped = re.sub(
+            r"(?:(?<![上中前全])\s{1,4}(?:(?:上|中|下)巻?|(?:前|中|後)編)|(?<=[\u3001-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f])(?<![上中前全])(?:(?:上|中|下)巻|(?:前|中|後)編))\s*$",
+            "", s,
+        ).strip()
+        if stripped != s:
+            return stripped or s
+
+        # Unicode Roman numerals (Ⅰ-Ⅻ) or spaced multi-char uppercase Roman numerals after CJK.
+        stripped = re.sub(
+            r"(?<=[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f])(?:\s{0,2}[Ⅰ-Ⅻ]|\s{1,2}(?:XII|XI|IX|VIII|VII|VI|IV|III|II|ＸＩＩ|ＸＩ|ＩＸ|ＶＩＩＩ|ＶＩＩ|ＶＩ|ＩＶ|ＩＩＩ|ＩＩ))\s*$",
+            "", s,
+        ).strip()
+        if stripped != s:
+            return stripped or s
+
+        # Bare CJK-adjacent trailing digits (lowest priority, e.g. "無職転生12", "リゼロ２．５", "ﾘｾﾞﾛ12").
+        stripped = re.sub(
+            r"(?<=[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f])[0-9０-９]{1,3}(?:[\.．][0-9０-９]{1,2})?\s*$",
+            "", s,
+        ).strip()
         return stripped or s
 
     _VOLUME_RE = re.compile(r"(?<![^\W\d_])(?:book\s+|volume\s+|vol\.?\s*)(\d+\.\d+|\w+)\b", re.IGNORECASE)
@@ -616,10 +673,70 @@ class SuggestionsService:
             "i ii iii iv v vi vii viii ix x xi xii".split(), start=1)
     }
 
+    _CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+    _JA_VOL_OR_SPLIT_INNER = r"(?:(?:第\s{0,4})?[0-9０-９]{1,3}(?:[\.．][0-9０-９]{1,2})?(?:\s{0,4}巻)?|(?:上|中|下)巻?|(?:前|中|後)編)"
+    _JA_VOL_OR_SPLIT_PAREN_RE = re.compile(
+        rf"[\(\[（【]\s*{_JA_VOL_OR_SPLIT_INNER}\s*[\)\]）】]\s*$"
+    )
+    _JA_TRAILING_TAGS = (
+        rf"(?:\s{{0,4}}[\(\[（【](?!\s*{_JA_VOL_OR_SPLIT_INNER}\s*[\)\]）】])[^\(\[（【\)\]）】]{{1,40}}[\)\]）】]){{0,2}}\s*$"
+    )
+    _JA_SPLIT_MAP = {
+        "上": -1, "上巻": -1, "前編": -1,
+        "中": -2, "中巻": -2, "中編": -2,
+        "下": -3, "下巻": -3, "後編": -3,
+    }
+    _JA_EXPLICIT_VOLUME_RE = re.compile(
+        r"(?:第\s{0,4}([0-9]{1,4}(?:\.[0-9]{1,2})?)\s{0,4}巻"
+        r"|(?<![0-9])([0-9]{1,4}(?:\.[0-9]{1,2})?)\s{0,4}巻"
+        r"|[\(\[（【]\s{0,2}([0-9]{1,3}(?:\.[0-9]{1,2})?)\s{0,2}[\)\]）】]" + _JA_TRAILING_TAGS
+        + r")"
+    )
+    _JA_SPLIT_RE = re.compile(
+        r"(?:[\(\[（【]\s{0,2}(上巻?|中巻?|下巻?|前編|中編|後編)\s{0,2}[\)\]）】]"
+        r"|(?<![上中前全])\s{1,4}(上巻?|中巻?|下巻?|前編|中編|後編)"
+        r"|(?<=[\u3001-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff])(?<![上中前全])(上巻|中巻|下巻|前編|中編|後編))"
+        + _JA_TRAILING_TAGS
+    )
+    _JA_UNICODE_ROMAN_RE = re.compile(
+        r"(?<=[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f])\s{0,2}([Ⅰ-Ⅻ])"
+        + _JA_TRAILING_TAGS
+    )
+    _JA_ASCII_ROMAN_RE = re.compile(
+        r"(?<=[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff])\s{1,2}(XII|XI|IX|VIII|VII|VI|IV|III|II)"
+        + _JA_TRAILING_TAGS
+    )
+    _JA_BARE_DIGIT_RE = re.compile(
+        r"(?<=[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff])([0-9]{1,3}(?:\.[0-9]{1,2})?)"
+        + _JA_TRAILING_TAGS
+    )
+
+    @staticmethod
+    def _volumes_conflict(a: Optional[float], b: Optional[float]) -> bool:
+        """Whether two extracted volume numbers represent different volumes.
+
+        Negative values encode Japanese split-volume markers (-1=上/前編, -2=中/中編,
+        -3=下/後編). Against numeric volumes, -3 is compatible with both 2 (2-part
+        上/下 works) and 3 (3-part 上/中/下 works).
+        """
+        if a is None or b is None or a == b:
+            return False
+        if (a < 0) == (b < 0):
+            return True
+        split, num = (a, b) if a < 0 else (b, a)
+        if split == -1:
+            return num != 1
+        if split == -2:
+            return num != 2
+        if split == -3:
+            return num not in (2, 3)
+        return True
+
     @classmethod
     def _volume_number(cls, text: str) -> Optional[float]:
-        """The number in a "Book 3", "Book 2.5", "Book One", "Volume II", or "Vol. 2" credit, if any."""
-        text = text or ""
+        """The number in a "Book 3", "Book 2.5", "Book One", "Volume II", "Vol. 2", or Japanese volume credit, if any."""
+        raw_text = (text or "")[:512]
+        text = unicodedata.normalize("NFKC", raw_text)
         for match in cls._VOLUME_RE.finditer(text):
             token = match.group(1).lower()
             if token.isdigit():
@@ -635,6 +752,35 @@ class SuggestionsService:
             number = cls._VOLUME_WORDS.get(token) or cls._VOLUME_ROMAN.get(token)
             if number:
                 return number
+        for ja_match in cls._JA_EXPLICIT_VOLUME_RE.finditer(text):
+            if ja_match.group(2) is not None and re.search(r"全\s{0,4}$", text[:ja_match.start()]):
+                continue
+            val = next((g for g in ja_match.groups() if g is not None), None)
+            if val is not None:
+                try:
+                    return float(val) if "." in val else int(val)
+                except ValueError:
+                    pass
+        split_match = cls._JA_SPLIT_RE.search(text)
+        if split_match:
+            token = next((g for g in split_match.groups() if g is not None), None)
+            if token in cls._JA_SPLIT_MAP:
+                return cls._JA_SPLIT_MAP[token]
+        unicode_roman = cls._JA_UNICODE_ROMAN_RE.search(raw_text)
+        if unicode_roman:
+            return ord(unicode_roman.group(1)) - ord("Ⅰ") + 1
+        ascii_roman = cls._JA_ASCII_ROMAN_RE.search(text)
+        if ascii_roman:
+            number = cls._VOLUME_ROMAN.get(ascii_roman.group(1).lower())
+            if number:
+                return number
+        bare_match = cls._JA_BARE_DIGIT_RE.search(text)
+        if bare_match:
+            val = bare_match.group(1)
+            try:
+                return float(val) if "." in val else int(val)
+            except ValueError:
+                pass
         return None
 
     @classmethod
@@ -676,30 +822,42 @@ class SuggestionsService:
         """The form two titles compare in: accents, "&" vs "and", a leading article, a
         form-only subtitle, and a subtitle repeating a numbered title ("Hearthomancy
         Vol. 2: Hearthomancy") don't tell books apart."""
-        s = "".join(c for c in unicodedata.normalize("NFKD", title or "") if not unicodedata.combining(c))
+        s = unicodedata.normalize("NFC", "".join(c for c in unicodedata.normalize("NFKD", title or "") if not unicodedata.combining(c) or c in ("\u3099", "\u309a")))
         s = re.sub(r"\s+&\s+", " and ", s)
         head, sep, sub = (part.strip() for part in s.partition(":"))
-        if sep and head and (
-            cls._GENERIC_SUBTITLE_RE.fullmatch(sub)
-            or (cls._volume_number(head) is not None
-                and set(sub.casefold().split()) <= set(head.casefold().split()))
-        ):
-            s = cls._strip_volume_credit(head)
+        if sep and head:
+            sub_cf = sub.casefold()
+            head_stripped_cf = cls._strip_volume_credit(head).casefold()
+            is_repeated_sub = cls._volume_number(head) is not None and (
+                set(sub_cf.split()) <= set(head.casefold().split())
+                or re.sub(r"\s+", "", sub_cf) == re.sub(r"\s+", "", head_stripped_cf)
+            )
+            if cls._GENERIC_SUBTITLE_RE.fullmatch(sub) or is_repeated_sub:
+                s = cls._strip_volume_credit(head)
         return re.sub(r"^(?:the|a|an)\s+", "", s.strip(), flags=re.IGNORECASE)
 
     @classmethod
     def _title_score(cls, audio_title: str, audio_full_title: str, candidate_title: str) -> tuple[float, bool]:
         from rapidfuzz import fuzz
 
+        def _pair_score(a: str, b: str) -> float:
+            s = float(fuzz.token_sort_ratio(a, b))
+            if cls._CJK_RE.search(a) or cls._CJK_RE.search(b):
+                a_compact = re.sub(r"\s+", "", a)
+                b_compact = re.sub(r"\s+", "", b)
+                if a_compact and b_compact:
+                    s = max(s, float(fuzz.ratio(a_compact, b_compact)))
+            return s
+
         audio_title, audio_full_title, candidate_title = (
             cls._comparable_title(t) for t in (audio_title, audio_full_title, candidate_title))
-        score = float(fuzz.token_sort_ratio(audio_title, candidate_title))
+        score = _pair_score(audio_title, candidate_title)
         if audio_full_title:
-            score = max(score, float(fuzz.token_sort_ratio(audio_full_title, candidate_title)))
-        if (":" in audio_title) != (":" in candidate_title):
-            stripped = float(fuzz.token_sort_ratio(
+            score = max(score, _pair_score(audio_full_title, candidate_title))
+        if (":" in audio_title) != (":" in candidate_title) and not (":" in audio_full_title and ":" in candidate_title):
+            stripped = _pair_score(
                 audio_title.split(":", 1)[0].strip(), candidate_title.split(":", 1)[0].strip()
-            ))
+            )
             if stripped > score:
                 return stripped, True
         return score, False
@@ -714,6 +872,8 @@ class SuggestionsService:
             "language": candidate_info.get("language", ""),
             "source": candidate_info.get("source", ""),
             "source_id": candidate_info.get("source_id"),
+            "source_file_id": candidate_info.get("source_file_id"),
+            "primary_ebook": candidate_info.get("primary_ebook"),
             "source_path": candidate_info.get("path") or "",
             "score": round(score, 1),
         }
@@ -890,7 +1050,11 @@ class SuggestionsService:
 
     @staticmethod
     def _match_identity(match: dict) -> tuple:
-        return (match.get("source") or "", str(match.get("source_id") or match.get("ebook_filename") or ""))
+        source = normalize_ebook_source(match.get("source"))
+        edition = None
+        if source in {"BookOrbit", "Booklore"}:
+            edition = match.get("source_file_id") or match.get("ebook_filename")
+        return (source, str(match.get("source_id") or match.get("ebook_filename") or ""), str(edition or ""))
 
     @classmethod
     def bulk_ineligibility(cls, suggestion: dict, min_score: float = 100.0,
@@ -1113,8 +1277,7 @@ class SuggestionsService:
             # Normalizing drops a ", Book N" tail, so two volumes of one series would
             # otherwise score as the same title.
             candidate_volume = candidate_info.get("volume")
-            if (not series_number_compared and None not in (audio_volume, candidate_volume)
-                    and audio_volume != candidate_volume):
+            if not series_number_compared and self._volumes_conflict(audio_volume, candidate_volume):
                 continue
             # Titles that agree only once one side's "Book N" tail is dropped could name any
             # volume. The other side's series number, whatever the series is called, says
@@ -1127,7 +1290,7 @@ class SuggestionsService:
                 numbered = candidate_volume if volume_only_in_candidate else audio_volume
                 if not unnumbered or unnumbered[1] is None:
                     volume_unconfirmed = True
-                elif unnumbered[1] != numbered:
+                elif self._volumes_conflict(unnumbered[1], numbered):
                     if unnumbered[0] == norm_audio_title.casefold():
                         continue
                     # Sources number some series differently, so leave it for review.
@@ -1508,7 +1671,7 @@ class SuggestionsService:
                 if (entry.get("source"), str(entry.get("source_id"))) in seen or entry.get("name") in seen:
                     continue
                 # Normalized titles drop the volume, so every volume of a series embeds alike.
-                if None not in (audio_volume, entry.get("volume")) and entry.get("volume") != audio_volume:
+                if self._volumes_conflict(audio_volume, entry.get("volume")):
                     continue
                 new_matches.append(self._match_from_pool(entry, min(100.0 * cos, score_cap)))
             if not new_matches:
@@ -1662,6 +1825,10 @@ class SuggestionsService:
         from src.services.llm_matching import JUDGE_SCHEMA
 
         result = self.ollama_client.judge(prompt, schema=JUDGE_SCHEMA)
+        return self._parse_judge_result(result, len(candidates))
+
+    @staticmethod
+    def _parse_judge_result(result: Any, candidate_count: int) -> tuple[Optional[int], float]:
         if not isinstance(result, dict):
             return None, 0.0
         choice = result.get("choice")
@@ -1669,9 +1836,46 @@ class SuggestionsService:
             confidence = float(result.get("confidence", 0))
         except (TypeError, ValueError):
             confidence = 0.0
-        if isinstance(choice, int) and 0 <= choice < len(candidates):
+        if isinstance(choice, int) and 0 <= choice < candidate_count:
             return choice, confidence
         return None, confidence
+
+    def _run_watch_judge(self, ebook: dict, candidates: List[dict]) -> tuple[Optional[int], float, str]:
+        """Ask the shared judge for advice only, without normalizing away volume credits."""
+        from src.services.llm_matching import JUDGE_SCHEMA
+
+        def metadata(title: str, subtitle: str, author: str, series: Optional[str],
+                     sequence: Any) -> str:
+            index = "" if sequence is None else str(sequence)
+            return (f"title: {title} | subtitle: {subtitle} | author: {author}"
+                    f" | series: {series or ''} | series index: {index}")
+
+        anchor = self._ebook_anchor_fields(ebook)
+        target = metadata(anchor["title"], ebook.get("subtitle") or "", anchor["author"],
+                          anchor["series_name"], anchor["series_sequence"])
+        lines = []
+        for i, match in enumerate(candidates):
+            extra = match.get("_watch_judge_metadata", match)
+            lines.append(f"{i}. " + metadata(
+                match.get("audio_title") or "", extra.get("audio_subtitle") or "",
+                match.get("audio_author") or "", extra.get("audio_series_name"),
+                extra.get("audio_series_sequence")))
+        prompt = (
+            "You are matching an ebook to its audiobook edition. Decide which candidate "
+            "audiobook is the SAME WORK as the ebook (same book, any edition or translation), "
+            "or none of them. Different volumes in a series are different works.\n"
+            f"Ebook: {target}\n"
+            "Candidate audiobooks:\n" + "\n".join(lines) + "\n"
+            'Respond ONLY with JSON: {"choice": <candidate number or null>, '
+            '"confidence": <integer 0-100>, "reason": "<short>"}'
+        )
+        result = self.ollama_client.judge(prompt, schema=JUDGE_SCHEMA)
+        choice, confidence = self._parse_judge_result(result, len(candidates))
+        if (not isinstance(result, dict) or type(result.get("choice")) is not int
+                or type(result.get("confidence")) is not int or not 0 <= confidence <= 100):
+            choice = None
+        reason = result.get("reason") if isinstance(result, dict) else None
+        return choice, confidence, reason.strip()[:120] if isinstance(reason, str) else ""
 
     def _resolve_real_file(self, audio_title: str, chosen: dict) -> None:
         """Stage 3: targeted search to fill in the authoritative file the light pool omitted."""
@@ -1709,10 +1913,11 @@ class SuggestionsService:
                 )
                 return
             chosen["ebook_filename"] = best["name"]
-            if best.get("source_id"):
-                chosen["source_id"] = best["source_id"]
-            if best.get("source"):
-                chosen["source"] = best["source"]
+            chosen["source_file_id"] = best.get("source_file_id")
+            chosen["primary_ebook"] = best.get("primary_ebook")
+            chosen["source_path"] = best.get("path") or ""
+            chosen["source_id"] = best.get("source_id")
+            chosen["source"] = best.get("source")
             chosen["language"] = best.get("language", "")
             self.logger.info(
                 f"🔎 Resolved real file for '{audio_title}' -> {best['name']} (match {best_score:.0f})"
@@ -1766,6 +1971,8 @@ class SuggestionsService:
                 "audio_provider_book_id": str(ab.get("audio_provider_book_id") or audio_source_id or ""),
                 "audio_provider_file_id": str(ab.get("audio_provider_file_id") or ""),
                 **self._audio_series_projection(ab),
+                "audio_subtitle": self._audio_subtitle(ab),
+                "audio_series": ab.get("audio_series") or "",
                 "search_text": f"{audio_title} {audio_author}".strip(),
             })
         self.logger.info(
@@ -1841,7 +2048,15 @@ class SuggestionsService:
 
     @classmethod
     def _same_words_in_order(cls, title: str, other: str) -> bool:
-        return bool(title) and cls._comparable_title(title).split() == cls._comparable_title(other).split()
+        if not title:
+            return False
+        a = cls._comparable_title(title)
+        b = cls._comparable_title(other)
+        if a.split() == b.split():
+            return True
+        if cls._CJK_RE.search(a) or cls._CJK_RE.search(b):
+            return re.sub(r"\s+", "", a) == re.sub(r"\s+", "", b)
+        return False
 
     @staticmethod
     def _reordered_title(title_score: float, exact_title: bool) -> bool:
@@ -1928,7 +2143,8 @@ class SuggestionsService:
 
     @classmethod
     def _ebook_audio_pair_score(cls, ebook_title: str, ebook_names: List[str],
-                                audio_title: str, audio_author: str) -> Optional[float]:
+                                audio_title: str, audio_author: str,
+                                *, evidence: Optional[dict] = None) -> Optional[float]:
         """Score a shelf-watch ebook against one audiobook; None rules the pair out.
 
         Titles compare normalized, so "(Unabridged)" and letter case don't count. A
@@ -1942,21 +2158,92 @@ class SuggestionsService:
         norm_audio = cls._normalize_title_for_match(audio_title).casefold() or audio_title.casefold()
         ebook_number = cls._title_number(ebook_title, norm_ebook)
         audio_number = cls._title_number(audio_title, norm_audio)
-        if None not in (ebook_number, audio_number) and ebook_number != audio_number:
+        if cls._volumes_conflict(ebook_number, audio_number):
             return None
         title_score, subtitle_stripped = cls._title_score(norm_ebook, "", norm_audio)
         exact_title = cls._same_words_in_order(norm_ebook, norm_audio)
-        score, _note = cls._author_weighted_score(
+        score, note = cls._author_weighted_score(
             title_score, exact_title, ebook_names, cls._author_names(audio_author))
         if score is None:
             return None
-        if (subtitle_stripped or cls._reordered_title(title_score, exact_title)
+        reordered_title = cls._reordered_title(title_score, exact_title)
+        if (subtitle_stripped or reordered_title
                 or (ebook_number is None) != (audio_number is None)):
             score = min(score, cls._SUBTITLE_STRIPPED_SCORE_CAP)
+        if evidence is not None and score >= 60:
+            evidence["match_reason"] = (note or
+                ("edition" if cls._has_edition_credit(ebook_title) or cls._has_edition_credit(audio_title)
+                 else "subtitle_only" if subtitle_stripped or reordered_title
+                 else "title_author"))
         return score
 
-    def scan_ebook_candidates(self, ebook: dict, pool) -> Optional[dict]:
-        """Score a provider-neutral ebook against audio candidates, reporting incomplete discovery."""
+    def _watch_volume_conflict(self, anchor: dict, audio: dict,
+                               *, evidence: Optional[dict] = None) -> bool:
+        """Reject conflicting known volumes using the Discover title and series parsers."""
+        ebook_title = anchor["title"]
+        audio_title = audio.get("audio_title") or ""
+        ebook_normalized = self._normalize_title_for_match(ebook_title).casefold()
+        audio_normalized = self._normalize_title_for_match(audio_title).casefold()
+        ebook_number = self._title_number(ebook_title, ebook_normalized)
+        audio_title_number = self._title_number(audio_title, audio_normalized)
+        audio_number = audio_title_number
+        if audio_number is None:
+            audio_number = self._audio_volume(audio_title, self._audio_subtitle(audio))
+
+        ebook_series = self._series_key(
+            anchor.get("series_name"), _coerce_sequence(anchor.get("series_sequence")))
+        audio_sequence = audio.get("audio_series_sequence")
+        if audio_sequence is None:
+            audio_sequence = audio.get("series_sequence")
+        audio_series = self._series_key(
+            audio.get("audio_series_name") or audio.get("series_name"),
+            _coerce_sequence(audio_sequence),
+        ) or self._audio_series(audio)
+        # BookOrbit subtitles can number a subseries rather than the catalog series.
+        # Prefer explicit same-series indices to a subtitle, not to a numbered title.
+        if (audio.get("audio_source") == "BookOrbit" and audio_title_number is None
+                and audio_number is not None and ebook_series and audio_series
+                and ebook_series[0] == audio_series[0]
+                and None not in (ebook_series[1], audio_series[1])):
+            audio_number = audio_series[1]
+
+        def record_agreement() -> None:
+            if (evidence is None or ebook_number is None or audio_number is None
+                    or self._volumes_conflict(ebook_number, audio_number)):
+                return
+            if (ebook_series and ebook_series == audio_series
+                    and ebook_series[1] is not None
+                    and not self._volumes_conflict(ebook_series[1], ebook_number)):
+                evidence["volume_reason"] = "same_series"
+            elif self._same_words_in_order(
+                self._TRAILING_NUMBER_RE.sub("", ebook_normalized).strip(),
+                self._TRAILING_NUMBER_RE.sub("", audio_normalized).strip(),
+            ):
+                evidence["volume_reason"] = "same_volume"
+
+        if ebook_number is not None and audio_number is not None:
+            record_agreement()
+            return self._volumes_conflict(ebook_number, audio_number)
+        if ebook_series and audio_series and ebook_series[0] != audio_series[0]:
+            return False
+        # An index from a different series is not a volume credit for this title.
+        # With only one series name, require the other title's stem to name it.
+        if ebook_number is None and ebook_series:
+            audio_stem = self._TRAILING_NUMBER_RE.sub("", audio_normalized).strip()
+            if audio_series or (audio_stem and f" {audio_stem} " in f" {ebook_series[0]} "):
+                ebook_number = ebook_series[1]
+        if audio_number is None and audio_series:
+            ebook_stem = self._TRAILING_NUMBER_RE.sub("", ebook_normalized).strip()
+            if ebook_series or (ebook_stem and f" {ebook_stem} " in f" {audio_series[0]} "):
+                audio_number = audio_series[1]
+        record_agreement()
+        return self._volumes_conflict(ebook_number, audio_number)
+
+    def scan_ebook_candidates(
+        self, ebook: dict, pool: AudioCandidateIndex | dict | List[dict] | None,
+        *, structured_volume: bool = True,
+    ) -> Optional[dict]:
+        """Score an ebook against audio; acquisition may also check the legacy ranking."""
         discovery = None
         if isinstance(pool, AudioCandidateIndex):
             discovery = pool.shortlist(ebook)
@@ -1998,6 +2285,7 @@ class SuggestionsService:
         ebook_names = self._author_names(ebook_author)
 
         matches = []
+        conflicting_scores: list[float] = []
         best_overall = None  # Track the highest-scoring candidate even if below the floor.
         same_folder_count = sum(
             1 for cand in candidate_pool
@@ -2017,6 +2305,10 @@ class SuggestionsService:
             if same_folder:
                 title_score = float(fuzz.token_sort_ratio(ebook_title, cand_title))
                 score, match_reason = self._same_folder_tier(same_folder_count, title_score)
+                if structured_volume and self._watch_volume_conflict(anchor, cand):
+                    conflicting_scores.append(score)
+                    self.logger.info("Shelf-watch scan: '%s' — conflicting volume for %s", ebook_title, cand.get("bridge_key"))
+                    continue
                 matches.append({
                     "audio_source": cand.get("audio_source", ""),
                     "audio_source_id": cand.get("audio_source_id", ""),
@@ -2035,8 +2327,15 @@ class SuggestionsService:
                     best_overall = (score, cand_title, cand_author)
                 continue
 
-            score = self._ebook_audio_pair_score(ebook_title, ebook_names, cand_title, cand_author)
+            evidence: dict = {}
+            score = self._ebook_audio_pair_score(
+                ebook_title, ebook_names, cand_title, cand_author,
+                evidence=evidence if structured_volume else None)
             if score is None:
+                continue
+            if score >= 60 and structured_volume and self._watch_volume_conflict(anchor, cand, evidence=evidence):
+                conflicting_scores.append(round(score, 1))
+                self.logger.info("Shelf-watch scan: '%s' — conflicting volume for %s", ebook_title, cand.get("bridge_key"))
                 continue
 
             if best_overall is None or score > best_overall[0]:
@@ -2045,6 +2344,9 @@ class SuggestionsService:
             if score < 60:
                 continue
 
+            reason = evidence.get("match_reason")
+            if reason == "title_author":
+                reason = evidence.get("volume_reason") or reason
             matches.append({
                 "audio_source": cand.get("audio_source", ""),
                 "audio_source_id": cand.get("audio_source_id", ""),
@@ -2057,6 +2359,7 @@ class SuggestionsService:
                 "audio_provider_book_id": cand.get("audio_provider_book_id", ""),
                 "audio_provider_file_id": cand.get("audio_provider_file_id", ""),
                 "score": round(score, 1),
+                **({"match_reason": reason} if structured_volume else {}),
             })
 
         if not matches:
@@ -2073,7 +2376,13 @@ class SuggestionsService:
             return self._ebook_scan_status(anchor, [], discovery) if discovery["unknown"] else None
 
         matches.sort(key=lambda m: m.get("score", 0), reverse=True)
-        return self._ebook_scan_status(anchor, matches, discovery)
+        result = self._ebook_scan_status(anchor, matches, discovery)
+        if conflicting_scores:
+            # Scores are unchanged: a removed candidate at or above the surviving
+            # winner's score means the old ranking would not auto-pair that winner.
+            result["volume_conflict_top_score"] = max(conflicting_scores)
+            result["volume_conflicts_excluded"] = len(conflicting_scores)
+        return result
 
     @staticmethod
     def _ebook_scan_status(anchor: dict, matches: list[dict], discovery: dict) -> dict:
@@ -2118,9 +2427,22 @@ class SuggestionsService:
                      match_reason="authoritative", authority="bookorbit_edition")
         return match
 
-    def _scan_single_ebook(self, ebook: dict, candidate_pool: List[dict]) -> Optional[dict]:
-        """Compatibility wrapper used by shelf-watch callers."""
-        return self.scan_ebook_candidates(ebook, candidate_pool)
+    def _scan_single_ebook(self, ebook: dict, candidate_pool: List[dict],
+                           *, structured_volume: bool = True) -> Optional[dict]:
+        """Score Watch candidates, carrying transient metadata for advisory review."""
+        result = self.scan_ebook_candidates(ebook, candidate_pool, structured_volume=structured_volume)
+        # The scorer's saved match shape omits volume credits. Retain these only
+        # for the judge; Discover and the persisted Watch snapshot stay unchanged.
+        if structured_volume and result and len(result["matches"]) > 1:
+            by_key = {c["bridge_key"]: c for c in candidate_pool if c.get("bridge_key")}
+            for match in result["matches"]:
+                candidate = by_key.get(match.get("bridge_key"))
+                if candidate is not None:
+                    match["_watch_judge_metadata"] = {
+                        key: candidate.get(key) for key in
+                        ("audio_subtitle", "audio_series_name", "audio_series_sequence")
+                    }
+        return result
 
     def _collapse_duplicate_physical_audio(
         self, unmatched_audiobooks: List[tuple[str, dict]],
@@ -2211,6 +2533,8 @@ class SuggestionsService:
         cached_suggestions_by_abs: Optional[Dict[str, dict]] = None,
         cached_no_match_abs_ids: Optional[List[str]] = None,
         progress_callback: Optional[Callable[[dict], None]] = None,
+        mapped_books=None,
+        paired_ebooks=None,
     ) -> dict:
         """Scan unmatched audiobooks, reusing cache and only scanning newly unmatched IDs."""
         cached_suggestions_by_abs = dict(cached_suggestions_by_abs or {})
@@ -2257,7 +2581,10 @@ class SuggestionsService:
         companion_keys = self.database_service.get_companion_suggestion_keys(scan_user_id)
         if isinstance(companion_keys, set):
             matched_bridge_keys.update(companion_keys)
-        for book in self.database_service.get_all_books(user_id=scan_user_id):
+        if mapped_books is None:
+            mapped_books = self.database_service.get_all_books(user_id=scan_user_id)
+        self._paired_ebooks = paired_ebooks or PairedEbooks(mapped_books, self.database_service, scan_user_id)
+        for book in mapped_books:
             abs_id = getattr(book, "abs_id", None)
             if abs_id:
                 matched_bridge_keys.add(str(abs_id))
@@ -2310,6 +2637,7 @@ class SuggestionsService:
             abs_id: suggestion
             for abs_id, suggestion in cached_suggestions_by_abs.items()
             if abs_id in unmatched_abs_ids and abs_id not in ignored_source_ids
+            and not any(self._paired_ebooks.contains(m) for m in suggestion.get("matches") or [])
         }
         no_match_abs_ids_set = {
             abs_id for abs_id in cached_no_match_abs_ids_set
@@ -2464,7 +2792,8 @@ class SuggestionsService:
             else:
                 no_match_abs_ids_set.add(bridge_key)
 
-        suggestions = list(cache_by_abs.values())
+        suggestions = [self._paired_ebooks.filter_suggestion(row) for row in cache_by_abs.values()]
+        suggestions = [row for row in suggestions if row is not None]
         suggestions.sort(key=lambda s: s.get('matches', [{}])[0].get('score', 0), reverse=True)
 
         emit_progress(

@@ -73,6 +73,37 @@ def test_epub_text_parser_refuses_pdf_at_shared_boundary(tmp_path, caplog):
     assert "Parsing EPUB" not in caplog.text
 
 
+def test_nav_toc_without_its_list_still_parses(tmp_path):
+    """Fleet findings 11276/11278: "Failed to parse EPUB ...: 'NoneType' object has no
+    attribute 'iterchildren'" when the EPUB3 toc nav has a heading but no <ol>."""
+    parser = _parser(tmp_path)
+    path = tmp_path / "books" / "nav.epub"
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("mimetype", "application/epub+zip")
+        z.writestr("META-INF/container.xml", _CONTAINER_XML)
+        z.writestr("OEBPS/content.opf", (
+            '<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0" '
+            'unique-identifier="id"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
+            '<dc:identifier id="id">x</dc:identifier><dc:title>T</dc:title><dc:language>en</dc:language>'
+            '</metadata><manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" '
+            'properties="nav"/><item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/>'
+            '</manifest><spine><itemref idref="c1"/></spine></package>'
+        ))
+        z.writestr("OEBPS/nav.xhtml", (
+            '<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml" '
+            'xmlns:epub="http://www.idpf.org/2007/ops"><body>'
+            '<nav epub:type="toc"><h1>Contents</h1></nav></body></html>'
+        ))
+        z.writestr("OEBPS/c1.xhtml", (
+            '<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml">'
+            '<body><p>Hello world.</p></body></html>'
+        ))
+
+    text, _ = parser.extract_text_and_map(str(path))
+
+    assert "Hello world." in text
+
+
 def test_nested_inline_tags_reproduced_byte_identical():
     """A sentence split across nested <em>/<strong> reconstructs identically."""
     with tempfile.TemporaryDirectory() as tmp_str:

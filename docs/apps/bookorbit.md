@@ -41,6 +41,11 @@ Then **Save integrations**.
     - **Copy audiobook bookmarks into my ebooks as highlights** (My Integrations): bookmarks you make while
       listening in BookOrbit become highlights on the matching sentence. See
       [Page bookmarks and audiobook bookmarks](../using/koreader-devices.md#page-bookmarks-and-audiobook-bookmarks).
+    - **Library IDs for finding new books (comma-separated; blank uses all libraries)** (My Integrations) limits
+      which BookOrbit libraries BookBridge searches and watches for new books. **Find IDs** lists the libraries you
+      can access; each one you pick is added to the field. Leave it blank to use every library you can access.
+      Continue Reading, Continue Listening and Up Next respect it. Mappings you already have and books you
+      explicitly request stay available.
     - **Collection name** (My Integrations): matched books are moved to this BookOrbit collection.
     - **Follow audiobook requests I make in BookOrbit and pair them with my ebook** (My Integrations).
     - **Pair requested audiobooks with my Audiobookshelf copy of the same files** (My Integrations): when you listen

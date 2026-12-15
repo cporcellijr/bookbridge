@@ -2,6 +2,8 @@ import hmac
 import os
 import shutil
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -25,7 +27,7 @@ class TestKosyncAuthHardening(unittest.TestCase):
         os.environ["KOSYNC_USER"] = "reader"
         os.environ["KOSYNC_KEY"] = "right-key"
         os.environ.pop("KOSYNC_TRUSTED_PROXIES", None)
-        ks._AUTH_FAILURES.clear()
+        ks._AUTH_LIMITER.clear()
         self.client = create_sync_only_app().test_client()
 
     def tearDown(self):
@@ -35,7 +37,7 @@ class TestKosyncAuthHardening(unittest.TestCase):
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
-        ks._AUTH_FAILURES.clear()
+        ks._AUTH_LIMITER.clear()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _auth(self, key, forwarded=None):
@@ -53,7 +55,7 @@ class TestKosyncAuthHardening(unittest.TestCase):
     def test_login_routes_refuse_after_five_failures(self):
         for name in ("auth", "login", "create"):
             with self.subTest(route=name):
-                ks._AUTH_FAILURES.clear()
+                ks._AUTH_LIMITER.clear()
                 if name == "auth":
                     for _ in range(5):
                         self.assertEqual(self._auth("wrong"), 401)
@@ -152,27 +154,52 @@ class TestKosyncAuthHardening(unittest.TestCase):
             401,
         )
 
-    def test_failure_table_drops_expired_keys_and_stays_bounded(self):
-        now = [1_000_000.0]
-        with patch.object(ks.time, "time", side_effect=lambda: now[0]):
-            for i in range(30):
-                ks._auth_is_limited((f"rotating-{i}", "192.0.2.1"), failed=True)
-            self.assertEqual(len(ks._AUTH_FAILURES), 30)
+    def test_parallel_wrong_keys_are_checked_at_most_five_times(self):
+        checks = []
 
-            now[0] += ks._AUTH_FAILURE_WINDOW + 1
-            ks._auth_is_limited(("fresh", "192.0.2.1"), failed=True)
-            self.assertEqual(list(ks._AUTH_FAILURES), [("fresh", "192.0.2.1")])
+        def slow_check(username, key):
+            checks.append(key)
+            time.sleep(0.05)
+            return False, None
 
-            with patch.object(ks, "_AUTH_FAILURE_MAX_KEYS", 10):
-                for i in range(25):
-                    ks._auth_is_limited((f"flood-{i}", "192.0.2.1"), failed=True)
-                self.assertEqual(len(ks._AUTH_FAILURES), 10)
-                self.assertIn(("flood-24", "192.0.2.1"), ks._AUTH_FAILURES)
+        barrier = threading.Barrier(30)
+        codes = []
 
-    def test_failure_key_caps_the_username(self):
-        with Flask(__name__).test_request_context("/"):
-            username, _address = ks._auth_failure_key("a" * 100_000)
-        self.assertEqual(len(username), ks._AUTH_USERNAME_KEY_CHARS)
+        def attempt(i):
+            client = create_sync_only_app().test_client()
+            barrier.wait()
+            codes.append(client.get(
+                "/users/auth", headers={"x-auth-user": "reader", "x-auth-key": f"wrong-{i}"}
+            ).status_code)
+
+        with patch.object(ks, "authenticate_kosync", side_effect=slow_check):
+            threads = [threading.Thread(target=attempt, args=(i,)) for i in range(30)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        self.assertEqual(len(checks), 5)
+        self.assertEqual(sorted(codes), [401] * 5 + [429] * 25)
+
+    def test_one_client_spraying_usernames_is_capped_and_others_are_not(self):
+        checked = []
+
+        def fake_check(username, key):
+            checked.append(username)
+            return False, None
+
+        with patch.object(ks, "authenticate_kosync", side_effect=fake_check):
+            codes = [
+                self.client.get("/users/auth", headers={"x-auth-user": f"user{i}", "x-auth-key": "x"}).status_code
+                for i in range(15)
+            ]
+            other = self.client.get(
+                "/users/auth", environ_base={"REMOTE_ADDR": "203.0.113.7"},
+                headers={"x-auth-user": "user0", "x-auth-key": "x"},
+            ).status_code
+        self.assertEqual(codes, [401] * 10 + [429] * 5)
+        self.assertEqual(len(checked), 11)
+        self.assertEqual(other, 401)
 
     def test_key_comparison_is_constant_time(self):
         with patch.object(ks.hmac, "compare_digest", wraps=hmac.compare_digest) as cd:

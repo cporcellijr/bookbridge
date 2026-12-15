@@ -36,8 +36,9 @@ def _ebook(source_id, title="A Singular Title"):
     )
 
 
-def _run_scan(ebooks, *, previous=None, audio=(), complete=True, full=False):
+def _run_scan(ebooks, *, previous=None, audio=(), complete=True, full=False, mapped_books=()):
     service = _service()
+    service.database_service.get_all_books.return_value = mapped_books
     persisted = {
         **web._empty_suggestions_cache_payload(),
         **(previous or {}),
@@ -81,6 +82,30 @@ def test_scan_classifies_once_reuses_unchanged_and_full_refresh_rechecks():
     full, _ = _run_scan([_ebook("one")], previous=previous, full=True)
     assert full["ebook_discovery"]["stats"]["scanned_new"] == 1
     assert full["ebook_discovery"]["stats"]["reused_cached"] == 0
+
+
+def test_incremental_scan_reconsiders_cached_misses_when_a_pair_becomes_ebook_only():
+    ebook = _ebook("one")
+    book = dict(ebook_source=ebook.source, ebook_source_id=ebook.source_id, sync_mode="audiobook")
+    first, _ = _run_scan([ebook], mapped_books=[book])
+    previous = {"ebook_discovery": first["ebook_discovery"], "scan_cache_no_match_abs_ids": ["unpaired"]}
+    book["sync_mode"] = "ebook_only"
+    _, service = _run_scan([ebook], mapped_books=[book], previous=previous)
+    assert service.scan_library_suggestions.call_args.kwargs["cached_no_match_abs_ids"] == []
+
+
+def test_released_ebook_rescans_its_candidate_and_reuses_unrelated_cached_matches():
+    ebook = _ebook("one")
+    book = dict(ebook_source=ebook.source, ebook_source_id=ebook.source_id, sync_mode="audiobook")
+    audio = [dict(audio_source="ABS", audio_source_id="match", audio_title=ebook.title, audio_author=ebook.authors)]
+    first, _ = _run_scan([ebook], audio=audio, mapped_books=[book])
+    previous = {"ebook_discovery": first["ebook_discovery"],
+                "scan_cache_by_abs": {"unrelated": {"matches": []}},
+                "scan_cache_no_match_abs_ids": ["match", "other-miss"]}
+    _, service = _run_scan([ebook], audio=audio, previous=previous)
+    inputs = service.scan_library_suggestions.call_args.kwargs
+    assert inputs["cached_no_match_abs_ids"] == ["other-miss"]
+    assert "unrelated" in inputs["cached_suggestions_by_abs"]
 
 
 @pytest.mark.parametrize("full", [False, True])
@@ -142,6 +167,7 @@ def test_forward_review_candidate_is_excluded_from_ebook_only_by_identity():
 
 def test_changed_ebook_invalidates_only_related_pair_anchors_including_review_shortlist():
     previous = {
+        "paired_ebook_keys": [],
         "audio_fingerprints_by_key": {"a": "same", "b": "same"},
         "entries": {"ebook": {"fingerprint": "old", "audio_keys": ["a"]}},
     }
@@ -155,6 +181,16 @@ def test_changed_ebook_invalidates_only_related_pair_anchors_including_review_sh
     assert set(cache) == {"b"}
     assert no_match == ["b"]
     assert count == 1
+
+
+def test_pair_cache_without_paired_ebook_keys_is_discarded_once():
+    old_cache = {"audio": {"matches": [{"source": "BookOrbit", "source_id": "42",
+                                        "ebook_filename": "sibling.epub"}]}}
+    current = {"paired_ebook_keys": [], "audio_fingerprints_by_key": {"audio": "same"}}
+    previous = {"audio_fingerprints_by_key": {"audio": "same"}}
+
+    assert web._invalidate_suggestions_pair_cache(old_cache, ["miss"], previous, current) == ({}, [], 2)
+    assert web._invalidate_suggestions_pair_cache(old_cache, ["miss"], current, current) == (old_cache, ["miss"], 0)
 
 
 def test_persistence_is_user_scoped_and_a_scan_cannot_undo_a_concurrent_ignore(tmp_path):

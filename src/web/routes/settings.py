@@ -71,6 +71,7 @@ def settings():
         bool_keys = [
             'KOSYNC_CREDENTIALS_FROM_GRIMMORY',
             'KOSYNC_USE_PERCENTAGE_FROM_SERVER',
+            'KOSYNC_WORD_LEVEL_XPATH',
             'KOSYNC_AUTO_MAP_ON_AGREEMENT',
             'KOSYNC_HASH_RECONCILE_ENABLED',
             'KOSYNC_XPATH_ORDER_ENABLED',
@@ -88,6 +89,7 @@ def settings():
             'STORYTELLER_ENABLED',
             'BOOKLORE_ENABLED',
             'BOOKFUSION_ENABLED',
+            'KINDLE_ENABLED',
             'GRIMMORY_READING_SESSIONS',
             'CWA_ENABLED',
             'CWA_SYNC_ENABLED',
@@ -116,6 +118,7 @@ def settings():
             'BOOKLORE_POLL_WAIT_FOR_SETTLE',
             'KAVITA_POLL_WAIT_FOR_SETTLE',
             'CWA_SYNC_POLL_WAIT_FOR_SETTLE',
+            'KINDLE_POLL_WAIT_FOR_SETTLE',
             'STORYTELLER_LISTENING_SESSIONS',
             'STORYTELLER_NO_EPUB_CACHE',
             'BOOKLORE_SHELF_WATCH_ENABLED',

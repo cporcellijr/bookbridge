@@ -4,7 +4,9 @@ import hashlib
 import json
 import logging
 import math
+import threading
 import time
+import weakref
 from typing import Any
 
 from src.utils.user_config import resolve_setting
@@ -12,6 +14,9 @@ from src.utils.user_context import get_current_user_id
 from src.utils.logging_utils import get_persistent_condition_logger
 
 logger = logging.getLogger(__name__)
+
+_DELIVERY_LOCKS: weakref.WeakValueDictionary[tuple[str, int, str], threading.RLock] = weakref.WeakValueDictionary()
+_DELIVERY_LOCKS_GUARD = threading.Lock()
 
 
 class BookOrbitSessionService:
@@ -92,8 +97,21 @@ class BookOrbitSessionService:
         """Whether the event ID has already been persisted."""
         return self.database.bookorbit_session_event_exists(event_id)
 
+    def _delivery_lock(self, event_id: str) -> threading.RLock:
+        key = (self.scope, self.user_id, event_id)
+        with _DELIVERY_LOCKS_GUARD:
+            lock = _DELIVERY_LOCKS.get(key)
+            if lock is None:
+                lock = threading.RLock()
+                _DELIVERY_LOCKS[key] = lock
+            return lock
+
     def deliver(self, event_id: str) -> bool:
         """Deliver one pending aggregate session without crossing account scopes."""
+        with self._delivery_lock(event_id):
+            return self._deliver_locked(event_id)
+
+    def _deliver_locked(self, event_id: str) -> bool:
         if not self.destination_matches():
             return False
         row = self.database.get_bookorbit_session_event(event_id, self.scope, self.user_id)

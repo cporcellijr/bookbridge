@@ -52,6 +52,24 @@ def _chapter(chapter_id=73):
     }
 
 
+def test_exact_chapter_ebook_rechecks_identity_and_downloads_only_unambiguous_file(tmp_path):
+    client = KavitaClient(credentials=_credentials())
+    chapter = _chapter()
+    client.get_chapter = MagicMock(return_value=chapter)
+    client.download_book = MagicMock(return_value=b"epub bytes")
+    target = tmp_path / "book.epub"
+    assert client.get_exact_ebook("73", "The Example.epub", 81)["file_id"] == 81
+    assert client.download_ebook_to_path("73", "The Example.epub", target, ebook_file_id="81")
+    assert target.read_bytes() == b"epub bytes"
+    client.download_book.assert_called_once_with("73")
+    assert not client.download_ebook_to_path("73", "The Example.epub", target, ebook_file_id="82")
+    assert not client.get_exact_ebook("74", "The Example.epub")
+    chapter["files"].append(dict(chapter["files"][0], id=82))
+    assert not client.get_exact_ebook("73", "The Example.epub")
+    assert not client.download_ebook_to_path("73", "The Example.epub", target, ebook_file_id="81")
+    client.download_book.assert_called_once_with("73")
+
+
 def test_catalog_expands_epub_chapters_and_preserves_koreader_hash():
     client = KavitaClient(credentials=_credentials())
 

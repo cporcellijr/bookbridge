@@ -155,6 +155,19 @@ def test_openai_compatible_recap_rejects_a_truncated_answer_and_retries_without_
     assert "response_format" not in post.call_args.kwargs["json"]
 
 
+def test_openai_json_mode_fallbacks_log_their_original_lines(caplog):
+    with patch.dict(os.environ, {"LLM_BASE_URL": "http://llm:8080/v1"}):
+        client = OpenAICompatibleClient(provider="openai_compatible")
+        replies = [_openai_response("", status=400), _openai_response("", status=400),
+                   _openai_response("{}")]
+        with caplog.at_level("INFO"), patch.object(client, "_post_chat", side_effect=[
+                (r, 100) for r in replies]):
+            client._post_chat_with_json_fallback(
+                "prompt", {"type": "object"}, base_url="http://llm:8080/v1", headers={}, model="m-fallback")
+    assert "OpenAI-compatible server rejected JSON schema; falling back to JSON object mode" in caplog.text
+    assert "OpenAI-compatible server rejected JSON object mode; falling back to prompt-only JSON" in caplog.text
+
+
 def _openai_error(param, message):
     response = Mock(status_code=400)
     response.json.return_value = {"error": {"message": message, "type": "invalid_request_error",
@@ -183,6 +196,54 @@ def test_openai_reasoning_model_recap_adapts_to_rejected_parameters(caplog):
         assert "returned 400" not in caplog.text
         other = client._chat_payload("Same book?", None, True, model="gpt-4o-mini")
         assert (other["max_tokens"], other["temperature"]) == (200, 0), "other models keep their parameters"
+
+
+def test_openai_compatible_recap_retries_when_reasoning_used_the_whole_budget(caplog):
+    """A model that thinks anyway can spend all 2000 recap tokens reasoning and return no answer."""
+    thought_too_long = Mock(status_code=200)
+    thought_too_long.json.return_value = {
+        "choices": [{"finish_reason": "length", "message": {"content": None}}],
+        "usage": {"completion_tokens": 2000, "completion_tokens_details": {"reasoning_tokens": 2000}},
+    }
+    replies = [thought_too_long, _openai_response('{"summary": "Ada left."}')]
+    with patch.dict(os.environ, {"LLM_BASE_URL": "http://llm:8080/v1"}):
+        client = OpenAICompatibleClient(provider="openai_compatible")
+        with caplog.at_level("INFO"), patch.object(client, "_request", side_effect=replies) as post:
+            assert client.recap_json("One part of the book.", "thinker") == {"summary": "Ada left."}
+    first, second = (call.kwargs["json"] for call in post.call_args_list)
+    assert first["reasoning_effort"] == "none"
+    assert (first["max_tokens"], second["max_tokens"]) == (2000, 8192)
+    assert second["response_format"] == {"type": "json_object"}
+    assert "used its response length on reasoning" in caplog.text
+    assert "reached its response length limit" not in caplog.text
+
+
+def test_openai_compatible_model_quirks_outlive_the_client_that_learned_them():
+    """Story so far makes a new client per build, so what one build learns must reach the next."""
+    rejected = _openai_error(None, "litellm.UnsupportedParamsError: does not support parameters: "
+                                   "['reasoning_effort'], for model=gemma.")
+    thought_too_long = Mock(status_code=200)
+    thought_too_long.json.return_value = {
+        "choices": [{"finish_reason": "length", "message": {"content": None, "reasoning": "Hmm"}}]}
+    with patch.dict(os.environ, {"LLM_BASE_URL": "http://llm:8080/v1"}):
+        first_build = OpenAICompatibleClient(provider="openai_compatible")
+        replies = [rejected, thought_too_long, _openai_response('{"summary": "Ada left."}')]
+        with patch.object(first_build, "_request", side_effect=replies) as post:
+            assert first_build.recap_json("One part of the book.", "bookbridge-chat") == {"summary": "Ada left."}
+        assert post.call_count == 3
+
+        next_build = OpenAICompatibleClient(provider="openai_compatible")
+        with patch.object(next_build, "_request",
+                          return_value=_openai_response('{"summary": "Bo came."}')) as post:
+            assert next_build.recap_json("Next part.", "bookbridge-chat") == {"summary": "Bo came."}
+        assert post.call_count == 1, "no repeat of the rejected request or the short budget"
+        payload = post.call_args.kwargs["json"]
+        assert "reasoning_effort" not in payload and payload["max_tokens"] == 8192
+
+    with patch.dict(os.environ, {"LLM_BASE_URL": "http://other:8080/v1"}):
+        other_server = OpenAICompatibleClient(provider="openai_compatible")
+        payload = other_server._chat_payload("Part.", None, True, model="bookbridge-chat", max_tokens=2000)
+    assert (payload["reasoning_effort"], payload["max_tokens"]) == ("none", 2000), "quirks are per server"
 
 
 def test_openai_compatible_400_logs_the_servers_reason(caplog):

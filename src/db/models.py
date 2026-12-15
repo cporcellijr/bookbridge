@@ -6,7 +6,7 @@ import logging
 import os
 import zlib
 
-from sqlalchemy import create_engine, event, Column, Integer, BigInteger, String, Float, Text, DateTime, ForeignKey, Numeric, Index, Boolean, UniqueConstraint, JSON
+from sqlalchemy import create_engine, event, Column, Integer, BigInteger, String, Float, Text, DateTime, ForeignKey, Numeric, Index, Boolean, UniqueConstraint, JSON, text
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker, relationship
 from sqlalchemy.types import TypeDecorator
@@ -149,6 +149,16 @@ class KosyncDeviceReport(Base):
     device_id = Column(String(64), primary_key=True)
     progress = Column(String(512), nullable=False)  # the locator as text, "" when none was sent
     percentage = Column(Float, nullable=False)
+
+
+class DashboardSession(Base):
+    """A server-side record of one signed-in dashboard browser; logout deletes it."""
+    __tablename__ = 'dashboard_sessions'
+
+    sid = Column(String(64), primary_key=True)
+    user_id = Column(Integer, ForeignKey('users.id', ondelete='CASCADE'), nullable=False, index=True)
+    created_at = Column(DateTime, nullable=False, default=utcnow)
+    last_seen_at = Column(DateTime, nullable=False, default=utcnow)
 
 
 class KosyncXpathOrderCache(Base):
@@ -794,6 +804,26 @@ class PendingSuggestion(Base):
             return {}
 
     @property
+    def watch_key(self) -> str | None:
+        from src.utils.ebook_sources import WATCH_SUGGESTION_ORIGINS, watch_suggestion_key
+        if self.origin not in WATCH_SUGGESTION_ORIGINS:
+            return None
+        metadata = self.origin_metadata
+        if isinstance(metadata, dict):
+            return watch_suggestion_key(metadata.get('source_name') or 'BookLore', metadata.get('grimmory_id'))
+        return None
+
+    @property
+    def approval_consumed(self) -> bool:
+        """True for a watch row retired by an approved mapping, as opposed to a user dismissal."""
+        return (self.status == 'dismissed' and self.watch_key is not None
+                and isinstance(self.origin_metadata, dict) and 'watch_approval' in self.origin_metadata)
+
+    @property
+    def action_source_id(self) -> str:
+        return self.watch_key or self.source_id
+
+    @property
     def audiobook_count(self):
         """Count only audiobook matches, excluding ebook entries."""
         return sum(1 for m in self.matches if m.get('source') != 'ebook')
@@ -1277,6 +1307,12 @@ class KoreaderAnnotation(Base):
     kavita_synced_at = Column(DateTime, nullable=True)
     kavita_binding = Column(String, nullable=True)
     kavita_pending = Column(String, nullable=True)  # 'create'/'update' sent, reply not yet recorded
+    kindle_annotation_id = Column(String, nullable=True, index=True)
+    kindle_note_id = Column(String, nullable=True)
+    kindle_version = Column(BigInteger, nullable=True)
+    kindle_synced_at = Column(DateTime, nullable=True)
+    kindle_binding = Column(String, nullable=True)
+    kindle_pending = Column(String, nullable=True)
     created_at = Column(DateTime, default=utcnow)
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow, index=True)
 
@@ -1522,6 +1558,35 @@ class UserBookFusionLink(Base):
 
     def __repr__(self):
         return f"<UserBookFusionLink(user_id={self.user_id}, abs_id='{self.abs_id}', bookfusion_id='{self.bookfusion_id}')>"
+
+
+class UserKindleLink(Base):
+    """A reader's Send-to-Kindle document paired with a shared BookBridge book.
+
+    One row per reader and Amazon document. ``status`` is ``linked`` (synced),
+    ``suggested`` (waiting for the reader to confirm) or ``dismissed`` (the reader
+    said no; discovery does not offer this pair again). ``device_serial`` is the
+    Kindle device the document was found through: a document id belongs to one
+    Amazon account, so a row from another device is never used.
+    """
+    __tablename__ = 'user_kindle_links'
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(Integer, ForeignKey('users.id', ondelete='CASCADE'), nullable=False, index=True)
+    abs_id = Column(String(255), ForeignKey('books.abs_id', ondelete='CASCADE'), nullable=False, index=True)
+    doc_id = Column(String(255), nullable=False)
+    device_serial = Column(String(64), nullable=False)
+    status = Column(String(16), nullable=False)
+    title = Column(String(500), nullable=True)
+    author = Column(String(500), nullable=True)
+    created_at = Column(DateTime, nullable=True)
+    updated_at = Column(DateTime, nullable=True)
+
+    __table_args__ = (
+        Index('ix_user_kindle_links_user_doc', 'user_id', 'doc_id', unique=True),
+        Index('ix_user_kindle_links_user_book_linked', 'user_id', 'abs_id', unique=True,
+              sqlite_where=text("status = 'linked'")),
+    )
 
 
 class UserCompanionAudio(Base):

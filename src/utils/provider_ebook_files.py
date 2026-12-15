@@ -5,13 +5,15 @@ from pathlib import PurePosixPath
 from src.utils.ebook_utils import is_linkable_ebook_filename
 
 
-def ebook_files(detail, source):
+def ebook_files(detail, source, *, include_path: bool = False):
     """Normalize provider files without downloading publications or guessing SMIL."""
     if not isinstance(detail, dict):
         return []
     if source == "BookOrbit":
+        from src.api.bookorbit_client import BookOrbitClient
+
         raw = detail.get("files") or []
-        primary_id = None
+        primary = BookOrbitClient._primary_file(detail, kind="ebook")
     else:
         primary = detail.get("primaryFile") or {"fileName": detail.get("fileName"), "id": detail.get("sourceFileId")}
         primary_id = primary.get("id", primary.get("bookFileId"))
@@ -35,12 +37,15 @@ def ebook_files(detail, source):
             continue
         seen.add(key)
         overlay = entry.get("mediaOverlayAvailable", (entry.get("mediaOverlay") or {}).get("available"))
-        result.append({
+        file = {
             "id": file_id, "filename": name,
-            "primary": entry.get("role") == "primary" if source == "BookOrbit" else legacy_primary or (primary_id is not None and str(file_id) == str(primary_id)),
+            "primary": entry is primary if source == "BookOrbit" else legacy_primary or (primary_id is not None and str(file_id) == str(primary_id)),
             "media_overlay": overlay if isinstance(overlay, bool) else None,
             "size_bytes": entry.get("sizeBytes", entry.get("fileSize")),
-        })
+        }
+        if include_path:
+            file["path"] = entry.get("filePath") or entry.get("filepath") or entry.get("path")
+        result.append(file)
     return result
 
 

@@ -608,3 +608,25 @@ def test_failed_permanent_prunes_the_normalized_colon_id_directory(worker, tmp_p
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_orphan_epub_cleanup_keeps_a_fresh_abs_download(tmp_path):
+    """Codex P2-3: daily cleanup deleted '<item>_direct.epub' while its job was still running."""
+    import time as _time
+    from src.sync_manager import SyncManager
+    manager = SyncManager.__new__(SyncManager)
+    manager.epub_cache_dir = tmp_path
+    (tmp_path / "abc_direct.epub").write_bytes(b"x")
+    (tmp_path / "abc_abs_search.epub").write_bytes(b"x")
+    stale = tmp_path / "old_direct.epub"
+    stale.write_bytes(b"x")
+    old = _time.time() - 2 * 86400
+    os.utime(stale, (old, old))
+    manager.database_service = MagicMock()
+    manager.database_service.get_all_books.return_value = [
+        SimpleNamespace(ebook_filename="novel.epub", original_ebook_filename=None)]
+    manager.database_service.get_all_pending_suggestions.return_value = []
+    manager.cleanup_cache()
+    assert (tmp_path / "abc_direct.epub").exists()
+    assert (tmp_path / "abc_abs_search.epub").exists()
+    assert not stale.exists()

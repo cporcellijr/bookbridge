@@ -53,7 +53,9 @@ class TestEveryPollablePrefixIsRegistered(unittest.TestCase):
 
     def test_poll_mode_defaults_to_global_and_settle_defaults_off(self):
         for _client, prefix in ClientPoller._POLLABLE:
-            self.assertEqual(DEFAULT_CONFIG[f"{prefix}_POLL_MODE"], "global")
+            # The stock Kindle cannot announce a move, so it defaults to its own 5-minute timer (owner, 2026-12-08).
+            expected = ("custom", "300") if prefix == "KINDLE" else ("global", DEFAULT_CONFIG[f"{prefix}_POLL_SECONDS"])
+            self.assertEqual((DEFAULT_CONFIG[f"{prefix}_POLL_MODE"], DEFAULT_CONFIG[f"{prefix}_POLL_SECONDS"]), expected)
             self.assertEqual(DEFAULT_CONFIG[f"{prefix}_POLL_WAIT_FOR_SETTLE"], "false")
             self.assertTrue(DEFAULT_CONFIG[f"{prefix}_POLL_SECONDS"].isdigit())
 
@@ -89,7 +91,17 @@ class TestSettingsUiExposesThem(unittest.TestCase):
             self.assertIn(f'name="ALL_APPS_{key}"', self.html)
             targets = MERGED_SETTINGS[f"ALL_APPS_{key}"]
             for _client, prefix in ClientPoller._POLLABLE:
+                if prefix == "KINDLE":
+                    continue
                 self.assertIn(f"{prefix}_{key}", targets, f"{prefix}_{key} is not set by the poll control")
+
+    def test_the_kindle_timer_has_its_own_field_outside_the_shared_control(self):
+        """The Kindle defaults to its own timer; the shared control would reset it to the
+        scheduled sync whenever Settings is saved, so it gets a field of its own."""
+        from src.utils.config_loader import MERGED_SETTINGS
+        self.assertIn('name="KINDLE_POLL_SECONDS"', self.html)
+        for targets in MERGED_SETTINGS.values():
+            self.assertFalse([t for t in targets if t.startswith("KINDLE_")])
 
 
 class TestPollerHonoursTheNewSettings(unittest.TestCase):

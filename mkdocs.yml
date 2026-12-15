@@ -91,6 +91,7 @@ nav:
           - Storyteller: apps/storyteller.md
       - Readers:
           - KOReader: apps/koreader.md
+          - Kindle: apps/kindle.md
           - Kavita: apps/kavita.md
           - Calibre-Web Automated: apps/calibre-web-automated.md
           - BookFusion: apps/bookfusion.md

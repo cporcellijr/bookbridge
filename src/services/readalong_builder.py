@@ -772,9 +772,12 @@ def _split_audio_into_files(
         try:
             subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         except (subprocess.CalledProcessError, FileNotFoundError) as e:
+            ffmpeg_error = (getattr(e, "stderr", None) or "").strip()[-500:]
             logger.error(
-                "Read-along audio split failed for part %d/%d (%.3f-%.3fs): %s",
-                index + 1, len(boundaries), start, end, e, exc_info=True,
+                "Read-along audio split failed for part %d/%d (%.3f-%.3fs): %s%s",
+                index + 1, len(boundaries), start, end, e,
+                f"; ffmpeg said: {ffmpeg_error}" if ffmpeg_error else "",
+                exc_info=True,
             )
             return None
         duration = _probe_duration_seconds(out_path)

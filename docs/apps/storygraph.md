@@ -35,3 +35,5 @@ Then **Save integrations**. [How to copy the cookies](../user-guide.md#storygrap
 Signing out of StoryGraph in that browser can end the session. If updates stop, copy the cookies again.
 
 When the edition you pick has a page count, BookBridge reports progress in pages.
+
+**Choosing an edition.** On a book's page, linking StoryGraph opens **Select Edition**. Each edition shows its title and, when StoryGraph supplies them, its publisher, publication date and ISBN/UID. **Load more** adds editions without changing your selection. If your saved edition is not visible, load it or choose an edition yourself before linking.

@@ -192,6 +192,8 @@ The bridge **is** a KoSync server — KOReader devices sync directly with it. De
 | Take each reader's sync login from Grimmory | `KOSYNC_CREDENTIALS_FROM_GRIMMORY` | `false` | Global. At startup and each sync cycle, an active reader's KoSync username and password are taken from the KOReader login of their Grimmory account, and keep following it when it changes there. A reader who already has a different KoSync login set in BookBridge keeps it — clear their KoSync username to switch to the Grimmory one. A Grimmory username that another BookBridge user already has is skipped. Both cases are logged as warnings; readers without a Grimmory KOReader login are left alone. |
 | KOReader: wait after the last page turn | `KOSYNC_PUT_DEBOUNCE_SECONDS` | `300` | Under **Reading & Sync → When BookBridge syncs**. Wait this long after KOReader stops pushing before running the sync cycle. |
 | Use Percentage from Server | `KOSYNC_USE_PERCENTAGE_FROM_SERVER` | `false` | Uses raw percentage instead of text matching. |
+| Send KOReader the exact word | `KOSYNC_WORD_LEVEL_XPATH` | `false` | Narrows the block-level position written to KOReader to the word inside that same block (`…/p[25]/text().38` instead of `…/p[25].0`). Applied only when the word pointer stays in the validated block, uses KOReader's first-text-node form and its offset agrees with the target within 80 characters; otherwise the block anchor is written unchanged. |
+| Compare text positions when percentages disagree | `KOSYNC_XPATH_ORDER_ENABLED` | `false` | Under **Reading & Sync → Protecting your place**. KOReader, Readest and BookBridge count percentages their own way, so a reader that moved forward can report a lower percentage and be ignored. With this on, BookBridge checks where the new position is in the text and accepts it when it isn't behind. It has to open the book, which can add a few seconds to the first sync. |
 | Highlight Sync | `KOREADER_ANNOTATION_SYNC` | `true` | Enables bridge-side annotation exchange for the Bridge Sync KOReader plugin. Requires the current Bridge Sync plugin on each device. |
 | Highlights export | `HIGHLIGHTS_EXPORT_ENABLED` | `false` | Per-reader, under **My Integrations → Highlights export**. Writes the reader's highlights and notes to one Markdown file per book under `user-<id>`, on the **Sync highlights every** schedule. BookBridge only rewrites the part of each file between its `BookBridge highlights: start` and `end` markers, preserving all text outside them exactly. |
 | Highlights export: my folder | `HIGHLIGHTS_EXPORT_FOLDER` | empty | Per-reader. Optional subfolder inside that reader's private `user-<id>` folder. Absolute paths, traversal outside the reader folder, and symlinked folders are refused. |
@@ -238,6 +240,19 @@ BookFusion is a supported ebook progress and highlight source. BookBridge can al
     - The access token (progress and highlights) and the Calibre API key (uploads) are **two separate credentials**.
     - BookFusion reports percentages as 0-100; BookBridge handles the conversion internally.
     - BookFusion matching uses linked BookFusion IDs. When a book is not linked, the dashboard link flow offers **Upload to BookFusion** if the book has a local EPUB and the reader has a Calibre API key configured.
+
+### Kindle
+
+Stock Kindle e-readers and Kindle apps sync reading position, and optionally highlights and notes, for books you sent with Send to Kindle. Each reader connects their own Amazon account (amazon.com only) under **Account → My Integrations → Kindle**; the connection details are written by that sign-in and are not settings you edit. See [Kindle](apps/kindle.md).
+
+| Setting | Env Var | Default | Notes |
+| --- | --- | --- | --- |
+| Enable | `KINDLE_ENABLED` | `false` | Server-wide switch under **Settings → Services → Kindle**. Each reader also has their own switch. |
+| Sync Kindle highlights and notes | `KINDLE_ANNOTATION_SYNC` | `false` | Per-reader. Exchanges highlights, and the notes attached to them when they are created, with paired Kindle documents. Deletions sync both ways; new Kindle highlights are yellow. |
+| Send new matches to my Kindle (books you add from now on) | `KINDLE_SEND_ON_MATCH` | `false` | Per-reader. Sends books you add after switching it on to your Kindle, a few at a time. |
+| Poll Mode | `KINDLE_POLL_MODE` | `custom` | The stock Kindle has its own timer: one check per book paired with a Kindle document. |
+| Check the Kindle every (seconds) | `KINDLE_POLL_SECONDS` | `300` | Under **Reading & Sync → How often each app is checked**. At least 60. |
+| Wait until you stop reading on the Kindle | `KINDLE_POLL_WAIT_FOR_SETTLE` | `false` | Holds the sync back while your position is still moving between checks, and runs it once it stops. |
 
 ### Readest
 
@@ -378,6 +393,7 @@ BookOrbit is a supported ebook and audiobook source. You can use it for ebook sy
 | Username | `BOOKORBIT_USER` | empty | BookOrbit username. |
 | Password | `BOOKORBIT_PASSWORD` | empty | BookOrbit password. |
 | API Key | `BOOKORBIT_API_KEY` | empty | BookOrbit 3.8+ API key (per user). When set, BookBridge uses it instead of logging in, so it works with OIDC-only BookOrbit (`DISABLE_LOCAL_AUTH=true`). Create it in BookOrbit under **Settings → You → API keys** with **Read and write** access and the permissions Download, Upload, Delete books and Manage libraries; your BookOrbit account needs the **Create API keys** permission. Keep the username filled in if you use highlight sync or KOReader reading statistics. |
+| Library IDs for finding new books | `BOOKORBIT_LIBRARY_ID` | empty | Per-reader, in **Account → My Integrations → BookOrbit**; comma-separated positive numbers, with **Find IDs** to list the libraries. Blank uses every accessible library. Limits where BookBridge searches and watches for new books; Continue Reading, Continue Listening and Up Next respect it, and existing mappings and books you explicitly request stay available. An entry that is not a positive whole number leaves the reader with no new books until it is fixed. |
 | Collection Name | `BOOKORBIT_SHELF_NAME` | `Kobo` | Collection that auto-matched books are moved to on success. |
 | Record Reading Sessions | `BOOKORBIT_READING_SESSIONS` | `true` | Sends reading or listening session updates back to BookOrbit. |
 | KOReader Sync Username | `BOOKORBIT_KOSYNC_USER` | empty | BookOrbit KOReader-sync username used for web-reader highlights and KOReader reading statistics. |
@@ -684,11 +700,11 @@ Connection:
 | OpenAI-compatible Base URL | `LLM_BASE_URL` | `http://localhost:8080/v1` | Used by `openai_compatible`; include the `/v1` path. |
 | API Key | `LLM_API_KEY` | empty | Optional for local OpenAI-compatible servers. OpenAI cloud uses `OPENAI_API_KEY` or this value. |
 | Generic Embedding Model | `LLM_EMBED_MODEL` | empty | Overrides the legacy Ollama embedding model setting for all providers. |
-| Generic Chat / Judge Model | `LLM_CHAT_MODEL` | empty | Overrides the legacy Ollama chat model setting for all providers. |
+| Generic Chat / Judge Model | `LLM_CHAT_MODEL` | empty | Overrides the legacy Ollama chat model setting for all providers. On OpenAI-compatible servers, BookBridge asks for `reasoning_effort: "none"` and drops it when the server rejects the parameter. If a reply uses its entire budget thinking, BookBridge can retry once at 8,192 tokens when that increases the budget. It remembers the larger budget for that server and model after a complete reply. BookBridge retries HTTP 400 responses with a simpler JSON request. It skips the rejected mode on future requests to the same server and model when the error identifies the mode as unsupported and the simpler request succeeds. |
 | Enable | `OLLAMA_ENABLED` | `false` | Master switch for every AI feature below, including **Story so far**. |
 | Server URL | `OLLAMA_URL` | `http://ollama:11434` | Your Ollama server. Use container DNS (`http://ollama:11434`) or `http://localhost:11434`. |
 | Embedding Model | `OLLAMA_EMBED_MODEL` | `nomic-embed-text` | Used for similarity. Pull it first: `ollama pull nomic-embed-text`. |
-| Chat / Judge Model | `OLLAMA_CHAT_MODEL` | `qwen2.5:14b` | Used to judge ambiguous matches. Thinking models such as qwen3 work too: BookBridge turns thinking off for these calls. |
+| Chat / Judge Model | `OLLAMA_CHAT_MODEL` | `qwen2.5:14b` | Used to judge ambiguous matches. Thinking models such as qwen3 work too: BookBridge turns thinking off for these calls (`"think": false`). |
 | Keep the model loaded for | `OLLAMA_KEEP_ALIVE` | `5m` | How long models stay loaded after a request (`5m`, `1h`, `-1` = forever, `0` = unload now). |
 | Chat Context Length | `OLLAMA_NUM_CTX` | empty | Context window for judge calls. Empty = server default. |
 
@@ -838,7 +854,6 @@ Found under **Settings → Reading & Sync**, except the two job-retry rows, whic
 | Sync every (minutes) | `SYNC_PERIOD_MINS` | `5` | Main background sync interval. |
 | Smallest audio move that counts (seconds) | `SYNC_DELTA_ABS_SECONDS` | `60` | Minimum ABS timestamp change before it counts as real movement. |
 | Smallest ebook move that counts (%) | `SYNC_DELTA_KOSYNC_PERCENT` | `0.5` | Minimum ebook percentage change before it counts as real movement. |
-| Min Ebook Change (Words) | `SYNC_DELTA_KOSYNC_WORDS` | `400` | Extra guardrail for ebook movement. |
 | Treat apps this close as already in step (%) | `SYNC_DELTA_BETWEEN_CLIENTS_PERCENT` | `0.5` | Minimum gap between clients before propagation begins. |
 | Text matching strictness (0–100) | `FUZZY_MATCH_THRESHOLD` | `80` | Matching threshold used by several book and text lookups. |
 | Retry a failed job up to (times) | `JOB_MAX_RETRIES` | `5` | Retry count for failed background jobs. |
@@ -920,6 +935,9 @@ settings read only at startup, which restart the app when saved in Settings.
 | [`ABS_ONLY_SEARCH_IN_ABS_LIBRARY_ID`](#audiobookshelf) | `false` | server |  |
 | [`ABS_SOCKET_ENABLED`](#advanced-toggles) | `true` | server | yes |
 | [`ABS_SOCKET_DEBOUNCE_SECONDS`](#advanced-toggles) | `30` | server |  |
+| [`ABS_AUDIO_BOOKMARK_TO_EBOOK`](#audiobookshelf) | `false` | each reader |  |
+| [`EBOOK_HIGHLIGHT_TO_AUDIO_BOOKMARK`](#bookorbit) | `false` | each reader |  |
+| [`KOREADER_NATIVE_BOOKMARK_SYNC`](#bookorbit) | `false` | each reader |  |
 | [`ABS_READING_CHECKPOINTS`](#audiobookshelf) | `false` | server default; each reader can override |  |
 
 ### Sign-in { #every-setting-sign-in }
@@ -942,6 +960,7 @@ settings read only at startup, which restart the app when saved in Settings.
 | [`KOSYNC_CREDENTIALS_FROM_GRIMMORY`](#koreader-kosync) | `false` | server |  |
 | [`KOSYNC_HASH_METHOD`](#koreader-kosync) | `content` | server | yes |
 | [`KOSYNC_USE_PERCENTAGE_FROM_SERVER`](#koreader-kosync) | `false` | server |  |
+| [`KOSYNC_WORD_LEVEL_XPATH`](#koreader-kosync) | `false` | server |  |
 | `KOSYNC_RECENT_EXTERNAL_PUT_SECONDS` | `600` | server |  |
 | `KOSYNC_AUTO_MAP_ON_AGREEMENT` | `true` | server |  |
 | `SYNC_OBSERVATION_TRAIL_SECONDS` | `600` | server |  |
@@ -950,7 +969,7 @@ settings read only at startup, which restart the app when saved in Settings.
 | `SYNC_REWIND_HOLD_SECONDS` | `300` | server |  |
 | `KOSYNC_HASH_RECONCILE_ENABLED` | `true` | server |  |
 | `KOSYNC_HASH_RECONCILE_MINUTES` | `360` | server |  |
-| `KOSYNC_XPATH_ORDER_ENABLED` | `false` | server |  |
+| [`KOSYNC_XPATH_ORDER_ENABLED`](#koreader-kosync) | `false` | server |  |
 | `KOSYNC_FURTHEST_WINS` | `true` | server default; each reader can override |  |
 | [`KOSYNC_ACTIVE_DEVICE_WINS`](#koreader-kosync) | `shadow` | server |  |
 | [`KOSYNC_TRUSTED_PROXIES`](#koreader-kosync) | empty | server |  |
@@ -1021,11 +1040,9 @@ settings read only at startup, which restart the app when saved in Settings.
 | `BOOKORBIT_ADOPT_REQUESTS` | `false` | each reader |  |
 | `BOOKORBIT_PAIR_ABS_COPY` | `false` | each reader |  |
 | [`BOOKORBIT_AUDIO_BOOKMARK_TO_EBOOK`](#bookorbit) | `false` | each reader |  |
-| [`ABS_AUDIO_BOOKMARK_TO_EBOOK`](#audiobookshelf) | `false` | each reader |  |
-| [`EBOOK_HIGHLIGHT_TO_AUDIO_BOOKMARK`](#bookorbit) | `false` | each reader |  |
-| [`KOREADER_NATIVE_BOOKMARK_SYNC`](#bookorbit) | `false` | each reader |  |
 | [`BOOKORBIT_POLL_MODE`](#bookorbit) | `global` | server |  |
 | [`BOOKORBIT_POLL_SECONDS`](#bookorbit) | `300` | server |  |
+| [`BOOKORBIT_LIBRARY_ID`](#bookorbit) | empty | each reader |  |
 | `BOOKORBIT_REQUEST_LIBRARY_EBOOK` | empty | each reader |  |
 | `BOOKORBIT_REQUEST_LIBRARY_AUDIOBOOK` | empty | each reader |  |
 | [`BOOKORBIT_POLL_WAIT_FOR_SETTLE`](#bookorbit) | `false` | server |  |
@@ -1075,6 +1092,17 @@ settings read only at startup, which restart the app when saved in Settings.
 | [`BOOKFUSION_POLL_MODE`](#bookfusion) | `global` | server |  |
 | [`BOOKFUSION_POLL_SECONDS`](#bookfusion) | `300` | server |  |
 | `BOOKFUSION_POLL_WAIT_FOR_SETTLE` | `false` | server |  |
+
+### Kindle { #every-setting-kindle }
+
+| Variable | Default | Applies to | Restart |
+| --- | --- | --- | --- |
+| [`KINDLE_ENABLED`](#kindle) | `false` | server and each reader |  |
+| [`KINDLE_POLL_MODE`](#kindle) | `custom` | server |  |
+| [`KINDLE_POLL_SECONDS`](#kindle) | `300` | server |  |
+| [`KINDLE_POLL_WAIT_FOR_SETTLE`](#kindle) | `false` | server |  |
+| [`KINDLE_SEND_ON_MATCH`](#kindle) | `false` | each reader |  |
+| [`KINDLE_ANNOTATION_SYNC`](#kindle) | `false` | each reader |  |
 
 ### Calibre-Web Automated { #every-setting-calibre-web-automated }
 
@@ -1187,8 +1215,8 @@ settings read only at startup, which restart the app when saved in Settings.
 | [`OLLAMA_TRACKER_MATCH`](#ai-llm-providers-optional) | `true` | server |  |
 | [`OLLAMA_LIBRARY_MATCH`](#ai-llm-providers-optional) | `true` | server |  |
 | [`STORY_RECAP_ENABLED`](#ai-llm-providers-optional) | `false` | server |  |
-| [`STORY_RECAP_ALL_BOOKS`](#ai-llm-providers-optional) | `true` | server |  |
 | [`STORY_RECAP_MODEL`](#ai-llm-providers-optional) | empty | server |  |
+| [`STORY_RECAP_ALL_BOOKS`](#ai-llm-providers-optional) | `true` | server |  |
 
 ### Diagnostics { #every-setting-diagnostics }
 
@@ -1225,7 +1253,6 @@ settings read only at startup, which restart the app when saved in Settings.
 | [`SYNC_DELTA_ABS_SECONDS`](#sync-tuning) | `60` | server | yes |
 | [`SYNC_DELTA_KOSYNC_PERCENT`](#sync-tuning) | `0.5` | server | yes |
 | [`SYNC_DELTA_BETWEEN_CLIENTS_PERCENT`](#sync-tuning) | `0.5` | server | yes |
-| [`SYNC_DELTA_KOSYNC_WORDS`](#sync-tuning) | `400` | server |  |
 | `SYNC_FRESHNESS_GUARDS` | `true` | server |  |
 | `SYNC_COMPLETION_PROPAGATION` | `false` | server default; each reader can override |  |
 | `SYNC_COMPLETION_THRESHOLD` | `99` | server |  |

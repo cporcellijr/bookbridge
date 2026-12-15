@@ -284,9 +284,18 @@ def test_get_audiobook_progress_unstarted_200_null_is_zero_not_none(client):
     # v1.9.0: an unstarted audiobook returns HTTP 200 with a JSON `null` body.
     # That must read as the 0.0 baseline, not None (None drops BookOrbit from sync).
     client._audiobook_api = "legacy"
-    with patch.object(client, '_make_request', return_value=_Resp(None, status_code=200)):
+    null_body = MagicMock(status_code=200, content=b"null")
+    null_body.json.return_value = None
+    with patch.object(client, '_make_request', return_value=null_body):
         prog = client.get_audiobook_progress(5)
     assert prog == {"pct": 0.0, "position_seconds": 0.0, "current_file_id": None, "updated_at": None}
+
+
+def test_get_audiobook_progress_non_json_200_is_a_failed_read(client):
+    # A proxy error page with status 200 is not an unstarted book: reading it as 0% would rewind.
+    client._audiobook_api = "legacy"
+    with patch.object(client, '_make_request', return_value=_Resp(None, status_code=200, content=b"<html>")):
+        assert client.get_audiobook_progress(5) is None
 
 
 def test_update_audiobook_progress_includes_current_file_id(client):
@@ -417,6 +426,14 @@ def test_update_412_drops_cached_manifest_and_detail(client, caplog):
     assert "BookOrbit audiobook update failed: book_id=12 status=412" in caplog.text
     assert 12 not in client._audiobook_manifests
     assert 12 not in client._detail_cache
+
+
+def test_malformed_progress_response_warning_carries_the_traceback(client, caplog):
+    with patch.object(client, '_make_request', return_value=_Resp(payload=None, status_code=200)):
+        with caplog.at_level("WARNING"):
+            assert client.get_ebook_progress_rich(5) is None
+    record = next(r for r in caplog.records if "malformed/non-JSON progress response for book 5" in r.getMessage())
+    assert record.exc_info
 
 
 def test_update_ebook_progress_uses_primary_file(client):
@@ -1262,3 +1279,12 @@ def test_capped_search_without_exact_match_is_unresolved(client):
     with patch.object(client, "_make_request", side_effect=_capped_search_requests("b" * 32)):
         with pytest.raises(BookOrbitHashUnresolved):
             client.find_book_by_filename("Air (2025).epub", content_hash="a" * 32)
+
+
+def test_missing_current_file_id_keeps_its_original_log_text(client, caplog):
+    """Codex P3-1: the frozen 'no currentFileId' line was rewritten to 'invalid currentFileId'."""
+    client._audiobook_api = "legacy"
+    with patch.object(client, '_resolve_primary_file_id', return_value=None), \
+            patch.object(client, '_make_request', return_value=None), caplog.at_level("ERROR"):
+        assert client.update_audiobook_progress(272, 120.0, 0.5) is False
+    assert "BookOrbit audio: cannot update book 272 — no currentFileId" in caplog.text

@@ -5,7 +5,7 @@ SERVICE_DISPLAY_NAMES = {
     "abs": "Audiobookshelf", "absebook": "Audiobookshelf", "bookorbit": "BookOrbit",
     "bookorbitaudio": "BookOrbit", "booklore": "Grimmory", "bookloreaudio": "Grimmory",
     "kavita": "Kavita", "cwa": "Calibre-Web", "bookfusion": "BookFusion",
-    "storyteller": "Storyteller", "kosync": "KOReader",
+    "storyteller": "Storyteller", "kosync": "KOReader", "kindle": "Kindle",
     "BookOrbit": "BookOrbit", "BookLore": "Grimmory", "Booklore": "Grimmory", "Kavita": "Kavita", "CWA": "Calibre-Web",
     "ABS": "Audiobookshelf", "BookFusion": "BookFusion",
 }

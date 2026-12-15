@@ -221,14 +221,14 @@ class GoodreadsClient:
                                  extra_headers: dict | None) -> requests.Response | None:
         """Drive the shared browser session; callers must hold its lock."""
         try:
-            status = requests.get(base + "/status", timeout=self.timeout).json()["value"]
+            status = requests.get(base + "/status", timeout=self.timeout, allow_redirects=False).json()["value"]
             sessions = [slot["session"]["sessionId"] for node in status.get("nodes", [])
                         for slot in node.get("slots", []) if slot.get("session")]
             if len(sessions) != 1:
                 logger.warning("Goodreads browser needs exactly one active session")
                 return None
             endpoint = f"{base}/session/{sessions[0]}"
-            current_url = requests.get(endpoint + "/url", timeout=self.timeout).json()["value"]
+            current_url = requests.get(endpoint + "/url", timeout=self.timeout, allow_redirects=False).json()["value"]
             if not isinstance(current_url, str):
                 logger.warning("Goodreads browser request failed")
                 return None
@@ -257,18 +257,19 @@ class GoodreadsClient:
                 json={"script": script, "args": [urljoin(self.base_url + "/", path), method, data or {},
                                                   headers, (extra_headers or {}).get("Referer")]},
                 timeout=60,
+                allow_redirects=False,
             ).json()["value"]
             if not isinstance(result, dict) or "status" not in result:
                 logger.warning("Goodreads browser request failed")
                 return None
             if method == "GET" and result.get("waf"):
                 target = urljoin(self.base_url + "/", path)
-                requests.post(endpoint + "/url", json={"url": target}, timeout=60).raise_for_status()
+                requests.post(endpoint + "/url", json={"url": target}, timeout=60, allow_redirects=False).raise_for_status()
                 # Navigation returns while the challenge page is still solving; reading it then
                 # looks like an empty search or a missing book. Its reload can also redirect.
                 deadline = time.monotonic() + _WAF_SOURCE_DEADLINE_SECONDS
                 while True:
-                    source = requests.get(endpoint + "/source", timeout=30).json()["value"]
+                    source = requests.get(endpoint + "/source", timeout=30, allow_redirects=False).json()["value"]
                     if not isinstance(source, str):
                         logger.warning("Goodreads browser request failed")
                         return None
@@ -278,7 +279,7 @@ class GoodreadsClient:
                         logger.warning("Goodreads browser still showed the WAF challenge after navigation; open its noVNC view")
                         return None
                     time.sleep(_WAF_SOURCE_WAIT_SECONDS)
-                current = requests.get(endpoint + "/url", timeout=self.timeout).json()["value"]
+                current = requests.get(endpoint + "/url", timeout=self.timeout, allow_redirects=False).json()["value"]
                 if not isinstance(current, str):
                     logger.warning("Goodreads browser request failed")
                     return None

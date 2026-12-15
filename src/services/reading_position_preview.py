@@ -36,6 +36,7 @@ _SOURCE_LABELS = {
     "bookorbitaudio": "BookOrbit Audio",
     "kavita": "Kavita",
     "bookfusion": "BookFusion",
+    "kindle": "Kindle",
     "cwa": "CWA",
     "readest": "Readest",
 }

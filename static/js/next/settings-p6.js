@@ -12,6 +12,7 @@
         storyteller: 'storyteller',
         grimmory: 'booklore',
         bookfusion: 'bookfusion',
+        kindle: 'kindle',
         bookorbit: 'bookorbit',
         kavita: 'kavita',
         readest: 'readest',

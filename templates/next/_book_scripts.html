@@ -92,6 +92,11 @@
             'Audiobook': _('Audiobook'),
             'Unknown format': _('Unknown format'),
             'No details': _('No details'),
+            'ISBN/UID: {isbn}': _('ISBN/UID: {isbn}'),
+            'Loading...': _('Loading...'),
+            'Load more': _('Load more'),
+            'Choose an edition before linking.': _('Choose an edition before linking.'),
+            'Failed to load StoryGraph editions': _('Failed to load StoryGraph editions'),
             'Track on StoryGraph without progress sync': _('Track on StoryGraph without progress sync'),
             'Linking...': _('Linking...'),
             'Link failed': _('Link failed'),
@@ -124,6 +129,8 @@
             window.BB_STRINGS['Your recap is still being written.'] = {{ _('Your recap is still being written.')|tojson }};
             window.BB_STRINGS['Your recap is temporarily unavailable.'] = {{ _('Your recap is temporarily unavailable.')|tojson }};
             window.BB_STRINGS['Could not save. Try again.'] = {{ _('Could not save. Try again.')|tojson }};
+            window.BB_STRINGS['Stop treating this Kindle document as this book? It stops syncing with it.'] = {{ _('Stop treating this Kindle document as this book? It stops syncing with it.')|tojson }};
+            window.BB_STRINGS['Could not change that Kindle book.'] = {{ _('Could not change that Kindle book.')|tojson }};
             window.BB_STRINGS['{count} pages'] = {% call(n) plural_forms() %}{{ ngettext('{count} page', '{count} pages', n) }}{% endcall %};
         </script>
         <script src="/static/js/hardcover-modal.js"></script>
@@ -151,6 +158,9 @@
                         </div>
                         <div class="sg-editions-label" id="sg-editions-label">{{ _('Select Edition') }}</div>
                         <div id="sg-editions"></div>
+                        <p id="sg-selection-hint" class="hc-text-muted" role="status"></p>
+                        <button type="button" id="sg-load-more" class="hc-btn-cancel" onclick="loadMoreStorygraphEditions()" style="display:none;">{{ _('Load more') }}</button>
+                        <p id="sg-page-error" class="hc-text-error" role="status"></p>
                         <p class="hc-text-muted">
                             <a id="sg-found-url" href="#" target="_blank" rel="noopener noreferrer">{{ _('Open in StoryGraph') }}</a>
                         </p>
@@ -402,6 +412,44 @@
 
             function _setReadalongBadge(absId, ready) {
                 updateReadalongStatus(document.querySelector(`.book-card[data-abs-id="${absId}"]`), ready);
+            }
+
+            function sendToKindle(absId, el, retry = false) {
+                if (el.dataset.busy) {
+                    return;
+                }
+                const prompt = retry
+                    ? {{ _('Send again only if you checked your Kindle library and the book is absent. Send it again?')|tojson }}
+                    : {{ _('Send this book to your Kindle library? Open it once on your Kindle to start syncing.')|tojson }};
+                if (!confirm(prompt)) {
+                    return;
+                }
+                el.dataset.busy = '1';
+                el.setAttribute('aria-busy', 'true');
+                fetch('/api/kindle/send/' + encodeURIComponent(absId), {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ retry_uncertain: retry })
+                }).then(response => response.json().catch(() => ({})))
+                    .then(data => {
+                        if (data.status === 'uncertain' && data.can_retry && !retry) {
+                            delete el.dataset.busy;
+                            el.removeAttribute('aria-busy');
+                            sendToKindle(absId, el, true);
+                            return;
+                        }
+                        alert(data.message || {{ _('Sending to the Kindle failed')|tojson }});
+                        if (data.ok) {
+                            location.reload();
+                            return;
+                        }
+                        delete el.dataset.busy;
+                        el.removeAttribute('aria-busy');
+                    }).catch(() => {
+                        alert({{ _('Sending to the Kindle failed')|tojson }});
+                        delete el.dataset.busy;
+                        el.removeAttribute('aria-busy');
+                    });
             }
 
             function clearPosition(absId) {

@@ -18,7 +18,10 @@ class TestNewDiscover(unittest.TestCase):
     _login = foundation.TestUiModeRoutes._login
 
     def _clients(self):
-        return SimpleNamespace(storyteller_client=SimpleNamespace(is_configured=lambda: False))
+        from src.api.bookorbit_client import BookOrbitClient
+        return SimpleNamespace(storyteller_client=SimpleNamespace(is_configured=lambda: False),
+                               bookorbit_client=BookOrbitClient(credentials={
+                                   "BOOKORBIT_LIBRARY_ID": "", "__allow_global_fallback__": False}))
 
     def _seed_scan(self, owner, names, generation='ebook-gen-1', *, ignored=None):
         """Use real per-user persisted files under the isolated MockContainer directory."""
@@ -134,6 +137,71 @@ class TestNewDiscover(unittest.TestCase):
             }, headers={'X-Requested-With': 'XMLHttpRequest'})
         with self.app.test_request_context():
             self.assertEqual([item['bridge_key'] for item in web._read_match_queue_unlocked()], ['ebook:mine-1.epub'])
+
+    def test_bulk_ebook_skips_excluded_and_uses_cached_library_id(self):
+        from src import web_server as web
+        self._seed_scan(self.reader, {'1': 'Allowed Book', '2': 'Crafts Pattern'})
+        cache = web._suggestions_cache_file_path(user_id=self.reader.id)
+        data = json.loads(Path(cache).read_text(encoding='utf-8'))
+        for key, entry in data['ebook_discovery']['entries'].items():
+            entry['libraryId'] = 3 if key == '1' else 2
+        Path(cache).write_text(json.dumps(data), encoding='utf-8')
+        clients = self._clients()
+        clients.bookorbit_client._creds['BOOKORBIT_LIBRARY_ID'] = '3'
+        self._login('ui-reader')
+        with patch.object(web, '_scan_user_clients', return_value=clients),              patch.object(clients.bookorbit_client, 'get_book_detail',
+                          side_effect=AssertionError('cached ID should avoid detail')):
+            response = self.client.post('/suggestions', data={
+                'action': 'add_many_to_queue', 'bulk_kind': 'ebook_only',
+                'generation': 'ebook-gen-1', 'ebook_keys': ['1', '2'],
+            }, headers={'X-Requested-With': 'XMLHttpRequest'})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers['X-Skipped-Library'], '1')
+        with self.app.test_request_context():
+            self.assertEqual([row['ebook_source_id'] for row in web._read_match_queue_unlocked()], ['1'])
+
+    def test_bulk_pairs_skips_excluded_and_uses_cached_library_id(self):
+        from src import web_server as web
+        self._seed_scan(self.reader, {})
+        cache = web._suggestions_cache_file_path(user_id=self.reader.id)
+        data = json.loads(Path(cache).read_text(encoding='utf-8'))
+        data['scan_cache_by_abs'] = {
+            key: {
+                'bridge_key': key, 'audio_source': 'ABS', 'audio_source_id': key,
+                'audio_title': 'Book '+key, 'audio_duration': 3600,
+                'matches': [{
+                    'source': 'BookOrbit', 'source_id': str(index),
+                    'ebook_filename': key+'.epub', 'score': 100.0,
+                    'libraryId': 3 if index == 1 else 2,
+                }],
+            } for index, key in ((1, 'abs-1'), (2, 'abs-2'))
+        }
+        Path(cache).write_text(json.dumps(data), encoding='utf-8')
+        clients = self._clients()
+        clients.bookorbit_client._creds['BOOKORBIT_LIBRARY_ID'] = '3'
+        self._login('ui-reader')
+        with patch.object(web, '_scan_user_clients', return_value=clients),              patch.object(clients.bookorbit_client, 'get_book_detail',
+                          side_effect=AssertionError('cached ID should avoid detail')):
+            response = self.client.post('/suggestions', data={
+                'action': 'add_many_to_queue', 'generation': 'pairs-1',
+                'bridge_keys': ['abs-1', 'abs-2'],
+            }, headers={'X-Requested-With': 'XMLHttpRequest'})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers['X-Skipped-Library'], '1')
+        with self.app.test_request_context():
+            self.assertEqual([row['bridge_key'] for row in web._read_match_queue_unlocked()], ['abs-1'])
+
+    def test_next_bulk_handlers_report_library_exclusions_and_preserve_stale_handling(self):
+        source = (Path(foundation._TEMPLATES) / 'next/_discover_main_script.html').read_text(encoding='utf-8')
+        ebook_section = source.split('async function addSelectedEbooksToQueue()', 1)[1]
+        self.assertIn("error.error === 'bookorbit_library_excluded'", ebook_section)
+        self.assertIn('setFeedback(error.message, true)', ebook_section)
+        self.assertIn('setFeedback(API_ERRORS.stale_generation, true)', ebook_section)
+        self.assertIn("response.headers.get('X-Skipped-Library')", ebook_section)
+        pairs_section = source.split('async function addManyToQueue(keys, intent)', 1)[1].split(
+            'function addAllExact()', 1)[0]
+        self.assertIn("response.headers.get('X-Skipped-Library')", pairs_section)
+        self.assertIn('const failed = keys.length - landed - manual - excluded', pairs_section)
 
     def test_bulk_rejects_stale_ebook_scan_generation_without_mutation(self):
         from src import web_server as web

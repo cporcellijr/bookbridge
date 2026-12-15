@@ -43,6 +43,7 @@ def current_user():
                 and hmac.compare_digest(
                     str(web.session.get('session_marker') or ''), session_marker(candidate)
                 )
+                and web.database_service.dashboard_session_valid(web.session.get('sid'), uid)
             ):
                 user = candidate
         except Exception:
@@ -205,6 +206,7 @@ def _establish_session_and_redirect(user):
     web.session['username'] = user.username
     web.session['role'] = user.role
     web.session['session_marker'] = session_marker(user)
+    web.session['sid'] = web.database_service.create_dashboard_session(user.id)
     web.session.permanent = True
     try:
         web.database_service.touch_user_login(user.id)

@@ -28,7 +28,8 @@ from flask.typing import ResponseReturnValue
 
 from src.api.bookorbit_client import BookOrbitClient, BookOrbitHashUnresolved
 from src.api.booklore_client import BookloreClient
-from src.services.calibre_columns import calibre_column_memberships
+from src.services.calibre_columns import calibre_book_uuids, calibre_column_memberships
+from src.utils.auth_limiter import AuthAttemptLimiter
 from src.utils.language_key import language_key
 from src.api.hardcover_client import HardcoverClient
 from src.utils.cache_paths import safe_cache_path
@@ -94,16 +95,8 @@ _discovery_executor = ThreadPoolExecutor(
 _queued_discovery_count = 0
 _queued_discovery_lock = threading.Lock()
 
-_AUTH_FAILURES: dict[tuple[str, str], list[float]] = {}
-_AUTH_FAILURES_LOCK = threading.Lock()
-_AUTH_FAILURE_LIMIT = 5
-_AUTH_FAILURE_WINDOW = 60
+_AUTH_LIMITER = AuthAttemptLimiter()
 _LOOPBACK_PROXY_NETWORKS = ('127.0.0.0/8', '::1/128')
-
-# Caps on the auth-failure table: an unauthenticated client controls the username,
-# so neither the key count nor a key's size may grow with what it sends.
-_AUTH_FAILURE_MAX_KEYS = 10_000
-_AUTH_USERNAME_KEY_CHARS = 256
 
 # Plugin self-update: resolved from src/api/ -> project root -> plugins/
 _PLUGIN_DIR = Path(__file__).parent.parent.parent / "plugins" / "bridgesync.koplugin"
@@ -397,19 +390,28 @@ def _split_csv(value: str) -> list[str]:
     return [part.strip() for part in str(value or "").split(",") if part.strip()]
 
 
-def _manifest_fallback_allowed(user_id) -> bool:
+def _manifest_fallback_policy(user_id) -> Optional[bool]:
     """Whether manifest collection resolution may fall back to the global config.
 
     Mirrors the app-wide policy (see _bind_request_user_context): only the
     primary admin inherits the shared os.environ settings/credentials, every
     other user is isolated to their own so one reader's shelves/lists never
-    bleed into another's manifest."""
+    bleed into another's manifest. None when the user could not be read."""
     try:
         user = _database_service.get_user(user_id) if _database_service else None
     except Exception as e:
         logger.warning("Manifest fallback-policy lookup failed (user_id=%s): %s", user_id, e, exc_info=True)
-        return False
+        return None
     return global_fallback_allowed(_database_service, user)
+
+
+def _manifest_fallback_allowed(user_id) -> bool:
+    """_manifest_fallback_policy, with an unreadable user isolated (False, never None:
+    resolve_setting only isolates on `is False`)."""
+    return _manifest_fallback_policy(user_id) is True
+
+
+_CREDENTIALS_LOOKUP_FAILED_KEY = "_credentials_lookup_failed"
 
 
 def _booklore_credentials_for_manifest(user_id):
@@ -419,8 +421,11 @@ def _booklore_credentials_for_manifest(user_id):
         credentials = _database_service.get_user_credentials(user_id)
     except Exception as e:
         logger.warning("Manifest Grimmory shelf credentials lookup failed (user_id=%s): %s", user_id, e, exc_info=True)
-        return {_ALLOW_GLOBAL_FALLBACK_KEY: False}
-    credentials[_ALLOW_GLOBAL_FALLBACK_KEY] = _manifest_fallback_allowed(user_id)
+        return {_ALLOW_GLOBAL_FALLBACK_KEY: False, _CREDENTIALS_LOOKUP_FAILED_KEY: True}
+    allowed = _manifest_fallback_policy(user_id)
+    credentials[_ALLOW_GLOBAL_FALLBACK_KEY] = allowed is True
+    if allowed is None:
+        credentials[_CREDENTIALS_LOOKUP_FAILED_KEY] = True
     return credentials
 
 
@@ -461,10 +466,10 @@ def _build_booklore_shelf_mapping(user_id) -> Optional[dict[str, list[str]]]:
         if not client.is_configured():
             return None
         excludes = _split_csv(str(resolve_setting(credentials, "DEVICE_SYNC_EXCLUDED_SHELVES", "") or ""))
-        sync_shelves = [
-            str(resolve_setting(credentials, "BOOKLORE_SHELF_NAME", "") or "").strip(),
-            str(os.environ.get("BOOKLORE_SHELF_NAME", "") or "").strip(),
-        ]
+        sync_shelves = [str(resolve_setting(credentials, "BOOKLORE_SHELF_NAME", "") or "").strip()]
+        if credentials is None or credentials.get(_ALLOW_GLOBAL_FALLBACK_KEY):
+            # Only a reader who inherits the global Grimmory config shares its sync shelf.
+            sync_shelves.append(str(os.environ.get("BOOKLORE_SHELF_NAME", "") or "").strip())
         for sync_shelf in sync_shelves:
             if sync_shelf and sync_shelf not in excludes:
                 excludes.append(sync_shelf)
@@ -528,6 +533,8 @@ def _build_hardcover_list_mapping(user_id) -> Optional[dict[str, list[str]]]:
         if not client.is_configured():
             return None
         lists = client.get_user_lists()
+        if lists is None:
+            raise RuntimeError("Hardcover lists could not be read")
         mode = str(resolve_setting(credentials, "DEVICE_SYNC_HARDCOVER_LISTS", "all") or "all").strip().lower()
         if mode == "selected":
             selected = {
@@ -544,6 +551,8 @@ def _build_hardcover_list_mapping(user_id) -> Optional[dict[str, list[str]]]:
                 if entry.get("id") and str(entry.get("name") or "").strip()
             }
             memberships = client.get_list_book_memberships(list(list_names.keys()))
+            if memberships is None:
+                raise RuntimeError("Hardcover list memberships could not be read")
             mapping = {}
             for row in memberships:
                 book_id = str(row.get("book_id") or "").strip()
@@ -567,10 +576,11 @@ def _build_hardcover_list_mapping(user_id) -> Optional[dict[str, list[str]]]:
         return cached["mapping"] if cached else None
 
 
-def _apply_hardcover_list_collections(manifest: dict, user_id) -> None:
+def _apply_hardcover_list_collections(manifest: dict, user_id) -> bool:
+    """Set item shelves from Hardcover lists; False when no mapping could be applied."""
     mapping = _build_hardcover_list_mapping(user_id)
     if mapping is None or _database_service is None:
-        return
+        return False
     try:
         details_by_abs = {
             str(getattr(details, "abs_id", "") or ""): details
@@ -578,7 +588,7 @@ def _apply_hardcover_list_collections(manifest: dict, user_id) -> None:
         }
     except Exception as e:
         logger.warning("Manifest Hardcover details lookup failed (user_id=%s): %s", user_id, e, exc_info=True)
-        return
+        return False
     for item in manifest.get("books") or []:
         abs_id = str(item.get("abs_id") or "")
         if not abs_id:
@@ -589,17 +599,19 @@ def _apply_hardcover_list_collections(manifest: dict, user_id) -> None:
             item.pop("shelves", None)
             continue
         item["shelves"] = mapping.get(hardcover_book_id) or ["Unsorted"]
+    return True
 
 
-def _apply_booklore_shelf_collections(manifest: dict, user_id) -> None:
+def _apply_booklore_shelf_collections(manifest: dict, user_id) -> bool:
+    """Set item shelves from Grimmory shelves; False when no mapping could be applied."""
     mapping = _build_booklore_shelf_mapping(user_id)
     if mapping is None or _database_service is None:
-        return
+        return False
     try:
         books = _database_service.get_books_by_status("active", user_id=user_id) if user_id else _database_service.get_books_by_status("active")
     except Exception as e:
         logger.warning("Manifest Grimmory shelf book lookup failed (user_id=%s): %s", user_id, e, exc_info=True)
-        return
+        return False
     books_by_abs = {str(book.abs_id): book for book in books}
     for item in manifest.get("books") or []:
         book = books_by_abs.get(str(item.get("abs_id") or ""))
@@ -608,14 +620,19 @@ def _apply_booklore_shelf_collections(manifest: dict, user_id) -> None:
             continue
         source_id = str(getattr(book, "ebook_source_id", "") or "").strip()
         item["shelves"] = mapping.get(source_id) or ["Unsorted"]
+    return True
 
 
-def _apply_calibre_column_collections(manifest: dict, user_id) -> None:
-    """Set each item's shelves from the user's Calibre custom columns."""
+def _apply_calibre_column_collections(manifest: dict, user_id, calibre_ids_out: Optional[dict] = None) -> bool:
+    """Set each item's shelves from the user's Calibre custom columns.
+
+    Returns False when no mapping could be applied. ``calibre_ids_out`` receives
+    ``{abs_id: calibre_id}`` for the items that resolved a Calibre id.
+    """
     credentials = _booklore_credentials_for_manifest(user_id)
     labels = _split_csv(str(resolve_setting(credentials, "DEVICE_SYNC_CALIBRE_COLUMNS", "") or ""))
     if not labels or _database_service is None:
-        return
+        return False
     prefix = str(resolve_setting(credentials, "DEVICE_SYNC_CALIBRE_COLLECTION_PREFIX", "") or "")
     try:
         library_dirs = _container.ebook_parser().search_dirs() if _container is not None else ()
@@ -624,18 +641,23 @@ def _apply_calibre_column_collections(manifest: dict, user_id) -> None:
         library_dirs = ()
     mapping = calibre_column_memberships(labels, library_dirs)
     if mapping is None:
-        return
+        return False
     try:
         books = _database_service.get_books_by_status("active", user_id=user_id) if user_id else _database_service.get_books_by_status("active")
     except Exception as e:
         logger.warning("Manifest Calibre collection book lookup failed (user_id=%s): %s", user_id, e, exc_info=True)
-        return
+        return False
     books_by_abs = {str(book.abs_id): book for book in books}
     items = manifest.get("books") or []
     calibre_ids = []
     try:
-        for item in items:
-            book = books_by_abs.get(str(item.get("abs_id") or ""))
+        item_books = [books_by_abs.get(str(item.get("abs_id") or "")) for item in items]
+        known_ids = _database_service.get_calibre_book_ids(
+            name
+            for book in item_books if book is not None
+            for name in (getattr(book, "original_ebook_filename", None), book.ebook_filename)
+        )
+        for book in item_books:
             calibre_id = None
             if book is not None:
                 if getattr(book, "ebook_source", None) == "CWA":
@@ -643,27 +665,32 @@ def _apply_calibre_column_collections(manifest: dict, user_id) -> None:
                 # Device sync delivers original_ebook_filename first, so try it first too.
                 for filename in (getattr(book, "original_ebook_filename", None), book.ebook_filename):
                     if calibre_id is None and filename:
-                        calibre_id = _database_service.get_calibre_book_id(filename)
+                        calibre_id = known_ids.get(filename)
             calibre_ids.append(calibre_id)
     except Exception as e:
         logger.warning("Manifest Calibre book id lookup failed (user_id=%s): %s", user_id, e, exc_info=True)
-        return
+        return False
     for item, calibre_id in zip(items, calibre_ids):
         if calibre_id is None:
             item.pop("shelves", None)
             continue
+        if calibre_ids_out is not None:
+            calibre_ids_out[str(item.get("abs_id") or "")] = str(calibre_id)
         item["shelves"] = [prefix + name for name in mapping.get(str(calibre_id)) or ["Unsorted"]]
+    return True
 
 
-def _apply_user_collection_source(manifest: dict, user_id) -> None:
+def _apply_user_collection_source(manifest: dict, user_id) -> bool:
+    """Apply the user's collection source to the manifest items; False when nothing was applied."""
     credentials = _booklore_credentials_for_manifest(user_id)
     source = _device_collection_source(credentials)
     if source == "grimmory":
-        _apply_booklore_shelf_collections(manifest, user_id)
-    elif source == "hardcover":
-        _apply_hardcover_list_collections(manifest, user_id)
-    elif source == "calibre":
-        _apply_calibre_column_collections(manifest, user_id)
+        return _apply_booklore_shelf_collections(manifest, user_id)
+    if source == "hardcover":
+        return _apply_hardcover_list_collections(manifest, user_id)
+    if source == "calibre":
+        return _apply_calibre_column_collections(manifest, user_id)
+    return False
 
 
 class ManifestShelfFilterUnavailable(Exception):
@@ -1317,46 +1344,19 @@ def _kosync_client_address() -> str:
     return peer
 
 
-def _auth_failure_key(username) -> tuple[str, str]:
-    return (str(username or "").strip().lower()[:_AUTH_USERNAME_KEY_CHARS], _kosync_client_address())
-
-
-def _auth_is_limited(key: tuple[str, str], failed: bool = False) -> bool:
-    now = time.time()
-    with _AUTH_FAILURES_LOCK:
-        recent = [t for t in _AUTH_FAILURES.pop(key, []) if now - t < _AUTH_FAILURE_WINDOW]
-        if failed:
-            recent.append(now)
-        if recent:
-            _AUTH_FAILURES[key] = recent
-        # Re-inserting keeps dict order = last-touched order, so expired keys and,
-        # past the cap, the least recently touched ones are dropped from the front.
-        while _AUTH_FAILURES:
-            oldest = next(iter(_AUTH_FAILURES))
-            if (
-                len(_AUTH_FAILURES) <= _AUTH_FAILURE_MAX_KEYS
-                and now - _AUTH_FAILURES[oldest][-1] < _AUTH_FAILURE_WINDOW
-            ):
-                break
-            del _AUTH_FAILURES[oldest]
-        return len(recent) >= _AUTH_FAILURE_LIMIT
-
-
 def _authenticate_kosync_limited(username, key) -> tuple[bool, Optional[int], bool]:
-    """authenticate_kosync behind the per-(username, client) failure limiter.
+    """authenticate_kosync behind the attempt limiter.
 
-    Returns (authenticated, user_id, limited). A limited request is refused before
-    the credentials are checked; a failure is counted, a success clears the count.
+    Returns (authenticated, user_id, limited). The attempt is counted before the
+    credentials are checked, so parallel guesses cannot outrun the limit; a limited
+    request is refused unchecked and a success clears that username's attempts.
     """
-    failure_key = _auth_failure_key(username)
-    if _auth_is_limited(failure_key):
+    reservation = _AUTH_LIMITER.reserve(username, _kosync_client_address())
+    if reservation is None:
         return False, None, True
     authenticated, user_id = authenticate_kosync(username, key)
     if authenticated:
-        with _AUTH_FAILURES_LOCK:
-            _AUTH_FAILURES.pop(failure_key, None)
-    else:
-        _auth_is_limited(failure_key, failed=True)
+        _AUTH_LIMITER.succeeded(reservation)
     return authenticated, user_id, False
 
 
@@ -2397,6 +2397,79 @@ def _note_kosync_off_server_wide(user_id, device) -> None:
         )
 
 
+def _xpath_order_max_pct_delta() -> float:
+    """How far apart two percentages may be for text order to overturn them."""
+    try:
+        return float(os.getenv("KOSYNC_XPATH_ORDER_MAX_PCT_DELTA", "0.10"))
+    except ValueError:
+        logger.warning(
+            "Invalid KOSYNC_XPATH_ORDER_MAX_PCT_DELTA=%r; using default",
+            os.getenv("KOSYNC_XPATH_ORDER_MAX_PCT_DELTA"),
+            exc_info=True,
+        )
+        return 0.10
+
+
+def _xpointer_block(xpointer: str) -> tuple[str, bool]:
+    """(block path, True when the pointer is at the block's start) for a KOReader XPointer."""
+    m = re.fullmatch(r"(.*?)(?:/text\(\)(?:\[\d+\])?)?\.(\d+)", xpointer)
+    if not m:
+        return xpointer, True
+    return m.group(1), int(m.group(2)) == 0
+
+
+def _put_not_behind_in_text(doc_hash, book_or_doc, new_progress, baseline_progress,
+                            new_pct: float, baseline_pct: float) -> bool:
+    """True when a pushed XPointer sits at or after the stored one in the book's text.
+
+    Percentages are each reader's own scale (KOReader pages, Readest locations,
+    BookBridge's normalized timeline), so a reader that moved forward can report a lower
+    percentage than the stored position. Under the same rules as the GET-side
+    comparison (KOSYNC_XPATH_ORDER_ENABLED, the percentage-gap bound, and the
+    document's file being the book's own file), their order in the text decides
+    instead. Any doubt keeps the percentage rule.
+    """
+    try:
+        if not env_truthy("KOSYNC_XPATH_ORDER_ENABLED"):
+            return False
+        if not (isinstance(new_progress, str) and new_progress.startswith("/")
+                and isinstance(baseline_progress, str) and baseline_progress.startswith("/")):
+            return False
+        if abs(baseline_pct - new_pct) > _xpath_order_max_pct_delta():
+            return False
+        # A block-start baseline (BookBridge writes those) stands for anywhere in the
+        # block, so a push inside that block is not provably ahead of it.
+        base_block, base_is_start = _xpointer_block(baseline_progress)
+        new_block, _ = _xpointer_block(new_progress)
+        if base_is_start and (new_block == base_block or new_block.startswith(base_block + "/")):
+            return False
+        if _database_service is None or _container is None:
+            return False
+        book = book_or_doc
+        if book is not None and not getattr(book, "ebook_filename", None):
+            linked = getattr(book_or_doc, "linked_abs_id", None)
+            book = _database_service.get_book(linked) if linked else None
+        if book is None or is_cbz_book(book):
+            return False
+        # The pushed XPointer belongs to this hash's file. Only resolve when that file
+        # is the book's own, so a different EPUB layout cannot reverse the order.
+        document = _database_service.get_kosync_document(doc_hash)
+        filename = str(getattr(document, "filename", "") or "").strip() if document else ""
+        book_files = {
+            str(getattr(book, "ebook_filename", "") or "").strip(),
+            str(getattr(book, "original_ebook_filename", "") or "").strip(),
+        }
+        if not filename or filename not in book_files:
+            return False
+        parser = _container.ebook_parser()
+        new_index = parser.resolve_xpath_to_index(filename, new_progress)
+        old_index = parser.resolve_xpath_to_index(filename, baseline_progress)
+        return new_index is not None and old_index is not None and int(new_index) >= int(old_index)
+    except Exception as exc:
+        logger.debug("KOSync: text-order check skipped: %s", exc)
+        return False
+
+
 @kosync_sync_bp.route('/syncs/progress', methods=['PUT'])
 @kosync_sync_bp.route('/koreader/syncs/progress', methods=['PUT'])
 @kosync_auth_required
@@ -2517,7 +2590,8 @@ def kosync_put_progress():
         state = _database_service.get_state(state_book.abs_id, "kosync", user_id=request_user_id) if state_book else None
         own_pct = float(baseline.percentage) if baseline is not None and baseline.percentage else 0.0
         if state is not None and state.percentage and float(state.percentage) > own_pct + 0.0001:
-            baseline = SimpleNamespace(percentage=state.percentage, device=None, device_id=None, timestamp=None)
+            baseline = SimpleNamespace(percentage=state.percentage, device=None, device_id=None, timestamp=None,
+                                       progress=getattr(state, "xpath", None))
             state_baseline = True
     baseline_pct = float(baseline.percentage) if baseline and baseline.percentage else 0
     baseline_device = getattr(baseline, "device", None)
@@ -2588,7 +2662,16 @@ def kosync_put_progress():
         and not is_internal
     ):
         new_pct = float(percentage)
-        if new_pct < baseline_pct - 0.0001:
+        if new_pct < baseline_pct - 0.0001 and _put_not_behind_in_text(
+            doc_hash, put_book or observation_doc, progress, getattr(baseline, "progress", None),
+            new_pct, baseline_pct,
+        ):
+            logger.info(
+                "KOSync: Accepting progress from '%s' for doc %s (%.2f%% vs stored %.2f%%): "
+                "percentages differ between readers, and its position is not behind the stored one in the text",
+                device, doc_hash, new_pct * 100, baseline_pct * 100,
+            )
+        elif new_pct < baseline_pct - 0.0001:
             corroborated = False
             fresh_movement = True
             if linked_position or not baseline_unclaimed:
@@ -3504,6 +3587,69 @@ def koreader_merged_book_status():
         return jsonify({"error": "Failed to fetch merged status"}), 500
 
     return jsonify({"enabled": True, "books": winners}), 200
+
+
+@kosync_sync_bp.route('/device-sync/collections', methods=['GET'])
+@kosync_sync_bp.route('/koreader/device-sync/collections', methods=['GET'])
+@kosync_auth_required
+def koreader_device_collections():
+    """Return the reader's collections keyed by book id, content hash and Calibre uuid.
+
+    Lets the device place books it already holds (outside the Managed Folder)
+    into collections. 503 when the mapping is unavailable so the device keeps
+    its current collections.
+    """
+    if not _database_service:
+        return jsonify({"error": "Database service unavailable"}), 503
+    try:
+        user_id = getattr(g, "kosync_user_id", None)
+        credentials = _booklore_credentials_for_manifest(user_id)
+        if credentials and credentials.get(_CREDENTIALS_LOOKUP_FAILED_KEY):
+            # Unknown settings are not "off": an off answer clears the device's collections.
+            return jsonify({"error": "Collections unavailable"}), 503
+        source = _device_collection_source(credentials)
+        if source == "off":
+            return jsonify({"source": "off", "by_abs_id": {}, "by_hash": {}, "by_uuid": {}}), 200
+        books = _database_service.get_books_by_status("active", user_id=user_id) if user_id else _database_service.get_books_by_status("active")
+        manifest = {"books": [{"abs_id": str(b.abs_id)} for b in books]}
+        calibre_ids: dict[str, str] = {}
+        if source == "calibre":
+            applied = _apply_calibre_column_collections(manifest, user_id, calibre_ids_out=calibre_ids)
+        else:
+            applied = _apply_user_collection_source(manifest, user_id)
+        if not applied:
+            return jsonify({"error": "Collections unavailable"}), 503
+        shelved = {
+            item["abs_id"]: list(item["shelves"]) for item in manifest["books"] if item.get("shelves")
+        }
+        by_hash: dict[str, list[str]] = {}
+        for abs_id, hashes in _database_service.get_linked_hashes_for_books(list(shelved)).items():
+            for md5 in hashes:
+                merged = by_hash.setdefault(md5, [])
+                merged.extend(name for name in shelved[abs_id] if name not in merged)
+        by_uuid: dict[str, list[str]] = {}
+        if source == "calibre":
+            try:
+                library_dirs = _container.ebook_parser().search_dirs() if _container is not None else ()
+            except Exception as e:
+                logger.warning("Collections Calibre library folders unavailable (user_id=%s): %s",
+                               user_id, e, exc_info=True)
+                library_dirs = ()
+            uuids = calibre_book_uuids(library_dirs)
+            if uuids is None:
+                # An empty uuid map would drop every book the device only knows by uuid.
+                return jsonify({"error": "Collections unavailable"}), 503
+            for abs_id, shelves in shelved.items():
+                uuid = uuids.get(calibre_ids.get(abs_id, ""))
+                if uuid:
+                    merged = by_uuid.setdefault(uuid, [])
+                    merged.extend(name for name in shelves if name not in merged)
+        logger.info("KOReader collections: source=%s books=%d hashes=%d uuids=%d (user_id=%s)",
+                    source, len(shelved), len(by_hash), len(by_uuid), user_id)
+        return jsonify({"source": source, "by_abs_id": shelved, "by_hash": by_hash, "by_uuid": by_uuid}), 200
+    except Exception as e:
+        logger.error("KOReader collections fetch failed: %s", e, exc_info=True)
+        return jsonify({"error": "Failed to fetch collections"}), 500
 
 
 def _link_device_hash_pair(content_hash, filename_hash, user_id) -> str:
@@ -5013,15 +5159,7 @@ def _book_states_response(doc_id, book):
         # a scale artifact and the resolved text order is the better signal. A
         # large gap is more likely real movement or a mis-resolved XPath, where
         # the percentage is safer — so bound how much the comparison may overturn.
-        try:
-            pct_delta_bound = float(os.getenv("KOSYNC_XPATH_ORDER_MAX_PCT_DELTA", "0.10"))
-        except ValueError:
-            logger.warning(
-                "Invalid KOSYNC_XPATH_ORDER_MAX_PCT_DELTA=%r; using default",
-                os.getenv("KOSYNC_XPATH_ORDER_MAX_PCT_DELTA"),
-                exc_info=True,
-            )
-            pct_delta_bound = 0.10
+        pct_delta_bound = _xpath_order_max_pct_delta()
         within_pct_bound = abs(sibling_pct - synced_pct) <= pct_delta_bound
 
         if (

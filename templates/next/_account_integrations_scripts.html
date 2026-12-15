@@ -4,6 +4,7 @@
         const ABS_LIB_URL = {{ url_for('account_abs_libraries')|tojson }};
         const BOOKLORE_LIB_URL = {{ url_for('account_booklore_libraries')|tojson }};
         const SCAN_LIB_URL = {{ url_for('account_bookorbit_scan_libraries')|tojson }};
+        const BOOKORBIT_LIB_URL = {{ url_for('account_bookorbit_libraries')|tojson }};
 
         function loadScanLibraries(button) {
             const picker = document.querySelector('[data-scan-library-picker]');
@@ -76,7 +77,7 @@
             const original = btn.textContent;
             btn.disabled = true;
             btn.textContent = '...';
-            const url = service === 'abs' ? ABS_LIB_URL : BOOKLORE_LIB_URL;
+            const url = service === 'abs' ? ABS_LIB_URL : service === 'bookorbit' ? BOOKORBIT_LIB_URL : BOOKLORE_LIB_URL;
             fetch(url, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -153,6 +154,352 @@
             pill.classList.toggle('unlinked', !linked);
             pill.textContent = linked ? {{ _('Linked')|tojson }} : {{ _('Not linked')|tojson }};
         }
+
+        function setKindleStatus(text) {
+            const status = document.getElementById('kindle_link_status');
+            if (status) status.textContent = text || '';
+        }
+
+        function setKindleConnected(deviceName) {
+            const connected = Boolean(deviceName);
+            const pill = document.getElementById('kindle_link_pill');
+            if (pill) {
+                pill.classList.toggle('linked', connected);
+                pill.classList.toggle('unlinked', !connected);
+                pill.textContent = connected ? {{ _('Connected')|tojson }} : {{ _('Not connected')|tojson }};
+            }
+            document.getElementById('kindle_device_name').textContent = deviceName || '';
+            document.getElementById('kindle_connected').hidden = !connected;
+            document.getElementById('kindle_disconnect').hidden = !connected;
+            document.getElementById('kindle_books').hidden = !connected;
+            if (!connected) {
+                stopKindleLinks();
+                renderKindleLinks([]);
+            }
+            document.getElementById('kindle_connect').hidden = connected;
+            document.getElementById('kindle_paste').hidden = true;
+            document.getElementById('kindle_landing_url').value = '';
+        }
+
+        function kindleRequest(url, body) {
+            return fetch(url, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(body || {})
+            }).then(function (r) { return r.json().then(function (d) { return { ok: r.ok, data: d || {} }; }); });
+        }
+
+        function startKindleConnect() {
+            setKindleStatus({{ _('Starting Amazon sign-in...')|tojson }});
+            kindleRequest('/api/kindle/connect/start')
+                .then(function (result) {
+                    if (!result.ok || !result.data.ok) {
+                        setKindleStatus(result.data.message || {{ _('Could not start the Kindle connection.')|tojson }});
+                        return;
+                    }
+                    document.getElementById('kindle_signin_link').href = result.data.url;
+                    document.getElementById('kindle_paste').hidden = false;
+                    window.open(result.data.url, '_blank', 'noopener');
+                    setKindleStatus({{ _('Sign in to Amazon in the new tab (or use Open Amazon sign-in), then paste the address below. The sign-in expires after 10 minutes.')|tojson }});
+                })
+                .catch(function (err) {
+                    setKindleStatus(bbFormat({{ _('Kindle connection failed: {error}')|tojson }}, { error: err }));
+                });
+        }
+
+        function finishKindleConnect() {
+            const pasted = document.getElementById('kindle_landing_url').value.trim();
+            if (!pasted) {
+                setKindleStatus({{ _('Paste the address Amazon showed after you signed in.')|tojson }});
+                return;
+            }
+            setKindleStatus({{ _('Connecting your Kindle...')|tojson }});
+            kindleRequest('/api/kindle/connect/finish', { url: pasted })
+                .then(function (result) {
+                    if (!result.ok || !result.data.ok) {
+                        setKindleStatus(result.data.message || {{ _('Could not connect the Kindle.')|tojson }});
+                        return;
+                    }
+                    const enabled = document.querySelector('input[name="KINDLE_ENABLED"]');
+                    if (enabled) {
+                        enabled.checked = true;
+                        toggleIntegrationGroup(enabled);
+                        // Connecting saved KINDLE_ENABLED=true server-side.
+                        enabled.dispatchEvent(new Event('integrations-saved', { bubbles: true }));
+                    }
+                    setKindleConnected(result.data.device_name);
+                    setKindleStatus({{ _('Kindle connected.')|tojson }});
+                })
+                .catch(function (err) {
+                    setKindleStatus(bbFormat({{ _('Kindle connection failed: {error}')|tojson }}, { error: err }));
+                });
+        }
+
+        function disconnectKindle() {
+            kindleRequest('/api/kindle/disconnect')
+                .then(function (result) {
+                    if (!result.ok || !result.data.ok) {
+                        setKindleStatus(result.data.message || {{ _('Could not disconnect the Kindle.')|tojson }});
+                        return;
+                    }
+                    setKindleConnected('');
+                    setKindleStatus({{ _('Disconnected. Also remove the BookBridge device under Manage Your Content and Devices on Amazon.')|tojson }});
+                })
+                .catch(function (err) {
+                    setKindleStatus(bbFormat({{ _('Kindle disconnect failed: {error}')|tojson }}, { error: err }));
+                });
+        }
+
+        const kindleStatusLabels = {
+            linked: {{ _('Linked')|tojson }},
+            suggested: {{ _('Suggested')|tojson }},
+            dismissed: {{ _('Not this book')|tojson }}
+        };
+
+        function kindleDiscoveryMessage(result) {
+            if (!result) return '';
+            if (result.status === 'done') {
+                let text = bbFormat({{ _('This run: {linked} newly linked, {suggested} to confirm, {unmatched} with no matching book.')|tojson }}, result);
+                if (result.skipped) text += ' ' + bbFormat({{ _('{skipped} could not be checked yet; run it again later.')|tojson }}, result);
+                if (!result.complete) text += ' ' + {{ _('Amazon listed only part of your library.')|tojson }};
+                return text;
+            }
+            if (result.status === 'deferred') {
+                return bbFormat({{ _('Amazon allows the next library check in {seconds} s; try again then.')|tojson }}, { seconds: result.retry_after });
+            }
+            if (result.status === 'cancelled') return {{ _('Stopped: the Kindle was disconnected.')|tojson }};
+            if (result.status === 'failed') return result.message || {{ _('Could not check your Kindle library.')|tojson }};
+            return {{ _('Kindle is not connected.')|tojson }};
+        }
+
+        function kindleLinkRow(link, bookLinks) {
+            const row = document.createElement('li');
+            row.style.margin = '6px 0';
+            const label = document.createElement('span');
+            label.textContent = (link.title || link.doc_id) + ' → ';
+            row.appendChild(label);
+            // The New interface has a book page with the same buttons; link to it.
+            const book = document.createElement(bookLinks ? 'a' : 'span');
+            if (bookLinks) book.href = '/book/' + encodeURIComponent(link.abs_id);
+            book.textContent = link.book_title;
+            row.appendChild(book);
+            const state = document.createElement('span');
+            state.textContent = ' (' + (kindleStatusLabels[link.status] || link.status) + ') ';
+            row.appendChild(state);
+            const actions = link.status === 'suggested' ? [['confirm', {{ _('Confirm')|tojson }}], ['dismiss', {{ _('Not this book')|tojson }}]]
+                : link.status === 'linked' ? [['dismiss', {{ _('Not this book')|tojson }}]]
+                : [['confirm', {{ _('Link anyway')|tojson }}]];
+            actions.forEach(function (action) {
+                const button = document.createElement('button');
+                button.type = 'button';
+                button.className = 'btn btn-secondary';
+                button.textContent = action[1];
+                button.addEventListener('click', function () { kindleLinkAction(link.doc_id, action[0]); });
+                row.appendChild(button);
+            });
+            return row;
+        }
+
+        // A count of paired books, the ones waiting for a decision, and everything else folded away.
+        function renderKindleLinks(links) {
+            const list = document.getElementById('kindle_links_list');
+            if (!list) return;
+            const bookLinks = list.dataset.bookLinks === '1';
+            const waiting = links.filter(function (link) { return link.status === 'suggested'; });
+            const paired = links.filter(function (link) { return link.status === 'linked'; }).length;
+            list.replaceChildren.apply(list, waiting.map(function (link) { return kindleLinkRow(link, bookLinks); }));
+            const summary = document.getElementById('kindle_links_summary');
+            if (summary) {
+                summary.hidden = !links.length;
+                summary.textContent = bbFormat({{ _('Books paired with your Kindle: {paired}')|tojson }}, { paired: paired })
+                    + (waiting.length ? ' · ' + bbFormat({{ _('Waiting for your confirmation: {waiting}')|tojson }}, { waiting: waiting.length }) : '');
+            }
+            const all = document.getElementById('kindle_links_all');
+            const allList = document.getElementById('kindle_links_all_list');
+            if (all && allList) {
+                all.hidden = !links.length;
+                allList.replaceChildren.apply(allList, links.map(function (link) { return kindleLinkRow(link, bookLinks); }));
+            }
+        }
+
+        // Each load chain gets a number; a newer chain (or a disconnect) makes older replies and timers no-ops.
+        let kindleLinksChain = 0;
+        let kindleLinksTimer = null;
+
+        function stopKindleLinks() {
+            kindleLinksChain += 1;
+            clearTimeout(kindleLinksTimer);
+            kindleLinksTimer = null;
+            return kindleLinksChain;
+        }
+
+        // Polls while a discovery run is going; announces its result when this chain saw it run
+        // (or when `announce` is set, right after starting one).
+        function loadKindleLinks(announce, chain) {
+            if (chain === undefined) chain = stopKindleLinks();
+            return fetch('/api/kindle/links').then(function (r) { return r.json(); }).then(function (data) {
+                if (chain !== kindleLinksChain) return;
+                if (!data.connected) {
+                    renderKindleLinks([]);
+                    return;
+                }
+                renderKindleLinks(data.links || []);
+                if (data.running) {
+                    setKindleStatus({{ _('Looking for your Kindle books...')|tojson }});
+                    kindleLinksTimer = setTimeout(function () { loadKindleLinks(true, chain); }, 3000);
+                } else if (announce) {
+                    setKindleStatus(kindleDiscoveryMessage(data.result));
+                }
+            }).catch(function (err) {
+                if (chain !== kindleLinksChain) return;
+                setKindleStatus(bbFormat({{ _('Could not load your Kindle books: {error}')|tojson }}, { error: err }));
+            });
+        }
+
+        function findKindleBooks() {
+            setKindleStatus({{ _('Looking for your Kindle books...')|tojson }});
+            kindleRequest('/api/kindle/discover')
+                .then(function (result) {
+                    if (!result.ok || !result.data.ok) {
+                        setKindleStatus(result.data.message || {{ _('Could not check your Kindle library.')|tojson }});
+                        return;
+                    }
+                    loadKindleLinks(true);
+                })
+                .catch(function (err) {
+                    setKindleStatus(bbFormat({{ _('Could not check your Kindle library: {error}')|tojson }}, { error: err }));
+                });
+        }
+
+        function kindleLinkAction(docId, action) {
+            kindleRequest('/api/kindle/links/' + encodeURIComponent(docId) + '/' + action)
+                .then(function (result) {
+                    if (!result.ok || !result.data.ok) {
+                        setKindleStatus(result.data.message || {{ _('Could not change that Kindle book.')|tojson }});
+                    }
+                    loadKindleLinks(false);
+                })
+                .catch(function (err) {
+                    setKindleStatus(bbFormat({{ _('Could not change that Kindle book: {error}')|tojson }}, { error: err }));
+                });
+        }
+
+        function kindleSendMessage(result) {
+            if (!result) return '';
+            if (result.status === 'not_connected') return {{ _('Kindle is not connected.')|tojson }};
+            if (result.status === 'running') {
+                return bbFormat({{ _('Sending books to your Kindle: {sent} sent, {skipped} skipped, {failed} failed so far...')|tojson }}, result);
+            }
+            let text = bbFormat({{ _('Sent to your Kindle: {sent} sent, {skipped} skipped, {failed} failed.')|tojson }}, result);
+            if (result.status === 'stopped') {
+                text += ' ' + (result.reason === 'auth' ? {{ _('Stopped: Amazon refused the Kindle sign-in. Reconnect your Kindle.')|tojson }}
+                    : result.reason === 'throttled' ? {{ _('Stopped: Amazon is limiting Kindle requests. Try again later.')|tojson }}
+                    : result.reason === 'uncertain' ? {{ _('Stopped: Amazon may not have received the last book. Check your Kindle library before trying again.')|tojson }}
+                    : {{ _('Stopped unexpectedly; try again later.')|tojson }});
+            } else if (result.remaining) {
+                text += ' ' + bbFormat({{ _('{remaining} more to send: press Send my books to Kindle again.')|tojson }}, result);
+            }
+            if (result.sent) text += ' ' + {{ _('BookBridge sets your place in each book once Amazon has prepared it.')|tojson }};
+            return text;
+        }
+
+        // Like kindleLinksChain: a newer poll loop makes older replies and timers no-ops.
+        let kindleSendChain = 0;
+        let kindleSendTimer = null;
+
+        function pollKindleSend(chain) {
+            if (chain === undefined) {
+                kindleSendChain += 1;
+                chain = kindleSendChain;
+            }
+            clearTimeout(kindleSendTimer);
+            fetch('/api/kindle/send-missing?books=0').then(function (r) { return r.json(); }).then(function (data) {
+                if (chain !== kindleSendChain) return;
+                if (data.result) setKindleStatus(kindleSendMessage(data.result));
+                if (data.running) {
+                    kindleSendTimer = setTimeout(function () { pollKindleSend(chain); }, 3000);
+                } else {
+                    loadKindleLinks(false);
+                }
+            }).catch(function (err) {
+                if (chain !== kindleSendChain) return;
+                setKindleStatus(bbFormat({{ _('Could not check the books being sent: {error}')|tojson }}, { error: err }));
+            });
+        }
+
+        function confirmKindleSend(found) {
+            fetch('/api/kindle/send-missing').then(function (r) { return r.json(); }).then(function (data) {
+                if (data.running) {
+                    pollKindleSend();
+                    return;
+                }
+                if (!data.count) {
+                    setKindleStatus(found + ' ' + {{ _('Every book of yours with an EPUB is already on your Kindle.')|tojson }});
+                    return;
+                }
+                let question = found + '\n\n' + bbFormat({{ _('Books that would be sent to your Kindle: {count}')|tojson }}, data) + '\n\n'
+                    + data.books.slice(0, data.limit).map(function (book) { return '- ' + book.title; }).join('\n');
+                if (data.count > data.limit) {
+                    question += '\n\n' + bbFormat({{ _('This sends the first {limit}; press the button again for the rest.')|tojson }}, data);
+                }
+                question += '\n\n' + {{ _('Each one is added to your Amazon library, and removing them there is manual. Send them?')|tojson }};
+                if (!window.confirm(question)) {
+                    setKindleStatus(found);
+                    return;
+                }
+                let chosen = data.books.slice(0, data.limit).map(function (book) { return book.abs_id; });
+                kindleRequest('/api/kindle/send-missing', { abs_ids: chosen }).then(function (result) {
+                    if (!result.ok || !result.data.ok) {
+                        setKindleStatus(result.data.message || {{ _('Could not start sending books to your Kindle.')|tojson }});
+                        return;
+                    }
+                    pollKindleSend();
+                });
+            }).catch(function (err) {
+                setKindleStatus(bbFormat({{ _('Could not list the books to send: {error}')|tojson }}, { error: err }));
+            });
+        }
+
+        // Finds the books already on the Kindle first, so they are paired instead of sent twice.
+        function sendMissingToKindle() {
+            setKindleStatus({{ _('Looking for your Kindle books...')|tojson }});
+            kindleRequest('/api/kindle/discover')
+                .then(function (result) {
+                    if (!result.ok || !result.data.ok) {
+                        setKindleStatus(result.data.message || {{ _('Could not check your Kindle library.')|tojson }});
+                        return;
+                    }
+                    const chain = stopKindleLinks();
+                    (function wait() {
+                        fetch('/api/kindle/links').then(function (r) { return r.json(); }).then(function (data) {
+                            if (chain !== kindleLinksChain) return;
+                            renderKindleLinks(data.links || []);
+                            if (data.running) {
+                                kindleLinksTimer = setTimeout(wait, 3000);
+                            } else if (!data.result || data.result.status !== 'done' || data.result.skipped) {
+                                setKindleStatus(kindleDiscoveryMessage(data.result));
+                            } else {
+                                confirmKindleSend(kindleDiscoveryMessage(data.result));
+                            }
+                        }).catch(function (err) {
+                            setKindleStatus(bbFormat({{ _('Could not load your Kindle books: {error}')|tojson }}, { error: err }));
+                        });
+                    }());
+                })
+                .catch(function (err) {
+                    setKindleStatus(bbFormat({{ _('Could not check your Kindle library: {error}')|tojson }}, { error: err }));
+                });
+        }
+
+        (function () {
+            const books = document.getElementById('kindle_books');
+            if (books && !books.hidden) {
+                loadKindleLinks(false);
+                fetch('/api/kindle/send-missing?books=0').then(function (r) { return r.json(); }).then(function (data) {
+                    if (data.running) pollKindleSend();
+                }).catch(function () {});
+            }
+        }());
 
         function startBookFusionLink() {
             setBookFusionStatus({{ _('Starting BookFusion link...')|tojson }});

@@ -2,6 +2,11 @@
 import os
 import re
 import difflib
+import unicodedata
+
+_CJK_CHARS = r"\u3005-\u3007\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
+_CJK_RE = re.compile(rf"[{_CJK_CHARS}]")
+_WORD_RE = re.compile(rf"(?:(?=\w)[{_CJK_CHARS}])+|(?:(?![{_CJK_CHARS}])[^\W_])+")
 
 
 def author_match_floor() -> float:
@@ -46,8 +51,28 @@ def same_volume(title: str, candidate: str) -> bool:
     match its neighbour, so title-based matchers check this as well.
     """
     def volume(text: str) -> str | None:
-        match = re.search(r"(\d+)\s*$", clean_book_title(text or ""))
-        return match.group(1) if match else None
+        normalized = unicodedata.normalize("NFKC", text or "").strip()
+        normalized = re.sub(
+            r"(?:\s*[\(\[【](?!\s*(?:第\s*\d{1,4}(?:\.\d{1,2})?\s*巻|\d{1,4}(?:\.\d{1,2})?\s*巻|\d{1,3}(?:\.\d{1,2})?)\s*[\)\]】])[^\(\[【\)\]】]*[\)\]】]){1,2}\s*$",
+            "",
+            normalized,
+        )
+        paren_match = re.search(
+            r"[\(\[【]\s*(?:第\s*(\d{1,4}(?:\.\d{1,2})?)\s*巻|(\d{1,4}(?:\.\d{1,2})?)\s*巻|(\d{1,3}(?:\.\d{1,2})?))\s*[\)\]】]\s*$",
+            normalized,
+        )
+        if paren_match:
+            return next(g for g in paren_match.groups() if g is not None)
+        cleaned = clean_book_title(normalized)
+        if re.search(r"全\s*\d+(?:\.\d+)?\s*巻\s*$", cleaned):
+            return None
+        match = re.search(
+            r"(?:第\s*(\d+(?:\.\d+)?)\s*巻|(?<!\d)(\d+(?:\.\d+)?)\s*巻|(?<![\d.])(\d+(?:\.\d+)?))\s*$",
+            cleaned,
+        )
+        if not match:
+            return None
+        return next(g for g in match.groups() if g is not None)
     return volume(title) == volume(candidate)
 
 
@@ -66,13 +91,16 @@ def calculate_similarity(a: str, b: str) -> float:
 
 
 def _search_words(text: object) -> list:
-    """Lower-case words of ``text``, apostrophes dropped so "Dragon's" is "dragons"."""
-    return re.findall(r"\w+", str(text or "").lower().replace("'", "").replace("’", ""))
+    """Lower-case NFKC words of ``text``, split on CJK/non-CJK boundaries with apostrophes dropped."""
+    normalized = unicodedata.normalize("NFKC", str(text or "")).lower().replace("'", "").replace("’", "")
+    return _WORD_RE.findall(normalized)
 
 
 def isbn13(value: object) -> str:
     """The ISBN-13 digits of an ISBN-10 or ISBN-13, or "" when ``value`` is neither."""
-    digits = re.sub(r"[\s-]", "", str(value or "")).upper()
+    digits = re.sub(r"[\s\-‐‑‒–—―]+", "", unicodedata.normalize("NFKC", str(value or ""))).upper()
+    if not digits.isascii():
+        return ""
     if len(digits) == 13 and digits.isdigit() and digits.startswith(("978", "979")):
         return digits
     if len(digits) == 10 and digits[:9].isdigit() and (digits[9].isdigit() or digits[9] == "X"):
@@ -98,12 +126,24 @@ def catalog_search_score(query: str, *fields: object, isbn: object = "", typos: 
     words = set(_search_words(" ".join(str(f or "") for f in fields)))
     if not terms or not words:
         return 0.0
+    compact_fields = None
     total = 0.0
     for term in terms:
         if term in words:
             total += 1.0
         elif term.isdigit():
             return 0.0
+        elif _CJK_RE.search(term):
+            if compact_fields is None:
+                compact_fields = ["".join(_search_words(f)) for f in fields if f]
+            if any(term == compact for compact in compact_fields):
+                total += 0.9
+            elif any(term in word for word in words):
+                total += 0.8
+            elif any(term in compact for compact in compact_fields):
+                total += 0.75
+            else:
+                return 0.0
         elif len(term) >= 3 and any(word.startswith(term) for word in words):
             total += 0.75
         elif typos and len(term) >= 4 and any(

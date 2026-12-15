@@ -62,7 +62,7 @@ class TestInternalPushOwnership(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
         kosync_server._kosync_device_session_registry = None
-        kosync_server._AUTH_FAILURES.clear()
+        kosync_server._AUTH_LIMITER.clear()
 
         self.admin = self._user("admin", role="admin")
         self.reader = self._user("reader")

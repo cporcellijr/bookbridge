@@ -603,3 +603,15 @@ def test_unlinked_md5s_are_unchanged(database):
 
     assert _winner(database, first)["status"] == "reading"
     assert _winner(database, second)["status"] == "complete"
+
+
+def test_get_linked_hashes_for_books_lowercases_both_sources(database):
+    from src.db.models import Book
+    database.save_book(Book(abs_id="lk", abs_title="lk", status="active", kosync_doc_id="ABCDEF" + "0" * 26))
+    database.ensure_linked_kosync_document("1" * 31 + "F", "lk")
+    database.save_book(Book(abs_id="other", abs_title="other", status="active", kosync_doc_id="9" * 32))
+
+    assert database.get_linked_hashes_for_books(["lk", "missing"]) == {
+        "lk": {"abcdef" + "0" * 26, "1" * 31 + "f"},
+    }
+    assert database.get_linked_hashes_for_books([]) == {}

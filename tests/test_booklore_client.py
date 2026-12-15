@@ -350,14 +350,171 @@ def test_get_fresh_token_retries_duplicate_refresh_token_conflict(booklore_clien
 
 
 def test_get_fresh_token_skips_login_when_cached_token_is_fresh(booklore_client):
-    booklore_client._token = "cached-token"
-    booklore_client._token_timestamp = time.time()
+    from src.api import booklore_client as module
+    module._SHARED_TOKENS[booklore_client._token_key()] = ("cached-token", time.time() + 60)
     booklore_client.session.post = MagicMock()
 
     token = booklore_client._get_fresh_token()
 
     assert token == "cached-token"
     booklore_client.session.post.assert_not_called()
+
+
+def _grimmory_jwt(lifetime_seconds, issued_at=1_000_000):
+    import base64
+    def part(obj):
+        return base64.urlsafe_b64encode(json.dumps(obj).encode()).rstrip(b"=").decode()
+    claims = {"sub": "testuser", "iat": issued_at, "exp": issued_at + lifetime_seconds}
+    return f"{part({'alg': 'HS256'})}.{part(claims)}.sig"
+
+
+def _login_response(token):
+    response = MagicMock()
+    response.status_code = 200
+    response.json.return_value = {"accessToken": token, "refreshToken": "refresh"}
+    return response
+
+
+def _grimmory_client():
+    with patch.dict(os.environ, {
+        "BOOKLORE_SERVER": "http://mock-booklore",
+        "BOOKLORE_USER": "testuser",
+        "BOOKLORE_PASSWORD": "testpass",
+    }):
+        return BookloreClient(database_service=MagicMock())
+
+
+def test_grimmory_token_outlives_a_five_minute_sync_cycle():
+    """#673: a 2h Grimmory token was dropped after 300s, so every 5-min cycle logged in again."""
+    client = _grimmory_client()
+    token = _grimmory_jwt(2 * 3600)
+    client.session.post = MagicMock(return_value=_login_response(token))
+
+    with patch("src.api.booklore_client.time.time", return_value=5_000_000):
+        assert client._get_fresh_token() == token
+    for elapsed in (302, 604, 2 * 3600 - 61):
+        with patch("src.api.booklore_client.time.time", return_value=5_000_000 + elapsed):
+            assert client._get_fresh_token() == token
+    assert client.session.post.call_count == 1
+
+    with patch("src.api.booklore_client.time.time", return_value=5_000_000 + 2 * 3600 - 59):
+        client._get_fresh_token()
+    assert client.session.post.call_count == 2
+
+
+def test_new_grimmory_client_reuses_the_account_login():
+    """#673: annotation/bookmark sync build a new client each cycle; each one logged in."""
+    first, second = _grimmory_client(), _grimmory_client()
+    token = _grimmory_jwt(2 * 3600)
+    first.session.post = MagicMock(return_value=_login_response(token))
+    second.session.post = MagicMock()
+
+    assert first._get_fresh_token() == token
+    assert second._get_fresh_token() == token
+    second.session.post.assert_not_called()
+
+
+def test_grimmory_login_is_not_shared_across_passwords():
+    cached = _grimmory_client()
+    cached.session.post = MagicMock(return_value=_login_response(_grimmory_jwt(3600)))
+    cached._get_fresh_token()
+    with patch.dict(os.environ, {
+        "BOOKLORE_SERVER": "http://mock-booklore",
+        "BOOKLORE_USER": "testuser",
+        "BOOKLORE_PASSWORD": "wrong",
+    }):
+        other = BookloreClient(database_service=MagicMock())
+    rejected = MagicMock(status_code=401, text="Bad credentials")
+    other.session.post = MagicMock(return_value=rejected)
+
+    assert other._get_fresh_token() is None
+    other.session.post.assert_called_once()
+
+
+def _grimmory_client_with_password(password):
+    with patch.dict(os.environ, {
+        "BOOKLORE_SERVER": "http://mock-booklore",
+        "BOOKLORE_USER": "testuser",
+        "BOOKLORE_PASSWORD": password,
+    }):
+        return BookloreClient(database_service=MagicMock())
+
+
+def test_a_slow_login_does_not_block_another_accounts_login():
+    import threading
+
+    slow, other = _grimmory_client(), _grimmory_client_with_password("other-pass")
+    in_login, release = threading.Event(), threading.Event()
+    token = _grimmory_jwt(3600)
+
+    def slow_login(*_a, **_k):
+        in_login.set()
+        release.wait(5)
+        return _login_response(token)
+
+    slow.session.post = MagicMock(side_effect=slow_login)
+    other_token = _grimmory_jwt(3600, issued_at=2_000_000)
+    other.session.post = MagicMock(return_value=_login_response(other_token))
+    worker = threading.Thread(target=slow._get_fresh_token)
+    worker.start()
+    try:
+        assert in_login.wait(5)
+        finished = []
+        runner = threading.Thread(target=lambda: finished.append(other._get_fresh_token()))
+        runner.start()
+        runner.join(2)
+        assert finished == [other_token]
+    finally:
+        release.set()
+        worker.join(5)
+
+
+def test_concurrent_logins_for_one_account_share_a_single_login():
+    import threading
+
+    first, second = _grimmory_client(), _grimmory_client()
+    in_login, release = threading.Event(), threading.Event()
+    token = _grimmory_jwt(3600)
+
+    def slow_login(*_a, **_k):
+        in_login.set()
+        release.wait(5)
+        return _login_response(token)
+
+    first.session.post = MagicMock(side_effect=slow_login)
+    second.session.post = MagicMock()
+    results = []
+    workers = [threading.Thread(target=lambda c=c: results.append(c._get_fresh_token())) for c in (first, second)]
+    workers[0].start()
+    assert in_login.wait(5)
+    workers[1].start()
+    release.set()
+    for worker in workers:
+        worker.join(5)
+    assert results == [token, token]
+    second.session.post.assert_not_called()
+
+
+def test_grimmory_401_drops_the_shared_token_and_logs_in_once():
+    client = _grimmory_client()
+    stale, fresh = _grimmory_jwt(3600), _grimmory_jwt(3600, issued_at=2_000_000)
+    client.session.post = MagicMock(side_effect=[_login_response(stale), _login_response(fresh)])
+    client.session.get = MagicMock(side_effect=[MagicMock(status_code=401), MagicMock(status_code=200)])
+
+    response = client._make_request("GET", "/api/v1/books")
+
+    assert response.status_code == 200
+    assert client.session.post.call_count == 2
+    assert client.session.get.call_args.kwargs["headers"]["Authorization"] == f"Bearer {fresh}"
+    assert _grimmory_client()._get_fresh_token() == fresh
+
+
+def test_grimmory_token_lifetime_falls_back_for_opaque_tokens():
+    from src.api.booklore_client import _token_lifetime
+
+    assert _token_lifetime("opaque-token") == 300
+    assert _token_lifetime(_grimmory_jwt(7200)) == 7140
+    assert _token_lifetime(_grimmory_jwt(60)) == 30
 
 
 def test_update_progress_zero_clears_cfi(booklore_client):
@@ -1753,6 +1910,57 @@ class TestShelfMappingCache:
 
             booklore_client.get_book_shelf_mapping(mode="shelf", excludes=[])
             assert mock_req.call_count > call_count_after_first
+
+
+class TestShelfMappingFailures:
+    """A Grimmory read failure raises instead of returning a partial mapping (#684):
+    an empty mapping would move every book into "Unsorted" for a day."""
+
+    def test_shelves_list_failure_raises_and_is_not_cached(self, booklore_client):
+        with patch.object(booklore_client, "_make_request") as mock_req:
+            mock_req.side_effect = [MockResponse([], status_code=500), MockResponse([])]
+            with pytest.raises(RuntimeError):
+                booklore_client.get_book_shelf_mapping(mode="all", excludes=[])
+        assert booklore_client._shelf_mapping_cache is None
+
+    def test_shelf_books_failure_raises(self, booklore_client):
+        with patch.object(booklore_client, "_make_request") as mock_req:
+            mock_req.side_effect = [
+                MockResponse([{"id": 1, "name": "Fantasy"}]),
+                MockResponse([]),
+                MockResponse([], status_code=500),
+            ]
+            with pytest.raises(RuntimeError):
+                booklore_client.get_book_shelf_mapping(mode="shelf", excludes=[])
+
+    def test_magic_books_failure_raises(self, booklore_client):
+        with patch.object(booklore_client, "_make_request") as mock_req:
+            mock_req.side_effect = [
+                MockResponse([]),
+                MockResponse([{"id": 2, "name": "Smart", "filterJson": "{}"}]),
+                MockResponse([], status_code=500),
+            ]
+            with pytest.raises(RuntimeError):
+                booklore_client.get_book_shelf_mapping(mode="magic", excludes=[])
+
+    def test_malformed_magic_books_body_raises(self, booklore_client):
+        with patch.object(booklore_client, "_make_request") as mock_req:
+            mock_req.side_effect = [
+                MockResponse([]),
+                MockResponse([{"id": 2, "name": "Smart", "filterJson": "{}"}]),
+                MockResponse({"error": "maintenance"}),
+            ]
+            with pytest.raises(RuntimeError):
+                booklore_client.get_book_shelf_mapping(mode="magic", excludes=[])
+
+    def test_unused_list_failure_is_ignored(self, booklore_client):
+        with patch.object(booklore_client, "_make_request") as mock_req:
+            mock_req.side_effect = [
+                MockResponse([{"id": 1, "name": "Fantasy"}]),
+                MockResponse([], status_code=500),
+                MockResponse([{"id": 10}]),
+            ]
+            assert booklore_client.get_book_shelf_mapping(mode="shelf", excludes=[]) == {"10": ["Fantasy"]}
 
 
 class TestMagicShelfFilterEvaluator:
