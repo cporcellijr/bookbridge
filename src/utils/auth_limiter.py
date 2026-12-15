@@ -3,11 +3,12 @@
 import logging
 import threading
 import time
+import unicodedata
 from typing import Optional
 
 logger = logging.getLogger(__name__)
 
-Reservation = tuple[str, str]
+Reservation = tuple[str, str, float]
 
 
 class AuthAttemptLimiter:
@@ -17,6 +18,8 @@ class AuthAttemptLimiter:
     Both are counted BEFORE the credentials are checked, inside one lock, so a burst
     of parallel requests cannot all see the old count. Tables are bounded by
     ``max_keys`` and the username part of a key is truncated to 256 characters.
+    Usernames are keyed like dashboard sign-in matches them (NFC + casefold), so two
+    spellings of one account share one budget.
     """
 
     def __init__(self, user_limit: int = 5, user_window: float = 60, client_usernames: int = 10,
@@ -31,7 +34,7 @@ class AuthAttemptLimiter:
 
     def reserve(self, username: str, client: str) -> Optional[Reservation]:
         """Count an attempt; return a reservation to pass to `succeeded`, or None if refused."""
-        name = str(username or "").strip().lower()[:256]
+        name = unicodedata.normalize("NFC", unicodedata.normalize("NFC", str(username or "").strip()).casefold())[:256]
         now = time.time()
         with self._lock:
             user_key = (name, client)
@@ -50,15 +53,17 @@ class AuthAttemptLimiter:
             self._evict(now)
             if client_limited and not user_limited:
                 self._log_spraying(client, now)
-            return None if refused else user_key
+            return None if refused else (name, client, now)
 
     def succeeded(self, reservation: Reservation) -> None:
-        """Clear the successful username's attempts; other usernames from the client stay counted."""
-        name, client = reservation
+        """Clear the successful username's attempts up to this one; newer attempts stay counted."""
+        name, client, at = reservation
         with self._lock:
-            self._by_user.pop(reservation, None)
+            newer = [t for t in self._by_user.pop((name, client), []) if t > at]
+            if newer:
+                self._by_user[(name, client)] = newer
             names = self._by_client.get(client)
-            if names is not None:
+            if names is not None and names.get(name, at) <= at:
                 names.pop(name, None)
                 if not names:
                     del self._by_client[client]

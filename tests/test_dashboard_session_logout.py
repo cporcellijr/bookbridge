@@ -111,6 +111,18 @@ class TestDashboardSessionLogout(unittest.TestCase):
             'current_password': 'pw', 'new_password': 'np123456', 'confirm_password': 'np123456'})
         self.assertEqual(self._status(client), 200)
 
+    def test_failed_revocation_keeps_the_session_and_says_so(self):
+        """Codex P1-2: a DB failure at logout cleared the cookie, but a copied one kept working."""
+        from unittest.mock import patch
+        client = self._login()
+        with patch.object(self.svc, "delete_dashboard_session", side_effect=RuntimeError("locked")) as delete:
+            response = client.get('/logout')
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(delete.call_count, 2)
+        self.assertEqual(self._status(client), 200)
+        client.get('/logout')
+        self.assertEqual(self._status(client), 302)
+
 
 if __name__ == '__main__':
     unittest.main()

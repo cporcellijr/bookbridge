@@ -487,7 +487,7 @@ def test_auto_sequence_omitted_clip_end_and_inverted_bounds_and_audio_only_par(t
     extractor = SmilExtractor()
     transcript = extractor.extract_transcript(str(epub_path))
     assert [(s["text"], s["start"], s["end"]) for s in transcript] == [
-        ("Omitted end", 10.0, 10.0),
+        ("Omitted end", 10.0, 30.0),
         ("Inverted", 30.0, 30.0),
         ("Next", 50.0, 75.0),
     ]
@@ -704,4 +704,28 @@ def test_auto_sequence_handles_none_audio_offset_and_trailing_malformed_chapter(
     assert [(s["text"], s["start"], s["end"]) for s in transcript] == [
         ("P1", 0.0, 50.0),
         ("P2", 55.0, 95.0),
+    ]
+
+
+def test_auto_mode_omitted_clip_end_runs_to_the_next_clip_of_the_same_file(tmp_path):
+    """Codex P2-4: in auto mode an omitted clipEnd with no recorded length became 0-0."""
+    chapters = [
+        (
+            "ch1",
+            '<p><span id="s1">One</span><span id="s2">Two</span><span id="s3">Three</span></p>',
+            [
+                ("s1", "../audio/a.mp3", "0s", None),
+                ("s2", "../audio/a.mp3", "10s", "20s"),
+                ("s3", "../audio/b.mp3", "0s", "8s"),
+            ],
+        )
+    ]
+    epub_path = _build_epub(tmp_path, "omitted_end_multi_src.epub", chapters)
+
+    transcript = SmilExtractor().extract_transcript(str(epub_path))
+
+    assert [(s["text"], s["start"], s["end"]) for s in transcript] == [
+        ("One", 0.0, 10.0),
+        ("Two", 10.0, 20.0),
+        ("Three", 20.0, 28.0),
     ]

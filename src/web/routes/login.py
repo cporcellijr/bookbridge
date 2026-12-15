@@ -2,6 +2,8 @@
 
 from typing import Any
 
+from flask_babel import gettext as _
+
 
 _WEB_MODULE = None
 
@@ -110,9 +112,14 @@ def logout():
     web = _web_server()
     sid = web.session.get('sid')
     if sid and web.database_service is not None:
-        try:
-            web.database_service.delete_dashboard_session(sid)
-        except Exception as e:
-            web.logger.warning("Could not revoke dashboard session at logout: %s", e, exc_info=True)
+        for _attempt in range(2):
+            try:
+                web.database_service.delete_dashboard_session(sid)
+                break
+            except Exception as e:
+                web.logger.warning("Could not revoke dashboard session at logout: %s", e, exc_info=True)
+        else:
+            # Keep the cookie: clearing it would hide that a copied cookie still works.
+            return _("Could not sign out. Try again."), 503
     web.session.clear()
     return web.redirect(web.url_for('login'))

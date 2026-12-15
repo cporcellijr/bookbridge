@@ -1279,3 +1279,12 @@ def test_capped_search_without_exact_match_is_unresolved(client):
     with patch.object(client, "_make_request", side_effect=_capped_search_requests("b" * 32)):
         with pytest.raises(BookOrbitHashUnresolved):
             client.find_book_by_filename("Air (2025).epub", content_hash="a" * 32)
+
+
+def test_missing_current_file_id_keeps_its_original_log_text(client, caplog):
+    """Codex P3-1: the frozen 'no currentFileId' line was rewritten to 'invalid currentFileId'."""
+    client._audiobook_api = "legacy"
+    with patch.object(client, '_resolve_primary_file_id', return_value=None), \
+            patch.object(client, '_make_request', return_value=None), caplog.at_level("ERROR"):
+        assert client.update_audiobook_progress(272, 120.0, 0.5) is False
+    assert "BookOrbit audio: cannot update book 272 — no currentFileId" in caplog.text

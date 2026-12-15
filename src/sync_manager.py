@@ -2062,6 +2062,12 @@ class SyncManager:
                                 and (time.time() - st.st_mtime) < 3600
                             ):
                                 continue
+                            # An ABS download is not named after the book until its job stores it.
+                            if (
+                                file_path.name.endswith(("_direct.epub", "_abs_search.epub"))
+                                and (time.time() - st.st_mtime) < 86400
+                            ):
+                                continue
                             size = st.st_size
                             file_path.unlink()
                             deleted_count += 1
@@ -5734,9 +5740,10 @@ class SyncManager:
             # Prevent race condition: If daemon is running, skip. If Instant Sync, wait.
             acquired = False
             if target_abs_id or wait_for_lock:
-                 # Instant Sync / Reconnect Catch-Up: Block and wait for lock (up to 10s)
+                 # Instant Sync waits up to 10s (a timeout is queued); a reconnect catch-up has
+                 # no queue entry, so it waits out a long cycle instead of being dropped.
                  lock_wait_t0 = time.monotonic()
-                 acquired = self._sync_lock.acquire(timeout=10)
+                 acquired = self._sync_lock.acquire(timeout=10 if target_abs_id else 900)
                  lock_wait = time.monotonic() - lock_wait_t0
                  if not acquired:
                      if target_abs_id:

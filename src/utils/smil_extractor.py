@@ -869,20 +869,13 @@ class SmilExtractor:
         self._register_overlay_ids(root, smil_dir)
 
         smil_name = Path(smil_path).name
-        for par in root.iter('par'):
-            audio_elem = par.find('audio')
-            if audio_elem is None:
-                continue
-            text_elem = par.find('text')
-
-            audio_src = self._audio_file_path(smil_dir, audio_elem) or None
-            clip_begin = self._parse_timestamp(audio_elem.get('clipBegin', '0s'))
-            raw_clip_end = audio_elem.get('clipEnd')
-            if raw_clip_end is None:
-                fallback_end = recorded_lengths.get(audio_src, clip_begin) if audio_src else clip_begin
-                clip_end = max(clip_begin, fallback_end)
-            else:
-                clip_end = max(clip_begin, self._parse_timestamp(raw_clip_end))
+        parsed_pars = self._collect_par_clips(root, smil_dir)
+        for idx, (text_elem, _audio_elem, clip_begin, raw_clip_end, audio_path) in enumerate(parsed_pars):
+            audio_src = audio_path or None
+            # An omitted clipEnd runs to the next clip of the same file, then the file's recorded length.
+            clip_end = self._resolve_omitted_clip_end(
+                parsed_pars, idx, clip_begin, raw_clip_end, audio_path, recorded_lengths
+            )
 
             par_offset = self._advance_auto_audio_state(
                 smil_name, audio_src, clip_end, state, recorded_lengths, chapter_boundaries

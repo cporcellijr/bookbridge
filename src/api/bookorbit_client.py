@@ -2649,7 +2649,10 @@ class BookOrbitClient:
             current_file_id = self._resolve_primary_file_id(book_id, "audiobook")
         coerced_file_id = self._coerce_int_id(current_file_id)
         if coerced_file_id is None:
-            logger.error("BookOrbit audio: cannot update book %s — invalid currentFileId %r", book_id, current_file_id)
+            if current_file_id is None:
+                logger.error("BookOrbit audio: cannot update book %s — no currentFileId", book_id)
+            else:
+                logger.error("BookOrbit audio: cannot update book %s — no currentFileId (invalid value %r)", book_id, current_file_id)
             return False
         payload = {
             "currentFileId": coerced_file_id,
@@ -3328,7 +3331,8 @@ class BookOrbitClient:
         file_id, resolved_kind = self._resolve_session_file_and_kind(book_id, kind, book_file_id)
         safe_file_id = self._safe_path_segment(file_id)
         if not safe_file_id:
-            logger.debug("BookOrbit: no valid file to attach reading session for book %s", book_id)
+            logger.debug("BookOrbit: no file to attach reading session for book %s%s", book_id,
+                         " (invalid file id)" if file_id else "")
             return False
 
         import uuid

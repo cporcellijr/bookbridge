@@ -28,9 +28,28 @@ class TestAuthAttemptLimiter(unittest.TestCase):
         self.assertLessEqual(len(limiter._by_client), 10)
         self.assertIn(("user39", "client39"), limiter._by_user)
 
+    def test_unicode_spellings_of_one_username_share_one_budget(self):
+        """Codex P1-1: composed and decomposed 'José' matched one account but each got 5."""
+        limiter = AuthAttemptLimiter()
+        composed, decomposed = "Jos\u00e9", "Jose\u0301"
+        self.assertTrue(all(limiter.reserve(composed, "c") for _ in range(5)))
+        self.assertIsNone(limiter.reserve(decomposed, "c"))
+        self.assertIsNone(limiter.reserve(decomposed.upper(), "c"))
+
+    def test_success_keeps_attempts_reserved_after_it(self):
+        """Codex P2-1: one success erased four newer failed guesses."""
+        limiter = AuthAttemptLimiter()
+        with patch("src.utils.auth_limiter.time.time", side_effect=[100.0, 101.0, 102.0, 103.0, 104.0, 105.0, 106.0]):
+            first = limiter.reserve("a", "c")
+            for _ in range(4):
+                self.assertIsNotNone(limiter.reserve("a", "c"))
+            limiter.succeeded(first)
+            self.assertIsNotNone(limiter.reserve("a", "c"))
+            self.assertIsNone(limiter.reserve("a", "c"))
+
     def test_username_key_is_truncated(self):
         limiter = AuthAttemptLimiter()
-        name, _client = limiter.reserve("A" * 100_000, "c")
+        name, _client, _at = limiter.reserve("A" * 100_000, "c")
         self.assertEqual(len(name), 256)
 
     def test_refusal_by_username_cap_logs_proxy_hint_once(self):
