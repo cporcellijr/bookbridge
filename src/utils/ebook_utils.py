@@ -1230,7 +1230,6 @@ class EbookParser:
         local_in_stripped = 0
 
         def walk(el):
-            nonlocal current_char_count, target_el, target_slot, target_raw, target_prefix_utf16, local_in_stripped
             if not isinstance(el.tag, str) or self._local_tag_name(el) in self._CANONICAL_EXCLUDED_TAGS:
                 return False
 
