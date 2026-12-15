@@ -1746,6 +1746,9 @@ class KoSyncClient:
             r = self.session.get(url, **self._request_kwargs())
             if r.status_code == 200:
                 data = r.json()
+                if not isinstance(data, dict):
+                    # Some third-party sync servers answer 200 with a JSON list for an unknown document.
+                    return None, None, {"_http_status": 200}
                 raw_pct = data.get('percentage')
                 if raw_pct is None:
                     # The original sync server answers 200 + {} for an unknown document.

@@ -34,6 +34,8 @@ All notable changes to BookBridge will be documented in this file.
 
 ### Fixed
 
+- **No error every sync from a KOSync server that answers with a list.** Some third-party sync servers answer an unknown book with an empty list. BookBridge logged "Error fetching KoSync progress" for it on every sync; it now treats that answer as no saved position.
+- **A failed read-along audio split says why.** The error now includes ffmpeg's own message, such as a full disk, not just its exit code.
 - **Audiobookshelf EPUBs can be added in ebook-only mode.** BookBridge now downloads the selected EPUB even when the Audiobookshelf item has no audio. (#691)
 
 - **Signing out signs that browser out for good.** Before, a copy of the dashboard's sign-in cookie kept working after you signed out. Now signing out ends that browser's session on the server; your other devices stay signed in. Everyone signs in once after updating.

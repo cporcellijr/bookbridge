@@ -49,6 +49,14 @@ class _CwaKoSyncHandler(BaseHTTPRequestHandler):
                 "progress": None,
             })
             return
+        if self.path == "/kosync/syncs/progress/doc-list":
+            body = b"[]"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         self._json_response(404, {})
 
     def do_PUT(self) -> None:
@@ -110,6 +118,15 @@ class TestKoSyncClientBasicAuth(unittest.TestCase):
         self.assertIsNone(percentage)
         self.assertIsNone(progress)
         self.assertEqual(metadata["document"], "doc-null")
+
+    def test_list_body_is_treated_as_no_progress(self) -> None:
+        """Fleet finding 11194: a server answering 200 + [] logged
+        "Error fetching KoSync progress for doc ...: 'list' object has no attribute 'get'"
+        every cycle."""
+        with self.assertNoLogs("src.api.api_clients", level="ERROR"):
+            result = self.client.get_progress_with_metadata("doc-list")
+
+        self.assertEqual(result, (None, None, {"_http_status": 200}))
 
     def test_local_startup_connection_refusal_is_not_an_error(self) -> None:
         self.client._creds["KOSYNC_SERVER"] = "http://127.0.0.1:5758"

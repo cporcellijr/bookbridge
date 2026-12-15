@@ -2679,3 +2679,20 @@ def test_zero_length_clips_are_counted_in_the_build_result():
         )
         assert result is not None
         assert result.zero_length_clips >= 2
+
+
+def test_split_audio_failure_logs_ffmpeg_error_output(caplog, tmp_path):
+    """Fleet finding 10231: "Read-along audio split failed ... returned non-zero exit
+    status 228." carried no reason; ffmpeg's own error output is now in the line."""
+    failure = subprocess.CalledProcessError(
+        228, ["ffmpeg"], stderr="audio-331.m4a: No space left on device\n",
+    )
+    with patch.object(_readalong_builder_module.subprocess, "run", side_effect=failure), \
+            caplog.at_level("ERROR"):
+        result = _readalong_builder_module._split_audio_into_files(
+            tmp_path / "audio.m4a", [(0.0, 1.0)], tmp_path,
+        )
+
+    assert result is None
+    assert "returned non-zero exit status 228" in caplog.text
+    assert "ffmpeg said: audio-331.m4a: No space left on device" in caplog.text
