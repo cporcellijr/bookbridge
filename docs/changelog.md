@@ -4,6 +4,52 @@ For the full history of changes, please refer to the **[GitHub Releases](https:/
 
 ---
 
+## [7.17.0]
+
+Stock Kindles join BookBridge with position and highlight sync, Japanese and Chinese books
+align word by word, and sign-in gets a round of security fixes. Everyone signs in to the
+dashboard once after updating. Update Bridge Sync to 0.9.31 on every device.
+
+### What's New
+
+- **Stock Kindle support**: send a book from its page, pair existing Send to Kindle documents,
+  and sync your reading position; optional automatic sending of new matches.
+- **Kindle highlights and notes** sync both ways with linked Send to Kindle documents.
+- **Japanese and Chinese books align** word by word, and Discover and Library search handle
+  Japanese and Chinese titles ([@poife](https://github.com/poife), #666, #667, #668, #671,
+  #672, #676).
+- **Choose which BookOrbit libraries find new books** (#664).
+- **KOReader collections reach books you didn't get through Bridge Sync** (#684).
+- **KOReader can open at the exact word**, off by default
+  ([@alexjamesgodfrey](https://github.com/alexjamesgodfrey), #688).
+
+### Changed
+
+- The whole interface is in Russian ([@chuzhba1-art](https://github.com/chuzhba1-art), #690);
+  watch reviews explain audiobook candidates and mark the AI judge's pick; StoryGraph and
+  Hardcover edition pickers show more detail ([@tejassharma96](https://github.com/tejassharma96), #656).
+
+### Fixed
+
+- **Sign-in security:** signing out ends that browser's session on the server; sign-in limits
+  hold against bursts of guesses; the Goodreads browser helper no longer follows redirects.
+- **Positions:** a reader that moved forward with a lower percentage is accepted
+  ([@alexjamesgodfrey](https://github.com/alexjamesgodfrey), #689); KOReader and EPUB positions
+  land on the exact word; failed reads no longer cost you your place; rewinding a finished
+  Audiobookshelf book works ([@poife](https://github.com/poife), #668, #669, #670, #677, #678,
+  #682, #686).
+- **KOReader collections** survive a Grimmory or Hardcover outage (#684).
+- **Read-alongs** spanning several audio files line up ([@poife](https://github.com/poife), #679,
+  #683); read-along copies are badged in Discover again.
+- **Matching:** Discover stops suggesting already-paired ebooks
+  ([@tejassharma96](https://github.com/tejassharma96), #661); watch suggestions tell volumes
+  apart; BookOrbit audiobooks keep their length (#693); Audiobookshelf EPUBs work in
+  ebook-only mode (#691).
+- **Also:** Grimmory sign-ins far less often (#673); fewer false warnings
+  ([@jeffhammett](https://github.com/jeffhammett), #674); AI reasoning models and JSON modes
+  ([@jeffhammett](https://github.com/jeffhammett), #657, #662); old cache files cleaned up
+  ([@poife](https://github.com/poife), #675).
+
 ## [7.16.1]
 
 ### Fixed
