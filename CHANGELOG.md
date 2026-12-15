@@ -39,6 +39,7 @@ All notable changes to BookBridge will be documented in this file.
 - **No false warning about the Audiobookshelf collection.** When Audiobookshelf answered that a book was already in the collection, BookBridge warned on every sync that the book could not be added. It now counts the book as present.
 - **A failed read-along audio split says why.** The error now includes ffmpeg's own message, such as a full disk, not just its exit code.
 - **Audiobookshelf EPUBs can be added in ebook-only mode.** BookBridge now downloads the selected EPUB even when the Audiobookshelf item has no audio. (#691)
+- **BookOrbit audiobooks keep their length when matched.** A match that came without a length saved the BookOrbit audiobook with none, so the book page could not show the length or time left, and a rematch could wipe a length already saved. BookBridge now asks BookOrbit for the book's total length and keeps the saved one when BookOrbit has none. Existing books get their length the next time you match them. (#693)
 
 - **Signing out signs that browser out for good.** Before, a copy of the dashboard's sign-in cookie kept working after you signed out. Now signing out ends that browser's session on the server; your other devices stay signed in. Everyone signs in once after updating.
 

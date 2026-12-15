@@ -3,6 +3,7 @@
 from typing import Any
 
 from src.services import kindle_discovery
+from src.utils.audio_duration import mapping_audio_duration
 
 
 _WEB_MODULE = None
@@ -277,6 +278,8 @@ def match():
             if audio_source in web._LIBRARY_AUDIO_SOURCES:
                 forge_title = audio_title or web.Path(selected_filename or f"{audio_source.lower()}_{audio_source_id}").stem
                 forge_id = web._build_bridge_key(audio_source, audio_source_id)
+                audio_duration = mapping_audio_duration(audio_duration, audio_source, audio_source_id,
+                                                        lambda: web.uc().bookorbit_client)
                 book = Book(
                     abs_id=forge_id,
                     abs_title=forge_title,

@@ -3,6 +3,7 @@
 from importlib import import_module
 
 from src.services import kindle_discovery
+from src.utils.audio_duration import mapping_audio_duration
 from src.web.kosync_ebook_identity import hash_watch_review_ebook, same_pinned_watch_ebook
 
 _WEB_MODULE = None
@@ -829,6 +830,8 @@ def _process_forge_match_queue(queue_items, *, _watch_validated=False):
             if not web._may_replace_mapping(forge_id):
                 continue
             forge_title = item.get('audio_title') or item.get('abs_title') or web.Path(original_filename).stem
+            audio_duration = mapping_audio_duration(audio_duration, audio_source, audio_source_id,
+                                                    lambda: web.uc().bookorbit_client)
             book = Book(
                 abs_id=forge_id,
                 abs_title=forge_title,

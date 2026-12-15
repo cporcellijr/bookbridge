@@ -585,6 +585,77 @@ class TestMatchPathsRegression(unittest.TestCase):
         saved_book = db.save_book.call_args[0][0]
         self.assertEqual(saved_book.abs_id, "uuid-legacy-1")
 
+    @patch("src.web_server.get_kosync_id_for_ebook", return_value="hash-bo-693")
+    def test_library_audio_match_without_a_duration_stores_the_bookorbit_total(self, _mock_kosync):
+        """#693: the manual /match form sent no duration, so the mapping saved none."""
+        db = self.mock_container.mock_database_service
+        db.save_book.side_effect = lambda book: book
+        self.mock_container.mock_bookorbit_client.get_audiobook_info.return_value = {"duration_seconds": 41234.5}
+
+        response = self.client.post("/match", data={
+            "audio_source": "BookOrbit", "audio_source_id": "7264", "audio_duration": "0",
+            "ebook_filename": "example.epub", "ebook_source": "BookOrbit", "ebook_source_id": "7263",
+        })
+
+        self.assertEqual(response.status_code, 302)
+        saved_book = db.save_book.call_args[0][0]
+        self.assertEqual((saved_book.audio_duration, saved_book.duration), (41234.5, 41234.5))
+
+    def test_audio_only_rematch_keeps_the_stored_duration_when_bookorbit_has_none(self):
+        """#693: a zero duration on rematch must not overwrite a good stored one."""
+        db = self.mock_container.mock_database_service
+        existing = Book(abs_id="bookorbit:7264", audio_source="BookOrbit", audio_source_id="7264",
+                        sync_mode="audiobook_only", status="active", audio_duration=5000.0, duration=5000.0)
+        db.get_book.return_value = existing
+        db.save_book.side_effect = lambda book: book
+        self.mock_container.mock_bookorbit_client.get_audiobook_info.return_value = {"duration_seconds": None}
+
+        with self.app.test_request_context():
+            saved, message, code = web_server._create_or_update_audio_only_mapping(
+                audio_source="BookOrbit", audio_source_id="7264", audio_title="Example", audio_duration=0.0)
+
+        self.assertIsNotNone(saved, message)
+        self.assertEqual((saved.audio_duration, saved.duration), (5000.0, 5000.0))
+
+    @patch("src.web_server.get_kosync_id_for_ebook", return_value="hash-bf-693")
+    def test_bookfusion_match_without_a_duration_stores_the_bookorbit_total(self, _mock_hash):
+        """#693: the BookFusion match flow saved a BookOrbit mapping with no duration."""
+        db = self.mock_container.mock_database_service
+        db.save_book.side_effect = lambda book: book
+        self.mock_container.mock_bookorbit_client.get_audiobook_info.return_value = {"duration_seconds": 41234.5}
+
+        with self.app.test_request_context(), \
+                patch("src.web.mapping_creation._link_bookfusion_ebook_source"):
+            saved, message, code = web_server._create_or_update_bookfusion_progress_mapping(
+                audio_source="BookOrbit", audio_source_id="7264", audio_title="Example", bookfusion_id="bf-693")
+
+        self.assertIsNotNone(saved, message)
+        self.assertEqual((saved.audio_duration, saved.duration), (41234.5, 41234.5))
+
+    @patch("src.web_server.get_kosync_id_for_ebook", return_value="hash-forge-693")
+    def test_forge_placeholders_store_the_bookorbit_total(self, _mock_kosync):
+        """#693: the single and batch forge paths stage the BookOrbit mapping with its total."""
+        db = self.mock_container.mock_database_service
+        self.mock_container.mock_storyteller_client.is_configured.return_value = True
+        self.mock_container.mock_bookorbit_client.get_audiobook_info.return_value = {"duration_seconds": 41234.5}
+        form = {"audio_source": "BookOrbit", "audio_source_id": "7264", "audio_title": "Example",
+                "ebook_filename": "source.epub", "source_type": "BookOrbit", "source_id": "7263", "source_path": ""}
+
+        response = self.client.post("/match", data={"action": "forge_match", **form})
+        self.assertEqual(response.status_code, 302)
+        staged = db.save_book.call_args[0][0]
+        self.assertEqual((staged.abs_id, staged.audio_duration, staged.duration), ("bookorbit:7264", 41234.5, 41234.5))
+
+        db.save_book.reset_mock()
+        with self.app.test_request_context():
+            web_server._process_forge_match_queue([{
+                "audio_source": "BookOrbit", "audio_source_id": "7264", "abs_id": "bookorbit:7264",
+                "audio_title": "Example", "ebook_filename": "source.epub", "audio_duration": "0",
+                "ebook_source": "BookOrbit", "ebook_source_id": "7263",
+            }])
+        staged = db.save_book.call_args[0][0]
+        self.assertEqual((staged.abs_id, staged.audio_duration, staged.duration), ("bookorbit:7264", 41234.5, 41234.5))
+
     @patch("src.web_server.get_kosync_id_for_ebook", return_value="hash-bo-2")
     def test_library_audio_rematch_writes_the_bookorbit_ebook_id_into_the_user_link(self, _mock_kosync):
         """Re-matching must repair an audio-only per-user BookOrbit link.

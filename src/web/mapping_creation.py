@@ -5,6 +5,8 @@ import os
 import zipfile
 from importlib import import_module
 
+from src.utils.audio_duration import mapping_audio_duration
+
 _WEB_MODULE = None
 
 def _web_server():
@@ -160,6 +162,7 @@ def _create_or_update_library_audio_mapping(
         return existing_book, None, None
     if access == "deny":
         return None, web._FOREIGN_MAPPING_MESSAGE, 403
+    audio_duration = mapping_audio_duration(audio_duration, audio_source, audio_source_id, lambda: web.uc().bookorbit_client)
     target_book = existing_book or Book(abs_id=bridge_key, sync_mode="audiobook")
     target_book.abs_title = audio_title or target_book.abs_title or bridge_key
     web._preserve_or_reset_mapping_status(
@@ -328,6 +331,7 @@ def _create_or_update_audio_only_mapping(
     from src.db.models import Book
 
     title = audio_title or f"{web._audio_source_display_name(audio_source)} {audio_source_id}"
+    audio_duration = mapping_audio_duration(audio_duration, audio_source, audio_source_id, lambda: clients.bookorbit_client)
     target_book = existing_book or Book(abs_id=bridge_key, sync_mode="audiobook_only")
     target_book.abs_id = bridge_key
     target_book.abs_title = title or target_book.abs_title or bridge_key
@@ -531,6 +535,7 @@ def _create_or_update_bookfusion_progress_mapping(
         return existing_book, None, None
     if access == "deny":
         return None, web._FOREIGN_MAPPING_MESSAGE, 403
+    audio_duration = mapping_audio_duration(audio_duration, audio_source, audio_source_id, lambda: web.uc().bookorbit_client)
     target_book = existing_book or Book(abs_id=abs_id, sync_mode="audiobook")
     web._preserve_or_reset_mapping_status(
         target_book,
