@@ -34,6 +34,8 @@ All notable changes to BookBridge will be documented in this file.
 
 ### Fixed
 
+- **Audiobookshelf EPUBs can be added in ebook-only mode.** BookBridge now downloads the selected EPUB even when the Audiobookshelf item has no audio. (#691)
+
 - **Signing out signs that browser out for good.** Before, a copy of the dashboard's sign-in cookie kept working after you signed out. Now signing out ends that browser's session on the server; your other devices stay signed in. Everyone signs in once after updating.
 
 - **Sign-in limits hold up against bursts of guesses.** The KOReader sync sign-in and the dashboard sign-in now count each attempt before checking it, so sending many guesses at once no longer gets past the five-a-minute limit. One address can try at most 10 different usernames in 15 minutes, and the dashboard no longer answers faster for usernames that don't exist. If the KOReader sync server sits behind a reverse proxy, set **Trusted proxy addresses** in the KOReader settings so each device is counted by its own address.

@@ -3915,6 +3915,9 @@ class SyncManager:
             epub_path = library_service.acquire_ebook(item_details, book)
 
         # Fallback to legacy logic (Local Filesystem / Cache / Grimmory Classic)
+        if (not epub_path and book.sync_mode == "ebook_only" and getattr(book, "ebook_source_file_id", None) is not None
+                and normalize_ebook_source(book.ebook_source) == "ABS"):
+            return None
         if not epub_path:
             epub_path = self._get_local_epub(book.ebook_filename)
 

@@ -574,6 +574,8 @@ def suggestions_redesign_ebook_only_create() -> Any:
             precomputed_kosync_doc_id=kosync_id,
             ebook_source_path=resolved.get("ebook_source_path") or "",
             create_only=True,
+            **({"ebook_source_file_id": resolved["ebook_source_file_id"]}
+               if resolved["ebook_source"] == "ABS" and resolved.get("ebook_source_file_id") is not None else {}),
         )
     except TypeError:
         web.logger.exception("Suggestions ebook-only create mapping integration is not installed")

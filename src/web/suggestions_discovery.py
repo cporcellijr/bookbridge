@@ -186,11 +186,14 @@ def _resolve_suggestions_redesign_ebook_create(entry: dict) -> Optional[dict]:
             else:
                 client = clients.abs_client
                 files = [file for file in client.get_ebook_files(source_id) if file.get("ext") == "epub"]
+                multiple_files = len(files) > 1
                 expected = web._first_not_none(entry.get("source_file_id"), entry.get("ebook_file_id"))
                 if expected is not None:
                     files = [file for file in files if str(file.get("ino")) == str(expected)]
                 if len(files) != 1:
                     return None
+                if multiple_files:
+                    pinned_file_id = str(files[0]["ino"])
                 ok = client.download_file(files[0]["stream_url"], target)
             if ok and target.is_file():
                 kosync_id = parser.get_kosync_id(target)
