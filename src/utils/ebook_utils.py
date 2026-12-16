@@ -203,6 +203,7 @@ class EbookParser:
 
         cache_size = int(os.getenv("EBOOK_CACHE_SIZE", 3))
         self.cache = LRUCache(capacity=cache_size)
+        self._text_lengths: dict[str, int] = {}
         self._media_overlay_ids_cache = LRUCache(capacity=cache_size)
         self.fuzzy_threshold = int(os.getenv("FUZZY_MATCH_THRESHOLD", 80))
         self.hash_method = os.getenv("KOSYNC_HASH_METHOD", "content").lower()
@@ -863,6 +864,25 @@ class EbookParser:
         """
         nodes = content_string_nodes(soup)
         return joined_text(nodes, runs_from_nodes(nodes))
+
+    def get_text_length(self, filepath) -> int:
+        """Length of ``extract_text_and_map``'s text, remembered per file version.
+
+        The parsed-text LRU holds only a few books, so callers that need just the
+        length would otherwise re-parse every mapped book on every sync cycle.
+        """
+        filepath = Path(filepath)
+        key = self._file_cache_key(filepath) if filepath.exists() else None
+        if key is not None and key in self._text_lengths:
+            return self._text_lengths[key]
+        full_text, _ = self.extract_text_and_map(filepath)
+        length = len(full_text or "")
+        if key is not None and length:
+            # shortcut: wholesale clear at the cap, upgrade to an LRU if libraries outgrow it.
+            if len(self._text_lengths) >= 8192:
+                self._text_lengths.clear()
+            self._text_lengths[key] = length
+        return length
 
     def extract_text_and_map(self, filepath, progress_callback=None):
         """

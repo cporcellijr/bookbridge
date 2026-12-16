@@ -124,3 +124,20 @@ def test_cbz_read_is_percentage_only_without_epub_xpath_resolution():
     assert state.current["xpath"] is None
     parser.resolve_xpath_to_index.assert_not_called()
     parser.extract_text_and_map.assert_not_called()
+
+
+def test_unresolvable_locator_is_not_re_resolved_every_poll():
+    """#697: an xpath that never resolves re-parsed the EPUB on every poll."""
+    api = MagicMock()
+    api.is_configured.return_value = True
+    api.get_progress_with_metadata.return_value = (0.40, "/body/DocFragment[9]/nowhere", {})
+    parser = MagicMock()
+    parser.resolve_xpath_to_index.return_value = None
+    client = KavitaSyncClient(api, parser)
+
+    for _ in range(3):
+        state = client.get_service_state(_book(), SimpleNamespace(percentage=0.40, xpath="old"))
+        assert state.current["pct"] == 0.40
+
+    parser.resolve_xpath_to_index.assert_called_once()
+    parser.extract_text_and_map.assert_not_called()

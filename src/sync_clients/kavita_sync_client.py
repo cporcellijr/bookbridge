@@ -21,7 +21,7 @@ class KavitaSyncClient(KoSyncSyncClient):
 
     def __init__(self, kavita_kosync_client, ebook_parser):
         super().__init__(kavita_kosync_client, ebook_parser)
-        self._locator_pct_cache: dict[tuple[str, str], float] = {}
+        self._locator_pct_cache: dict[tuple[str, str], Optional[float]] = {}
 
     def supports_fixed_page_progress(self) -> bool:
         """Kavita's KoSync-compatible transport does not use KOReader page mode."""
@@ -57,13 +57,14 @@ class KavitaSyncClient(KoSyncSyncClient):
             return self._locator_pct_cache[cache_key]
         try:
             index = self.ebook_parser.resolve_xpath_to_index(filename, xpath)
-            if index is None:
-                return None
-            path = self.ebook_parser.resolve_book_path(filename)
-            full_text, _mapping = self.ebook_parser.extract_text_and_map(path)
-            if not full_text:
-                return None
-            percentage = max(0, min(int(index), len(full_text) - 1)) / float(len(full_text))
+            # An unresolvable locator stays unresolvable; retrying it re-parses the EPUB every poll.
+            percentage = None
+            if index is not None:
+                path = self.ebook_parser.resolve_book_path(filename)
+                full_text, _mapping = self.ebook_parser.extract_text_and_map(path)
+                if not full_text:
+                    return None
+                percentage = max(0, min(int(index), len(full_text) - 1)) / float(len(full_text))
             if len(self._locator_pct_cache) >= 1024:
                 self._locator_pct_cache.clear()
             self._locator_pct_cache[cache_key] = percentage

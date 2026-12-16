@@ -4,7 +4,7 @@ Otherwise the 2,000-character fallback never fires for long books."""
 
 import threading
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -14,6 +14,7 @@ from src.db.models import Book, State
 from src.services import write_tracker
 from src.sync_clients.kosync_sync_client import KoSyncSyncClient
 from src.sync_clients.sync_client_interface import LocatorResult, UpdateProgressRequest
+from src.utils.ebook_utils import EbookParser
 from src.utils.progress_metadata import get_kosync_approved_rewind_at, get_kosync_synced_pct, state_metadata_kwargs
 from src.utils.time_utils import utcnow
 from tests.test_cbz_fixed_page_progress import build_manager, configure_cycle, cycle_client, cycle_state
@@ -65,6 +66,7 @@ def _run_cycle(env, device_pct, caplog):
     manager.sync_clients = {'KoSync': cycle_client(), 'BookLore': follower}
     manager.ebook_parser = MagicMock()
     manager.ebook_parser.extract_text_and_map.return_value = ('x' * TOTAL_CHARS, [])
+    manager.ebook_parser.get_text_length.return_value = TOTAL_CHARS
     config = {'KoSync': kosync_state, 'BookLore': cycle_state(START)}
     previous = [prev, SimpleNamespace(client_name='booklore', last_updated=100, percentage=START,
                                       timestamp=None, xpath=None, cfi=None)]
@@ -72,6 +74,40 @@ def _run_cycle(env, device_pct, caplog):
     caplog.clear()
     manager._sync_cycle_internal(target_abs_id=env.book.abs_id)
     return follower
+
+
+def test_float_noise_delta_does_not_parse_the_epub(env, caplog):
+    """#697: a delta the no-change skip rounds to zero still paid a full EPUB parse every cycle."""
+    caplog.set_level('DEBUG', logger='src.sync_manager')
+    pct = START + 1e-7
+    _put(env, pct)
+    kosync_state, prev = _kosync_state(env, pct)
+    assert 0 < kosync_state.delta and round(kosync_state.delta, 4) == 0
+    manager = build_manager(env.tmp_path)
+    manager.sync_clients = {'KoSync': cycle_client(), 'BookLore': cycle_client()}
+    manager.ebook_parser = MagicMock()
+    manager.ebook_parser.get_text_length.return_value = TOTAL_CHARS
+    previous = [prev, SimpleNamespace(client_name='booklore', last_updated=100, percentage=START,
+                                      timestamp=None, xpath=None, cfi=None)]
+    configure_cycle(manager, env.book, {'KoSync': kosync_state, 'BookLore': cycle_state(START)}, previous)
+    manager._sync_cycle_internal(target_abs_id=env.book.abs_id)
+    manager.ebook_parser.get_text_length.assert_not_called()
+    manager.ebook_parser.extract_text_and_map.assert_not_called()
+    assert 'No changes and clients in sync' in caplog.text
+
+
+def test_text_length_is_remembered_per_file_version(tmp_path):
+    epub = tmp_path / 'book.epub'
+    epub.write_bytes(b'v1')
+    parser = EbookParser(str(tmp_path))
+    with patch.object(parser, 'extract_text_and_map', return_value=('x' * 500, [])) as parse:
+        assert parser.get_text_length(epub) == 500
+        assert parser.get_text_length(epub) == 500
+        assert parse.call_count == 1
+        epub.write_bytes(b'v2, replaced in place')
+        parse.return_value = ('y' * 700, [])
+        assert parser.get_text_length(epub) == 700
+        assert parse.call_count == 2
 
 
 def test_2000_chars_at_a_tenth_of_a_percent_syncs_after_put(env, caplog):
