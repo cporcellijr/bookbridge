@@ -382,9 +382,8 @@ class KindleSyncClient(SyncClient):
         self._resolve("auth", "📱 Kindle sign-in for user %s works again", self._user_id)
         offset = (position or {}).get("most_recent")
         if offset is None:
-            metadata = _metadata_of(stored)
-            if metadata.get("kindle_doc") != binding or metadata.get("kindle_offset") is None:
-                self._record_no_position(book, binding, doc_id)
+            # A position the bridge stored itself (seed, push) is not one Amazon reports, so it backs off too.
+            self._record_no_position(book, binding, doc_id)
             self._warn(f"unopened:{doc_id}", "📱 '%s' has no Kindle position yet; open document %s once on the Kindle",
                        book.abs_id, doc_id, level=logging.INFO)
             return None
@@ -546,8 +545,7 @@ class KindleSyncClient(SyncClient):
         if source is not None:
             document = source[2]
         elif not current.get("guid"):
-            if (current.get("most_recent") is None
-                    and (stored_metadata.get("kindle_doc") != binding or stored_metadata.get("kindle_offset") is None)):
+            if current.get("most_recent") is None:
                 self._record_no_position(book, binding, doc_id)
             self._warn(f"unopened:{doc_id}", "📱 '%s' has no Kindle position yet; open document %s once on the Kindle",
                        book.abs_id, doc_id, level=logging.INFO)

@@ -106,3 +106,17 @@ def test_relinked_sent_document_still_uses_preopen_seed_path(kindle):
         assert state.current[kindle_discovery.SENT_MARKER]
     assert client._seed_source.call_count == 2
     assert api.get_position.call_count == 3
+
+
+def test_a_position_only_the_bridge_stored_still_backs_off(kindle):
+    """Live 12-16: two seeded documents with a stored offset were asked about every ~20 s."""
+    client, book, api, clock = kindle
+    stored = State(abs_id="a", client_name="kindle", percentage=0.04,
+                   locator_json=json.dumps({"kindle_doc": "serial:doc", "kindle_offset": 24557}))
+    client._db.get_state.return_value = stored
+    assert client.get_service_state(book, stored) is None
+    assert client.get_service_state(book, stored) is None
+    assert api.get_position.call_count == 1
+    clock.return_value += 120
+    assert client.get_service_state(book, stored) is None
+    assert api.get_position.call_count == 2
