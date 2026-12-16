@@ -119,6 +119,27 @@ Establish the [visibility rules](#automatic-service-visibility-in-the-new-ui) fo
 - [ ] Compare an administrator and two readers with different integrations. Verify each sees only their permitted choices. Include services with personal credentials and a built-in KOReader server.
 - [ ] Verify that calculating visibility leaves credentials, service enablement, polling and sync behavior unchanged. Document how the chosen signals distinguish a saved setup from untouched defaults.
 
+**Phase 2 signals.** Detection covers the fourteen existing service tabs and Shelfmark (the acquisition integration). It returns existing connection-test IDs, including `booklore` for Grimmory, rather than renaming integration identifiers. A server entry uses shared endpoint settings and connection fields from a single global or active-reader account bundle; it never combines two incomplete logins. Explicitly enabling a normally-off service is a server setup step. Bootstrapped defaults (including ABS and Readest enabled, default cloud URLs and collection names) and UI badges are not setup evidence. Reader entries use non-default saved account fields from the reader's own credential row set, including partial text/secret values and connect-managed tokens, never global account credentials. Explicit off wins over saved setup; untouched default-off entries stay not configured. Shared endpoint values are required where relevant, but never add a service to a reader's list on their own.
+
+| Service | Complete connection signal (in addition to permitted enablement) |
+| --- | --- |
+| Audiobookshelf | Server URL and API token; legacy disabled URL/token is not a connection. |
+| KOReader / KoSync | Server: explicitly enabled built-in endpoint or saved external URL. Reader: own sync username and password, no URL required. |
+| Storyteller / Grimmory | Corresponding server URL and username/password. |
+| BookOrbit | Server URL and API key or username/password. |
+| Kavita | Server URL and authentication key. |
+| BookFusion | Account access token; default API URL usable. Upload API key alone is partial. |
+| Kindle | Reader's connect-managed token, device key and serial; release kill switch forces server disabled and hides the reader choice. Existing disconnect remains independent. |
+| Readest | Email/password or stored access/refresh token; default Supabase URL usable. |
+| Calibre-Web Automated | Server URL and OPDS username/password or Kobo sync token. |
+| Hardcover | API token. |
+| StoryGraph | Session cookie and remember-user token. |
+| Goodreads | Browser cookie, cookie refresher URL or signed-in Selenium URL. |
+| Fable | Email/password. |
+| Shelfmark | Server URL (open servers supported); reader must have their own saved username/password for complete setup. |
+
+The existing connection-test dispatcher returns transient responses; dashboard drift and readiness are not service connection results. Without a suitable retained result, complete setups have status and reachability `unknown`. The detection functions accept optional already-held, saved-configuration results scoped to that server or reader; these change only status/reachability, never placement. No network requests, cache, writes, or runtime enablement changes occur. Phase 4 must keep linked-Kindle disconnect accessible even when the service is excluded from the reader's allowed choices.
+
 ### Phase 3 — Administrator sidebar and Add Service
 
 Use Phase 2 to present server settings in the New UI.
