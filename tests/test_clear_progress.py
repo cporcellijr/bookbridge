@@ -363,3 +363,48 @@ class TestClearProgressClearsKoreaderStatus(TestClearProgressMethod):
         self.sync_manager.clear_progress('test-book-123', user_id=self.test_user.id)
 
         self.assertEqual(self._winner()["status"], "complete")
+
+
+class TestClearProgressResetsBookOrbitEntries(TestClearProgressMethod):
+    """A bridge reset puts BookOrbit entries back to unread, not merely 0%."""
+
+    def _bookorbit_clients(self, ebook_entry, audio_entry):
+        from src.sync_clients.sync_client_interface import SyncResult
+        api = Mock()
+        api.reset_reading_state.return_value = True
+        clients = {}
+        for name, entry in (('BookOrbit', ebook_entry), ('BookOrbitAudio', audio_entry)):
+            client = Mock()
+            client.get_supported_sync_types.return_value = {'audiobook', 'ebook'}
+            client.supports_book.return_value = True
+            client.update_progress.return_value = SyncResult(success=True, location=0.0)
+            client.resolve_bookorbit_book_id.return_value = entry
+            client.client = api
+            clients[name] = client
+        return clients, api
+
+    def test_each_bookorbit_entry_is_reset_after_the_zero_write(self):
+        clients, api = self._bookorbit_clients(7342, 7341)
+
+        result = self.sync_manager.clear_progress('test-book-123', user_id=self.test_user.id, sync_clients=clients)
+
+        self.assertEqual(sorted(c.args[0] for c in api.reset_reading_state.call_args_list), ['7341', '7342'])
+        self.assertEqual(result['successful_resets'], 2)
+        for client in clients.values():
+            client.update_progress.assert_called_once()
+
+    def test_a_shared_read_along_entry_is_reset_once(self):
+        clients, api = self._bookorbit_clients(5180, 5180)
+
+        self.sync_manager.clear_progress('test-book-123', user_id=self.test_user.id, sync_clients=clients)
+
+        api.reset_reading_state.assert_called_once_with('5180')
+
+    def test_a_failed_reset_keeps_the_zero_write(self):
+        clients, api = self._bookorbit_clients(7342, None)
+        api.reset_reading_state.side_effect = RuntimeError("boom")
+
+        result = self.sync_manager.clear_progress('test-book-123', user_id=self.test_user.id, sync_clients=clients)
+
+        api.reset_reading_state.assert_called_once_with('7342')
+        self.assertEqual(result['successful_resets'], 2)

@@ -427,6 +427,10 @@ library you can select several books and remove them together.
 separate action that keeps the current position and rebuilds only its audio-to-ebook
 map.
 
+Clearing a book sets its position to 0% everywhere it syncs. In BookOrbit it goes
+further, like BookOrbit's own **Reset book**: the book goes back to unread, and BookOrbit
+removes your progress, listening position, reading sessions and reading history for it.
+
 If **Rebuild missing sync data when you reset a book** is enabled, the bridge can also rebuild missing alignment data when needed.
 
 ### Library maintenance

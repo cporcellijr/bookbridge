@@ -1269,6 +1269,27 @@ class BookOrbitClient:
             self._detail_cache.pop(self._normalize_book_id(book_id), None)
         return True
 
+    def reset_reading_state(self, book_id) -> bool:
+        """Reset one entry to never-opened for this account, as BookOrbit's "Reset book" does.
+
+        BookOrbit deletes the account's progress, audio position, sessions, page stats
+        and reading history for the entry and sets its status back to unread.
+        """
+        safe_book_id = self._safe_path_segment(book_id)
+        if not safe_book_id:
+            return False
+        # Fastify refuses an empty body sent as JSON, so send an empty object.
+        resp = self._make_request("POST", f"/api/v1/books/{safe_book_id}/reset-reading-state", {})
+        if not resp or resp.status_code not in (200, 201, 204):
+            status = resp.status_code if resp else "no response"
+            logger.warning(
+                "BookOrbit: could not reset reading state for book %s: status=%s", book_id, status,
+            )
+            return False
+        with self._cache_lock:
+            self._detail_cache.pop(self._normalize_book_id(book_id), None)
+        return True
+
     # ------------------------------------------------------------------
     # Libraries & scanning (used by read-along delivery, Phase 5)
     # ------------------------------------------------------------------

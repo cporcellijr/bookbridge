@@ -7391,6 +7391,35 @@ class SyncManager:
 
         return None
 
+    @staticmethod
+    def _reset_bookorbit_entries(book: Book, applicable_clients: dict) -> None:
+        """Put the book's BookOrbit entries back to unread and never-opened.
+
+        The 0% write that runs before this stays as the fallback when the reset fails.
+        The ebook and audio sides can share one entry, which is then reset once.
+        """
+        entries = {}
+        for name in ('BookOrbit', 'BookOrbitAudio'):
+            client = applicable_clients.get(name)
+            if client is None:
+                continue
+            try:
+                entry_id = client.resolve_bookorbit_book_id(book)
+            except Exception as e:
+                logger.warning(f"⚠️ Could not resolve the BookOrbit entry for '{name}': {e}", exc_info=True)
+                continue
+            if entry_id is not None:
+                entries.setdefault(str(entry_id), client.client)
+        for entry_id, bookorbit_client in entries.items():
+            try:
+                if bookorbit_client.reset_reading_state(entry_id):
+                    logger.info(
+                        f"🧽 BookOrbit entry {entry_id} reset to unread for "
+                        f"'{sanitize_log_data(book.abs_title)}'"
+                    )
+            except Exception as e:
+                logger.warning(f"⚠️ Error resetting BookOrbit entry {entry_id}: {e}", exc_info=True)
+
     def clear_progress(self, abs_id, user_id=None, sync_clients=None):
         """
         Clear progress data for a specific book and reset sync clients to 0%.
@@ -7496,6 +7525,8 @@ class SyncManager:
                             'message': str(e)
                         }
                         logger.warning(f"⚠️ Error resetting '{client_name}': {e}", exc_info=True)
+
+                self._reset_bookorbit_entries(book, applicable_clients)
 
                 reset_time = time.time()
                 reset_snapshots_saved = 0
