@@ -181,9 +181,9 @@ class TestIdleUnmatchedBookStopsHittingHardcover(_EnvMixin, unittest.TestCase):
 
         no_match = [line for line in logs.output
                     if f"⚠️ Hardcover: No match found for '{self.TITLE}'" in line]
-        # Attempts at +0, +15m, +45m, +1h45m, +3h45m, +7h45m — not 144 (one per cycle).
-        self.assertEqual(len(no_match), 6)
-        self.assertEqual(self.post.call_count, 6 * 3)  # ISBN + title/author + title searches
+        # Post retries still back off, but only the first attempt searches: the miss lasts seven days.
+        self.assertEqual(len(no_match), 1)
+        self.assertEqual(self.post.call_count, 3)  # ISBN + title/author + title searches
 
 
 class TestTrackerPostFailureBackoff(_EnvMixin, unittest.TestCase):

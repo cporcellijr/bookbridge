@@ -7,6 +7,7 @@ from src.api.storygraph_client import MIN_PAGE_COUNT, StorygraphClient
 from src.db.models import Book, State, StorygraphDetails
 from src.services.llm_matching import craft_search_terms, judge_best_candidate, tracker_match_enabled
 from src.sync_clients.sync_client_interface import SyncClient, SyncResult, UpdateProgressRequest, ServiceState
+from src.utils.tracker_match_misses import mark_lookup_failed, miss_active, record_miss, track_lookup_failures
 from src.utils.ebook_utils import resolve_ebook_identifiers
 
 logger = logging.getLogger(__name__)
@@ -81,6 +82,7 @@ class StorygraphSyncClient(SyncClient):
 
         return title, author, isbn, asin
 
+    @track_lookup_failures
     def _automatch_storygraph(self, book: Book, set_initial_status: bool = True) -> None:
         """Automatically match an ABS book to StoryGraph during processing."""
         if not self.is_configured() or not self.database_service:
@@ -90,9 +92,13 @@ class StorygraphSyncClient(SyncClient):
         if existing_details:
             return
 
+        if miss_active(self.database_service, "storygraph", book):
+            return
+
         title, author, isbn, asin = self._gather_match_metadata(book)
 
         if not title:
+            record_miss(self.database_service, "storygraph", book)
             return
 
         match = None
@@ -131,6 +137,7 @@ class StorygraphSyncClient(SyncClient):
                     match = self.storygraph_client.resolve_book(title=title, author='', isbn='')
             except Exception as exc:
                 logger.warning("StoryGraph automatch failed for '%s': %s", title, exc, exc_info=True)
+                mark_lookup_failed()
                 match = None
             if match and match.get('book_id'):
                 matched_by = strategy
@@ -145,18 +152,24 @@ class StorygraphSyncClient(SyncClient):
                 candidates = self.storygraph_client.search_books(craft_title, "")
             except Exception as exc:
                 logger.warning("StoryGraph LLM match search failed for '%s': %s", title, exc, exc_info=True)
+                mark_lookup_failed()
+                candidates = []
+            if candidates is None:
+                mark_lookup_failed()
                 candidates = []
             conf_min = float(os.environ.get('OLLAMA_JUDGE_CONFIDENCE_MIN', 85))
             idx = judge_best_candidate(self.ollama_client, craft_title, craft_author, candidates, conf_min,
                                        isbn=(isbn or asin or ''))
             if idx is None:
                 logger.info("🧠 StoryGraph: LLM found no confident match for '%s'; leaving for manual", title)
+                record_miss(self.database_service, "storygraph", book)
                 return
             match = dict(candidates[idx])
             matched_by = 'title_author_llm'
             logger.info("🧠 StoryGraph: LLM matched '%s' -> '%s'", title, match.get('title'))
 
         if not match or not match.get('book_id'):
+            record_miss(self.database_service, 'storygraph', book)
             return
 
         book_id = str(match['book_id'])
@@ -297,6 +310,8 @@ class StorygraphSyncClient(SyncClient):
                     self._book_id_cache[book.abs_id] = book_id
                     return book_id
 
+        if self.database_service and miss_active(self.database_service, "storygraph", book):
+            return None
         if not self.abs_client:
             return None
 

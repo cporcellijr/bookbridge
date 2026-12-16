@@ -277,6 +277,7 @@ class Book(Base):
     hardcover_details = relationship("HardcoverDetails", back_populates="book", cascade="all, delete-orphan", uselist=False)
     storygraph_details = relationship("StorygraphDetails", back_populates="book", cascade="all, delete-orphan", uselist=False)
     goodreads_details = relationship("GoodreadsDetails", back_populates="book", cascade="all, delete-orphan", uselist=False)
+    tracker_match_misses = relationship("TrackerMatchMiss", cascade="all, delete-orphan")
     fable_details = relationship("FableDetails", back_populates="book", cascade="all, delete-orphan", uselist=False)
     alignment = relationship("BookAlignment", back_populates="book", uselist=False, cascade="all, delete-orphan")
     reading_sessions = relationship("ReadingSession", back_populates="book", passive_deletes="all")
@@ -325,6 +326,17 @@ class Book(Base):
 
     def __repr__(self):
         return f"<Book(abs_id='{self.abs_id}', title='{self.abs_title}')>"
+
+
+class TrackerMatchMiss(Base):
+    """A catalog-level negative tracker match."""
+    __tablename__ = "tracker_match_misses"
+
+    tracker = Column(String(32), primary_key=True)
+    abs_id = Column(String(255), ForeignKey("books.abs_id", ondelete="CASCADE"), primary_key=True)
+    fingerprint = Column(String(64), nullable=False)
+    missed_at = Column(Float, nullable=False)
+    attempts = Column(Integer, nullable=False)
 
 
 class HardcoverDetails(Base):

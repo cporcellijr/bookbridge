@@ -10,6 +10,11 @@ All notable changes to BookBridge will be documented in this file.
 
 - **Resetting a book also resets it in BookOrbit.** Clearing a book's progress in BookBridge now does what BookOrbit's own Reset book button does: the book goes back to unread, as if never opened. BookOrbit removes your progress, listening position, reading sessions and reading history for that book. Other accounts are not affected. If BookOrbit refuses the reset, the book is set to 0% as before.
 
+### Fixed
+
+- **Books that never match a tracker no longer slow down syncing.** When Hardcover, StoryGraph, Goodreads or Fable searched properly and found no confident match, BookBridge tried again every few hours and after every restart, and each try could hold up other syncs for over a minute. It now waits 7 days before trying again, or tries at once if you relink the book's audio or ebook. Failed lookups (network errors, rate limits, sign-in pages) still retry soon.
+- **Kindle sync asks Amazon less about books you haven't opened.** A book on your Kindle with no reading position was checked on every poll. BookBridge now waits longer between checks for such a book, up to 30 minutes, and goes back to normal as soon as you open it.
+
 ## [7.17.0] - 2026-12-15
 
 ### Added

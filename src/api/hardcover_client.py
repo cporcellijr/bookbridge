@@ -26,6 +26,8 @@ from src.utils.logging_utils import get_persistent_condition_logger
 from src.utils.string_utils import author_match_floor, calculate_similarity, clean_book_title, same_volume
 from src.utils.user_config import resolve_setting
 
+from src.utils.tracker_match_misses import mark_lookup_failed
+
 logger = logging.getLogger(__name__)
 
 
@@ -431,6 +433,8 @@ class HardcoverClient:
         """
 
         result = self.query(query, {"isbn": str(isbn)})
+        if result is None or "editions" not in result:
+            mark_lookup_failed()
         if result and result.get("editions") and len(result["editions"]) > 0:
             edition = result["editions"][0]
             return {
@@ -461,6 +465,8 @@ class HardcoverClient:
         """
 
         result = self.query(query, {"query": search_query})
+        if result is None or not isinstance(result.get("search"), dict):
+            mark_lookup_failed()
         if not result or not result.get("search") or not result["search"].get("ids"):
             return []
 
@@ -501,6 +507,7 @@ class HardcoverClient:
         if not book_result or not book_result.get("books"):
             book_result = self.query(book_query_basic, {"ids": book_ids})
         if not book_result or not book_result.get("books"):
+            mark_lookup_failed()
             return []
 
         return book_result["books"]
@@ -684,6 +691,8 @@ class HardcoverClient:
         """
 
         result = self.query(query, {"bookId": book_id})
+        if result is None or "books_by_pk" not in result:
+            mark_lookup_failed()
         if result and result.get("books_by_pk"):
             book = result["books_by_pk"]
             if book.get("default_ebook_edition"):

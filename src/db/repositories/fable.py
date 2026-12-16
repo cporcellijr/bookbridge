@@ -19,6 +19,7 @@ class FableMixin:
     def save_fable_details(self, details: FableDetails) -> FableDetails:
         """Save or update a Fable link and its cached metadata."""
         with self.get_session() as session:
+            self._clear_tracker_match_miss_in_session(session, "fable", details.abs_id)
             existing = session.query(FableDetails).filter_by(abs_id=details.abs_id).first()
             if existing:
                 for key in (
