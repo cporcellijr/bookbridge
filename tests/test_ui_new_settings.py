@@ -516,7 +516,7 @@ class TestIntegrationsLayout(TestP6RenderedRoutes):
         with patch.dict(os.environ, {"STORYTELLER_ENABLED": "false",
                                      "BOOKORBIT_ENABLED": "true"}):
             pages = self.get_pages(self.admin, "new")
-        routes = ("/account/integrations", f"/admin/users/{self.reader.id}/integrations")
+        routes = (f"/admin/users/{self.reader.id}/integrations",)
         for route in routes:
             with self.subTest(route=route):
                 markup = pages[route]
@@ -577,9 +577,15 @@ class TestIntegrationsLayout(TestP6RenderedRoutes):
                 source = (ROOT / "templates/next" / (page + ".html")).read_text(encoding="utf-8")
                 self.assertNotIn("<style>", source)
                 self.assertIn('href="/static/css/next-integrations.css"', source)
-                self.assertIn("new IntersectionObserver(", source)
-                self.assertLess(source.index('_integrations_scripts.html" %}'),
-                                source.index("new IntersectionObserver("))
+                if page == "account_integrations":
+                    self.assertIn('/static/js/next/integrations-p6.js', source)
+                    self.assertLess(source.index('_integrations_scripts.html" %}'),
+                                    source.index('/static/js/next/integrations-p6.js'))
+                    self.assertIn("new IntersectionObserver(", (ROOT / "static/js/next/integrations-p6.js").read_text(encoding="utf-8"))
+                else:
+                    self.assertIn("new IntersectionObserver(", source)
+                    self.assertLess(source.index('_integrations_scripts.html" %}'),
+                                    source.index("new IntersectionObserver("))
         css = (ROOT / "static/css/next-integrations.css").read_text(encoding="utf-8")
         for selector in (".link-actions", ".status-pill.linked", ".status-pill.unlinked",
                          ".inline-status", "@media (min-width: 761px)"):

@@ -177,15 +177,23 @@ def reader_service_visibility(
     database_service: DatabaseService,
     user_id: int,
     connection_results: Mapping[str, bool] | None = None,
+    *,
+    inherit_global: bool = False,
 ) -> list[ServiceVisibility]:
     """Return only permitted services, with setup evidence from this reader.
 
     Supplied connection results must belong to this reader and their saved
-    configuration. No global account fallback, even for the primary admin.
+    configuration. Only callers that have verified primary-admin inheritance may
+    opt into global fallback; connect-managed fields never inherit.
     Server-disabled services are omitted from both placements; callers must keep
     existing account recovery actions (e.g. Kindle disconnect) independent.
     """
     credentials = database_service.get_user_credentials(user_id)
+    if inherit_global:
+        credentials = dict(credentials)
+        for field in PER_USER_CREDENTIAL_KEYS - CONNECT_MANAGED_KEYS:
+            if credentials.get(field) in (None, ""):
+                credentials[field] = os.environ.get(field, "")
     rows = []
     for key, service in _SERVICES.items():
         if _server_off(service) or (key == "kindle" and not kindle_client.AMAZON_ACCESS_ENABLED):

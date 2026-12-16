@@ -317,18 +317,36 @@ def account_integrations():
         key: web.os.environ.get(key, '')
         for _g, fields in PER_USER_FIELD_GROUPS for key, _l, _t in fields
     }
+    template = web.ui_template('account_integrations.html')
+    allow_master_fallback = web._global_fallback_allowed(web.database_service, user)
+    context = {}
+    if template == 'next/account_integrations.html':
+        from src.web.service_visibility import all_services_visible, reader_service_visibility
+        try:
+            rows = reader_service_visibility(
+                web.database_service, user.id, inherit_global=allow_master_fallback)
+        except Exception:
+            web.logger.warning("Could not work out which integrations are in use; showing every allowed integration",
+                               exc_info=True)
+            from src.api import kindle_client
+            from src.web.service_visibility import _SERVICES, _server_off
+            rows = [row for row in all_services_visible()
+                    if not _server_off(_SERVICES[row['key']])
+                    and (row['key'] != 'kindle' or kindle_client.AMAZON_ACCESS_ENABLED)]
+        context['service_visibility'] = {row['name']: row for row in rows}
     return web.render_template(
-        web.ui_template('account_integrations.html'),
+        template,
         groups=PER_USER_FIELD_GROUPS,
         creds=creds,
         master=master,
         service_enable_keys=web.SERVICE_ENABLE_KEYS,
-        allow_master_fallback=web._global_fallback_allowed(web.database_service, user),
+        allow_master_fallback=allow_master_fallback,
         message=message,
         error=error,
         account_user=user,
         bookorbit_reset_mode=bookorbit_reset_mode(web.database_service, user.id),
         user_test_services=web._USER_TEST_SERVICES,
+        **context,
     ), (400 if error else 200)
 
 

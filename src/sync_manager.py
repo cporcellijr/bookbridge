@@ -7449,6 +7449,37 @@ class SyncManager:
                     sides['BookOrbitAudio'] = str(companion_id)
         return sides
 
+    @staticmethod
+    def _reset_applicable_clients(book: Book, clients: dict) -> dict:
+        """The clients a reset of ``book`` writes to: configured, right sync type, book supported."""
+        def _client_is_configured(client) -> bool:
+            is_configured = getattr(client, "is_configured", None)
+            if not callable(is_configured):
+                return True
+            try:
+                return bool(is_configured())
+            except Exception as e:
+                logger.debug("Skipping progress reset for client with failed configuration check: %s", e, exc_info=True)
+                return False
+
+        sync_type = 'ebook' if getattr(book, 'sync_mode', 'audiobook') == 'ebook_only' else 'audiobook'
+        return {
+            name: client for name, client in clients.items()
+            if (
+                _client_is_configured(client)
+                and sync_type in client.get_supported_sync_types()
+                and client.supports_book(book)
+            )
+        }
+
+    def bookorbit_reset_applies(self, book: Book, user_id: int | None, sync_clients: dict) -> bool:
+        """Whether this reader's reset would reach BookOrbit, by the same test clear_progress uses."""
+        if self._linked_bookorbit_reset_sides(book, user_id):
+            return True
+        bookorbit = {name: client for name, client in (sync_clients or {}).items()
+                     if name in ('BookOrbit', 'BookOrbitAudio')}
+        return bool(self._reset_applicable_clients(book, bookorbit))
+
     def clear_progress(self, abs_id: str, user_id: int | None = None,
                        sync_clients: dict | None = None,
                        confirmed_bookorbit_mode: str | None = None,
@@ -7481,24 +7512,7 @@ class SyncManager:
                 if not book:
                     raise ValueError(f"Book not found: {abs_id}")
 
-                def _client_is_configured(client) -> bool:
-                    is_configured = getattr(client, "is_configured", None)
-                    if not callable(is_configured):
-                        return True
-                    try:
-                        return bool(is_configured())
-                    except Exception as e:
-                        logger.debug("Skipping progress reset for client with failed configuration check: %s", e, exc_info=True)
-                        return False
-
-                applicable_clients = {
-                    name: client for name, client in clients.items()
-                    if (
-                        _client_is_configured(client)
-                        and ('ebook' if getattr(book, 'sync_mode', 'audiobook') == 'ebook_only' else 'audiobook') in client.get_supported_sync_types()
-                        and client.supports_book(book)
-                    )
-                }
+                applicable_clients = self._reset_applicable_clients(book, clients)
                 linked_sides = self._linked_bookorbit_reset_sides(book, user_id)
                 bookorbit_involved = bool(linked_sides or
                                           {'BookOrbit', 'BookOrbitAudio'}.intersection(applicable_clients))

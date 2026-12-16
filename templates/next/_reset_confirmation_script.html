@@ -1,10 +1,14 @@
 async function clearPosition(absId) {
-    let mode;
+    let mode, bookorbitLinked;
     try {
         const response = await fetch('/api/books/' + encodeURIComponent(absId) + '/reset-preview', {cache: 'no-store'});
         if (!response.ok) throw new Error('Reset preview unavailable');
-        mode = (await response.json()).mode;
-        if (mode !== 'progress' && mode !== 'state') throw new Error('Invalid reset preview');
+        const preview = await response.json();
+        mode = preview.mode;
+        bookorbitLinked = preview.bookorbit_linked;
+        if ((mode !== 'progress' && mode !== 'state') || typeof bookorbitLinked !== 'boolean') {
+            throw new Error('Invalid reset preview');
+        }
     } catch (error) {
         alert({{ _('Could not check your reset preference. Please try again.')|tojson }});
         return;
@@ -14,8 +18,8 @@ async function clearPosition(absId) {
     dialog.style.maxWidth = 'min(28rem, calc(100% - 2rem))';
     dialog.style.padding = '1.25rem';
     const message = document.createElement('p');
-    message.textContent = {{ _('Clear all progress for this book?')|tojson }} + ' ' +
-        (mode === 'state'
+    message.textContent = {{ _('Clear all progress for this book?')|tojson }};
+    if (bookorbitLinked) message.textContent += ' ' + (mode === 'state'
             ? {{ _('If linked to BookOrbit, BookOrbit will mark this book unread and delete your progress, reading sessions, page statistics and reading history for this book.')|tojson }}
             : {{ _("If linked to BookOrbit, BookOrbit will return this book to the start. BookBridge won't request deletion of your reading history.")|tojson }});
     const cancel = document.createElement('button');

@@ -1,35 +1,21 @@
 {% extends "next/base.html" %}
 {% set settings_rail = true %}
 {% block rail_nav %}
-<div class="settings-rail-nav">
-    <div class="settings-navigation">
+<div class="settings-rail-nav" id="integrations-rail-slot">
+    <div class="settings-navigation" id="integrations-navigation">
         <a class="settings-back" href="{{ url_for('account') }}"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#chevron"></use></svg><span>{{ _('Account') }}</span></a>
         <nav class="settings-menu" aria-label="{{ _('Integrations') }}">
             <a class="settings-tab active" href="#integrations-prefs"><span class="settings-tab-label">{{ _('Reading preferences') }}</span></a>
             {% for group, fields in groups %}
-            {% set gate_keys = {
-                'Audiobookshelf': 'ABS_ENABLED',
-                'KOReader / KoSync': 'KOSYNC_ENABLED',
-                'Storyteller': 'STORYTELLER_ENABLED',
-                'Grimmory': 'BOOKLORE_ENABLED',
-                'BookFusion': 'BOOKFUSION_ENABLED',
-                'Kindle': 'KINDLE_ENABLED',
-                'BookOrbit': 'BOOKORBIT_ENABLED',
-                'Kavita': 'KAVITA_ENABLED',
-                'Readest': 'READEST_ENABLED',
-                'Calibre-Web Automated': 'CWA_ENABLED',
-                'Hardcover': 'HARDCOVER_ENABLED',
-                'StoryGraph': 'STORYGRAPH_ENABLED',
-                'Goodreads': 'GOODREADS_ENABLED',
-                'Fable': 'FABLE_ENABLED'
-            } %}
-            {% set gate_key = gate_keys.get(group) %}
-            {% set gate_globally_off = gate_key in service_enable_keys
-                and master.get(gate_key, '')|lower in ['false','0','no','off'] %}
-            {% if group != 'Reading preferences' and not gate_globally_off %}
-            <a class="settings-tab" href="#integration-group-{{ loop.index }}"><span class="settings-tab-label">{{ _(group) }}</span></a>
+            {% set row = service_visibility.get(group) %}
+            {% set non_service = group in ['Reading preferences', 'Audiobook bookmarks', 'KOReader Collections', 'Highlights export'] %}
+            {% set linked_kindle = group == 'Kindle' and creds.get('KINDLE_ADP_TOKEN') %}
+            {% if group != 'Reading preferences' and (non_service or row or linked_kindle) %}
+            <a class="settings-tab{% if not non_service %} settings-service-tab{% endif %}" href="#integration-group-{{ loop.index }}"{% if not non_service %} data-integration="{{ group }}" data-placement="{{ 'sidebar' if linked_kindle else row.location }}"{% if not linked_kindle and row.location == 'gallery' %} hidden{% endif %}{% endif %}><span class="settings-tab-label">{{ _(group) }}</span>{% if row and row.status == 'incomplete' %} <span class="settings-incomplete">{{ _('Incomplete setup') }}</span>{% endif %}</a>
             {% endif %}
             {% endfor %}
+            <a class="settings-tab" href="#add-integration"><span class="settings-tab-label">{{ _('Add integration') }}</span></a>
+            <button type="button" id="integrations-show-all" class="settings-show-all" aria-pressed="false">{{ _('Show all integrations') }}</button>
         </nav>
     </div>
 </div>
@@ -61,7 +47,9 @@
         {% if message %}<div class="flash-message success">{{ message }}</div>{% endif %}
         {% if error %}<div class="flash-message error">{{ error }}</div>{% endif %}
 
-        <form method="POST" action="{{ url_for('account_integrations') }}">
+        <button type="button" id="integrations-section-toggle" class="settings-section-toggle" aria-controls="integrations-mobile-slot" aria-expanded="false">{{ _('Integrations menu') }}</button>
+        <div id="integrations-mobile-slot" class="settings-mobile-slot"></div>
+        <form id="integrations-form" method="POST" action="{{ url_for('account_integrations') }}">
             {% set off_ns = namespace(names=[]) %}
             {% for group, fields in groups %}
             {% set gate_keys = {
@@ -86,10 +74,15 @@
             {% set gate_defaults_on = ['ABS_ENABLED', 'READEST_ENABLED'] %}
             {% set gate_key = gate_keys.get(group) %}
             {% set source_gate = group == 'KOReader Collections' %}
+            {% set row = service_visibility.get(group) %}
+            {% set non_service = group in ['Reading preferences', 'Audiobook bookmarks', 'KOReader Collections', 'Highlights export'] %}
+            {% set linked_kindle = group == 'Kindle' and creds.get('KINDLE_ADP_TOKEN') %}
+            {% set unavailable = not non_service and not row %}
             {% set gate_globally_off = gate_key in service_enable_keys
-                and master.get(gate_key, '')|lower in ['false','0','no','off'] %}
+                and master.get(gate_key, '')|trim|lower in ['false','0','no','off'] %}
+            {% set gallery_only = row and row.location == 'gallery' and not linked_kindle %}
             {% if gate_key %}
-                {% if gate_key in creds %}
+                {% if creds.get(gate_key, '') != '' or (gate_key in creds and not allow_master_fallback) %}
                     {% set gate_raw = creds.get(gate_key, '') %}
                 {% elif allow_master_fallback %}
                     {% set gate_raw = master.get(gate_key, '') %}
@@ -118,12 +111,13 @@
             {% endif %}
             {% set body_id = 'integration_body_' ~ loop.index %}
             {% set gate_id = 'integration_gate_' ~ loop.index %}
-            {% if gate_globally_off %}{% set off_ns.names = off_ns.names + [_(group)] %}{% endif %}
+            {% if unavailable %}{% set off_ns.names = off_ns.names + [_(group)] %}{% endif %}
             {# A connected Kindle stays listed while off server-wide, so its Disconnect stays reachable. #}
-            <div id="integration-group-{{ loop.index }}" class="group{% if gate_globally_off and not (group == 'Kindle' and creds.get('KINDLE_ADP_TOKEN')) %} group--off{% endif %}">
+            <div id="integration-group-{{ loop.index }}" class="group{% if unavailable and not linked_kindle %} group--off{% endif %}"{% if gallery_only %} data-integration-panel="gallery" hidden{% endif %}>
                 <div class="group-head"{% if group == 'Reading preferences' %} id="integrations-prefs"{% endif %}>
                     <h2>
                         {{ _(group) }}
+                        {% if row and row.status == 'incomplete' %}<span class="status-pill unlinked">{{ _('Incomplete setup') }}</span>{% endif %}
                         {% if group == 'Kindle' %}
                         <span id="kindle_link_pill" class="status-pill {% if creds.get('KINDLE_ADP_TOKEN') %}linked{% else %}unlinked{% endif %}">
                             {% if creds.get('KINDLE_ADP_TOKEN') %}{{ _('Connected') }}{% else %}{{ _('Not connected') }}{% endif %}
@@ -162,6 +156,9 @@
                         {% endif %}
                     </div>
                 </div>
+                {% if gallery_only %}
+                <button type="button" class="btn btn-secondary integration-cancel" data-cancel-integration="{{ loop.index }}">{{ _('Cancel setup') }}</button>
+                {% endif %}
                 <div id="{{ body_id }}" class="group-body {% if (gate_key or source_gate) and not group_enabled %}collapsed{% endif %}">
                     {% if gate_globally_off %}
                     <div class="note">{{ _('Turned off for everyone in Settings → Integrations. Your own choice here is remembered and takes effect again when an admin switches this service back on.') }}</div>
@@ -302,6 +299,21 @@
                 </div>
             </div>
             {% endfor %}
+            <section id="add-integration" class="group">
+                <h2 tabindex="-1">{{ _('Add integration') }}</h2>
+                <p class="sub">{{ _('Choose an integration to set up. Save your integrations to add it to your list.') }}</p>
+                <div class="settings-service-gallery">
+                    {% for group, fields in groups %}
+                    {% set row = service_visibility.get(group) %}
+                    {% if row and row.location == 'gallery' and not (group == 'Kindle' and creds.get('KINDLE_ADP_TOKEN')) %}
+                    <button type="button" class="settings-gallery-entry" data-gallery-integration="{{ loop.index }}">
+                        <strong>{{ _(group) }}</strong>
+                        <span class="settings-gallery-status">{% if row.status == 'disabled' %}{{ _('Disabled') }}{% else %}{{ _('Not set up') }}{% endif %}</span>
+                    </button>
+                    {% endif %}
+                    {% endfor %}
+                </div>
+            </section>
             {% if off_ns.names %}
             <p class="integrations-off-summary">{{ _('Not available on this server: %(names)s.', names=off_ns.names|join(', ')) }}{% if account_user.role == 'admin' %} <a href="{{ url_for('settings') }}#integrations">{{ _('Turn on in Settings') }}</a>{% endif %}</p>
             {% endif %}
@@ -314,34 +326,5 @@
 </div>
 {% endblock %}
 {% block scripts %}{% include "next/_account_integrations_scripts.html" %}
-<script>
-(function () {
-    const menu = document.querySelector('.settings-rail-nav .settings-menu');
-    if (!menu) return;
-    const links = Array.from(menu.querySelectorAll('.settings-tab[href^="#"]'));
-    const targets = new Map(links.map(link => [link.getAttribute('href').slice(1), link]));
-    const activate = function (id) {
-        if (!targets.has(id)) return;
-        links.forEach(link => link.classList.toggle('active', link === targets.get(id)));
-    };
-    links.forEach(link => link.addEventListener('click', function () {
-        activate(link.getAttribute('href').slice(1));
-    }));
-    if (!('IntersectionObserver' in window)) return;
-    const visible = new Set();
-    const observer = new IntersectionObserver(function (entries) {
-        entries.forEach(entry => {
-            if (!targets.has(entry.target.id)) return;
-            if (entry.isIntersecting) visible.add(entry.target);
-            else visible.delete(entry.target);
-        });
-        const current = Array.from(visible).sort((a, b) =>
-            Math.abs(a.getBoundingClientRect().top - 90) -
-            Math.abs(b.getBoundingClientRect().top - 90))[0];
-        if (current) activate(current.id);
-    }, { rootMargin: '-80px 0px -45% 0px' });
-    document.querySelectorAll('[id^="integration-group-"], #integrations-prefs')
-        .forEach(section => observer.observe(section));
-}());
-</script>
+<script src="/static/js/next/integrations-p6.js"></script>
 {% endblock %}

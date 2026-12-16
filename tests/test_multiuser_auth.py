@@ -441,13 +441,14 @@ class TestMultiUserAuth(unittest.TestCase):
             ebook_parser=MagicMock(), database_service=self.svc, sync_clients={},
             data_dir=Path(self.tmp), books_dir=Path(self.tmp) / "books")
         self.mock_container.mock_sync_manager.clear_progress.side_effect = manager.clear_progress
+        self.mock_container.mock_sync_manager.bookorbit_reset_applies.side_effect = manager.bookorbit_reset_applies
         self.client.post('/login', data={'username': alice.username, 'password': 'pw'})
         preview = '/api/books/shared-reset/reset-preview'
         reset = '/clear-progress/shared-reset'
         key = "BOOKORBIT_RESET_MODE"
         alice_client, bob_client = clients[alice.id], clients[bob.id]
         response = self.client.get(preview)
-        self.assertEqual(response.get_json(), {"mode": "progress"})
+        self.assertEqual(response.get_json(), {"mode": "progress", "bookorbit_linked": True})
         self.assertEqual(response.headers["Cache-Control"], "no-store")
         alice_client.update_progress.assert_not_called()
 
@@ -461,7 +462,7 @@ class TestMultiUserAuth(unittest.TestCase):
         alice_client.client.reset_reading_state.assert_not_called()
 
         self.svc.set_user_credential(alice.id, key, "state")
-        self.assertEqual(self.client.get(preview).get_json(), {"mode": "state"})
+        self.assertEqual(self.client.get(preview).get_json(), {"mode": "state", "bookorbit_linked": True})
         self.assertEqual(self.client.post(reset, data={"confirmed_bookorbit_mode": "state"}).status_code, 302)
         alice_client.update_progress.assert_called_once()
         alice_client.client.reset_reading_state.assert_called_once_with("123")
@@ -470,7 +471,7 @@ class TestMultiUserAuth(unittest.TestCase):
                                 for _, message in sess.get("_flashes", [])))
         self.client.post('/logout')
         self.client.post('/login', data={'username': bob.username, 'password': 'pw'})
-        self.assertEqual(self.client.get(preview).get_json(), {"mode": "progress"})
+        self.assertEqual(self.client.get(preview).get_json(), {"mode": "progress", "bookorbit_linked": True})
         # An arbitrary reset-mode request field is not an override.
         self.assertEqual(self.client.post(reset, data={"BOOKORBIT_RESET_MODE": "state",
                                                      "confirmed_bookorbit_mode": "progress"}).status_code, 302)
