@@ -493,7 +493,7 @@
 
         (function () {
             const books = document.getElementById('kindle_books');
-            if (books && !books.hidden) {
+            if (books && !books.hidden && !{{ (kindle_blocked or false)|tojson }}) {
                 loadKindleLinks(false);
                 fetch('/api/kindle/send-missing?books=0').then(function (r) { return r.json(); }).then(function (data) {
                     if (data.running) pollKindleSend();

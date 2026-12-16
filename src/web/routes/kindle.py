@@ -85,6 +85,8 @@ def api_kindle_connect_start() -> object:
     user, refusal = _signed_in_user()
     if refusal:
         return refusal
+    if not kindle_client.AMAZON_ACCESS_ENABLED:
+        return _web_server().jsonify({"ok": False, "message": _(kindle_client.DISABLED_MESSAGE)}), 403
     url, state = kindle_client.build_login()
     now = time.monotonic()
     with _pending_lock:

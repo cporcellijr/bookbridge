@@ -35,6 +35,11 @@ from src.utils.mobi_text import mobi_html
 
 logger = logging.getLogger(__name__)
 
+# Kill switch (7.17.1): Amazon removed the devices BookBridge registered, so no request may reach
+# Amazon until the integration is redesigned. Tests turn it on in conftest.
+AMAZON_ACCESS_ENABLED = False
+DISABLED_MESSAGE = "Kindle sync is turned off in this version of BookBridge"
+
 # shortcut: amazon.com accounts only (assoc handle + hosts); add a domain map when another store is needed.
 DOMAIN = "amazon.com"
 DEVICE_TYPE = "AGZZ1ST63LKBW"  # legacy Kindle for iOS: PDOCs download as plain MOBI
@@ -74,6 +79,10 @@ class KindleAuthError(KindleError):
 
 class KindleDocumentNotFound(KindleError):
     """Amazon no longer knows the document id."""
+
+
+class KindleDisabled(KindleError):
+    """Raised for any Amazon request while the kill switch is off."""
 
 
 class KindleSendRefused(KindleError):
@@ -131,6 +140,8 @@ def register(pasted_url: str, login_state: dict, device_name: str = DEFAULT_DEVI
 
     Error messages are fixed text: nothing from the pasted address or Amazon's reply.
     """
+    if not AMAZON_ACCESS_ENABLED:
+        raise KindleDisabled(DISABLED_MESSAGE)
     code = _authorization_code(pasted_url)
     body = {
         "requested_token_type": ["bearer", "mac_dms", "website_cookies", "store_authentication_cookie"],
@@ -355,6 +366,8 @@ class KindleClient:
         ``storage`` marks the unsigned upload to Amazon's file storage: there a 401/403
         means an expired or refused upload slot, not a Kindle sign-in problem.
         """
+        if not AMAZON_ACCESS_ENABLED:
+            raise KindleDisabled(DISABLED_MESSAGE)
         session = self._storage_session if storage else self.session
         try:
             # no redirects: signed headers or the reader's file must never follow a request to another host

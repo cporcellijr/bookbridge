@@ -39,6 +39,7 @@ testpaths = ["tests"]
 norecursedirs = ["data"]
 markers = [
     "production_password_hash: exercise Werkzeug's production password-hash default",
+    "kindle_shipped_off: keep the shipped Kindle kill switch (no Amazon access)",
     "real_database_migrations: run real Alembic initialization instead of cloning the test schema",
 ]
 

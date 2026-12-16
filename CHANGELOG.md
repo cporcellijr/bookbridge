@@ -6,6 +6,12 @@ All notable changes to BookBridge will be documented in this file.
 
 ## [Unreleased]
 
+## [7.17.1] - 2026-12-16
+
+### Changed
+
+- **Kindle sync is turned off.** Amazon removed the Kindle devices BookBridge had registered. BookBridge reaches Kindle through Amazon's unofficial app interface, and continuing to use it could put your Amazon account at risk, so this version no longer contacts Amazon at all: Kindle position and highlight sync, sending books and connecting a new Kindle are switched off, and Settings and Account → Integrations say so. Your other services are unaffected. Your saved Kindle connection stays stored and you can still disconnect it. If Amazon still lists a BookBridge device under **Manage Your Content and Devices**, you can remove it there.
+
 ## [7.17.0] - 2026-12-15
 
 ### Added

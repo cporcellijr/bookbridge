@@ -157,6 +157,16 @@ def fresh_linked_readalong_cache():
 
 
 @pytest.fixture(autouse=True)
+def kindle_amazon_access(request, monkeypatch):
+    """Kindle tests mock Amazon, so they run with the kill switch lifted unless they test it."""
+    if not request.node.get_closest_marker("kindle_shipped_off"):
+        from src.api import kindle_client
+
+        monkeypatch.setattr(kindle_client, "AMAZON_ACCESS_ENABLED", True)
+    yield
+
+
+@pytest.fixture(autouse=True)
 def fast_password_hashing(request, monkeypatch):
     """Use a valid low-cost password hash except in the security contract test."""
     if request.node.get_closest_marker("production_password_hash"):

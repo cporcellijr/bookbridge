@@ -540,6 +540,9 @@
                         </div>
                     </div>
                     <div class="header-tail">
+{% if kindle_blocked %}
+                        <span class="pill off">{{ _('Turned off') }}</span>
+{% else %}
                         <span class="pill off">{{ _('Per-user accounts') }}</span>
                         <div class="toggle-switch-wrapper">
                             <span class="toggle-label">{{ _('Enable') }}</span>
@@ -550,8 +553,18 @@
                                 <span class="slider"></span>
                             </label>
                         </div>
+{% endif %}
                     </div>
                 </div>
+{% if kindle_blocked %}
+                <div id="kindle_blocked_notice" class="section-body">
+                    <div class="form-group full-width">
+                        <div class="help-text" style="background:rgba(234,102,102,.08);border:1px solid rgba(234,102,102,.3);border-radius:8px;padding:10px 12px;">
+                            {% trans trimmed %}⚠️ <strong>Kindle sync is turned off.</strong> Amazon removed the Kindle devices BookBridge registered. BookBridge reaches Kindle through Amazon's unofficial app interface, and using it could put your Amazon account at risk, so BookBridge no longer contacts Amazon. Your saved Kindle connection is kept but not used.{% endtrans %}
+                        </div>
+                    </div>
+                </div>
+{% else %}
                 <div id="kindle_body" class="section-body {% if not kindle_enabled %}collapsed{% endif %}">
                     <div class="form-group full-width">
                         <div class="help-text" style="background:rgba(102,126,234,.08);border:1px solid rgba(102,126,234,.25);border-radius:8px;padding:10px 12px;">
@@ -562,6 +575,7 @@
                         </div>
                     </div>
                 </div>
+{% endif %}
             </div>
 
 
