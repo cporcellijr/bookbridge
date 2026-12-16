@@ -198,3 +198,9 @@ def reader_service_visibility(
         )
         rows.append(_result(key, service, saved, complete, disabled, connection_results))
     return rows
+
+
+def all_services_visible() -> list[ServiceVisibility]:
+    """Every service in the sidebar, status unknown: the fallback when detection fails."""
+    return [{"key": key, "name": service.name, "location": "sidebar",
+             "status": "unknown", "reachability": "unknown"} for key, service in _SERVICES.items()]

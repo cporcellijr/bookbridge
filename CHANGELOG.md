@@ -8,6 +8,8 @@ All notable changes to BookBridge will be documented in this file.
 
 ### Added
 
+- **Settings shows the connections you use.** In the New UI, set up additional services or restore disabled ones under Add service. Partially set up services are marked Incomplete setup. Show all services reveals the full menu for the current page, and search still finds every setting. Classic Settings is unchanged.
+
 - **Choose how resetting a book affects BookOrbit.** In My Integrations → BookOrbit → Advanced, choose Clear progress (the default, which returns the book to the start without requesting history deletion) or Clear state (which also marks the book unread and requests deletion of its BookOrbit reading sessions, page statistics and reading history). Each reader controls their own choice. Both interfaces explain the effect before resetting, and report incomplete resets.
 
 ### Fixed

@@ -373,7 +373,8 @@ class TestP11SettingsNavigation(unittest.TestCase):
         # Derived, not pinned: adding a service needs a section, a menu link and a Test mapping.
         self.assertTrue(keys)
         for key in keys:
-            self.assertRegex(self.js, r"\b" + key + r": '[a-z]+'")
+            self.assertIn("service_attributes('" + key + "')", self.menu)
+        self.assertIn("link.dataset.connectionKey", self.js)
         for aliases, slug in sections:
             self.assertEqual(aliases.split()[0], slug)
 
@@ -406,7 +407,7 @@ class TestP11SettingsNavigation(unittest.TestCase):
         menu = re.findall(r'data-tab="([a-z_]+)"', self.menu)
         self.assertEqual(len(menu), len(set(menu)))
         services = re.findall(r'class="settings-tab settings-service-tab[^"]*" data-tab="([a-z_]+)"', self.menu)
-        pages = {'sync', 'library', 'alignment', 'ai', 'system', 'maintenance', 'users', 'logs'}
+        pages = {'sync', 'library', 'alignment', 'ai', 'system', 'maintenance', 'users', 'logs', 'add_service'}
         self.assertEqual(set(menu), set(services) | pages)
         self.assertTrue(all(name.isidentifier() for name in menu))
         for name in ('sync', 'library', 'alignment', 'ai', 'system', 'maintenance', 'users', 'logs'):
@@ -427,7 +428,7 @@ class TestP11SettingsNavigation(unittest.TestCase):
             self.assertIn("_('" + group + "')", self.markup)
         self.assertIn('window.applySettingsFilter = applySettingsFilter', self.js)
         self.assertIn('panel.style.display = matches ?', self.js)
-        self.assertIn("bar.style.display = page === 'maintenance' ? 'none' : ''", self.js)
+        self.assertIn("bar.style.display = (page === 'maintenance' || page === 'add_service') ? 'none' : ''", self.js)
         self.assertIn('keepSelectedMenuLinkInView()', self.js)
         self.assertNotIn('-webkit-line-clamp', self.css)
 
