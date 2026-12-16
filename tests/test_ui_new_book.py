@@ -313,7 +313,7 @@ class TestBookScriptsMatchClassic(unittest.TestCase):
                 '<script src="/static/js/reading-position-preview.js"></script>',
                 '<script src="/static/js/next/book.js"></script>',
                 '<script src="/static/js/next/current-chapter.js"></script>')
-    BLOCK_START = 'function clearPosition(absId) {'
+    BLOCK_START = '{% include "next/_reset_confirmation_script.html" %}'
 
     @staticmethod
     def _lines(path):

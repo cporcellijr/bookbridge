@@ -37,6 +37,10 @@ Then **Save integrations**.
 
 **Web-reader highlights and KOReader reading statistics** need your BookOrbit **KOReader sync username** and **password** further down: the separate KOReader sync login from BookOrbit's own settings, not your web account. Keep your BookOrbit **Username** filled in when using an API key. **KOReader sync owner**, or the sync username when owner is blank, must match that BookOrbit username. See [BookOrbit reading statistics](../bookorbit-session-deduplication.md).
 
+## Resetting a book
+
+Under **My Integrations → BookOrbit → Advanced**, each reader can choose **Clear progress (default)** or **Clear state**. Clear progress sends zero progress for the ebook and returns audio to the start, without requesting deletion of BookOrbit reading history. Clear state also invokes BookOrbit's native reset, returning the entry to unread and clearing its positions, reading sessions, page statistics and reading history. BookOrbit determines the effects of ordinary position updates. The confirmation explains the saved choice; if it changes, review the confirmation again. Successful position resets are retained if a full reset fails.
+
 ??? info "Other options"
     - **Copy audiobook bookmarks into my ebooks as highlights** (My Integrations): bookmarks you make while
       listening in BookOrbit become highlights on the matching sentence. See

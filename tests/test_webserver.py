@@ -2202,7 +2202,8 @@ class CleanFlaskIntegrationTest(unittest.TestCase):
         # (user_id None / global clients here since auth is disabled in tests).
         from unittest.mock import ANY
         self.mock_manager.clear_progress.assert_called_once_with(
-            'clear-test-book', user_id=None, sync_clients=ANY)
+            'clear-test-book', user_id=None, sync_clients=ANY, confirmed_bookorbit_mode='progress',
+            personal_clients_available=False)
 
         print("[OK] Clear progress endpoint test passed with clean DI")
 

@@ -1,0 +1,49 @@
+async function clearPosition(absId) {
+    let mode;
+    try {
+        const response = await fetch('/api/books/' + encodeURIComponent(absId) + '/reset-preview', {cache: 'no-store'});
+        if (!response.ok) throw new Error('Reset preview unavailable');
+        mode = (await response.json()).mode;
+        if (mode !== 'progress' && mode !== 'state') throw new Error('Invalid reset preview');
+    } catch (error) {
+        alert({{ _('Could not check your reset preference. Please try again.')|tojson }});
+        return;
+    }
+    const dialog = document.createElement('dialog');
+    dialog.setAttribute('aria-label', {{ _('Reset progress')|tojson }});
+    dialog.style.maxWidth = 'min(28rem, calc(100% - 2rem))';
+    dialog.style.padding = '1.25rem';
+    const message = document.createElement('p');
+    message.textContent = {{ _('Clear all progress for this book?')|tojson }} + ' ' +
+        (mode === 'state'
+            ? {{ _('If linked to BookOrbit, BookOrbit will mark this book unread and delete your progress, reading sessions, page statistics and reading history for this book.')|tojson }}
+            : {{ _("If linked to BookOrbit, BookOrbit will return this book to the start. BookBridge won't request deletion of your reading history.")|tojson }});
+    const cancel = document.createElement('button');
+    cancel.type = 'button';
+    cancel.textContent = {{ _('Cancel')|tojson }};
+    cancel.addEventListener('click', () => dialog.close());
+    const reset = document.createElement('button');
+    reset.type = 'button';
+    reset.textContent = {{ _('Reset')|tojson }};
+    reset.addEventListener('click', () => {
+        if (reset.disabled) return;
+        reset.disabled = true;
+        dialog.close();
+        const form = document.createElement('form');
+        form.method = 'POST';
+        form.target = '_top';
+        form.action = '/clear-progress/' + encodeURIComponent(absId);
+        const confirmed = document.createElement('input');
+        confirmed.type = 'hidden';
+        confirmed.name = 'confirmed_bookorbit_mode';
+        confirmed.value = mode;
+        form.appendChild(confirmed);
+        document.body.appendChild(form);
+        form.submit();
+    });
+    dialog.append(message, cancel, reset);
+    dialog.addEventListener('close', () => dialog.remove(), {once: true});
+    document.body.appendChild(dialog);
+    dialog.showModal();
+    cancel.focus();
+}

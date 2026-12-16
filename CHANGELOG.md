@@ -8,7 +8,7 @@ All notable changes to BookBridge will be documented in this file.
 
 ### Added
 
-- **Resetting a book also resets it in BookOrbit.** Clearing a book's progress in BookBridge now does what BookOrbit's own Reset book button does: the book goes back to unread, as if never opened. BookOrbit removes your progress, listening position, reading sessions and reading history for that book. Other accounts are not affected. If BookOrbit refuses the reset, the book is set to 0% as before.
+- **Choose how resetting a book affects BookOrbit.** In My Integrations → BookOrbit → Advanced, choose Clear progress (the default, which returns the book to the start without requesting history deletion) or Clear state (which also marks the book unread and requests deletion of its BookOrbit reading sessions, page statistics and reading history). Each reader controls their own choice. Both interfaces explain the effect before resetting, and report incomplete resets.
 
 ### Fixed
 

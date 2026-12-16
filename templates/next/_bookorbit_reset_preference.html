@@ -1,0 +1,9 @@
+<details>
+    <summary>{{ _('Advanced') }}</summary>
+    <label for="BOOKORBIT_RESET_MODE">{{ _('When I reset a book') }}</label>
+    <select id="BOOKORBIT_RESET_MODE" name="BOOKORBIT_RESET_MODE">
+        <option value="progress" {% if bookorbit_reset_mode != 'state' %}selected{% endif %}>{{ _('Clear progress (default)') }}</option>
+        <option value="state" {% if bookorbit_reset_mode == 'state' %}selected{% endif %}>{{ _('Clear state') }}</option>
+    </select>
+    <div class="help-text">{{ _('Clear progress returns the book to the start without requesting deletion of reading history. Clear state also marks it unread and requests deletion of BookOrbit reading sessions, page statistics and reading history.') }}</div>
+</details>

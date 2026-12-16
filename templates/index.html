@@ -4060,17 +4060,7 @@
                 window.addEventListener('resize', onMove);
             }
 
-            function clearPosition(absId) {
-                if (!confirm({{ _('Clear all progress for this book?')|tojson }})) {
-                    return;
-                }
-                // Preserve the original redirect-to-home behaviour of the POST form.
-                const form = document.createElement('form');
-                form.method = 'POST';
-                form.action = '/clear-progress/' + absId;
-                document.body.appendChild(form);
-                form.submit();
-            }
+            {% include "next/_reset_confirmation_script.html" %}
 
             function remapAlignment(absId, btn) {
                 btn.disabled = true;

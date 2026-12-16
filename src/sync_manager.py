@@ -45,7 +45,9 @@ from src.utils.user_context import (
     set_current_user_credentials, reset_current_user_credentials,
 )
 from src.utils.config_loader import env_truthy
-from src.utils.user_config import user_preference_enabled
+from src.utils.user_config import (
+    BOOKORBIT_CLEAR_STATE, bookorbit_reset_mode, user_preference_enabled,
+)
 from src.utils.storyteller_transcript import StorytellerTranscript
 # Logging utilities (placed at top to ensure availability during sync)
 from src.utils.cache_paths import safe_cache_path, is_plain_basename
@@ -7392,13 +7394,14 @@ class SyncManager:
         return None
 
     @staticmethod
-    def _reset_bookorbit_entries(book: Book, applicable_clients: dict) -> None:
+    def _reset_bookorbit_entries(book: Book, applicable_clients: dict) -> dict[str, bool]:
         """Put the book's BookOrbit entries back to unread and never-opened.
 
         The 0% write that runs before this stays as the fallback when the reset fails.
         The ebook and audio sides can share one entry, which is then reset once.
         """
         entries = {}
+        results = {}
         for name in ('BookOrbit', 'BookOrbitAudio'):
             client = applicable_clients.get(name)
             if client is None:
@@ -7407,20 +7410,50 @@ class SyncManager:
                 entry_id = client.resolve_bookorbit_book_id(book)
             except Exception as e:
                 logger.warning(f"⚠️ Could not resolve the BookOrbit entry for '{name}': {e}", exc_info=True)
+                results[name] = False
                 continue
             if entry_id is not None:
                 entries.setdefault(str(entry_id), client.client)
+            else:
+                results[name] = False
         for entry_id, bookorbit_client in entries.items():
             try:
-                if bookorbit_client.reset_reading_state(entry_id):
+                results[entry_id] = bool(bookorbit_client.reset_reading_state(entry_id))
+                if results[entry_id]:
                     logger.info(
                         f"🧽 BookOrbit entry {entry_id} reset to unread for "
                         f"'{sanitize_log_data(book.abs_title)}'"
                     )
             except Exception as e:
+                results[entry_id] = False
                 logger.warning(f"⚠️ Error resetting BookOrbit entry {entry_id}: {e}", exc_info=True)
+        return results
 
-    def clear_progress(self, abs_id, user_id=None, sync_clients=None):
+    def _linked_bookorbit_reset_sides(self, book: Book, user_id: int | None) -> dict[str, str]:
+        """Identify the reader's resolved BookOrbit entries even without active clients."""
+        sides = {}
+        sync_mode = getattr(book, 'sync_mode', 'audiobook')
+        ebook_source = (getattr(book, 'ebook_source', None) or '').lower()
+        if sync_mode != 'audiobook_only' and ebook_source in ('', 'bookorbit'):
+            ebook_id = self.database_service.resolve_bookorbit_ebook_id(user_id, book)
+            if ebook_id:
+                sides['BookOrbit'] = str(ebook_id)
+
+        if sync_mode != 'ebook_only':
+            if getattr(book, 'audio_source', None) == 'BookOrbit':
+                audio_id = self.database_service.resolve_bookorbit_audio_id(user_id, book)
+                if audio_id:
+                    sides['BookOrbitAudio'] = str(audio_id)
+            elif user_id is not None:
+                companion_id = self.database_service.resolve_companion_audio(user_id, book, 'BookOrbit')
+                if companion_id:
+                    sides['BookOrbitAudio'] = str(companion_id)
+        return sides
+
+    def clear_progress(self, abs_id: str, user_id: int | None = None,
+                       sync_clients: dict | None = None,
+                       confirmed_bookorbit_mode: str | None = None,
+                       personal_clients_available: bool = True) -> dict:
         """
         Clear progress data for a specific book and reset sync clients to 0%.
 
@@ -7430,6 +7463,10 @@ class SyncManager:
                 the shared KOSync document (which other users may share) intact.
             sync_clients: When given, reset progress through this bundle (the
                 acting user's clients) instead of the global/admin clients.
+            confirmed_bookorbit_mode: The mode described to the reader, not
+                an override. A mismatch aborts a BookOrbit-linked reset before writes.
+            personal_clients_available: False when the route fell back to global
+                clients; such clients must never perform a native state reset.
 
         Returns:
             dict: Summary of cleared data
@@ -7444,6 +7481,36 @@ class SyncManager:
                 book = self.database_service.get_book(abs_id)
                 if not book:
                     raise ValueError(f"Book not found: {abs_id}")
+
+                def _client_is_configured(client) -> bool:
+                    is_configured = getattr(client, "is_configured", None)
+                    if not callable(is_configured):
+                        return True
+                    try:
+                        return bool(is_configured())
+                    except Exception as e:
+                        logger.debug("Skipping progress reset for client with failed configuration check: %s", e, exc_info=True)
+                        return False
+
+                applicable_clients = {
+                    name: client for name, client in clients.items()
+                    if (
+                        _client_is_configured(client)
+                        and ('ebook' if getattr(book, 'sync_mode', 'audiobook') == 'ebook_only' else 'audiobook') in client.get_supported_sync_types()
+                        and client.supports_book(book)
+                    )
+                }
+                linked_sides = self._linked_bookorbit_reset_sides(book, user_id)
+                bookorbit_involved = bool(linked_sides or
+                                          {'BookOrbit', 'BookOrbitAudio'}.intersection(applicable_clients))
+                mode = None
+                if bookorbit_involved:
+                    mode = bookorbit_reset_mode(self.database_service, user_id)
+                    if confirmed_bookorbit_mode is not None and confirmed_bookorbit_mode != mode:
+                        return {'confirmation_required': True}
+                    # Never apply a reader's destructive preference to global clients.
+                    if mode == BOOKORBIT_CLEAR_STATE and (sync_clients is None or not personal_clients_available):
+                        return {'personal_clients_unavailable': True}
 
                 # Clear states for this book (scoped to the user when given)
                 cleared_count = self.database_service.delete_states_for_book(abs_id, user_id=user_id)
@@ -7485,25 +7552,6 @@ class SyncManager:
                 locator = LocatorResult(percentage=0.0)
                 request = UpdateProgressRequest(locator_result=locator, txt="", previous_location=None)
 
-                def _client_is_configured(client) -> bool:
-                    is_configured = getattr(client, "is_configured", None)
-                    if not callable(is_configured):
-                        return True
-                    try:
-                        return bool(is_configured())
-                    except Exception as e:
-                        logger.debug("Skipping progress reset for client with failed configuration check: %s", e)
-                        return False
-
-                applicable_clients = {
-                    name: client for name, client in clients.items()
-                    if (
-                        _client_is_configured(client)
-                        and ('ebook' if getattr(book, 'sync_mode', 'audiobook') == 'ebook_only' else 'audiobook') in client.get_supported_sync_types()
-                        and client.supports_book(book)
-                    )
-                }
-
                 for client_name, client in applicable_clients.items():
                     if client_name == 'ABS' and book.sync_mode == 'ebook_only':
                         logger.debug(f"'{book.abs_title}' Ebook-only mode - skipping ABS progress reset")
@@ -7526,7 +7574,19 @@ class SyncManager:
                         }
                         logger.warning(f"⚠️ Error resetting '{client_name}': {e}", exc_info=True)
 
-                self._reset_bookorbit_entries(book, applicable_clients)
+                bookorbit_reset_results = {}
+                bookorbit_reset_skipped = []
+                if mode == BOOKORBIT_CLEAR_STATE:
+                    bookorbit_reset_results = self._reset_bookorbit_entries(book, applicable_clients)
+                    # A disabled side sharing an entry already attempted through
+                    # the other side does not represent an additional native reset.
+                    bookorbit_reset_skipped = [
+                        name for name, entry_id in linked_sides.items()
+                        if name not in applicable_clients and entry_id not in bookorbit_reset_results
+                    ]
+                    if bookorbit_reset_skipped:
+                        logger.warning("BookOrbit reading-state reset skipped for '%s': %s",
+                                       sanitize_log_data(abs_id), ", ".join(bookorbit_reset_skipped))
 
                 reset_time = time.time()
                 reset_snapshots_saved = 0
@@ -7573,6 +7633,8 @@ class SyncManager:
                     'database_reset_snapshots_saved': reset_snapshots_saved,
                     'kosync_progress_rows_reset': kosync_progress_rows_reset,
                     'client_reset_results': reset_results,
+                    'bookorbit_reset_results': bookorbit_reset_results,
+                    'bookorbit_reset_skipped': bookorbit_reset_skipped,
                     'successful_resets': sum(1 for r in reset_results.values() if r['success']),
                     'total_clients': len(reset_results)
                 }
@@ -7611,7 +7673,8 @@ class SyncManager:
                         self.database_service.save_book(book)
                     logger.info("   ✅ Reset progress to 0% (Smart re-process disabled)")
 
-                logger.info(f"✅ Progress clearing completed for '{sanitize_log_data(book.abs_title)}'")
+                if not bookorbit_reset_skipped:
+                    logger.info(f"✅ Progress clearing completed for '{sanitize_log_data(book.abs_title)}'")
                 logger.info(f"   Database states cleared: {cleared_count}")
                 logger.info(f"   Client resets: {summary['successful_resets']}/{summary['total_clients']} successful")
 

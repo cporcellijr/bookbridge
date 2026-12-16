@@ -301,7 +301,7 @@ def account_integrations():
     if user is None:
         return web.redirect(web.url_for('login'))
 
-    from src.utils.user_config import PER_USER_FIELD_GROUPS
+    from src.utils.user_config import PER_USER_FIELD_GROUPS, bookorbit_reset_mode
 
     message = error = None
     if web.request.method == 'POST':
@@ -327,6 +327,7 @@ def account_integrations():
         message=message,
         error=error,
         account_user=user,
+        bookorbit_reset_mode=bookorbit_reset_mode(web.database_service, user.id),
         user_test_services=web._USER_TEST_SERVICES,
     ), (400 if error else 200)
 

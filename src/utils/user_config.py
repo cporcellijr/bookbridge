@@ -14,10 +14,37 @@ os.environ when absent from the user's dict.
 
 import logging
 import os
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from src.db.database_service import DatabaseService
 
 logger = logging.getLogger(__name__)
 
 _ALLOW_GLOBAL_FALLBACK_KEY = "__allow_global_fallback__"
+
+# Reader-only preference: deliberately outside the global setting registry,
+# inherited preferences, bootstrap and administrator provisioning fields.
+BOOKORBIT_RESET_MODE = "BOOKORBIT_RESET_MODE"
+BOOKORBIT_CLEAR_PROGRESS = "progress"
+BOOKORBIT_CLEAR_STATE = "state"
+
+
+def normalize_bookorbit_reset_mode(value: object) -> str:
+    """Only an explicit saved state choice authorizes a full reset."""
+    return BOOKORBIT_CLEAR_STATE if value == BOOKORBIT_CLEAR_STATE else BOOKORBIT_CLEAR_PROGRESS
+
+
+def bookorbit_reset_mode(database_service: "DatabaseService", user_id: int | None) -> str:
+    """Read the acting reader's own choice, never an environment/default value."""
+    if user_id is not None:
+        try:
+            return normalize_bookorbit_reset_mode(
+                database_service.get_user_credential(user_id, BOOKORBIT_RESET_MODE)
+            )
+        except Exception:
+            logger.warning("Could not read BookOrbit reset preference; clearing progress only", exc_info=True)
+    return BOOKORBIT_CLEAR_PROGRESS
 
 # Per-user credentials written only by a connect flow. Never global settings, never
 # pre-filled from them, and never resolved from os.environ, not even for the admin.

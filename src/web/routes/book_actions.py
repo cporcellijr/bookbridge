@@ -3,6 +3,9 @@
 from typing import Any
 
 from flask import Response
+from flask_babel import gettext as _
+
+from src.utils.user_config import BOOKORBIT_CLEAR_PROGRESS, bookorbit_reset_mode
 
 
 _WEB_MODULE = None
@@ -26,6 +29,7 @@ def register(app: Any, web_module: Any) -> None:
         ('/delete/<abs_id>', 'delete_mapping', delete_mapping, ['POST']),
         ('/delete-selected', 'delete_selected_mappings', delete_selected_mappings, ['POST']),
         ('/clear-progress/<abs_id>', 'clear_progress', clear_progress, ['POST']),
+        ('/api/books/<abs_id>/reset-preview', 'reset_preview', reset_preview, ['GET']),
         ('/api/remap-alignment/<abs_id>', 'remap_alignment', remap_alignment, ['POST']),
         ('/api/sync-now/<abs_id>', 'sync_now', sync_now, ['POST']),
         ('/api/mark-complete/<abs_id>', 'mark_complete', mark_complete, ['POST']),
@@ -142,7 +146,22 @@ def delete_selected_mappings() -> Response | tuple[str, int]:
     return web.redirect(web.url_for('index'))
 
 
-def clear_progress(abs_id):
+def reset_preview(abs_id: str) -> object:
+    """Read the effective reset choice without writing progress or settings."""
+    web = _web_server()
+    user = web.current_user()
+    if not web.database_service.get_book(abs_id):
+        return web.jsonify({"error": "book not found"}), 404
+    if not web._user_may_modify_book(user, abs_id):
+        return web.jsonify({"error": "book not available for this user"}), 403
+    response = web.jsonify({
+        "mode": bookorbit_reset_mode(web.database_service, user.id if user else None),
+    })
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+def clear_progress(abs_id: str) -> object:
     """Clear progress for a mapping by setting all systems to 0%"""
     web = _web_server()
     # Get book from database service
@@ -160,15 +179,36 @@ def clear_progress(abs_id):
         # Scope to the acting user: drop only their state rows and reset progress
         # through their own clients, never the global/admin bundle.
         web.logger.info(f"🔄 Clearing progress for {web.sanitize_log_data(book.abs_title or abs_id)}")
-        web.manager.clear_progress(
+        confirmed_mode = web.request.form.get('confirmed_bookorbit_mode', BOOKORBIT_CLEAR_PROGRESS)
+        clients = web._scan_user_clients()
+        result = web.manager.clear_progress(
             abs_id,
             user_id=(user.id if user else None),
-            sync_clients=web.uc().sync_clients,
+            sync_clients=clients.sync_clients,
+            confirmed_bookorbit_mode=confirmed_mode,
+            personal_clients_available=not isinstance(clients, web._GlobalClients),
         )
-        web.logger.info(f"✅ Progress cleared successfully for {web.sanitize_log_data(book.abs_title or abs_id)}")
+        if isinstance(result, dict) and result.get('confirmation_required'):
+            web.flash(_("Your BookOrbit reset preference changed. Review the reset confirmation and try again."), "error")
+        elif isinstance(result, dict) and result.get('personal_clients_unavailable'):
+            web.flash(_("Your personal integration clients are unavailable. No reset was performed."), "error")
+        else:
+            result = result if isinstance(result, dict) else {}
+            state_failed = not all(result.get('bookorbit_reset_results', {}).values())
+            state_skipped = bool(result.get('bookorbit_reset_skipped'))
+            position_failed = any(not item['success'] for item in result.get('client_reset_results', {}).values())
+            if state_skipped:
+                web.flash(_("BookOrbit was skipped for at least one linked entry because its sync client was unavailable. Successful position resets were kept; BookOrbit reading history may remain."), "error")
+            if state_failed:
+                web.flash(_("BookOrbit could not fully reset the reading state. Successful position resets were kept; reading history may remain."), "error")
+            if position_failed:
+                web.flash(_("Some position resets failed. Successful resets were kept. Check the logs for details."), "error")
+            if not state_failed and not state_skipped and not position_failed:
+                web.logger.info(f"✅ Progress cleared successfully for {web.sanitize_log_data(book.abs_title or abs_id)}")
 
     except Exception as e:
         web.logger.error(f"❌ Failed to clear progress for '{abs_id}': {e}", exc_info=True)
+        web.flash(_("Could not finish resetting this book. Check the logs before trying again."), "error")
 
     return web.redirect(web.url_for('index'))
 

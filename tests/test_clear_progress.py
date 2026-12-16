@@ -8,7 +8,7 @@ import os
 import tempfile
 import sys
 from pathlib import Path
-from unittest.mock import Mock, MagicMock
+from unittest.mock import Mock, MagicMock, patch
 
 # Add project root to Python path
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -384,16 +384,25 @@ class TestClearProgressResetsBookOrbitEntries(TestClearProgressMethod):
         return clients, api
 
     def test_each_bookorbit_entry_is_reset_after_the_zero_write(self):
+        self.db_service.set_user_credential(self.test_user.id, "BOOKORBIT_RESET_MODE", "state")
         clients, api = self._bookorbit_clients(7342, 7341)
 
+        def reset_after_position_writes(entry):
+            for client in clients.values():
+                client.update_progress.assert_called_once()
+            return True
+
+        api.reset_reading_state.side_effect = reset_after_position_writes
         result = self.sync_manager.clear_progress('test-book-123', user_id=self.test_user.id, sync_clients=clients)
 
         self.assertEqual(sorted(c.args[0] for c in api.reset_reading_state.call_args_list), ['7341', '7342'])
+        self.assertEqual(result['bookorbit_reset_results'], {'7341': True, '7342': True})
         self.assertEqual(result['successful_resets'], 2)
         for client in clients.values():
             client.update_progress.assert_called_once()
 
     def test_a_shared_read_along_entry_is_reset_once(self):
+        self.db_service.set_user_credential(self.test_user.id, "BOOKORBIT_RESET_MODE", "state")
         clients, api = self._bookorbit_clients(5180, 5180)
 
         self.sync_manager.clear_progress('test-book-123', user_id=self.test_user.id, sync_clients=clients)
@@ -401,6 +410,7 @@ class TestClearProgressResetsBookOrbitEntries(TestClearProgressMethod):
         api.reset_reading_state.assert_called_once_with('5180')
 
     def test_a_failed_reset_keeps_the_zero_write(self):
+        self.db_service.set_user_credential(self.test_user.id, "BOOKORBIT_RESET_MODE", "state")
         clients, api = self._bookorbit_clients(7342, None)
         api.reset_reading_state.side_effect = RuntimeError("boom")
 
@@ -408,3 +418,167 @@ class TestClearProgressResetsBookOrbitEntries(TestClearProgressMethod):
 
         api.reset_reading_state.assert_called_once_with('7342')
         self.assertEqual(result['successful_resets'], 2)
+        self.assertFalse(result['bookorbit_reset_results']['7342'])
+        self.assertEqual(result['database_reset_snapshots_saved'], 2)
+
+    def test_missing_preference_never_resets_reading_state(self):
+        clients, api = self._bookorbit_clients(7342, 7341)
+        with patch.dict(os.environ, {"BOOKORBIT_RESET_MODE": "state"}):
+            result = self.sync_manager.clear_progress(
+                'test-book-123', user_id=self.test_user.id, sync_clients=clients)
+        api.reset_reading_state.assert_not_called()
+        self.assertEqual(result['successful_resets'], 2)
+        self.assertEqual(result['bookorbit_reset_results'], {})
+
+    def test_invalid_or_unavailable_preference_never_resets_reading_state(self):
+        self.db_service.set_user_credential(self.test_user.id, "BOOKORBIT_RESET_MODE", "invalid")
+        clients, api = self._bookorbit_clients(7342, 7341)
+        self.sync_manager.clear_progress('test-book-123', user_id=self.test_user.id, sync_clients=clients)
+        api.reset_reading_state.assert_not_called()
+        with patch.object(self.db_service, 'get_user_credential', side_effect=RuntimeError('unavailable')):
+            self.sync_manager.clear_progress('test-book-123', user_id=self.test_user.id, sync_clients=clients)
+        api.reset_reading_state.assert_not_called()
+
+    def test_failed_progress_write_does_not_escalate_to_state_reset(self):
+        from src.sync_clients.sync_client_interface import SyncResult
+        clients, api = self._bookorbit_clients(7342, 7341)
+        clients['BookOrbit'].update_progress.return_value = SyncResult(success=False)
+        result = self.sync_manager.clear_progress('test-book-123', user_id=self.test_user.id, sync_clients=clients)
+        api.reset_reading_state.assert_not_called()
+        self.assertFalse(result['client_reset_results']['BookOrbit']['success'])
+        self.assertEqual(result['successful_resets'], 1)
+
+    def test_readers_use_independent_saved_reset_preferences(self):
+        other = self.db_service.create_user('another-reader', role='user')
+        self.db_service.link_user_book(other.id, 'test-book-123')
+        self.db_service.set_user_credential(self.test_user.id, "BOOKORBIT_RESET_MODE", "state")
+        first_clients, first_api = self._bookorbit_clients(7342, 7341)
+        other_clients, other_api = self._bookorbit_clients(8182, 8181)
+        self.sync_manager.clear_progress('test-book-123', user_id=other.id, sync_clients=other_clients)
+        self.sync_manager.clear_progress('test-book-123', user_id=self.test_user.id, sync_clients=first_clients)
+        other_api.reset_reading_state.assert_not_called()
+        self.assertEqual(sorted(c.args[0] for c in first_api.reset_reading_state.call_args_list), ['7341', '7342'])
+        for client in other_clients.values():
+            client.update_progress.assert_called_once()
+
+    def test_stale_or_forged_confirmation_cannot_override_saved_mode(self):
+        clients, api = self._bookorbit_clients(7342, 7341)
+        for saved, confirmed in (("progress", "state"), ("state", "progress")):
+            self.db_service.set_user_credential(self.test_user.id, "BOOKORBIT_RESET_MODE", saved)
+            with patch.object(self.db_service, 'delete_states_for_book') as delete:
+                result = self.sync_manager.clear_progress(
+                    'test-book-123', user_id=self.test_user.id, sync_clients=clients,
+                    confirmed_bookorbit_mode=confirmed)
+            self.assertTrue(result['confirmation_required'])
+            delete.assert_not_called()
+        api.reset_reading_state.assert_not_called()
+        for client in clients.values():
+            client.update_progress.assert_not_called()
+
+    def test_single_format_and_false_native_reset_result(self):
+        for name, entry, sync_mode in (('BookOrbit', '7342', 'ebook_only'),
+                                       ('BookOrbitAudio', '7341', 'audiobook_only')):
+            book = self.db_service.get_book('test-book-123')
+            book.sync_mode = sync_mode
+            self.db_service.save_book(book)
+            for mode in ("progress", "state"):
+                with self.subTest(name=name, mode=mode):
+                    self.db_service.set_user_credential(self.test_user.id, "BOOKORBIT_RESET_MODE", mode)
+                    clients, api = self._bookorbit_clients(7342, 7341)
+                    api.reset_reading_state.return_value = False
+                    result = self.sync_manager.clear_progress(
+                        'test-book-123', user_id=self.test_user.id, sync_clients={name: clients[name]},
+                        confirmed_bookorbit_mode=mode)
+                    if mode == "state":
+                        api.reset_reading_state.assert_called_once_with(entry)
+                        self.assertEqual(result['bookorbit_reset_results'], {entry: False})
+                    else:
+                        api.reset_reading_state.assert_not_called()
+                        self.assertEqual(result['bookorbit_reset_results'], {})
+                    self.assertEqual(result['successful_resets'], 1)
+                    clients[name].update_progress.assert_called_once()
+
+    def test_unrelated_ebook_reset_ignores_stale_bookorbit_confirmation(self):
+        book = self.db_service.get_book('test-book-123')
+        book.ebook_source = 'Kavita'
+        book.sync_mode = 'ebook_only'
+        self.db_service.save_book(book)
+        clients, api = self._bookorbit_clients(7342, 7341)
+        clients['BookOrbit'].supports_book.return_value = False
+        clients['BookOrbitAudio'].get_supported_sync_types.return_value = {'audiobook'}
+        clients['Kavita'] = self.mock_kosync_client
+        for saved, confirmed in (('state', 'progress'), ('progress', 'state')):
+            with self.subTest(saved=saved):
+                self.db_service.set_user_credential(self.test_user.id, 'BOOKORBIT_RESET_MODE', saved)
+                self.mock_kosync_client.reset_mock()
+                result = self.sync_manager.clear_progress(
+                    book.abs_id, user_id=self.test_user.id, sync_clients=clients,
+                    confirmed_bookorbit_mode=confirmed)
+                self.assertFalse(result.get('confirmation_required'))
+                self.mock_kosync_client.update_progress.assert_called_once()
+                self.assertEqual(result['bookorbit_reset_results'], {})
+        api.reset_reading_state.assert_not_called()
+
+    def test_disabled_bookorbit_side_is_reported_and_other_positions_are_kept(self):
+        book = self.db_service.get_book('test-book-123')
+        book.ebook_source = 'BookOrbit'
+        book.ebook_source_id = '7342'
+        self.db_service.save_book(book)
+        self.db_service.set_user_credential(self.test_user.id, 'BOOKORBIT_RESET_MODE', 'state')
+        clients, api = self._bookorbit_clients(7342, None)
+        clients['BookOrbit'].is_configured.return_value = False
+        clients['BookOrbitAudio'].supports_book.return_value = False
+        clients['ABS'] = self.mock_abs_client
+        result = self.sync_manager.clear_progress(
+            book.abs_id, user_id=self.test_user.id, sync_clients=clients,
+            confirmed_bookorbit_mode='state')
+        api.reset_reading_state.assert_not_called()
+        clients['BookOrbit'].update_progress.assert_not_called()
+        self.mock_abs_client.update_progress.assert_called_once()
+        self.assertEqual(result['bookorbit_reset_skipped'], ['BookOrbit'])
+        self.assertEqual(result['successful_resets'], 1)
+        self.assertEqual(result['database_reset_snapshots_saved'], 1)
+
+    def test_missing_companion_bookorbit_client_is_reported(self):
+        book = self.db_service.get_book('test-book-123')
+        book.ebook_source = 'Kavita'
+        book.audio_source = 'ABS'
+        self.db_service.save_book(book)
+        self.db_service.set_companion_audio(
+            self.test_user.id, book.abs_id, 'BookOrbit', '7341', book.abs_id)
+        self.db_service.set_user_credential(self.test_user.id, 'BOOKORBIT_RESET_MODE', 'state')
+        result = self.sync_manager.clear_progress(
+            book.abs_id, user_id=self.test_user.id, sync_clients={'ABS': self.mock_abs_client},
+            confirmed_bookorbit_mode='state')
+        self.mock_abs_client.update_progress.assert_called_once()
+        self.assertEqual(result['bookorbit_reset_skipped'], ['BookOrbitAudio'])
+        self.assertEqual(result['successful_resets'], 1)
+
+    def test_disabled_side_is_not_an_additional_native_reset_for_a_shared_entry(self):
+        book = self.db_service.get_book('test-book-123')
+        book.ebook_source = book.audio_source = 'BookOrbit'
+        self.db_service.save_book(book)
+        self.db_service.set_user_credential(self.test_user.id, 'BOOKORBIT_RESET_MODE', 'state')
+        for audio_id, expected_skipped in (('5180', []), ('7341', ['BookOrbitAudio'])):
+            with self.subTest(audio_id=audio_id):
+                self.db_service.set_user_bookorbit_link(
+                    self.test_user.id, book.abs_id, ebook_id='5180', audio_id=audio_id)
+                clients, api = self._bookorbit_clients(5180, audio_id)
+                clients['BookOrbitAudio'].is_configured.return_value = False
+                result = self.sync_manager.clear_progress(
+                    book.abs_id, user_id=self.test_user.id, sync_clients=clients,
+                    confirmed_bookorbit_mode='state')
+                api.reset_reading_state.assert_called_once_with('5180')
+                self.assertEqual(result['bookorbit_reset_results'], {'5180': True})
+                self.assertEqual(result['bookorbit_reset_skipped'], expected_skipped)
+                clients['BookOrbitAudio'].update_progress.assert_not_called()
+
+    def test_progress_only_shared_entry(self):
+        self.db_service.set_user_credential(self.test_user.id, "BOOKORBIT_RESET_MODE", "progress")
+        clients, api = self._bookorbit_clients(5180, 5180)
+        result = self.sync_manager.clear_progress(
+            'test-book-123', user_id=self.test_user.id, sync_clients=clients,
+            confirmed_bookorbit_mode='progress')
+        api.reset_reading_state.assert_not_called()
+        self.assertEqual(result['successful_resets'], 2)
+        self.assertEqual(result['bookorbit_reset_results'], {})
