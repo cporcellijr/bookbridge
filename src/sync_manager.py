@@ -6351,7 +6351,8 @@ class SyncManager:
                         and not fixed_page_book):
                     for client_name_key, client_state in decision_config.items():
                          percentage_delta = self._state_percentage_delta(client_state)
-                         if percentage_delta > 0:
+                         # The no-change skip below rounds the same way; float noise must not cost a parse.
+                         if percentage_delta > 0 and round(client_state.delta, 4) != 0:
                              try:
                                  # Ensure file is available locally (download if needed)
                                  epub_path = self._get_local_epub(book.original_ebook_filename or book.ebook_filename)
@@ -6359,10 +6360,8 @@ class SyncManager:
                                      logger.warning(f"⚠️ Could not locate or download EPUB for '{book.ebook_filename}'")
                                      continue
 
-                                 # Use existing ebook_parser which has caching
-                                 full_text, _ = self.ebook_parser.extract_text_and_map(epub_path)
-                                 if full_text:
-                                     total_chars = len(full_text)
+                                 total_chars = self.ebook_parser.get_text_length(epub_path)
+                                 if total_chars:
                                      char_delta = int(percentage_delta * total_chars)
 
                                      if char_delta >= self.delta_chars_thresh:

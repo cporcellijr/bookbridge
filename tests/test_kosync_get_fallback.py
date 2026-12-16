@@ -326,6 +326,32 @@ class TestKosyncGetEqualPercentageFallback(unittest.TestCase):
                 self.assertAlmostEqual(float(data["percentage"]), 0.24)
                 parser.resolve_xpath_to_index.assert_not_called()
 
+    def test_same_hash_identical_xpath_is_not_ahead_without_parsing(self):
+        """#697: the bridge's own idle GET compared its last write with itself and
+        parsed the EPUB twice on every sync cycle."""
+        from src.api import kosync_server
+
+        xpath = "/body/DocFragment[9]/body/p[75]/span/text().274"
+        _, primary_doc = self._setup_book_with_states(
+            kosync_state_pct=0.23, kosync_xpath=xpath, sibling_exists=False,
+        )
+        primary_doc.percentage = 0.24
+        primary_doc.progress = xpath
+        primary_doc.filename = "test.epub"
+        self._db().save_kosync_document(primary_doc)
+
+        parser = MagicMock()
+        container = MagicMock()
+        container.ebook_parser.return_value = parser
+        with patch.object(kosync_server, "_container", container):
+            response = self.client.get("/syncs/progress/" + ("a" * 32), headers=self.auth_headers)
+
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        data = response.get_json()
+        self.assertEqual(data["progress"], xpath)
+        self.assertAlmostEqual(float(data["percentage"]), 0.23)
+        parser.resolve_xpath_to_index.assert_not_called()
+
     def test_same_hash_unresolved_xpath_keeps_percentage_fallback(self):
         """Unresolvable XPaths preserve the existing percentage comparison."""
         from src.api import kosync_server
@@ -564,10 +590,11 @@ class TestKosyncGetEqualPercentageFallback(unittest.TestCase):
         xpath = "/body/DocFragment[5]/body/p[36].0"
         self._setup_cross_hash_device(xpath, xpath, 0.1030, 0.1278)
 
-        data, _ = self._get_with_resolved_indexes("a" * 32, {xpath: 500})
+        data, parser = self._get_with_resolved_indexes("a" * 32, {xpath: 500})
 
         self.assertEqual(data["progress"], xpath)
         self.assertAlmostEqual(float(data["percentage"]), 0.1030)
+        parser.resolve_xpath_to_index.assert_not_called()
 
     def test_cross_hash_device_ahead_in_text_still_wins(self):
         """Furthest-wins still applies when the device is genuinely later in the text."""

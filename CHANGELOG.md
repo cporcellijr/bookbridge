@@ -12,6 +12,7 @@ All notable changes to BookBridge will be documented in this file.
 
 ### Fixed
 
+- **Syncing no longer re-reads every ebook on every cycle.** A book whose position had not really moved (a rounding-level difference) still had its whole EPUB read again each sync cycle just to count its characters, which on a large library meant constant disk and network-share reads and memory spikes. BookBridge now skips that check when nothing moved and remembers each ebook's length until the file changes. Books synced through KOReader that nobody is reading no longer have their EPUB read twice per cycle to compare a position with itself, and Kavita positions that can't be placed in the ebook are no longer re-tried on every poll. (#697)
 - **Books that never match a tracker no longer slow down syncing.** When Hardcover, StoryGraph, Goodreads or Fable searched properly and found no confident match, BookBridge tried again every few hours and after every restart, and each try could hold up other syncs for over a minute. It now waits 7 days before trying again, or tries at once if you relink the book's audio or ebook. Failed lookups (network errors, rate limits, sign-in pages) still retry soon.
 - **Kindle sync asks Amazon less about books you haven't opened.** A book on your Kindle with no reading position was checked on every poll. BookBridge now waits longer between checks for such a book, up to 30 minutes, and goes back to normal as soon as you open it.
 
