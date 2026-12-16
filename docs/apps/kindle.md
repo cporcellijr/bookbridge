@@ -8,6 +8,9 @@ description: "Connect a stock Kindle to BookBridge: two-way reading position and
 
 BookBridge syncs your reading position with books you sent to your Kindle with **Send to Kindle**, on a Kindle e-reader or in a Kindle app on the same Amazon account. It can also send books from your library to the Kindle, and sync Kindle highlights and notes. No jailbreak or plugin is needed. For a jailbroken Kindle running KOReader, see [KOReader](koreader.md).
 
+!!! danger "Turned off since 7.17.1"
+    Amazon removed the Kindle devices BookBridge registered, and using Amazon's unofficial Kindle app interface could put your Amazon account at risk. Since 7.17.1 BookBridge no longer contacts Amazon: Kindle sync, sending and connecting are off. The rest of this page describes how it worked in 7.17.0.
+
 !!! warning "What works today"
     - **amazon.com accounts only.** Other Amazon regions are not supported yet.
     - Only books sent with **Send to Kindle** (or by email to your Kindle address) sync. Books bought from the Kindle Store and books copied over USB do not.

@@ -21,6 +21,7 @@ import time
 from pathlib import Path
 from typing import Callable, Optional
 
+from src.api import kindle_client
 from src.api.bookfusion_upload_client import extract_epub_metadata
 from src.api.kindle_client import (MAX_SEND_BYTES, KindleAuthError, KindleClient, KindleError, KindleRateLimited,
                                    KindleSendUncertain)
@@ -85,6 +86,8 @@ def kindle_cache_dir(user_id: int, device_serial: str) -> Path:
 
 def connected_device(database_service, user_id: int) -> Optional[dict]:
     """This reader's Kindle device credentials, or None unless Kindle is on and connected."""
+    if not kindle_client.AMAZON_ACCESS_ENABLED:
+        return None
     creds = database_service.get_user_credentials(user_id) or {}
     enabled = str(resolve_setting(creds, "KINDLE_ENABLED", "false") or "").strip().lower()
     device = {
