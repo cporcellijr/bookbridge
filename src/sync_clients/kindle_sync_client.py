@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 from functools import lru_cache
 from pathlib import Path
@@ -175,6 +176,44 @@ class KindleSyncClient(SyncClient):
         super().__init__(ebook_parser)
         self._db = database_service
         self._user_id = user_id
+        self._position_wait: dict[tuple[int | None, str | None], tuple[str, float, int]] = {}
+        self._position_bindings: dict[str, str] = {}
+        self._position_wait_lock = threading.Lock()
+
+    def _position_waiting(self, book: Book, binding: str | None, doc_id: str | None) -> bool:
+        """Discard a stale binding and check the document's no-position retry window."""
+        with self._position_wait_lock:
+            previous = self._position_bindings.get(book.abs_id)
+            if previous != binding:
+                if previous is not None:
+                    self._position_wait.pop((self._user_id, previous.split(":", 1)[1]), None)
+                if doc_id is not None:
+                    self._position_wait.pop((self._user_id, doc_id), None)
+                if binding is None:
+                    self._position_bindings.pop(book.abs_id, None)
+                else:
+                    self._position_bindings[book.abs_id] = binding
+            miss = self._position_wait.get((self._user_id, doc_id))
+            if miss and miss[0] == binding and time.monotonic() < miss[1]:
+                logger.debug("Kindle: no-position backoff for user %s document %s", self._user_id, doc_id)
+                return True
+            return False
+
+    def _record_no_position(self, book: Book, binding: str, doc_id: str) -> None:
+        with self._position_wait_lock:
+            if self._position_bindings.get(book.abs_id) != binding:
+                return
+            key = (self._user_id, doc_id)
+            previous = self._position_wait.get(key)
+            delay = min(1800, 2 * previous[2]) if previous and previous[0] == binding else 120
+            self._position_wait[key] = (binding, time.monotonic() + delay, delay)
+
+    def _clear_no_position(self, binding: str, doc_id: str) -> None:
+        with self._position_wait_lock:
+            key = (self._user_id, doc_id)
+            miss = self._position_wait.get(key)
+            if miss and miss[0] == binding:
+                self._position_wait.pop(key, None)
 
     def _device(self) -> Optional[dict]:
         if self._db is None or self._user_id is None:
@@ -311,15 +350,22 @@ class KindleSyncClient(SyncClient):
                           bulk_context: dict = None) -> Optional[ServiceState]:
         device = self._device()
         link = self._link(book, device)
-        if link is None or self._throttled():
+        if link is None:
+            self._position_waiting(book, None, None)
+            return None
+        if self._throttled():
             return None
         doc_id = link["doc_id"]
         binding = f"{device['device_serial']}:{doc_id}"
         stored = prev_state if prev_state is not None else self._db.get_state(book.abs_id, "kindle", user_id=self._user_id)
+        if self._position_waiting(book, binding, doc_id):
+            return None
         try:
             client = KindleClient(device)
             position = client.get_position(doc_id)
         except KindleError as e:
+            if isinstance(e, KindleDocumentNotFound):
+                self._clear_no_position(binding, doc_id)
             unopened = _sent_unopened(stored, binding)
             if not (unopened and isinstance(e, KindleDocumentNotFound)):
                 self._amazon_error(e, doc_id, "read", preparing=unopened)
@@ -336,9 +382,13 @@ class KindleSyncClient(SyncClient):
         self._resolve("auth", "📱 Kindle sign-in for user %s works again", self._user_id)
         offset = (position or {}).get("most_recent")
         if offset is None:
+            metadata = _metadata_of(stored)
+            if metadata.get("kindle_doc") != binding or metadata.get("kindle_offset") is None:
+                self._record_no_position(book, binding, doc_id)
             self._warn(f"unopened:{doc_id}", "📱 '%s' has no Kindle position yet; open document %s once on the Kindle",
                        book.abs_id, doc_id, level=logging.INFO)
             return None
+        self._clear_no_position(binding, doc_id)
         document = self._document(device, doc_id, client)
         if document is None:
             return None
@@ -451,13 +501,21 @@ class KindleSyncClient(SyncClient):
     def update_progress(self, book: Book, request: UpdateProgressRequest) -> SyncResult:
         device = self._device()
         link = self._link(book, device)
-        if link is None or self._throttled():
+        if link is None:
+            self._position_waiting(book, None, None)
+            return SyncResult(None, False)
+        if self._throttled():
             return SyncResult(None, False)
         doc_id = link["doc_id"]
         binding = f"{device['device_serial']}:{doc_id}"
         source = None
         ignored_here = False
-        stored_metadata = _metadata_of(self._db.get_state(book.abs_id, "kindle", user_id=self._user_id))
+        stored = self._db.get_state(book.abs_id, "kindle", user_id=self._user_id)
+        stored_metadata = _metadata_of(stored)
+        if self._position_waiting(book, binding, doc_id):
+            if _sent_unopened(stored, binding):
+                return SyncResult(None, True, skipped=True)
+            return SyncResult(None, False)
         guard = {}
         if stored_metadata.get("kindle_doc") == binding and stored_metadata.get(SEED_KEY) is not None:
             guard[SEED_KEY] = stored_metadata[SEED_KEY]
@@ -470,6 +528,8 @@ class KindleSyncClient(SyncClient):
             current = client.get_position(doc_id) or {}
         except KindleError as e:
             stored = self._db.get_state(book.abs_id, "kindle", user_id=self._user_id)
+            if isinstance(e, KindleDocumentNotFound):
+                self._clear_no_position(binding, doc_id)
             preparing = _sent_unopened(stored, binding)
             if not (preparing and isinstance(e, KindleDocumentNotFound) and request.fill_if_absent):
                 self._amazon_error(e, doc_id, "write", preparing=preparing)
@@ -481,9 +541,14 @@ class KindleSyncClient(SyncClient):
             if source is None:
                 return SyncResult(None, True, skipped=True)
             current = {"guid": source[3]}
+        if current.get("most_recent") is not None:
+            self._clear_no_position(binding, doc_id)
         if source is not None:
             document = source[2]
         elif not current.get("guid"):
+            if (current.get("most_recent") is None
+                    and (stored_metadata.get("kindle_doc") != binding or stored_metadata.get("kindle_offset") is None)):
+                self._record_no_position(book, binding, doc_id)
             self._warn(f"unopened:{doc_id}", "📱 '%s' has no Kindle position yet; open document %s once on the Kindle",
                        book.abs_id, doc_id, level=logging.INFO)
             stored = self._db.get_state(book.abs_id, "kindle", user_id=self._user_id)

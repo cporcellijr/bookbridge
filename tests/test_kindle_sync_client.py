@@ -224,6 +224,7 @@ class KindleReadTest(_Base):
             ("Amazon error", _Kindle(error=KindleError("Amazon returned HTTP 500"))),
         )
         for label, kindle in cases:
+            self.client = KindleSyncClient(self.parser, database_service=self.svc, user_id=self.reader.id)
             get_persistent_condition_logger().reset()
             with self.subTest(label), self.assertLogs("src.sync_clients.kindle_sync_client", level="INFO"):
                 self.assertIsNone(self._state(kindle))
@@ -419,6 +420,7 @@ class KindleWriteTest(_Base):
     def test_a_document_never_opened_on_the_kindle_is_not_written(self):
         self._cache()
         for label, positions in (("no record", [None]), ("no guid", [{"guid": None, "most_recent": 1, "furthest": 1}])):
+            self.client = KindleSyncClient(self.parser, database_service=self.svc, user_id=self.reader.id)
             get_persistent_condition_logger().reset()
             with self.subTest(label):
                 kindle = _Kindle(positions)
