@@ -5196,7 +5196,17 @@ def _book_states_response(doc_id, book):
                     device_filename = _cached_filename(device_doc_id)
                     comparable = device_filename == filename
 
-                if comparable:
+                if comparable and sibling_xpath == synced_xpath:
+                    # One locator in one file is one position; resolving it twice parses the EPUB for a known answer.
+                    if sibling_is_ahead:
+                        logger.info(
+                            "🔀 KOSync: identical XPath overrides percentage for %s: device_pct=%.4f synced_pct=%.4f",
+                            doc_id,
+                            sibling_pct,
+                            synced_pct,
+                        )
+                    sibling_is_ahead = False
+                elif comparable:
                     cache_key = (state_doc_id, filename, sibling_xpath, synced_xpath)
                     cached = _xpath_index_cache_get(cache_key)
                     if cached is not None:
