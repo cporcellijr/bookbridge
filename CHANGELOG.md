@@ -15,6 +15,12 @@ All notable changes to BookBridge will be documented in this file.
 - **Books that never match a tracker no longer slow down syncing.** When Hardcover, StoryGraph, Goodreads or Fable searched properly and found no confident match, BookBridge tried again every few hours and after every restart, and each try could hold up other syncs for over a minute. It now waits 7 days before trying again, or tries at once if you relink the book's audio or ebook. Failed lookups (network errors, rate limits, sign-in pages) still retry soon.
 - **Kindle sync asks Amazon less about books you haven't opened.** A book on your Kindle with no reading position was checked on every poll. BookBridge now waits longer between checks for such a book, up to 30 minutes, and goes back to normal as soon as you open it.
 
+## [7.17.1] - 2026-12-16
+
+### Changed
+
+- **Kindle sync is turned off.** Amazon removed the Kindle devices BookBridge had registered. BookBridge reaches Kindle through Amazon's unofficial app interface, and continuing to use it could put your Amazon account at risk, so this version no longer contacts Amazon at all: Kindle position and highlight sync, sending books and connecting a new Kindle are switched off, and Settings and Account → Integrations say so. Your other services are unaffected. Your saved Kindle connection stays stored and you can still disconnect it. If Amazon still lists a BookBridge device under **Manage Your Content and Devices**, you can remove it there.
+
 ## [7.17.0] - 2026-12-15
 
 ### Added

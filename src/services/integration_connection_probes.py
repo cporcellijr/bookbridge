@@ -491,11 +491,13 @@ def _test_bookfusion(enabled: bool, api_url: str, access_token: str) -> dict:
 
 def _test_kindle(enabled: bool, adp_token: str, device_key: str) -> dict:
     """Check the connected Kindle device still authenticates: one library listing."""
+    from src.api import kindle_client
+    if not kindle_client.AMAZON_ACCESS_ENABLED:
+        return {"ok": False, "message": kindle_client.DISABLED_MESSAGE}
     if not enabled:
         return {"ok": False, "message": "Kindle is disabled"}
     if not adp_token or not device_key:
         return {"ok": False, "message": "Connect a Kindle first"}
-    from src.api import kindle_client
     try:
         listing = kindle_client.KindleClient({"adp_token": adp_token, "device_private_key": device_key}).list_documents()
     except kindle_client.KindleRateLimited as e:

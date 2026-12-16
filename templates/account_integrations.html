@@ -195,6 +195,10 @@
                     <div id="bookfusion_link_status" class="inline-status"></div>
                     {% endif %}
                     {% if group == 'Kindle' %}
+                    {% if kindle_blocked %}
+                    <div class="note" id="kindle_blocked_notice">{% trans trimmed %}⚠️ <strong>Kindle sync is turned off.</strong> Amazon removed the Kindle devices BookBridge registered. BookBridge reaches Kindle through Amazon's unofficial app interface, and using it could put your Amazon account at risk, so BookBridge no longer contacts Amazon. You can still disconnect a saved Kindle connection.{% endtrans %}</div>
+{% endif %}
+                    <div {% if kindle_blocked %}hidden{% endif %}>
                     <div class="note">{% trans trimmed %}Syncs books you sent to your Kindle by email or with Send to Kindle. Store purchases and books copied over USB are not included. BookBridge joins your Amazon account as one more Kindle app, through Amazon's unofficial app interface, which Amazon may change. It is listed under <strong>Manage Your Content and Devices</strong>; removing it there disconnects BookBridge.{% endtrans %}</div>
                     <div id="kindle_connected" class="note" {% if not creds.get('KINDLE_ADP_TOKEN') %}hidden{% endif %}>{{ _('Connected as') }} <strong id="kindle_device_name">{{ creds.get('KINDLE_DEVICE_NAME', '') }}</strong></div>
                     <div id="kindle_books" {% if not creds.get('KINDLE_ADP_TOKEN') %}hidden{% endif %}>
@@ -222,6 +226,7 @@
                                 <button type="button" class="btn btn-secondary" onclick="finishKindleConnect()">{{ _('Finish connecting') }}</button>
                             </div>
                         </div>
+                    </div>
                     </div>
                     <div id="kindle_link_status" class="inline-status"></div>
                     {% endif %}

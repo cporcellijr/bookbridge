@@ -7,6 +7,7 @@ from importlib import import_module
 from typing import Optional
 
 from werkzeug.security import safe_join
+from src.api import kindle_client
 
 _WEB_MODULE = None
 # A /static/ path with no query string yet; '#' keeps icons.svg#name. Starting on the literal
@@ -327,4 +328,5 @@ def inject_global_vars():
         display_settings=lambda: web._display_settings_for(web.current_user()),
         match_queue_count=match_queue_count,
         current_user=web.current_user(),
+        kindle_blocked=not kindle_client.AMAZON_ACCESS_ENABLED,
     )
