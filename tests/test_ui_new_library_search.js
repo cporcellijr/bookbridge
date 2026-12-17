@@ -111,28 +111,39 @@ assert.equal(countScope.filterCount.textContent, '1 of 2 books', 'filtered count
     const loadStart = globalSearch.indexOf('async function loadSources()');
     const loadEnd = globalSearch.indexOf('function score(', loadStart);
     assert.ok(loadStart > 0 && loadEnd > loadStart, 'loadSources must be present');
-    let calls = 0;
+    const calls = [];
     const loadScope = {
         message: {textContent: ''},
         labels: {loading: 'loading', failed: 'failed'},
         catalog: {maySearchSettings: false},
         render: () => {},
-        indexSettings: () => [],
-        fetch: () => {
-            calls += 1;
-            return calls === 1
-                ? Promise.resolve({ok: false})
-                : Promise.resolve({ok: true, json: () => ({books: [{abs_id: 'a', title: 'T'}]})});
+        indexSettings: (html, personal) => {
+            assert.equal(html, '<form id="integrations-form"></form>');
+            assert.equal(personal, true);
+            return [{type: 'setting', url: '/account/integrations#BOOKORBIT_ENABLED'}];
+        },
+        fetch: (url) => {
+            calls.push(url);
+            if (url === '/api/me/books') {
+                return calls.filter(call => call === url).length === 1
+                    ? Promise.resolve({ok: false})
+                    : Promise.resolve({ok: true, json: () => ({books: [{abs_id: 'a', title: 'T'}]})});
+            }
+            assert.equal(url, '/account/integrations', 'Readers never request administrator settings');
+            return Promise.resolve({ok: true, text: () => '<form id="integrations-form"></form>'});
         },
     };
-    vm.runInNewContext('let loading = false, loaded = false, books = [], settings = [];'
-        + globalSearch.slice(loadStart, loadEnd) + ';this.load = loadSources; this.getBooks = () => books;', loadScope);
+    vm.runInNewContext('let loading = false, loaded = false, books = [], settings = [], integrationSettings = [];'
+        + globalSearch.slice(loadStart, loadEnd) + ';this.load = loadSources; this.getBooks = () => books; this.getIntegrations = () => integrationSettings;', loadScope);
     await loadScope.load();
     assert.equal(loadScope.message.textContent, 'failed');
+    assert.equal(loadScope.getIntegrations().length, 1, 'Personal settings remain searchable when books fail');
     await loadScope.load();
-    assert.equal(calls, 2, 'a failed load is retried on the next open');
+    assert.deepEqual(calls, ['/api/me/books', '/account/integrations', '/api/me/books', '/account/integrations'],
+        'a failed load is retried on the next open');
     assert.equal(loadScope.getBooks().length, 1);
+    assert.equal(loadScope.message.textContent, '');
     await loadScope.load();
-    assert.equal(calls, 2, 'a successful load is not repeated');
+    assert.equal(calls.length, 4, 'a successful load is not repeated');
     console.log('global search, warning/processing split, count and popover contracts ok');
 })().catch(error => { console.error(error); process.exit(1); });

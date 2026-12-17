@@ -91,6 +91,42 @@ class TestIntegrationsServiceList(unittest.TestCase):
             self.save(page, AUDIO_AUTOLINK_ENABLED=spelling)
             self.assertEqual(self.db.get_user_credentials(self.alice.id).get("AUDIO_AUTOLINK_ENABLED"), "true")
 
+    def context(self):
+        return json.loads(self.page().select_one("#bb-setting-context").string)
+
+    def test_audio_context_uses_only_the_readers_claimed_books_and_connections(self):
+        self.offer()
+        self.seed(SHARE_ALL_BOOKS_WITH_ALL_USERS="false")
+        self.db.save_book(Book(abs_id="reader-ebook", sync_mode="ebook_only", user_id=self.alice.id))
+        self.db.save_book(Book(abs_id="other-audio", sync_mode="audiobook_only", user_id=self.bob.id))
+        self.assertTrue(self.db.has_audio_books())
+        self.assertFalse(self.db.has_audio_books(self.alice.id))
+        self.assertTrue(self.db.has_audio_books(self.bob.id))
+        self.assertTrue(self.context()["EBOOK_HIGHLIGHT_TO_AUDIO_BOOKMARK"]["hidden"])
+        self.login(self.bob)
+        self.assertFalse(self.context()["EBOOK_HIGHLIGHT_TO_AUDIO_BOOKMARK"]["hidden"])
+        self.login(self.alice)
+        self.db.link_user_book(self.alice.id, "other-audio")
+        self.assertFalse(self.context()["EBOOK_HIGHLIGHT_TO_AUDIO_BOOKMARK"]["hidden"])
+
+    def test_context_fail_open_and_validation_failure(self):
+        self.offer()
+        with patch.object(self.db, "has_audio_books", side_effect=RuntimeError("context failed")):
+            with self.assertLogs(level="WARNING") as logs:
+                self.assertEqual(self.context(), {})
+            self.assertTrue(any("Could not determine integration setting context" in line for line in logs.output))
+            self.assertTrue(any(record.exc_info for record in logs.records))
+        response = self.client.post("/account/integrations", data={"BOOKORBIT_LIBRARY_ID": "bad"})
+        self.assertEqual(response.status_code, 400)
+        page = BeautifulSoup(response.data, "html.parser")
+        self.assertEqual(json.loads(page.select_one("#bb-setting-context").string), {})
+
+    def test_context_does_not_give_reader_admin_settings(self):
+        self.assertNotIn("CTC_ENABLED", self.context())
+        response = self.client.get("/settings#CTC_ENABLED")
+        self.assertNotEqual(response.status_code, 200)
+        self.assertIn("maySearchSettings: false", str(self.page()))
+
     def test_two_readers_placement_changes_only_after_own_save(self):
         for spelling in ("on", "true"):
             self.offer(spelling)

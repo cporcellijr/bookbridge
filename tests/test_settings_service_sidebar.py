@@ -1,4 +1,5 @@
 """Regression checks for the server-owned New UI service placement."""
+import json
 import os
 import unittest
 from unittest.mock import patch
@@ -6,6 +7,7 @@ from unittest.mock import patch
 from bs4 import BeautifulSoup
 from werkzeug.datastructures import MultiDict
 
+from src.db.models import Book
 from src.utils.config_loader import ALL_SETTINGS, ConfigLoader
 from tests import test_ui_new_settings as ui
 
@@ -85,6 +87,40 @@ class TestSettingsServiceSidebar(unittest.TestCase):
         response = self.client.post("/settings", data=data)
         self.assertIn(response.status_code, (200, 302))
         return self.page()
+
+    def context(self, page=None):
+        return json.loads((page or self.page()).select_one("#bb-setting-context").string)
+
+    def test_context_is_install_wide_and_recomputed_after_book_or_service_setup(self):
+        self.seed(SHARE_ALL_BOOKS_WITH_ALL_USERS="false")
+        self.db.save_book(Book(abs_id="context-ebook", sync_mode="ebook_only",
+                               user_id=self.harness.reader.id))
+        self.assertFalse(self.db.has_audio_books())
+        self.assertTrue(self.context()["CTC_ENABLED"]["hidden"])
+        self.assertTrue(self.context()["HARDCOVER_ANNOTATION_SYNC"]["hidden"])
+        for spelling in ("on", "true"):
+            self.seed(HARDCOVER_ENABLED=spelling)
+            self.assertFalse(self.context()["HARDCOVER_ANNOTATION_SYNC"]["hidden"])
+        self.db.save_book(Book(abs_id="context-audio", sync_mode="audiobook_only",
+                               user_id=self.harness.reader.id))
+        self.assertTrue(self.db.has_audio_books())
+        self.assertFalse(self.context()["CTC_ENABLED"]["hidden"])
+
+    def test_context_map_failure_and_validation_error_show_all_rows(self):
+        with patch.object(self.db, "has_audio_books", side_effect=RuntimeError("context failed")):
+            with self.assertLogs(level="WARNING") as logs:
+                self.assertEqual(self.context(), {})
+            self.assertTrue(any("Could not determine setting context" in line for line in logs.output))
+            self.assertTrue(any(record.exc_info for record in logs.records))
+        with self.client.session_transaction() as session:
+            session["is_error"] = True
+        self.assertEqual(self.context(), {})
+
+    def test_classic_never_computes_context_map(self):
+        self.db.set_user_credential(self.harness.admin.id, "UI_MODE", "classic")
+        with patch.object(self.db, "has_audio_books", side_effect=AssertionError("Classic context read")) as read:
+            self.assertIsNone(self.page().select_one("#bb-setting-context"))
+            read.assert_not_called()
 
     def test_fresh_and_existing_install_placement_each_get(self):
         for spelling in ("on", "true"):
@@ -188,14 +224,21 @@ class TestSettingsServiceSidebar(unittest.TestCase):
                   LLM_EMBED_MODEL="nomic-embed-text", LLM_CHAT_MODEL="qwen2.5:14b",
                   BOOKORBIT_ENABLED="false", BOOKORBIT_SERVER="http://orbit.example",
                   BOOKORBIT_READING_WATCH_ENABLED="true", KAVITA_ENABLED="false",
-                  KAVITA_SERVER="http://kavita.example")
+                  KAVITA_SERVER="http://kavita.example", KINDLE_POLL_SECONDS="333",
+                  WHISPER_CPP_TIMEOUT="650")
         canonical = self.client.get("/settings").get_data(as_text=True)
         before = self.db.get_all_settings()
+        self.db.save_book(Book(abs_id="browser-audio", sync_mode="audiobook_only"))
+        audio = self.client.get("/settings").get_data(as_text=True)
+        personal = self.client.get("/account/integrations").get_data(as_text=True)
         # Serve the real rendered HTML and repo assets, with no production API access.
         fixture = Flask(__name__, static_folder=str(ui.ROOT / "static"))
         fixture.add_url_rule("/settings", endpoint="settings",
-                             view_func=lambda: Response(canonical if request.args.get("canonical") else html,
+                             view_func=lambda: Response(audio if request.args.get("audio") else
+                                                        canonical if request.args.get("canonical") else html,
                                                         mimetype="text/html"))
+        fixture.add_url_rule("/account/integrations", endpoint="integrations",
+                             view_func=lambda: Response(personal, mimetype="text/html"))
         fixture.add_url_rule("/api/me/books", endpoint="books", view_func=lambda: {"books": []})
         server = make_server("127.0.0.1", 0, fixture, threaded=True)
         thread = threading.Thread(target=server.serve_forever, daemon=True)

@@ -3,6 +3,7 @@
 from typing import Any
 
 from src.web.service_visibility import all_services_visible, server_service_visibility
+from src.web.setting_context import setting_context
 
 
 # Connection-test IDs differ from three existing Settings tab IDs.
@@ -312,12 +313,21 @@ def settings():
     template = web.ui_template('settings.html')
     context = {}
     if template == 'next/settings.html':
+        context['setting_context'] = {}
         try:
             rows = server_service_visibility(web.database_service)
         except Exception:
             # Settings is where an admin repairs things, so it must still open.
             web.logger.warning("⚠️ Could not work out which services are in use; showing every service", exc_info=True)
             rows = all_services_visible()
+        else:
+            try:
+                context['setting_context'] = setting_context(
+                    web.os.environ, rows, web.database_service.has_audio_books(),
+                    validation_error=bool(is_error or user_error))
+            except Exception:
+                web.logger.warning("Could not determine setting context; showing all settings",
+                                   exc_info=True)
         context['service_visibility'] = {
             _SERVICE_TABS.get(row['key'], row['key']): row
             for row in rows

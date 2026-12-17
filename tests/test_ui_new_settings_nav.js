@@ -19,7 +19,7 @@ const panels = ['integrations', 'sync'].map(panel => ({ dataset: { panel }, styl
 const main = { classList: classList(['filtering']) };
 const search = { value: 'supabase' };
 const changed = { checked: false };
-const elements = { settings_search: search, changed_only: changed, settingsForm: { style: {} }, return_tab: { value: '' } };
+const elements = { settings_search: search, changed_only: changed, settingsForm: { style: {}, querySelectorAll: () => [], addEventListener() {} }, return_tab: { value: '' } };
 const lists = {
     '.settings-tab': [],
     '.tab-panel': panels,

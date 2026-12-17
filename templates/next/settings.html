@@ -34,7 +34,7 @@ data-connection-key="{{ service_visibility[tab].key }}" data-placement="{{ servi
                 <a href="#goodreads" class="settings-tab settings-service-tab" data-tab="goodreads" data-svc="goodreads" {{ service_attributes('goodreads') }} onclick="showSettingsTab('goodreads'); return false;"><span class="settings-tab-label">{{ _('Goodreads') }}</span><span class="next-connection-status" data-state="off" aria-live="polite"></span>{{ incomplete_badge('goodreads') }}</a>
                 <a href="#fable" class="settings-tab settings-service-tab" data-tab="fable" data-svc="fable" {{ service_attributes('fable') }} onclick="showSettingsTab('fable'); return false;"><span class="settings-tab-label">{{ _('Fable') }}</span><span class="next-connection-status" data-state="off" aria-live="polite"></span>{{ incomplete_badge('fable') }}</a>
                 <a href="#add_service" class="settings-tab" data-tab="add_service" onclick="showSettingsTab('add_service'); return false;"><span class="settings-tab-label">{{ _('Add service') }}</span></a>
-                <button type="button" id="settings-show-all" aria-pressed="false" class="settings-show-all">{{ _('Show all services') }}</button>
+                <button type="button" id="settings-show-all" aria-pressed="false" class="settings-show-all">{{ _('Show all settings') }}</button>
                 </div>
                 <div class="settings-nav-group" role="group" aria-label="{{ _('Sync & library') }}"><h3 class="settings-nav-heading">{{ _('Sync & library') }}</h3>
                 <a href="#sync" class="settings-tab" data-tab="sync" onclick="showSettingsTab('sync'); return false;"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#processing"></use></svg><span class="settings-tab-label">{{ _('🔄 Reading &amp; Sync')|replace('🔄', '')|trim }}</span></a>
@@ -54,10 +54,16 @@ data-connection-key="{{ service_visibility[tab].key }}" data-placement="{{ servi
 {% endblock %}
 
 {% block head %}
+<script>
+            document.documentElement.classList.add('bb-setting-context-pending');
+            document.addEventListener('DOMContentLoaded', () => document.documentElement.classList.remove('bb-setting-context-pending'), {once: true});
+        </script>
 {% set settings_next = true %}{% include "next/_settings_styles.html" %}
 {% endblock %}
 
 {% block content %}
+<script id="bb-setting-context" type="application/json" data-advanced-label="{{ _('Show advanced settings') }}" data-simple-label="{{ _('Hide advanced settings') }}">{{ setting_context|default({})|tojson }}</script>
+
 {% set settings_next = true %}{% include "next/_settings_form.html" %}
 {% endblock %}
 {% block scripts %}{% include "next/_settings_scripts.html" %}<script src="/static/js/next/settings-p6.js" defer></script>{% endblock %}

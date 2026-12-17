@@ -58,6 +58,28 @@ async function main() {
     assert.equal(await active(), 'add_service');
     assert.equal(await visibleCount(), 0);
     const initialForm = await run("JSON.stringify(Array.from(new FormData(document.querySelector('#settingsForm'))).filter(([key]) => key !== 'return_tab'))");
+    const rowHidden = key => run(`document.querySelector('[name=${key}]').closest('[data-context-row]').hidden`);
+    const fieldVisible = key => run(`document.querySelector('[name=${key}]').getClientRects().length > 0`);
+    assert.equal(await run("document.querySelector('[data-tab=alignment]').hidden"), true, 'ebook-only Alignment tab');
+    assert.equal(await rowHidden('CTC_ENABLED'), true);
+    await run("document.querySelector('[data-tab=sync]').click()");
+    assert.equal(await rowHidden('KINDLE_POLL_WAIT_FOR_SETTLE'), true);
+    await run("document.querySelector('[data-tab=system]').click()");
+    assert.equal(await rowHidden('JOB_MAX_RETRIES'), true);
+    const advanced = "document.querySelector('[name=JOB_MAX_RETRIES]').closest('.settings-section').querySelector('.context-advanced-toggle')";
+    await run(advanced + ".click()");
+    assert.equal(await fieldVisible('JOB_MAX_RETRIES'), true);
+    assert.equal(await run(advanced + ".getAttribute('aria-expanded')"), 'true');
+    await run(advanced + ".click()");
+    assert.equal(await rowHidden('JOB_MAX_RETRIES'), true);
+    // Local search can reach a hidden field by its canonical setting key.
+    await run("document.getElementById('settings_search').value='CTC_MODEL'; document.getElementById('settings_search').dispatchEvent(new Event('input',{bubbles:true}))");
+    assert.equal(await fieldVisible('CTC_MODEL'), true);
+    await run("document.querySelector('[name=SYNC_PERIOD_MINS]').value='17'; document.getElementById('settings_search').value=''; document.getElementById('settings_search').dispatchEvent(new Event('input',{bubbles:true}))");
+    assert.equal(await rowHidden('CTC_MODEL'), true);
+    assert.equal(await run("document.querySelector('[name=SYNC_PERIOD_MINS]').value"), '17');
+    await run("document.querySelector('[name=SYNC_PERIOD_MINS]').value='5'; showSettingsTab('add_service')");
+    assert.equal(await run("JSON.stringify(Array.from(new FormData(document.querySelector('#settingsForm'))).filter(([key]) => key !== 'return_tab'))"), initialForm);
     const tabs = await run("Array.from(document.querySelectorAll('[data-gallery-tab]'), e => e.dataset.galleryTab)");
     assert.equal(tabs.length, 14);
     for (const tab of tabs) {
@@ -75,12 +97,27 @@ async function main() {
     assert.equal(await run("JSON.stringify(Array.from(new FormData(document.querySelector('#settingsForm'))).filter(([key]) => key !== 'return_tab'))"), initialForm);
     await run("document.getElementById('settings-show-all').click()");
     assert.equal(await visibleCount(), 14);
+    assert.equal(await run("document.querySelector('[data-tab=alignment]').hidden"), false);
+    assert.equal(await rowHidden('CTC_ENABLED'), false);
+    assert.equal(await rowHidden('JOB_MAX_RETRIES'), false);
     const origin = await run("performance.timeOrigin");
     await call('Page.reload');
     await until(() => run("document.readyState === 'complete' && performance.timeOrigin !== " + origin + " && !!document.querySelector('.next-connection-test')"));
     assert.equal(await visibleCount(), 0);
     assert.equal(await active(), 'add_service');
+    assert.equal(await run("document.querySelector('[data-tab=alignment]').hidden"), true);
     // Exercise the global settings search, which indexes hidden form fields.
+    await run("document.getElementById('bb-search-open').click(); document.getElementById('bb-search-input').value='KINDLE_POLL_SECONDS'; document.getElementById('bb-search-input').dispatchEvent(new Event('input', {bubbles:true}))");
+    await until(() => run("Array.from(document.querySelectorAll('#bb-search-results button')).some(e => e.textContent.includes('KINDLE_POLL_SECONDS'))"));
+    await run("Array.from(document.querySelectorAll('#bb-search-results button')).find(e => e.textContent.includes('KINDLE_POLL_SECONDS')).click()");
+    await until(() => run("document.activeElement.name === 'KINDLE_POLL_SECONDS'"));
+    assert.equal(await fieldVisible('KINDLE_POLL_SECONDS'), true);
+    await run("location.hash='WHISPER_CPP_TIMEOUT'");
+    await until(() => run("document.activeElement.name === 'WHISPER_CPP_TIMEOUT'"));
+    assert.equal(await fieldVisible('WHISPER_CPP_TIMEOUT'), true);
+    await run("showSettingsTab('sync')");
+    assert.equal(await rowHidden('WHISPER_CPP_TIMEOUT'), true);
+    assert.equal(await rowHidden('KINDLE_POLL_SECONDS'), true);
     await run("document.getElementById('bb-search-open').click(); const input = document.getElementById('bb-search-input'); input.value='BOOKORBIT_SERVER'; input.dispatchEvent(new Event('input', {bubbles:true}))");
     await until(() => run("Array.from(document.querySelectorAll('#bb-search-results button')).some(e => e.textContent.includes('BOOKORBIT_SERVER'))"));
     await run("Array.from(document.querySelectorAll('#bb-search-results button')).find(e => e.textContent.includes('BOOKORBIT_SERVER')).click()");
@@ -99,9 +136,21 @@ async function main() {
     await run("document.querySelector('[data-gallery-tab=fable]').click()");
     assert.equal(await run("document.activeElement.closest('[data-service-page]')?.dataset.servicePage"), 'fable');
     await call('Emulation.setDeviceMetricsOverride', {width: 1280, height: 900, deviceScaleFactor: 1, mobile: false});
+    await call('Page.navigate', {url: base + '/settings?audio=1'});
+    await until(() => run("location.search === '?audio=1' && document.readyState === 'complete' && !!document.querySelector('.next-connection-test')"));
+    assert.equal(await run("document.querySelector('[data-tab=alignment]').hidden"), false);
+    await run("document.querySelector('[data-tab=alignment]').click()");
+    assert.equal(await fieldVisible('CTC_ENABLED'), true);
     await call('Page.navigate', {url: base + '/settings?canonical=1'});
     await until(() => run("location.search === '?canonical=1' && document.readyState === 'complete' && !!document.querySelector('.next-connection-test')"));
     assert.equal(await visibleCount(), 0);
+    assert.equal(await rowHidden('KINDLE_POLL_SECONDS'), false, 'saved nondefault tuning stays visible');
+    assert.equal(await rowHidden('WHISPER_CPP_TIMEOUT'), false, 'saved nondefault contextual field stays visible');
+    await run("document.querySelector('[data-tab=alignment]').click()");
+    assert.equal(await fieldVisible('WHISPER_CPP_TIMEOUT'), true, 'saved provider tuning is actually visible');
+    await run("document.getElementById('changed_only').click()");
+    assert.equal(await fieldVisible('KINDLE_POLL_SECONDS'), true);
+    await run("document.getElementById('changed_only').click()");
     await run("document.querySelector('[data-tab=system]').click(); document.querySelector('[name=JOB_MAX_RETRIES]').value='4'");
     // Return the actual successful browser controls to the Flask test client.
     console.log(await run("JSON.stringify(Array.from(new FormData(document.querySelector('#settingsForm'))))"));

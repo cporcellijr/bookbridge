@@ -1066,6 +1066,18 @@ class BooksMixin:
                 "kosync_documents": int(kosync_links or 0),
             }
 
+    def has_audio_books(self, user_id: int | None = None) -> bool:
+        """Whether the catalog (or the reader's claimed books) contains audio."""
+        with self.get_session() as session:
+            query = session.query(Book.abs_id).filter(
+                (Book.sync_mode != "ebook_only") | Book.sync_mode.is_(None)
+            )
+            if user_id is not None:
+                query = query.join(UserBook, UserBook.abs_id == Book.abs_id).filter(
+                    UserBook.user_id == user_id
+                )
+            return session.query(query.exists()).scalar() is True
+
     def get_books_by_status(self, status: str, user_id: int = None) -> List[Book]:
         """Get books by status. When user_id is given, scope to the books that
         user has matched/claimed (shared catalog, per-user links)."""

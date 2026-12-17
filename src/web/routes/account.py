@@ -322,6 +322,8 @@ def account_integrations():
     context = {}
     if template == 'next/account_integrations.html':
         from src.web.service_visibility import all_services_visible, reader_service_visibility
+        from src.web.setting_context import setting_context
+        context['setting_context'] = {}
         try:
             rows = reader_service_visibility(
                 web.database_service, user.id, inherit_global=allow_master_fallback)
@@ -333,6 +335,15 @@ def account_integrations():
             rows = [row for row in all_services_visible()
                     if not _server_off(_SERVICES[row['key']])
                     and (row['key'] != 'kindle' or kindle_client.AMAZON_ACCESS_ENABLED)]
+        else:
+            try:
+                context['setting_context'] = setting_context(
+                    creds, rows, web.database_service.has_audio_books(user.id),
+                    reader=True, validation_error=bool(error),
+                    inherited_values=master if allow_master_fallback else None)
+            except Exception:
+                web.logger.warning("Could not determine integration setting context; showing all settings",
+                                   exc_info=True)
         context['service_visibility'] = {row['name']: row for row in rows}
     return web.render_template(
         template,
