@@ -280,14 +280,17 @@ def test_abs_cycle_does_not_refetch_an_item_the_reader_already_has(env):
     env.abs.get_item_details.assert_not_called()
 
 
-def test_bookorbit_empty_shared_pool_searches_by_title(orbit, caplog):
+@pytest.mark.parametrize("shared_pool", [[], [{"title": "Unrelated ebook"}]])
+def test_bookorbit_empty_shared_pool_searches_by_title(orbit, caplog, shared_pool):
     """Live 12-16: BookOrbit's ebook list has no file names, so the shared pool was always
     empty and every pass logged 'ebook candidate pool is empty; deferring' and linked nothing."""
-    orbit.scanner._build_ebook_candidate_pool.return_value = []
+    orbit.scanner._build_ebook_candidate_pool.return_value = shared_pool
     orbit.scanner._prepare_candidate_pool.side_effect = lambda found: found
     orbit.scanner.get_searchable_ebooks.side_effect = (
-        lambda term: [{"title": "B ebook"}] if term == "B" else [])
-    orbit.scanner._scan_single_audiobook.return_value = {"matches": [{"filename": "b.epub"}]}
+        lambda term, **kwargs: [{"title": "B ebook"}] if term == "B" else [])
+    orbit.scanner._scan_single_audiobook.side_effect = (
+        lambda ab, pool: {"matches": [{"filename": "b.epub"}]}
+        if {"title": "B ebook"} in pool else None)
     orbit.client.list_continue_listening_books.return_value = [
         {"id": 5114, "title": "A", "language": "", "editionEbookIds": []},
         {"id": 5115, "title": "B", "language": "", "editionEbookIds": []}]
@@ -301,13 +304,15 @@ def test_bookorbit_empty_shared_pool_searches_by_title(orbit, caplog):
     assert orbit.scanner._scan_single_audiobook.call_args.args[1] == [{"title": "B ebook"}]
 
 
-def test_bookorbit_failed_title_search_defers_without_mapping_or_throttle(orbit):
-    orbit.scanner._build_ebook_candidate_pool.return_value = []
+@pytest.mark.parametrize("shared_pool", [[], [{"title": "Unrelated ebook"}]])
+def test_bookorbit_failed_title_search_defers_without_mapping_or_throttle(orbit, shared_pool):
+    orbit.scanner._build_ebook_candidate_pool.return_value = shared_pool
     orbit.scanner.get_searchable_ebooks.side_effect = RuntimeError("search down")
     assert _run(orbit) == 0
     assert orbit.db.get_book(f"bookorbit:{ORBIT_ID}") is None
     assert orbit.db.get_shelf_watch_scan("bookorbit:audio-autolink:5114", user_id=orbit.user.id) is None
-    orbit.scanner._scan_single_audiobook.assert_not_called()
+    if not shared_pool:
+        orbit.scanner._scan_single_audiobook.assert_not_called()
 
 
 def test_bookorbit_audiobook_without_a_title_defers_without_scan_or_mapping(orbit):
@@ -435,3 +440,333 @@ def test_bookorbit_left_for_discover_does_not_match_trackers(orbit):
     orbit.scanner._scan_single_audiobook.return_value = {"matches": [{"filename": "a.epub"}]}
     assert _run(orbit) == 0
     orbit.mapping._automatch_progress_trackers.assert_not_called()
+
+
+def test_shared_bookorbit_removal_uses_readers_audio_id(env):
+    from src.db.models import State
+    from src.services.book_mapping_service import BookMappingService
+    from src.web import book_access
+
+    env.as_user(env.alice)
+    book = BookMappingService.auto_link_audio(
+        env.db, user_id=env.alice.id, audio_source="BookOrbit",
+        audio_source_id="111", title="Shared audiobook",
+    )
+    env.db.set_user_bookorbit_link(env.bob.id, book.abs_id, audio_id="222")
+    env.db.link_user_book(env.bob.id, book.abs_id)
+    env.db.record_audio_autolink_removal(env.alice.id, "BookOrbit", "111", 0.20)
+    env.db.save_state(State(abs_id=book.abs_id, client_name="bookorbitaudio",
+                            user_id=env.bob.id, percentage=0.42))
+    web = SimpleNamespace(database_service=env.db, manager=MagicMock(),
+                          cleanup_mapping_resources=MagicMock())
+    env.as_user(env.bob, AUDIO_AUTOLINK_ENABLED="on")
+    with patch.object(book_access, "_web_server", return_value=web):
+        book_access._delete_or_unlink_book(env.bob, book.abs_id, book)
+
+    marker = env.db.get_audio_autolink_removal(env.bob.id, "BookOrbit", "222")
+    assert marker is not None
+    assert marker.progress_fraction_at_removal == pytest.approx(0.42)
+    assert env.db.get_audio_autolink_removal(env.bob.id, "BookOrbit", "111") is None
+    assert not env.db.audio_autolink_allowed(env.bob.id, "BookOrbit", "222", 0.429)
+    assert env.db.audio_autolink_allowed(env.bob.id, "BookOrbit", "222", 0.43)
+    assert env.db.is_user_linked(env.alice.id, book.abs_id)
+    assert not env.db.is_user_linked(env.bob.id, book.abs_id)
+    assert env.db.get_audio_autolink_removal(env.alice.id, "BookOrbit", "111") is not None
+
+    client = MagicMock()
+    client.is_configured.return_value = True
+    client.discovery_library_ids.return_value = set()
+    client.list_continue_listening_books.return_value = [
+        {"id": 222, "title": "Shared audiobook", "editionEbookIds": []},
+    ]
+    scanner = MagicMock()
+    scanner._build_ebook_candidate_pool.return_value = []
+    scanner.get_searchable_ebooks.return_value = []
+    scanner._prepare_candidate_pool.return_value = []
+    watch = ShelfWatchService(booklore_client=client, database_service=env.db,
+                              book_mapping_service=MagicMock(),
+                              suggestions_service_factory=lambda: scanner,
+                              source_name="BookOrbit", env_prefix="BOOKORBIT")
+    client.get_audiobook_progress.return_value = {"pct": 0.429}
+    assert watch._process_listening_watch(user_id=env.bob.id, active_client=client) == 0
+    assert env.db.get_book("bookorbit:222") is None
+    client.get_audiobook_progress.return_value = {"pct": 0.43}
+    assert watch._process_listening_watch(user_id=env.bob.id, active_client=client) == 1
+    assert env.db.is_user_linked(env.bob.id, book.abs_id)
+    assert env.db.get_book("bookorbit:222") is None
+    assert env.db.get_audio_autolink_removal(env.bob.id, "BookOrbit", "222") is None
+    assert env.db.is_user_linked(env.alice.id, book.abs_id)
+    assert env.db.get_audio_autolink_removal(env.alice.id, "BookOrbit", "111") is not None
+
+
+def test_shared_bookorbit_existing_reader_link_clears_actual_marker(env):
+    from src.services.book_mapping_service import BookMappingService
+
+    env.as_user(env.alice)
+    book = BookMappingService.auto_link_audio(
+        env.db, user_id=env.alice.id, audio_source="BookOrbit",
+        audio_source_id="111", title="Shared audiobook",
+    )
+    env.db.set_user_bookorbit_link(env.bob.id, book.abs_id, audio_id="222")
+    env.db.link_user_book(env.bob.id, book.abs_id)
+    for user, remote_id in [(env.alice, "111"), (env.bob, "111"), (env.bob, "222")]:
+        env.db.record_audio_autolink_removal(user.id, "BookOrbit", remote_id, 0.42)
+    env.db.unlink_user_book(env.bob.id, book.abs_id)
+    env.db.link_user_book(env.bob.id, book.abs_id)
+    assert env.db.get_audio_autolink_removal(env.bob.id, "BookOrbit", "222") is None
+    assert env.db.get_audio_autolink_removal(env.bob.id, "BookOrbit", "111") is not None
+    assert env.db.get_audio_autolink_removal(env.alice.id, "BookOrbit", "111") is not None
+
+
+def test_shared_bookorbit_explicit_remap_clears_only_readers_marker(env):
+    from src.services.book_mapping_service import BookMappingService
+
+    env.as_user(env.alice)
+    book = BookMappingService.auto_link_audio(
+        env.db, user_id=env.alice.id, audio_source="BookOrbit",
+        audio_source_id="111", title="Shared audiobook",
+    )
+    for user, remote_id in [(env.alice, "111"), (env.bob, "111"), (env.bob, "222")]:
+        env.db.record_audio_autolink_removal(user.id, "BookOrbit", remote_id, 0.42)
+    env.as_user(env.bob)
+    env.db.link_user_book(env.bob.id, book.abs_id)
+    env.db.set_user_bookorbit_link(env.bob.id, book.abs_id, audio_id="222")
+    assert env.db.get_audio_autolink_removal(env.bob.id, "BookOrbit", "222") is None
+    assert env.db.get_audio_autolink_removal(env.bob.id, "BookOrbit", "111") is not None
+    assert env.db.get_audio_autolink_removal(env.alice.id, "BookOrbit", "111") is not None
+
+
+def test_unclaimed_bookorbit_metadata_and_link_do_not_clear_removal(env):
+    from src.services.book_mapping_service import BookMappingService
+
+    env.as_user(env.alice)
+    book = BookMappingService.auto_link_audio(
+        env.db, user_id=env.alice.id, audio_source="BookOrbit",
+        audio_source_id="111", title="Shared audiobook",
+    )
+    env.db.set_user_bookorbit_link(env.bob.id, book.abs_id, audio_id="222")
+    env.db.record_audio_autolink_removal(env.bob.id, "BookOrbit", "222", 0.42)
+    env.as_user(env.bob)
+    env.db.save_book(book)
+    env.db.set_user_bookorbit_link(env.bob.id, book.abs_id, audio_id="222")
+    assert env.db.get_audio_autolink_removal(env.bob.id, "BookOrbit", "222") is not None
+    env.db.link_user_book(env.bob.id, book.abs_id)
+    assert env.db.get_audio_autolink_removal(env.bob.id, "BookOrbit", "222") is None
+
+
+def test_bookorbit_normalized_targeted_search_finds_ebook(orbit):
+    orbit.client.list_continue_listening_books.return_value = [
+        {"id": 5114, "title": "Audio Title (Unabridged)", "editionEbookIds": []}]
+    orbit.scanner._build_ebook_candidate_pool.return_value = []
+    orbit.scanner.get_searchable_ebooks.side_effect = lambda title, **kwargs: (
+        [{"title": "Audio Title"}] if title == "Audio Title" else []
+    )
+    orbit.scanner._prepare_candidate_pool.side_effect = lambda candidates: candidates
+    orbit.scanner._scan_single_audiobook.return_value = {"matches": [{"title": "Audio Title"}]}
+    assert _run(orbit) == 0
+    assert orbit.db.get_book(f"bookorbit:{ORBIT_ID}") is None
+    assert orbit.scanner.get_searchable_ebooks.call_args_list[-1].args == ("Audio Title",)
+
+
+def test_bookorbit_reader_specific_audio_already_claimed_skips_scan(orbit):
+    from src.services.book_mapping_service import BookMappingService
+
+    other = orbit.db.create_user("other", "pw", role="user")
+    book = BookMappingService.auto_link_audio(
+        orbit.db, user_id=other.id, audio_source="BookOrbit",
+        audio_source_id="111", title="Shared audiobook",
+    )
+    orbit.db.set_user_bookorbit_link(orbit.user.id, book.abs_id, audio_id=ORBIT_ID)
+    orbit.db.link_user_book(orbit.user.id, book.abs_id)
+    assert _run(orbit) == 0
+    orbit.client.get_audiobook_progress.assert_not_called()
+    orbit.scanner._build_ebook_candidate_pool.assert_not_called()
+    assert orbit.db.get_book(f"bookorbit:{ORBIT_ID}") is None
+
+
+def test_bookorbit_bridge_collision_preserves_readers_explicit_audio(orbit):
+    from src.services.book_mapping_service import BookMappingService
+
+    other = orbit.db.create_user("other", "pw", role="user")
+    book = BookMappingService.auto_link_audio(
+        orbit.db, user_id=other.id, audio_source="BookOrbit",
+        audio_source_id="111", title="Shared audiobook",
+    )
+    orbit.db.set_user_bookorbit_link(orbit.user.id, book.abs_id, audio_id="222")
+    orbit.db.link_user_book(orbit.user.id, book.abs_id)
+    orbit.client.list_continue_listening_books.return_value = [
+        {"id": 111, "title": "Shared audiobook", "editionEbookIds": []}]
+    assert BookMappingService.auto_link_audio(
+        orbit.db, user_id=orbit.user.id, audio_source="BookOrbit",
+        audio_source_id="111", title="Shared audiobook",
+    ) is None
+    assert _run(orbit) == 0
+    assert _run(orbit) == 0
+    assert orbit.db.get_user_bookorbit_link(orbit.user.id, book.abs_id)["audio_id"] == "222"
+    orbit.mapping._automatch_progress_trackers.assert_not_called()
+
+
+def test_bookorbit_lookup_prefers_claimed_exact_identity(orbit):
+    from src.services.book_mapping_service import BookMappingService
+
+    other = orbit.db.create_user("other", "pw", role="user")
+    stale = BookMappingService.auto_link_audio(
+        orbit.db, user_id=other.id, audio_source="BookOrbit",
+        audio_source_id="111", title="Shared audiobook",
+    )
+    orbit.db.set_user_bookorbit_link(orbit.user.id, stale.abs_id, audio_id="222")
+    claimed = BookMappingService.auto_link_audio(
+        orbit.db, user_id=orbit.user.id, audio_source="BookOrbit",
+        audio_source_id="333", title="Other mapping",
+    )
+    orbit.db.set_user_bookorbit_link(orbit.user.id, claimed.abs_id, audio_id="222")
+    assert orbit.db.find_book_by_reader_bookorbit_audio_id(orbit.user.id, "222").abs_id == claimed.abs_id
+
+
+def test_bookorbit_lookup_recognizes_legacy_bridge_key_only(orbit):
+    from src.services.book_mapping_service import BookMappingService
+
+    book = BookMappingService.auto_link_audio(
+        orbit.db, user_id=orbit.user.id, audio_source="BookOrbit",
+        audio_source_id="111", title="Legacy audiobook",
+    )
+    orbit.db.delete_user_bookorbit_link(orbit.user.id, book.abs_id)
+    book.audio_source = None
+    book.audio_source_id = None
+    book.audio_provider_book_id = None
+    orbit.db.save_book(book)
+    assert orbit.db.find_book_by_reader_bookorbit_audio_id(orbit.user.id, "111").abs_id == book.abs_id
+
+
+@pytest.mark.parametrize("case", [
+    "http_failure", "capped", "malformed", "unknown_library", "missing_files",
+    "outside_library", "unsupported_format", "empty", "match",
+])
+def test_bookorbit_autolink_uses_strict_scoped_provider_search(orbit, tmp_path, case):
+    """Exercise the real catalog adapter and BookOrbit HTTP response handling."""
+    import logging
+    from src.api.bookorbit_client import BookOrbitClient
+    from src.utils.ebook_utils import is_linkable_ebook_filename
+    from src.web import suggestions_ebook_catalog as catalog
+
+    provider = BookOrbitClient(credentials={
+        "BOOKORBIT_LIBRARY_ID": "1", "__allow_global_fallback__": False,
+    })
+    provider.is_configured = MagicMock(return_value=True)
+    provider.get_all_books = MagicMock(side_effect=AssertionError("targeted search must not load the full catalog"))
+    hit = {"id": 12, "title": "Audio Title", "authors": ["A. Writer"],
+           "libraryId": 1, "formats": ["epub"]}
+    detail = dict(hit, files=[{"id": 120, "format": "epub", "role": "primary",
+                              "filename": "Audio Title.epub"}])
+
+    hits = [hit]
+    if case == "capped":
+        hits = [dict(hit, id=i) for i in range(1, 21)]
+    elif case == "malformed":
+        hits = {"unexpected": []}
+    elif case == "unknown_library":
+        hit.pop("libraryId")
+        detail.pop("libraryId")
+    elif case == "missing_files":
+        detail["files"] = []
+    elif case == "outside_library":
+        hit["libraryId"] = 2
+    elif case == "unsupported_format":
+        hit["formats"] = ["pdf"]
+    elif case == "empty":
+        hits = []
+
+    def request(method, endpoint, *args, **kwargs):
+        assert method == "GET"
+        if endpoint.startswith("/api/v1/books/search?"):
+            return MagicMock(status_code=503 if case == "http_failure" else 200,
+                             json=MagicMock(return_value=hits))
+        assert endpoint == "/api/v1/books/12"
+        return MagicMock(status_code=200, json=MagicMock(return_value=detail))
+
+    provider._make_request = MagicMock(side_effect=request)
+    off = MagicMock(is_configured=MagicMock(return_value=False))
+    bundle = SimpleNamespace(bookorbit_client=provider, booklore_client=off,
+                             bookfusion_client=off, kavita_client=off, abs_client=off,
+                             library_service=None)
+    web = SimpleNamespace(
+        _scan_user_clients=MagicMock(return_value=bundle),
+        acting_user_is_regular=MagicMock(return_value=True), database_service=orbit.db,
+        EBOOK_DIR=tmp_path / "absent", Path=Path, EbookResult=SimpleNamespace,
+        is_linkable_ebook_filename=is_linkable_ebook_filename,
+        _series_from_library_detail=lambda _: (None, None), _ebook_edition_label=lambda _: "",
+        logger=logging.getLogger(__name__),
+    )
+    orbit.scanner.get_searchable_ebooks.side_effect = catalog.get_searchable_ebooks
+    orbit.scanner._prepare_candidate_pool.side_effect = lambda found: found
+    orbit.scanner._scan_single_audiobook.side_effect = lambda audio, pool: (
+        {"matches": [{"filename": "Audio Title.epub"}]}
+        if any(getattr(ebook, "name", None) == "Audio Title.epub" for ebook in pool) else None
+    )
+    with patch.object(catalog, "_web_server", return_value=web):
+        result = _run(orbit)
+    scan = orbit.db.get_shelf_watch_scan("bookorbit:audio-autolink:5114", user_id=orbit.user.id)
+    if case in {"empty", "outside_library", "unsupported_format"}:
+        assert result == 1
+        assert orbit.db.get_book("bookorbit:5114").sync_mode == "audiobook_only"
+        assert provider._make_request.call_count == 1
+    else:
+        assert result == 0
+        assert orbit.db.get_book("bookorbit:5114") is None
+        assert (scan is not None) == (case == "match")
+        orbit.mapping._automatch_progress_trackers.assert_not_called()
+    provider.get_all_books.assert_not_called()
+    orbit.scanner.get_searchable_ebooks.assert_called_once_with("Audio Title", strict=True)
+
+
+def test_bookorbit_autolink_bulk_pool_never_hydrates_filename_misses(tmp_path):
+    """The admin's local title index must not trigger one remote request per ebook."""
+    import logging
+    from src.utils.ebook_utils import is_linkable_ebook_filename
+    from src.web import suggestions_ebook_catalog as catalog
+
+    client = MagicMock(is_configured=MagicMock(return_value=True))
+    client.get_all_ebooks.return_value = [
+        {"id": i, "title": f"Book {i}", "fileName": None} for i in range(100)
+    ]
+    off = MagicMock(is_configured=MagicMock(return_value=False))
+    bundle = SimpleNamespace(bookorbit_client=client, booklore_client=off,
+                             bookfusion_client=off, kavita_client=off, abs_client=off,
+                             library_service=None)
+    web = SimpleNamespace(_scan_user_clients=lambda: bundle, acting_user_is_regular=lambda _: False,
+                          database_service=None, EBOOK_DIR=tmp_path, Path=Path,
+                          is_linkable_ebook_filename=is_linkable_ebook_filename,
+                          LINKABLE_EBOOK_EXTENSIONS={".epub", ".cbz"},
+                          logger=logging.getLogger(__name__))
+    with patch.object(catalog, "_web_server", return_value=web):
+        assert catalog.get_searchable_ebooks("", bookorbit_bulk_enrich=False) == []
+    client.get_all_ebooks.assert_called_once()
+    client._enrich_ebook.assert_not_called()
+
+
+@pytest.mark.parametrize("status,payload,headers", [
+    (503, [], {}),
+    (200, {"unexpected": []}, {}),
+    (200, {"books": [{}]}, {}),
+    (200, [{"id": 1}, {"id": 2}], {}),
+    (200, [{"id": 1}], {"Total-Count": "3"}),
+])
+def test_bookfusion_strict_ebook_lookup_rejects_incomplete_results(status, payload, headers):
+    from src.api.bookfusion_client import BookFusionClient
+
+    client = BookFusionClient()
+    client._make_request = MagicMock(return_value=MagicMock(
+        status_code=status, json=MagicMock(return_value=payload), headers=headers,
+    ))
+    with pytest.raises(RuntimeError):
+        client.search_books(query="Audio Title", per_page=2, strict=True)
+
+
+def test_bookfusion_strict_ebook_lookup_accepts_complete_empty_response():
+    from src.api.bookfusion_client import BookFusionClient
+
+    client = BookFusionClient()
+    client._make_request = MagicMock(return_value=MagicMock(
+        status_code=200, json=MagicMock(return_value={"books": []}), headers={},
+    ))
+    assert client.search_books(query="Audio Title", strict=True) == []

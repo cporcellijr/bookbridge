@@ -540,6 +540,8 @@ class BookMappingService:
         bridge_key = audio_source_id if audio_source == "ABS" else f"{audio_source.lower()}:{audio_source_id}"
         existing = (database_service.get_book(bridge_key)
                     or database_service.get_book_by_audio_source(audio_source, audio_source_id))
+        if audio_source == "BookOrbit":
+            existing = database_service.find_book_by_reader_bookorbit_audio_id(user_id, audio_source_id)
         if existing is not None and database_service.is_user_linked(user_id, existing.abs_id):
             return existing
         if existing is None:
@@ -553,7 +555,13 @@ class BookMappingService:
                 audio_duration=audio_duration, audio_provider_file_id=audio_provider_file_id,
                 user_id=user_id, create_only=True,
             )
-            existing = saved or database_service.get_book(bridge_key)
+            if saved is None:
+                existing = (database_service.find_book_by_reader_bookorbit_audio_id(user_id, audio_source_id)
+                            if audio_source == "BookOrbit" else database_service.get_book(bridge_key))
+                if existing is not None and database_service.is_user_linked(user_id, existing.abs_id):
+                    return None
+            else:
+                existing = saved
             if existing is None:
                 return None
         if audio_source == "BookOrbit":

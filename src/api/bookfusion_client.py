@@ -170,7 +170,8 @@ class BookFusionClient:
             return None
         return resp.content
 
-    def search_books(self, page: int = 1, per_page: int = 100, **filters) -> Optional[list[dict]]:
+    def search_books(self, page: int = 1, per_page: int = 100, *, strict: bool = False, **filters: object) -> Optional[list[dict]]:
+        """Search the reader's library; strict callers require a complete result."""
         payload = {"page": int(page), "per_page": int(per_page), "sort": filters.pop("sort", "added_at-desc")}
         payload.update({k: v for k, v in filters.items() if v not in (None, "")})
         resp = self._make_request("POST", "/api/user/books/search", json_data=payload)
@@ -180,8 +181,21 @@ class BookFusionClient:
                 getattr(resp, "status_code", "no-response"),
                 getattr(resp, "text", "")[:200] if resp is not None else "",
             )
+            if strict:
+                raise RuntimeError("BookFusion ebook search failed")
             return None
         data = self._json(resp)
+        if strict:
+            if isinstance(data, dict):
+                data = next((data[key] for key in ("books", "items", "data") if key in data), None)
+            if not isinstance(data, list) or any(
+                not isinstance(book, dict) or not (book.get("id") or book.get("book_id")) for book in data
+            ):
+                raise RuntimeError("BookFusion ebook search returned an invalid response")
+            total = resp.headers.get("Total-Count")
+            if len(data) >= per_page or (total is not None and int(total) > len(data)):
+                raise RuntimeError("BookFusion ebook search may be incomplete")
+            return data
         if isinstance(data, list):
             return [b for b in data if isinstance(b, dict)]
         if isinstance(data, dict):

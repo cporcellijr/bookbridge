@@ -384,8 +384,7 @@ class ShelfWatchService:
         if user_id is None:
             return 0, candidate_pool
         title = audio.get('title') or ''
-        existing = (self.database_service.get_book(f"bookorbit:{audio_id}")
-                    or self.database_service.get_book_by_audio_source("BookOrbit", audio_id))
+        existing = self.database_service.find_book_by_reader_bookorbit_audio_id(user_id, audio_id)
         if existing is not None and self.database_service.is_user_linked(user_id, existing.abs_id):
             return 0, candidate_pool
         throttle_key = f"audio-autolink:{audio_id}"
@@ -409,24 +408,32 @@ class ShelfWatchService:
                 return 0, candidate_pool
             service = self._get_suggestions_service()
             if candidate_pool is None:
-                candidate_pool = service._build_ebook_candidate_pool()
-            pool = candidate_pool
-            if not pool:
-                # BookOrbit's ebook list has no file names, so the shared pool is empty; search by title.
-                # shortcut: provider errors swallowed inside get_searchable_ebooks look like no ebook; surface them if audio-only links show up wrongly.
+                candidate_pool = service._build_ebook_candidate_pool(bookorbit_bulk_enrich=False)
+            cached = client.get_book_by_id(audio_id, allow_refresh=False) or {}
+            candidate_audio = {
+                'audio_source': 'BookOrbit', 'audio_source_id': audio_id, 'audio_title': title,
+                'audio_author': audio.get('author') or cached.get('authors') or '',
+                'language': audio.get('language') or '',
+            }
+            scan = service._scan_single_audiobook(candidate_audio, candidate_pool) if candidate_pool else None
+            if not (scan or {}).get('matches'):
+                # A shared pool is useful for positive matches, never proof that
+                # the reader has no ebook. Verify with targeted provider searches.
                 try:
-                    pool = service._prepare_candidate_pool(service.get_searchable_ebooks(title))
+                    pool = service._prepare_candidate_pool(
+                        service.get_searchable_ebooks(title, strict=True),
+                    )
+                    scan = service._scan_single_audiobook(candidate_audio, pool) if pool else None
+                    from src.services.suggestions_service import SuggestionsService
+                    normalized = SuggestionsService._normalize_title_for_match(title, strip_volume=False)
+                    if not (scan or {}).get('matches') and normalized and normalized != title:
+                        pool = service._prepare_candidate_pool(
+                            service.get_searchable_ebooks(normalized, strict=True),
+                        )
+                        scan = service._scan_single_audiobook(candidate_audio, pool) if pool else None
                 except Exception:
                     logger.warning("Audio auto-link: ebook search failed for '%s'; deferring", title, exc_info=True)
                     return 0, candidate_pool
-            cached = client.get_book_by_id(audio_id, allow_refresh=False) or {}
-            scan = service._scan_single_audiobook(
-                {'audio_source': 'BookOrbit', 'audio_source_id': audio_id, 'audio_title': title,
-                 'audio_author': audio.get('author') or cached.get('authors') or '',
-                 'language': audio.get('language') or ''},
-                pool,
-            ) if pool else None
-            # The scanner returns None when nothing matched; a failed search or a missing title deferred above.
             if (scan or {}).get('matches'):
                 logger.info(
                     "🎧 Audio auto-link: '%s' (bookorbit:%s) has an ebook candidate; left for Discover",

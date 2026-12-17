@@ -5,7 +5,7 @@ import math
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Session
 
-from src.db.models import AudioAutolinkRemoval, Book
+from src.db.models import AudioAutolinkRemoval, Book, UserBook
 from src.utils.time_utils import utcnow
 
 
@@ -61,12 +61,18 @@ class AudioAutolinkMixin:
     def _clear_mapped_audio_removal_in_session(
         self, session: Session, user_id: int, book: Book,
     ) -> None:
+        if user_id is None or not session.query(UserBook).filter_by(
+            user_id=user_id, abs_id=book.abs_id,
+        ).first():
+            return
         source = book.audio_source
         source_id = book.audio_source_id
         if not source and book.sync_mode != "ebook_only" and not book.abs_id.startswith("ebook-"):
             source, source_id = "ABS", book.abs_id
         if source == "ABS" and not source_id:
             source_id = book.abs_id
+        if source == "BookOrbit":
+            source_id = self._resolve_bookorbit_audio_id_in_session(session, user_id, book)
         if source in ("ABS", "BookOrbit"):
             self._clear_audio_autolink_removal_in_session(session, user_id, source, source_id)
 

@@ -888,12 +888,33 @@ class BookOrbitClient:
         if fuzzy and not strict:
             hits = self._with_catalog_hits(hits, search_term, "ebook", limit, ids)
         for hit in hits:
+            if strict and (not isinstance(hit, dict) or not isinstance(hit.get("formats"), list)):
+                raise RuntimeError("BookOrbit ebook search returned an invalid hit")
             if not isinstance(hit, dict) or not self._hit_is_ebook(hit):
                 continue
-            if ids and hit.get("libraryId") is not None and not self._discovery_library_allows(hit, ids):
+            if strict and include_files and not any(
+                str(fmt).lower() in {"epub", "kepub", "cbz"} for fmt in hit["formats"]
+            ):
                 continue
+            if ids and hit.get("libraryId") is not None:
+                library = str(hit["libraryId"])
+                if strict and not (library.isascii() and library.isdecimal() and library.lstrip("0")):
+                    raise RuntimeError("BookOrbit ebook search library could not be verified")
+                if not self._discovery_library_allows(hit, ids):
+                    continue
+            detail = None
+            if strict:
+                if not hit.get("id"):
+                    raise RuntimeError("BookOrbit ebook search result has no ID")
+                detail = self.get_book_detail(hit.get("id"), strict=True)
+                if not detail or (detail.get("id") is not None and str(detail["id"]) != str(hit.get("id"))):
+                    raise RuntimeError("BookOrbit ebook search result could not be verified")
+                if ids and hit.get("libraryId") is None:
+                    library = str(detail.get("libraryId") or "")
+                    if not (library.isascii() and library.isdecimal() and library.lstrip("0")):
+                        raise RuntimeError("BookOrbit ebook search library could not be verified")
             if ids and hit.get("libraryId") is None and not self._discovery_library_allows(
-                    hit, ids, self.get_book_detail(hit.get("id"))):
+                    hit, ids, detail if strict else self.get_book_detail(hit.get("id"))):
                 continue
             enriched = self._enrich_ebook(
                 hit.get("id"),
@@ -907,7 +928,10 @@ class BookOrbitClient:
             if enriched:
                 if include_files:
                     from src.utils.provider_ebook_files import ebook_files
-                    for file in ebook_files(self.get_book_detail(hit.get("id")), "BookOrbit"):
+                    files = ebook_files(detail if strict else self.get_book_detail(hit.get("id")), "BookOrbit")
+                    if strict and not files:
+                        raise RuntimeError("BookOrbit ebook search files could not be verified")
+                    for file in files:
                         out.append(dict(enriched, fileName=file["filename"],
                                         sourceFileId=file["id"], ebookFileId=file["id"], primaryEbook=file["primary"]))
                 else:

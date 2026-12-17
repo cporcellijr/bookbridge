@@ -204,12 +204,13 @@ class SuggestionsService:
         """Best fuzzy score between complete authors, excluding non-author credits."""
         return cls._score_author_names(cls._author_names(author), cls._author_names(candidate_author))
 
-    def _build_ebook_candidate_pool(self) -> List[dict]:
+    def _build_ebook_candidate_pool(self, *, bookorbit_bulk_enrich: bool = True) -> List[dict]:
         """
         Build searchable ebook candidates once per scan to avoid per-book provider calls.
         """
         try:
-            candidates = self.get_searchable_ebooks('')
+            candidates = (self.get_searchable_ebooks('') if bookorbit_bulk_enrich
+                          else self.get_searchable_ebooks('', bookorbit_bulk_enrich=False))
         except Exception as e:
             self.logger.warning(f"Suggestion scan failed to load candidate ebook pool: {e}")
             return []

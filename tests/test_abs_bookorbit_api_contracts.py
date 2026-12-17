@@ -389,3 +389,23 @@ def test_bookorbit_download_book_handles_mid_stream_error_and_closes_non_200():
     client._make_request = MagicMock(return_value=non200)
     assert client.download_book(1) is None
     non200.close.assert_called_once()
+
+
+@pytest.mark.parametrize("payload, valid", [
+    ({"unexpected": []}, False),
+    ({"book": [None]}, False),
+    ({"book": None}, False),
+    ({"book": [], "podcast": []}, True),
+    ({"podcast": [{"id": "podcast"}]}, True),
+])
+def test_abs_strict_ebook_search_validates_response(payload, valid):
+    client = _make_abs_client()
+    client.session.get.side_effect = [
+        _Resp({"libraries": [{"id": "library", "mediaType": "book"}]}),
+        _Resp(payload),
+    ]
+    if valid:
+        assert client.search_ebooks("title", strict=True) == []
+    else:
+        with pytest.raises(RuntimeError):
+            client.search_ebooks("title", strict=True)

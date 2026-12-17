@@ -2636,7 +2636,7 @@ class EbookParser:
             logger.error(f"❌ Error resolving XPath '{xpath_str}': {e}", exc_info=True)
             return None
 
-    def resolve_xpath_to_index(self, filename, xpath_str) -> Optional[int]:
+    def resolve_xpath_to_index(self, filename, xpath_str, *, raise_on_error=False) -> Optional[int]:
         """
         Resolve KOReader XPath to canonical global character offset.
         Reuses the same hybrid XPath logic as resolve_xpath().
@@ -2661,6 +2661,8 @@ class EbookParser:
 
             book_path = self.resolve_book_path(filename)
             full_text, spine_map = self.extract_text_and_map(book_path)
+            if raise_on_error and not full_text:
+                raise ValueError("Unable to extract EPUB text")
             if match.group(1) is None:
                 if len(spine_map) != 1:
                     return None
@@ -2867,6 +2869,8 @@ class EbookParser:
 
         except Exception as e:
             logger.error(f"Error resolving XPath->index '{xpath_str}': {e}", exc_info=True)
+            if raise_on_error:
+                raise
             return None
 
     def _parse_cfi_components(self, cfi):

@@ -198,10 +198,13 @@ def get_searchable_ebooks(
     search_term, inventory_candidates=None, source_states=None,
     full_refresh=False, local_metadata=None, abs_catalog=None, fuzzy=False,
     paired_ebooks: PairedEbooks | None = None,
+    *, strict: bool = False, bookorbit_bulk_enrich: bool = True,
 ):
-    """Get ebook candidates, optionally collecting undeduped scan inventory."""
+    """Get ebook candidates; strict targeted searches propagate incomplete reads."""
     web = _web_server()
     discovery = source_states is not None
+    if strict and (not search_term or discovery):
+        raise ValueError("Strict ebook lookup requires a targeted search")
     regular_user = web.acting_user_is_regular(web.database_service)
     exclude_local_files = discovery and _scan_excludes_local_files()
     skip_local = exclude_local_files or regular_user
@@ -256,7 +259,8 @@ def get_searchable_ebooks(
     if booklore_configured:
         try:
             if search_term:
-                books = booklore_client.search_books(search_term)
+                books = (booklore_client.search_books(search_term, strict=True) if strict
+                         else booklore_client.search_books(search_term))
             else:
                 # The ID view supplies every provider book to inverse discovery; the
                 # default filename view below remains the legacy pair-candidate pool.
@@ -335,6 +339,8 @@ def get_searchable_ebooks(
                             ebook_file_id=b.get('ebookFileId'),
                         ))
         except Exception as e:
+            if strict:
+                raise
             if discovery:
                 web._record_suggestions_source_state(
                     source_states, "Grimmory", "ebook", True,
@@ -355,7 +361,8 @@ def get_searchable_ebooks(
     if bookorbit_configured:
         try:
             if search_term:
-                bo_books = bookorbit_client.search_ebooks(search_term, include_files=True, fuzzy=fuzzy)
+                bo_books = (bookorbit_client.search_ebooks(search_term, include_files=True, strict=True)
+                            if strict else bookorbit_client.search_ebooks(search_term, include_files=True, fuzzy=fuzzy))
                 local_index = None
             else:
                 if discovery and full_refresh and "audio" not in source_states.get("BookOrbit", {}).get("roles", {}):
@@ -412,7 +419,7 @@ def get_searchable_ebooks(
                 fname = b.get('fileName') or ''
                 if not fname and local_index is not None:
                     fname = local_index.get(_ebook_title_key(b.get('title'))) or ''
-                if not fname and (discovery or local_index is not None):
+                if not fname and bookorbit_bulk_enrich and (discovery or local_index is not None):
                     # Index miss, or no index for a regular user: ask BookOrbit for this one
                     # file (#586). Interactive picker calls skip it; detail is cached 1h.
                     fname = (bookorbit_client._enrich_ebook(b.get('id'), b) or {}).get('fileName') or ''
@@ -422,7 +429,7 @@ def get_searchable_ebooks(
                     b.get('primaryEbook') is not None
                     and ebook_key("BookOrbit", b.get("id")) in paired_editions
                 )
-                if fname.lower() in found_filenames and not expanded_pair:
+                if fname.lower() in found_filenames and not expanded_pair and not strict:
                     continue
                 found_filenames.add(fname.lower())
                 found_stems.add(web.Path(fname).stem.lower())
@@ -444,6 +451,8 @@ def get_searchable_ebooks(
                     edition_audio_ids=b.get('editionAudioIds'),
                 ))
         except Exception as e:
+            if strict:
+                raise
             if discovery:
                 web._record_suggestions_source_state(
                     source_states, "BookOrbit", "ebook", True,
@@ -464,9 +473,10 @@ def get_searchable_ebooks(
 
     # 1c. BookFusion existing user library links. Search-only because BookFusion
     # does not provide a bridge-side EPUB download in Phase 1/3.
-    if search_term and clients.bookfusion_client.is_configured():
+    if search_term and bookfusion_client and bookfusion_client.is_configured():
         try:
-            bf_books = clients.bookfusion_client.search_books(page=1, per_page=50, query=search_term)
+            bf_books = (clients.bookfusion_client.search_books(page=1, per_page=50, query=search_term, strict=True)
+                        if strict else clients.bookfusion_client.search_books(page=1, per_page=50, query=search_term))
             query_lower = search_term.lower()
             for b in bf_books or []:
                 bf_id = b.get("id") or b.get("book_id")
@@ -488,6 +498,8 @@ def get_searchable_ebooks(
                     source_id=bf_id,
                 ))
         except Exception as e:
+            if strict:
+                raise
             web.logger.warning(f"⚠️ BookFusion search failed: {e}", exc_info=True)
 
     # 1d. Kavita
@@ -501,7 +513,8 @@ def get_searchable_ebooks(
     if kavita_configured:
         try:
             if search_term:
-                kavita_books = kavita_client.search_ebooks(search_term)
+                kavita_books = (kavita_client.search_ebooks(search_term, require_complete=True) if strict
+                                else kavita_client.search_ebooks(search_term))
             elif discovery:
                 kavita_books = kavita_client.get_all_books(
                     force_refresh=full_refresh, require_complete=True,
@@ -534,7 +547,7 @@ def get_searchable_ebooks(
                         ))
                 if not web.is_linkable_ebook_filename(filename):
                     continue
-                if filename.lower() in found_filenames:
+                if filename.lower() in found_filenames and not strict:
                     continue
                 found_filenames.add(filename.lower())
                 found_stems.add(web.Path(filename).stem.lower())
@@ -554,6 +567,8 @@ def get_searchable_ebooks(
                     ebook_file_id=book.get('ebookFileId'),
                 ))
         except Exception as e:
+            if strict:
+                raise
             if discovery:
                 web._record_suggestions_source_state(
                     source_states, "Kavita", "ebook", True,
@@ -573,15 +588,17 @@ def get_searchable_ebooks(
         )
     if search_term:
         try:
-            if abs_client:
-                abs_ebooks = abs_client.search_ebooks(search_term)
+            if abs_client and (not strict or abs_configured):
+                abs_ebooks = (abs_client.search_ebooks(search_term, strict=True) if strict
+                              else abs_client.search_ebooks(search_term))
                 if abs_ebooks:
                     for ab in abs_ebooks:
-                        ebook_files = abs_client.get_ebook_files(ab['id'])
+                        ebook_files = (abs_client.get_ebook_files(ab['id'], strict=True) if strict
+                                       else abs_client.get_ebook_files(ab['id']))
                         if ebook_files:
                             ef = ebook_files[0]
                             fname = f"{ab['id']}_abs.{ef['ext']}"
-                            if fname.lower() not in found_filenames:
+                            if strict or fname.lower() not in found_filenames:
                                 results.append(web.EbookResult(
                                     name=fname,
                                     title=ab.get('title'),
@@ -595,6 +612,8 @@ def get_searchable_ebooks(
                                 if ab.get('title'):
                                     found_stems.add(ab['title'].lower().strip())
         except Exception as e:
+            if strict:
+                raise
             if discovery:
                 web._record_suggestions_source_state(
                     source_states, "ABS", "ebook", True,
@@ -667,10 +686,11 @@ def get_searchable_ebooks(
     if search_term:
         try:
             if cwa_configured:
-                cwa_results = cwa_client.search_ebooks(search_term)
+                cwa_results = (cwa_client.search_ebooks(search_term, strict=True) if strict
+                               else cwa_client.search_ebooks(search_term))
                 for cr in cwa_results or []:
                     fname = f"cwa_{cr.get('id', 'unknown')}.{cr.get('ext', 'epub')}"
-                    if fname.lower() in found_filenames:
+                    if fname.lower() in found_filenames and not strict:
                         continue
                     cwa_id = cr.get('id')
                     abs_identifier = None
@@ -698,6 +718,8 @@ def get_searchable_ebooks(
                     if cr.get('title'):
                         found_stems.add(cr['title'].lower().strip())
         except Exception as e:
+            if strict:
+                raise
             if discovery:
                 web._record_suggestions_source_state(
                     source_states, "CWA", "ebook", True,
@@ -768,7 +790,8 @@ def get_searchable_ebooks(
 
     # 4. Search filesystem (Local) - LOW PRIORITY
     if not skip_local and (local_available if local_available is not None else
-                           _local_mount_exists(web, source_states, scan_local_metadata)):
+                           (web.EBOOK_DIR.exists() if strict else
+                            _local_mount_exists(web, source_states, scan_local_metadata))):
         try:
             if discovery and scan_local_metadata is not None:
                 local_files = (
@@ -777,6 +800,8 @@ def get_searchable_ebooks(
                 )
             else:
                 def local_error(exc):
+                    if strict:
+                        raise exc
                     if discovery and isinstance(scan_local_metadata, dict):
                         scan_local_metadata["_error_type"] = type(exc).__name__
                     if discovery:
@@ -801,6 +826,8 @@ def get_searchable_ebooks(
                     if eb.suffix.lower() not in web.LINKABLE_EBOOK_EXTENSIONS or not eb.is_file():
                         continue
                 except OSError as exc:
+                    if strict:
+                        raise
                     if discovery:
                         web._record_suggestions_source_state(
                             source_states, "Local File", "ebook", True,
@@ -843,6 +870,8 @@ def get_searchable_ebooks(
                     found_stems.add(stem_lower)
 
         except Exception as e:
+            if strict:
+                raise
             if discovery:
                 web._record_suggestions_source_state(
                     source_states, "Local File", "ebook", True,
