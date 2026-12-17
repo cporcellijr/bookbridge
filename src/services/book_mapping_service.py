@@ -167,6 +167,11 @@ class BookMappingService:
                 sync_clients = dict(self.sync_clients) if self.sync_clients else {}
         except Exception:
             return
+        self.run_tracker_automatch(sync_clients, book)
+
+    @staticmethod
+    def run_tracker_automatch(sync_clients: dict, book: Book) -> None:
+        """Auto-match ``book`` on every configured progress tracker in ``sync_clients``."""
         hardcover = sync_clients.get('Hardcover')
         if hardcover and hardcover.is_configured():
             try:
@@ -524,8 +529,12 @@ class BookMappingService:
         database_service: Any, *, user_id: int, audio_source: str,
         audio_source_id: str, title: str, audio_duration: Optional[float] = None,
         audio_provider_file_id: Optional[str] = None, create: bool = True,
+        sync_clients: Optional[dict] = None,
     ) -> Optional[Book]:
-        """Claim a shared audio mapping or exclusively create a new audio-only mapping."""
+        """Claim a shared audio mapping or exclusively create a new audio-only mapping.
+
+        A new link is auto-matched on the reader's progress trackers in ``sync_clients``.
+        """
         if user_id is None:
             return None
         bridge_key = audio_source_id if audio_source == "ABS" else f"{audio_source.lower()}:{audio_source_id}"
@@ -554,6 +563,8 @@ class BookMappingService:
         database_service.link_user_book(user_id, existing.abs_id)
         logger.info("🎧 Audio auto-link: linked '%s' (%s:%s) for reader %s",
                     sanitize_log_data(title), audio_source, audio_source_id, user_id)
+        if sync_clients:
+            BookMappingService.run_tracker_automatch(sync_clients, existing)
         return existing
 
     def create_ebook_only_mapping(

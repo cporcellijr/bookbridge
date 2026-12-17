@@ -3209,6 +3209,16 @@ class SyncManager:
             logger.debug(f"Suggestion for '{title}': dropped {len(matches) - len(kept)} hit(s) by another author or volume")
         return kept
 
+    def _reader_sync_clients(self, user_id: Optional[int]) -> dict:
+        """The reader's own sync clients (the global ones without multi-user); {} when they can't be resolved."""
+        if user_id is None or self.user_client_registry is None:
+            return dict(self.sync_clients or {})
+        try:
+            return dict(self.user_client_registry.get_clients(user_id).sync_clients or {})
+        except Exception as exc:
+            logger.warning("Audio auto-link: could not load trackers for user %s: %s", user_id, exc, exc_info=True)
+            return {}
+
     def _create_suggestion(self, abs_id, progress_data, user_id=None):
         """Create a new suggestion for an unmapped book."""
         logger.info(f"🔍 Found potential new book for suggestion: '{abs_id}'")
@@ -3253,6 +3263,7 @@ class SyncManager:
                 if BookMappingService.auto_link_audio(
                     self.database_service, user_id=user_id, audio_source="ABS",
                     audio_source_id=abs_id, title=metadata.get("title") or abs_id, create=False,
+                    sync_clients=self._reader_sync_clients(user_id),
                 ) is not None:
                     return
             title = metadata.get('title')
@@ -3401,6 +3412,7 @@ class SyncManager:
                         self.database_service, user_id=user_id, audio_source="ABS",
                         audio_source_id=abs_id, title=title or abs_id,
                         audio_duration=media.get("duration") or duration or None,
+                        sync_clients=self._reader_sync_clients(user_id),
                     )
                 return
 

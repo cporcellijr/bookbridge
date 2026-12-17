@@ -405,24 +405,29 @@ class ShelfWatchService:
             return 0, candidate_pool
         from src.services.book_mapping_service import BookMappingService
         if existing is None:
-            if candidate_pool is None:
-                candidate_pool = self._get_suggestions_service()._build_ebook_candidate_pool()
-                if not candidate_pool:
-                    logger.warning(
-                        "Audio auto-link: ebook candidate pool is empty; deferring audiobook auto-link until next pass",
-                    )
-            if not candidate_pool:
+            if not title:
                 return 0, candidate_pool
+            service = self._get_suggestions_service()
+            if candidate_pool is None:
+                candidate_pool = service._build_ebook_candidate_pool()
+            pool = candidate_pool
+            if not pool:
+                # BookOrbit's ebook list has no file names, so the shared pool is empty; search by title.
+                # shortcut: provider errors swallowed inside get_searchable_ebooks look like no ebook; surface them if audio-only links show up wrongly.
+                try:
+                    pool = service._prepare_candidate_pool(service.get_searchable_ebooks(title))
+                except Exception:
+                    logger.warning("Audio auto-link: ebook search failed for '%s'; deferring", title, exc_info=True)
+                    return 0, candidate_pool
             cached = client.get_book_by_id(audio_id, allow_refresh=False) or {}
-            scan = self._get_suggestions_service()._scan_single_audiobook(
+            scan = service._scan_single_audiobook(
                 {'audio_source': 'BookOrbit', 'audio_source_id': audio_id, 'audio_title': title,
                  'audio_author': audio.get('author') or cached.get('authors') or '',
                  'language': audio.get('language') or ''},
-                candidate_pool,
-            )
-            if scan is None:
-                return 0, candidate_pool
-            if scan.get('matches'):
+                pool,
+            ) if pool else None
+            # The scanner returns None when nothing matched; a failed search or a missing title deferred above.
+            if (scan or {}).get('matches'):
                 logger.info(
                     "🎧 Audio auto-link: '%s' (bookorbit:%s) has an ebook candidate; left for Discover",
                     title, audio_id,
@@ -435,7 +440,11 @@ class ShelfWatchService:
             self.database_service, user_id=user_id, audio_source='BookOrbit',
             audio_source_id=audio_id, title=title or f"BookOrbit {audio_id}",
         )
-        return (1 if saved is not None else 0), candidate_pool
+        if saved is None:
+            return 0, candidate_pool
+        # The reader was not linked (checked above), so this is a new link.
+        self.book_mapping_service._automatch_progress_trackers(saved, user_id=user_id)
+        return 1, candidate_pool
 
     def _audio_mapped_for_reader(self, audio_id: str, ebook_id: str, user_id: Optional[int]) -> bool:
         """True when listening-watch should leave this BookOrbit audiobook alone.
