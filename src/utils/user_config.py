@@ -54,6 +54,7 @@ CONNECT_MANAGED_KEYS = frozenset({"KINDLE_ADP_TOKEN", "KINDLE_DEVICE_KEY", "KIND
 # Server URLs, library IDs, and engine/catalog settings stay global.
 PER_USER_CREDENTIAL_KEYS = frozenset({
     "UI_MODE",
+    "AUDIO_AUTOLINK_ENABLED",
     # Audiobookshelf (server URL stays global; enable flag + API token + library
     # + collection are per-user). ABS_ENABLED is deliberately NOT in
     # ENGINE_MIRROR_KEYS: the primary admin switching their own ABS off must not
@@ -176,6 +177,9 @@ PER_USER_FIELD_GROUPS = [
     (N_("Audiobook bookmarks"), [
         ("EBOOK_HIGHLIGHT_TO_AUDIO_BOOKMARK", N_("Turn my ebook highlights into audiobook bookmarks"), "bool"),
         ("KOREADER_NATIVE_BOOKMARK_SYNC", N_("Sync my KOReader page bookmarks (dog-ears) between my devices"), "bool"),
+    ]),
+    (N_("Audiobook discovery"), [
+        ("AUDIO_AUTOLINK_ENABLED", N_("Auto-link audiobooks I start listening to"), "bool"),
     ]),
     (N_("Audiobookshelf"), [
         ("ABS_ENABLED", N_("Enabled"), "bool"),

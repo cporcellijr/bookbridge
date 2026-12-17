@@ -469,6 +469,93 @@ class BookMappingService:
 
         return saved_book
 
+    @staticmethod
+    def create_audio_only_mapping(
+        database_service: Any, *, bridge_key: str, audio_source: str,
+        audio_source_id: str, title: str, default_cover: str,
+        existing_book: Optional[Book] = None, audio_cover_url: Optional[str] = None,
+        audio_duration: Optional[float] = None,
+        audio_provider_book_id: Optional[str] = None,
+        audio_provider_file_id: Optional[str] = None,
+        user_id: Optional[int] = None, create_only: bool = False,
+    ) -> Optional[Book]:
+        """Save an audio-only mapping; callers own authorization and provider side effects."""
+        target_book = existing_book or Book(abs_id=bridge_key, sync_mode="audiobook_only")
+        if existing_book is None and user_id is not None:
+            target_book.user_id = user_id
+        target_book.abs_id = bridge_key
+        target_book.abs_title = title or target_book.abs_title or bridge_key
+        target_book.audio_source = audio_source
+        target_book.audio_source_id = audio_source_id
+        target_book.audio_title = title or target_book.audio_title or target_book.abs_title
+        target_book.audio_cover_url = audio_cover_url or target_book.audio_cover_url or default_cover
+        if audio_duration is not None:
+            target_book.audio_duration = audio_duration
+            target_book.duration = audio_duration
+        target_book.audio_provider_book_id = str(audio_provider_book_id or audio_source_id)
+        target_book.audio_provider_file_id = (
+            str(audio_provider_file_id) if audio_provider_file_id else None
+        )
+
+        # A deliberate audio-only rematch must not leave stale text-side metadata
+        # visible or active in the mapping.
+        for field_name in (
+            "ebook_filename",
+            "ebook_source",
+            "ebook_source_id",
+            "ebook_source_file_id",
+            "original_ebook_filename",
+            "kosync_doc_id",
+            "transcript_file",
+            "transcript_source",
+            "storyteller_uuid",
+            "bookfusion_id",
+            "abs_ebook_item_id",
+        ):
+            setattr(target_book, field_name, None)
+        target_book.status = "active"
+        target_book.sync_mode = "audiobook_only"
+
+        saved_book = database_service.save_book(target_book, create_only=True) if create_only else database_service.save_book(target_book)
+        return saved_book
+
+    @staticmethod
+    def auto_link_audio(
+        database_service: Any, *, user_id: int, audio_source: str,
+        audio_source_id: str, title: str, audio_duration: Optional[float] = None,
+        audio_provider_file_id: Optional[str] = None, create: bool = True,
+    ) -> Optional[Book]:
+        """Claim a shared audio mapping or exclusively create a new audio-only mapping."""
+        if user_id is None:
+            return None
+        bridge_key = audio_source_id if audio_source == "ABS" else f"{audio_source.lower()}:{audio_source_id}"
+        existing = (database_service.get_book(bridge_key)
+                    or database_service.get_book_by_audio_source(audio_source, audio_source_id))
+        if existing is not None and database_service.is_user_linked(user_id, existing.abs_id):
+            return existing
+        if existing is None:
+            if not create:
+                return None
+            cover = (f"/api/cover-proxy/{audio_source_id}" if audio_source == "ABS"
+                     else f"/api/bookorbit/audiobook-cover/{audio_source_id}")
+            saved = BookMappingService.create_audio_only_mapping(
+                database_service, bridge_key=bridge_key, audio_source=audio_source,
+                audio_source_id=audio_source_id, title=title, default_cover=cover,
+                audio_duration=audio_duration, audio_provider_file_id=audio_provider_file_id,
+                user_id=user_id, create_only=True,
+            )
+            existing = saved or database_service.get_book(bridge_key)
+            if existing is None:
+                return None
+        if audio_source == "BookOrbit":
+            database_service.set_user_bookorbit_link(
+                user_id, existing.abs_id, audio_id=audio_source_id, title=title,
+            )
+        database_service.link_user_book(user_id, existing.abs_id)
+        logger.info("🎧 Audio auto-link: linked '%s' (%s:%s) for reader %s",
+                    sanitize_log_data(title), audio_source, audio_source_id, user_id)
+        return existing
+
     def create_ebook_only_mapping(
         self,
         *,

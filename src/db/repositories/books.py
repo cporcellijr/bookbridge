@@ -666,10 +666,12 @@ class BooksMixin:
                 session.flush()
                 session.refresh(existing)
                 catalog_changed = _manifest_signature(existing) != before_signature
+                self._clear_mapped_audio_removal_in_session(session, self._resolve_uid(None), existing)
                 session.expunge(existing)
                 saved = existing
             else:
                 session.refresh(book)
+                self._clear_mapped_audio_removal_in_session(session, creator_uid, book)
                 session.expunge(book)
                 catalog_changed = True
                 saved = book

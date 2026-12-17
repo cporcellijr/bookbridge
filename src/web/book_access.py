@@ -188,6 +188,20 @@ def _delete_or_unlink_book(user, abs_id, book) -> None:
     still claim the book; otherwise fully delete it."""
     web = _web_server()
     claimants = web.database_service.get_book_user_ids(abs_id)
+    if user is not None:
+        source = getattr(book, "audio_source", None)
+        source_id = getattr(book, "audio_source_id", None)
+        if not source and getattr(book, "sync_mode", None) != "ebook_only" and not abs_id.startswith("ebook-"):
+            source, source_id = "ABS", abs_id
+        if source == "ABS" and not source_id:
+            source_id = abs_id
+        if source in ("ABS", "BookOrbit") and source_id:
+            state = web.database_service.get_state(
+                abs_id, "abs" if source == "ABS" else "bookorbitaudio", user_id=user.id,
+            )
+            web.database_service.record_audio_autolink_removal(
+                user.id, source, str(source_id), getattr(state, "percentage", None),
+            )
     if user is not None and user.id in claimants and len(claimants) > 1:
         web.database_service.unlink_user_book(user.id, abs_id)
         web.database_service.delete_states_for_book(abs_id, user_id=user.id)

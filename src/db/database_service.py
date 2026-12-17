@@ -50,6 +50,7 @@ from .repositories.koreader_stats import KOReaderStatsMixin
 from .repositories.reading_sessions import ReadingSessionsMixin
 from .repositories.annotations import AnnotationsMixin
 from .repositories.audio_bookmarks import AudioBookmarksMixin
+from .repositories.audio_autolink import AudioAutolinkMixin
 from .repositories.advanced_queries import AdvancedQueriesMixin
 from .repositories.acquisition import AcquisitionMixin
 from .repositories.state import StateMixin
@@ -78,6 +79,7 @@ class DatabaseService(
     ReadingSessionsMixin,
     AnnotationsMixin,
     AudioBookmarksMixin,
+    AudioAutolinkMixin,
     AdvancedQueriesMixin,
     AcquisitionMixin,
     StateMixin,

@@ -328,45 +328,17 @@ def _create_or_update_audio_only_mapping(
     else:
         default_cover = f"/api/bookorbit/audiobook-cover/{audio_source_id}"
 
-    from src.db.models import Book
+    from src.services.book_mapping_service import BookMappingService
 
     title = audio_title or f"{web._audio_source_display_name(audio_source)} {audio_source_id}"
     audio_duration = mapping_audio_duration(audio_duration, audio_source, audio_source_id, lambda: clients.bookorbit_client)
-    target_book = existing_book or Book(abs_id=bridge_key, sync_mode="audiobook_only")
-    target_book.abs_id = bridge_key
-    target_book.abs_title = title or target_book.abs_title or bridge_key
-    target_book.audio_source = audio_source
-    target_book.audio_source_id = audio_source_id
-    target_book.audio_title = title or target_book.audio_title or target_book.abs_title
-    target_book.audio_cover_url = audio_cover_url or target_book.audio_cover_url or default_cover
-    if audio_duration is not None:
-        target_book.audio_duration = audio_duration
-        target_book.duration = audio_duration
-    target_book.audio_provider_book_id = str(audio_provider_book_id or audio_source_id)
-    target_book.audio_provider_file_id = (
-        str(audio_provider_file_id) if audio_provider_file_id else None
+    saved_book = BookMappingService.create_audio_only_mapping(
+        web.database_service, bridge_key=bridge_key, existing_book=existing_book,
+        audio_source=audio_source, audio_source_id=audio_source_id, title=title,
+        default_cover=default_cover, audio_cover_url=audio_cover_url,
+        audio_duration=audio_duration, audio_provider_book_id=audio_provider_book_id,
+        audio_provider_file_id=audio_provider_file_id,
     )
-
-    # A deliberate audio-only rematch must not leave stale text-side metadata
-    # visible or active in the mapping.
-    for field_name in (
-        "ebook_filename",
-        "ebook_source",
-        "ebook_source_id",
-        "ebook_source_file_id",
-        "original_ebook_filename",
-        "kosync_doc_id",
-        "transcript_file",
-        "transcript_source",
-        "storyteller_uuid",
-        "bookfusion_id",
-        "abs_ebook_item_id",
-    ):
-        setattr(target_book, field_name, None)
-    target_book.status = "active"
-    target_book.sync_mode = "audiobook_only"
-
-    saved_book = web.database_service.save_book(target_book)
 
     if audio_source == "ABS":
         try:

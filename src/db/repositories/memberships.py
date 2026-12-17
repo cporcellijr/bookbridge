@@ -28,6 +28,9 @@ class MembershipsMixin:
             ).first()
             if not exists:
                 session.add(UserBook(user_id=user_id, abs_id=abs_id))
+            book = session.get(Book, abs_id)
+            if book is not None:
+                self._clear_mapped_audio_removal_in_session(session, user_id, book)
         if not exists:
             self._notify_catalog_change()
 

@@ -7,6 +7,7 @@ import threading
 import time
 import traceback
 from contextlib import ExitStack, contextmanager, nullcontext
+from datetime import timedelta
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Optional
@@ -45,8 +46,9 @@ from src.utils.user_context import (
     set_current_user_credentials, reset_current_user_credentials,
 )
 from src.utils.config_loader import env_truthy
+from src.utils.time_utils import utcnow
 from src.utils.user_config import (
-    BOOKORBIT_CLEAR_STATE, bookorbit_reset_mode, user_preference_enabled,
+    BOOKORBIT_CLEAR_STATE, bookorbit_reset_mode, user_preference_enabled, user_setting,
 )
 from src.utils.storyteller_transcript import StorytellerTranscript
 # Logging utilities (placed at top to ensure availability during sync)
@@ -202,6 +204,9 @@ _AUDIO_SOURCE_CLIENT_ATTR = {
     "Storyteller": "storyteller_client",
     "BookLore": "booklore_client",
 }
+
+
+AUDIO_AUTOLINK_ABS_THROTTLE = timedelta(hours=24)
 
 
 class SyncManager:
@@ -3008,36 +3013,39 @@ class SyncManager:
         """
         bundle_token = None
         library_token = None
+        user_token = None
+        credentials_token = None
         if user_id is not None and self.user_client_registry is not None:
             try:
                 bundle = self.user_client_registry.get_clients(user_id)
                 bundle_token = _client_bundle_override.set(bundle)
                 library_token = _library_service_override.set(getattr(bundle, "library_service", None))
+                user_token = set_current_user_id(user_id)
+                credentials_token = set_current_user_credentials(getattr(bundle, "credentials", None))
             except Exception as exc:
                 logger.warning("Suggestion discovery could not scope clients for user %s: %s", user_id, exc, exc_info=True)
                 return
 
-        if not env_truthy("SUGGESTIONS_ENABLED", "true"):
-            if library_token is not None:
-                _library_service_override.reset(library_token)
-            if bundle_token is not None:
-                _client_bundle_override.reset(bundle_token)
-            return
-
         try:
+            auto_link = str(user_setting("AUDIO_AUTOLINK_ENABLED", "false")).strip().lower() in ("true", "1", "yes", "on")
+            if not auto_link and not env_truthy("SUGGESTIONS_ENABLED", "true"):
+                return
+            in_flight_key = (user_id, abs_id) if auto_link else abs_id
             with self._suggestion_lock:
-                if abs_id in self._suggestion_in_flight:
+                if in_flight_key in self._suggestion_in_flight:
                     return
                 if self.database_service.suggestion_exists(abs_id, user_id=user_id):
                     return
                 all_books = self.database_service.get_all_books()
                 if any(b.abs_id == abs_id for b in all_books):
-                    return
-                self._suggestion_in_flight.add(abs_id)
+                    if not auto_link or self.database_service.is_user_linked(user_id, abs_id):
+                        return
+                self._suggestion_in_flight.add(in_flight_key)
 
             try:
                 # Skip books that are mostly finished
                 abs_client = self.active_abs_client
+                progress_data = None
                 if abs_client:
                     progress_data = abs_client.get_progress(abs_id)
                     if progress_data:
@@ -3049,22 +3057,51 @@ class SyncManager:
                 logger.info(
                     f"ABS Socket.IO: Queuing suggestion discovery for unknown book '{abs_id[:12]}...'"
                 )
-                self._create_suggestion(abs_id, None, user_id=user_id)
+                if auto_link:
+                    if not progress_data or not self.database_service.audio_autolink_allowed(
+                        user_id, "ABS", abs_id, progress_data.get("progress", 0),
+                    ):
+                        return
+                    if self._abs_autolink_throttled(abs_id, user_id):
+                        return
+                self._create_suggestion(abs_id, progress_data if auto_link else None, user_id=user_id)
             finally:
                 with self._suggestion_lock:
-                    self._suggestion_in_flight.discard(abs_id)
+                    self._suggestion_in_flight.discard(in_flight_key)
         finally:
+            if credentials_token is not None:
+                reset_current_user_credentials(credentials_token)
+            if user_token is not None:
+                reset_current_user_id(user_token)
             if library_token is not None:
                 _library_service_override.reset(library_token)
             if bundle_token is not None:
                 _client_bundle_override.reset(bundle_token)
+
+    @staticmethod
+    def _abs_autolink_throttle_key(abs_id: str) -> str:
+        """Throttle-table key for ABS auto-link; cannot collide with ShelfWatchService's bare or source-prefixed keys."""
+        return f"audio-autolink:abs:{abs_id}"
+
+    def _abs_autolink_throttled(self, abs_id: str, user_id) -> bool:
+        """True when a recent auto-link attempt for this item ended for a reason that will not change soon."""
+        scan = self.database_service.get_shelf_watch_scan(self._abs_autolink_throttle_key(abs_id), user_id=user_id)
+        last = getattr(scan, "last_scan_at", None)
+        return bool(last) and (utcnow() - last) < AUDIO_AUTOLINK_ABS_THROTTLE
+
+    def _abs_autolink_throttle(self, abs_id: str, title, user_id, status: str) -> None:
+        """Remember that auto-link gave up on this item so the next cycles skip it."""
+        self.database_service.upsert_shelf_watch_scan(
+            self._abs_autolink_throttle_key(abs_id), title or abs_id, top_score=None, status=status, user_id=user_id,
+        )
 
     def check_for_suggestions(self, abs_progress_map, active_books):
         """Check for unmapped books with progress and create suggestions."""
         suggestions_enabled_val = os.environ.get("SUGGESTIONS_ENABLED", "true")
         logger.debug(f"SUGGESTIONS_ENABLED env var is: '{suggestions_enabled_val}'")
         
-        if not env_truthy("SUGGESTIONS_ENABLED", "true"):
+        auto_link = str(user_setting("AUDIO_AUTOLINK_ENABLED", "false")).strip().lower() in ("true", "1", "yes", "on")
+        if not auto_link and not env_truthy("SUGGESTIONS_ENABLED", "true"):
             return
 
         try:
@@ -3096,6 +3133,20 @@ class SyncManager:
             logger.debug(f"Checking for suggestions: {len(abs_progress_map)} books with progress, {len(mapped_ids)} already mapped")
 
             for abs_id, item_data in abs_progress_map.items():
+                if auto_link:
+                    if abs_id in mapped_ids and self.database_service.is_user_linked(owner_id, abs_id):
+                        continue
+                    if item_data.get("isFinished"):
+                        continue
+                    duration = item_data.get("duration") or 0
+                    current_time = item_data.get("currentTime") or 0
+                    pct = item_data.get("progress")
+                    if pct is None:
+                        pct = current_time / duration if duration > 0 else 0
+                    if (self.database_service.audio_autolink_allowed(owner_id, "ABS", abs_id, pct)
+                            and not self._abs_autolink_throttled(abs_id, owner_id)):
+                        self._create_suggestion(abs_id, item_data, user_id=owner_id)
+                    continue
                 if abs_id in mapped_ids:
                     logger.debug(f"Skipping {abs_id}: already mapped")
                     continue
@@ -3179,6 +3230,31 @@ class SyncManager:
 
             media = item.get('media', {})
             metadata = media.get('metadata', {})
+            auto_link = str(user_setting("AUDIO_AUTOLINK_ENABLED", "false")).strip().lower() in ("true", "1", "yes", "on")
+            if auto_link:
+                from src.services.book_mapping_service import BookMappingService
+
+                progress_data = progress_data or {}
+                duration = progress_data.get("duration") or 0
+                pct = progress_data.get("progress")
+                if pct is None:
+                    pct = (progress_data.get("currentTime") or 0) / duration if duration > 0 else 0
+                if progress_data.get("isFinished") or not self.database_service.audio_autolink_allowed(
+                    user_id, "ABS", abs_id, pct,
+                ):
+                    return
+                library_id = user_setting("ABS_LIBRARY_ID", "")
+                if library_id and str(item.get("libraryId") or "") != str(library_id):
+                    self._abs_autolink_throttle(abs_id, metadata.get("title"), user_id, "outside_library")
+                    return
+                if not (media.get("duration") or media.get("audioFiles")):
+                    self._abs_autolink_throttle(abs_id, metadata.get("title"), user_id, "no_audio")
+                    return
+                if BookMappingService.auto_link_audio(
+                    self.database_service, user_id=user_id, audio_source="ABS",
+                    audio_source_id=abs_id, title=metadata.get("title") or abs_id, create=False,
+                ) is not None:
+                    return
             title = metadata.get('title')
             author = metadata.get('authorName')
             # Use local proxy for cover image to ensure accessibility
@@ -3195,6 +3271,7 @@ class SyncManager:
             logger.debug(f"Checking suggestions for '{title}' (Search: '{search_title}', Author: {author})")
             
             matches = []
+            search_failed = False
             
             found_filenames = set()
             
@@ -3217,6 +3294,7 @@ class SyncManager:
                                  "confidence": "high" if search_title.lower() in b.get('title', '').lower() else "medium"
                              })
                 except Exception as e:
+                    search_failed = True
                     logger.warning(f"⚠️ Grimmory search failed during suggestion: {e}", exc_info=True)
 
             # 2b. Search Local Filesystem
@@ -3241,6 +3319,7 @@ class SyncManager:
                             })
                     logger.debug(f"Filesystem found {fs_matches} matches")
                 except Exception as e:
+                    search_failed = True
                     logger.warning(f"⚠️ Filesystem search failed during suggestion: {e}", exc_info=True)
             
             # 2c. ABS Direct Match (check if audiobook item has ebook files)
@@ -3260,6 +3339,7 @@ class SyncManager:
                                 "confidence": "high"
                             })
                 except Exception as e:
+                    search_failed = True
                     logger.warning(f"⚠️ ABS Direct search failed during suggestion: {e}", exc_info=True)
             
             # 2d. CWA Search (Calibre-Web Automated via OPDS)
@@ -3282,6 +3362,7 @@ class SyncManager:
                                 "confidence": "high" if search_title.lower() in cr.get('title', '').lower() else "medium"
                             })
                 except Exception as e:
+                    search_failed = True
                     logger.warning(f"⚠️ CWA search failed during suggestion: {e}", exc_info=True)
 
             # 2e. ABS Search (search other libraries for matching ebook)
@@ -3305,6 +3386,7 @@ class SyncManager:
                                     "confidence": "medium"
                                 })
                 except Exception as e:
+                    search_failed = True
                     logger.warning(f"⚠️ ABS Search failed during suggestion: {e}", exc_info=True)
             
             matches = self._screen_suggestion_matches(title, author, matches)
@@ -3312,6 +3394,18 @@ class SyncManager:
             # 3. Save to DB
             if not matches:
                 logger.debug(f"No matches found for '{title}', skipping suggestion creation")
+                if auto_link and not search_failed and self.database_service.audio_autolink_allowed(
+                    user_id, "ABS", abs_id, pct,
+                ):
+                    BookMappingService.auto_link_audio(
+                        self.database_service, user_id=user_id, audio_source="ABS",
+                        audio_source_id=abs_id, title=title or abs_id,
+                        audio_duration=media.get("duration") or duration or None,
+                    )
+                return
+
+            if auto_link and not env_truthy("SUGGESTIONS_ENABLED", "true"):
+                self._abs_autolink_throttle(abs_id, title, user_id, "suggestions_off")
                 return
 
             suggestion = PendingSuggestion(

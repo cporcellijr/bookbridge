@@ -844,6 +844,18 @@ class PendingSuggestion(Base):
         return f"<PendingSuggestion(id={self.id}, title='{self.title}', status='{self.status}')>"
 
 
+class AudioAutolinkRemoval(Base):
+    """A reader's intentional removal of an audiobook, independent of catalog lifetime."""
+
+    __tablename__ = "audio_autolink_removals"
+
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    audio_source = Column(String(50), primary_key=True)
+    audio_source_id = Column(String(255), primary_key=True)
+    progress_fraction_at_removal = Column(Float, nullable=True)
+    removed_at = Column(DateTime, nullable=False, default=utcnow)
+
+
 class ShelfWatchScan(Base):
     """
     Throttle / history row for the Grimmory "Up Next" shelf watcher.
