@@ -1,0 +1,34 @@
+{% extends base_template %}
+{% set active_page = 'index' %}
+{% block title %}{{ _('Re-link Ebook') }} · BookBridge{% endblock %}
+{% block content %}
+<main class="container" style="max-width: 960px; margin: 24px auto; padding: 0 16px;">
+    <h1>{{ _('Re-link Ebook') }}</h1>
+    <p><strong>{{ book.abs_title or book.abs_id }}</strong> — {{ book.ebook_filename }}</p>
+    <p>{{ _('Choose the correct Grimmory EPUB. BookBridge checks its content and position structure against the original local EPUB before making any change. Existing alignment and progress are kept only if compatibility is proven.') }}</p>
+    {% if error %}<p role="alert" class="flash flash-error">{{ error }}</p>{% endif %}
+    <form method="GET" action="{{ url_for('relink_grimmory_ebook', abs_id=book.abs_id) }}">
+        {% if maintenance %}<input type="hidden" name="maintenance" value="1">{% endif %}
+        <label for="relink-query">{{ _('Search Grimmory by title or author') }}</label>
+        <input class="form-input" id="relink-query" name="q" value="{{ query }}" maxlength="200">
+        <button class="btn" type="submit">{{ _('Search') }}</button>
+    </form>
+    {% if candidates %}
+    <div class="panel" style="margin-top: 16px; padding: 16px;">
+        {% for candidate in candidates %}
+        <form method="POST" action="{{ url_for('relink_grimmory_ebook', abs_id=book.abs_id) }}" style="margin-bottom: 12px;">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <input type="hidden" name="q" value="{{ query }}">
+            {% if maintenance %}<input type="hidden" name="maintenance" value="1">{% endif %}
+            <input type="hidden" name="source_id" value="{{ candidate.id }}">
+            <input type="hidden" name="filename" value="{{ candidate.filename }}">
+            <strong>{{ candidate.title }}</strong> · {{ candidate.authors }}<br>
+            <small>{{ candidate.filename }} (ID {{ candidate.id }})</small><br>
+            <button class="btn" type="submit">{{ _('Verify and re-link this EPUB') }}</button>
+        </form>
+        {% endfor %}
+    </div>
+    {% elif not error %}<p>{{ _('No EPUB candidates found. Try a shorter title or author.') }}</p>{% endif %}
+    {% if maintenance %}<a href="{{ url_for('mapping_maintenance') }}">{{ _('Back to Mapping Maintenance') }}</a>{% else %}<a href="{{ url_for('index') }}">{{ _('Back to Library') }}</a>{% endif %}
+</main>
+{% endblock %}

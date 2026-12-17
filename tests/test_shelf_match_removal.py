@@ -37,7 +37,7 @@ class TestShelveMatchedEbook(unittest.TestCase):
         container.kavita_client.return_value = self.kavita
 
         self._container_patch = patch.object(web_server, "container", container)
-        self._shelf_patch = patch.object(web_server, "BOOKLORE_SHELF_NAME", "Kobo")
+        self._shelf_patch = patch.dict(os.environ, {"BOOKLORE_SHELF_NAME": "Kobo"})
         self._container_patch.start()
         self._shelf_patch.start()
 
@@ -54,6 +54,18 @@ class TestShelveMatchedEbook(unittest.TestCase):
 
         self.booklore.add_to_shelf.assert_called_once_with("book.epub", "Kobo")
         self.booklore.remove_from_shelf.assert_called_once_with("book.epub", "Up Next")
+
+    def test_blank_destination_preserves_watch_shelf(self):
+        with patch.dict(os.environ, {
+            "BOOKLORE_SHELF_NAME": "",
+            "BOOKLORE_SHELF_WATCH_ENABLED": "true",
+            "BOOKLORE_SHELF_WATCH_NAME": "Up Next",
+        }):
+            web_server._shelve_matched_ebook("book.epub", "BookLore", 628)
+        self.booklore.add_book_id_to_shelf.assert_not_called()
+        self.booklore.remove_book_id_from_shelf.assert_not_called()
+        self.booklore.add_to_shelf.assert_not_called()
+        self.booklore.remove_from_shelf.assert_not_called()
 
     def test_abs_hosted_ebook_is_not_sent_to_grimmory(self):
         """Diagnostics finding 4184/4187 - the fallback branch was a catch-all.
@@ -99,7 +111,7 @@ class TestShelveMatchedEbook(unittest.TestCase):
         }):
             web_server._shelve_matched_ebook("book.epub", "BookLore", 42)
 
-        self.booklore.add_to_shelf.assert_called_once_with("book.epub", "Kobo")
+        self.booklore.add_book_id_to_shelf.assert_called_once_with(42, "Kobo")
 
     def test_does_not_remove_when_watch_disabled(self):
         with patch.dict(os.environ, {

@@ -6,6 +6,9 @@ from flask import Response
 from flask_babel import gettext as _
 
 from src.utils.user_config import BOOKORBIT_CLEAR_PROGRESS, bookorbit_reset_mode
+from src.services.grimmory_relink import (
+    relink_candidates, repair_grimmory_mapping, unresolved_grimmory_mapping,
+)
 
 
 _WEB_MODULE = None
@@ -26,6 +29,7 @@ def register(app: Any, web_module: Any) -> None:
     _WEB_MODULE = web_module
     rules = (
         ('/api/books/<abs_id>/current-chapter', 'api_current_audio_chapter', api_current_audio_chapter, ['GET']),
+        ('/book/<abs_id>/relink-ebook', 'relink_grimmory_ebook', relink_grimmory_ebook, ['GET', 'POST']),
         ('/delete/<abs_id>', 'delete_mapping', delete_mapping, ['POST']),
         ('/delete-selected', 'delete_selected_mappings', delete_selected_mappings, ['POST']),
         ('/clear-progress/<abs_id>', 'clear_progress', clear_progress, ['POST']),
@@ -102,6 +106,48 @@ def api_current_audio_chapter(abs_id: str) -> object:
         )
         return web.jsonify(unavailable)
 
+
+
+def relink_grimmory_ebook(abs_id: str) -> object:
+    """Search and confirm a non-destructive Grimmory source identity repair."""
+    web = _web_server()
+    user = web.current_user()
+    if not web._user_may_modify_book(user, abs_id):
+        return ("Forbidden: you have not claimed this book", 403)
+    book = web.database_service.get_book(abs_id)
+    if book is None:
+        return ("Mapping not found", 404)
+    if not unresolved_grimmory_mapping(book):
+        return ("This mapping has no unresolved Grimmory ebook identity", 409)
+    maintenance = bool(user and user.is_admin and web.request.values.get("maintenance") == "1")
+    query = (web.request.values.get("q") or book.abs_title or "").strip()[:200]
+    error = None
+    candidates = []
+    status = 200
+    try:
+        client = web._scan_user_clients().booklore_client
+        if not client.is_configured():
+            error, status = "Configure your Grimmory connection before repairing the ebook.", 503
+        elif web.request.method == "POST":
+            success, message = repair_grimmory_mapping(
+                web.database_service, web.container.ebook_parser(), client, book,
+                (web.request.form.get("source_id") or "").strip(),
+                (web.request.form.get("filename") or "").strip(),
+                actor_id=user.id if user else None,
+            )
+            if success:
+                web.flash(message, "success")
+                return web.redirect(web.url_for("mapping_maintenance" if maintenance else "index"))
+            error, status = message, 409
+        if client.is_configured():
+            candidates = relink_candidates(client, query)
+    except Exception:
+        web.logger.warning("Grimmory re-link search unavailable for %s", abs_id, exc_info=True)
+        error, status = "Grimmory is unavailable. Check your connection and retry.", 503
+    return web.render_template(
+        "grimmory_relink.html", base_template=web.ui_template("base.html"), book=book,
+        query=query, candidates=candidates, error=error, maintenance=maintenance,
+    ), status
 
 def delete_mapping(abs_id):
     web = _web_server()

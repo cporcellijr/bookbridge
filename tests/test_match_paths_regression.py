@@ -265,6 +265,26 @@ class TestMatchPathsRegression(unittest.TestCase):
                 if expected == "active":
                     self.assertEqual(saved.transcript_file, "DB_MANAGED")
 
+    def test_mixed_batch_reports_conflict_and_success(self):
+        db = self.mock_container.mock_database_service
+        db.get_book_by_kosync_id.side_effect = lambda key: (
+            Book(abs_id="other-audio", audio_source="ABS", sync_mode="audiobook")
+            if key == "conflict-hash" else None
+        )
+        db.save_book.side_effect = lambda book: book
+        items = [
+            dict(abs_id="conflict", abs_title="Conflict", audio_source="ABS", duration=42, ebook_filename="conflict.epub"),
+            dict(abs_id="success", abs_title="Success", audio_source="ABS", duration=42, ebook_filename="success.epub"),
+        ]
+        with patch.object(web_server, "get_kosync_id_for_ebook", side_effect=["conflict-hash", "success-hash"]),              patch.object(web_server, "_enqueue_tracker_automatch"),              patch.object(web_server, "_shelve_matched_ebook"),              patch.object(web_server, "ingest_storyteller_transcripts", return_value=None),              self.assertLogs(web_server.logger.name, level="WARNING") as logs:
+            report = Mock()
+            web_server._process_batch_queue(items, report=report)
+        report.assert_any_call(items[0], "rejected", web_server._AUDIO_MATCH_CONFLICT)
+        report.assert_any_call(items[1], "processing", None)
+        self.assertIn("Batch Match skipped 'conflict': " + web_server._AUDIO_MATCH_CONFLICT, " ".join(logs.output))
+        self.assertEqual(db.save_book.call_count, 1)
+        self.assertEqual(db.save_book.call_args.args[0].abs_id, "success")
+
     @patch("src.web_server.get_kosync_id_for_ebook", return_value="queued-file-hash")
     def test_batch_queue_checks_the_file_pin_before_joining_a_foreign_mapping(self, _mock_hash):
         self._as_user()
@@ -289,6 +309,7 @@ class TestMatchPathsRegression(unittest.TestCase):
                     claim.assert_not_called()
                 db.save_book.assert_not_called()
 
+    @patch.dict(os.environ, {"BOOKLORE_SHELF_NAME": "Kobo"})
     @patch("src.web_server.get_kosync_id_for_ebook", return_value="hash-match-1")
     def test_match_route_creates_mapping(self, _mock_kosync):
         response = self.client.post(

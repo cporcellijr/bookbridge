@@ -2,6 +2,8 @@
 
 from importlib import import_module
 
+from src.services.aligned_shelf import add_grimmory_shelf_assignment, shared_grimmory_shelf_configured
+
 _WEB_MODULE = None
 
 def _web_server():
@@ -36,7 +38,7 @@ def _aligned_shelf_target(user_id):
 
 def _aligned_shelf_assignment(user_id):
     web = _web_server()
-    global_shelf = (web.os.environ.get('BOOKLORE_SHELF_NAME') or 'Kobo').strip()
+    global_shelf = (web.os.environ.get('BOOKLORE_SHELF_NAME') or '').strip()
     owner = (web.os.environ.get('BOOKLORE_SHELF_OWNER') or '').strip()
     if owner:
         user = web.database_service.get_user_by_username(owner)
@@ -60,7 +62,7 @@ def _aligned_shelf_assignment(user_id):
         return web._global_clients.booklore_client, global_shelf, None
     bundle = web.container.user_client_registry().get_clients(user_id)
     return (bundle.booklore_client,
-            web.resolve_setting(bundle.credentials, 'BOOKLORE_SHELF_NAME', 'Kobo'), user_id)
+            (web.resolve_setting(bundle.credentials, 'BOOKLORE_SHELF_NAME', '') or '').strip(), user_id)
 
 
 def _reconcile_aligned_shelf():
@@ -94,12 +96,27 @@ def _reconcile_aligned_shelf():
             if (required and book.status != 'active') or (reader is not None and not reader.active):
                 continue
             client, shelf, target_user_id = _aligned_shelf_assignment(user_id)
-            if client is None or not client.is_configured():
+            if client is None or not shelf or not shelf.strip() or not client.is_configured():
                 continue
-            if client.add_book_id_to_shelf(book.ebook_source_id, shelf):
-                web.database_service.record_shelf_assignment(
-                    abs_id, user_id, target_user_id, shelf, book.ebook_source_id
-                )
+            if add_grimmory_shelf_assignment(
+                web.database_service, client, book, book.ebook_source_id, shelf, user_id, target_user_id
+            ):
+                origin = web.database_service.get_pending_shelf_origin(abs_id, user_id)
+                if origin and str(book.ebook_source_id) == origin.get("source_id"):
+                    try:
+                        origin_client = (web._global_clients.booklore_client if user_id is None
+                                         else web.container.user_client_registry().get_clients(user_id).booklore_client)
+                        target = client.shelf_target_identity(shelf)
+                        if (isinstance(target, dict) and origin_client.is_configured()
+                                and origin_client.shelf_assignment_matches(origin) is True
+                                and (origin["account_key"], origin["shelf_id"]) !=
+                                    (target["account_key"], target["shelf_id"])):
+                            if not origin_client.remove_book_id_from_shelf(
+                                    origin["source_id"], origin["shelf_name"], expected_shelf_id=origin["shelf_id"]
+                            ):
+                                web.logger.warning("Deferred Grimmory add succeeded but watch shelf removal failed for %s", abs_id)
+                    except Exception:
+                        web.logger.warning("Preserving deferred Grimmory watch membership for %s", abs_id, exc_info=True)
                 web.database_service.remove_pending_shelf_adds(abs_id, user_id)
                 added += 1
                 web.logger.info("🏷️ '%s' added to Grimmory shelf '%s'",
@@ -163,25 +180,36 @@ def _shelve_matched_ebook(shelf_filename, ebook_source=None, ebook_source_id=Non
             )
             return
         client = clients.booklore_client
-        kobo_shelf = user_setting("BOOKLORE_SHELF_NAME", "Kobo")
+        kobo_shelf = (user_setting("BOOKLORE_SHELF_NAME", "") or "").strip()
         watch_enabled = str(web.os.environ.get("BOOKLORE_SHELF_WATCH_ENABLED", "false")).strip().lower() in (
             "true", "1", "yes", "on"
         )
         watch_shelf = (web.os.environ.get("BOOKLORE_SHELF_WATCH_NAME") or "Up Next").strip()
 
-    if not client.is_configured():
+    if not is_bookorbit and not is_kavita and web.shelf_add_waits_for_alignment(book):
+        if kobo_shelf or shared_grimmory_shelf_configured():
+            web.defer_shelf_add(web.database_service, book, web.get_current_user_id(),
+                                watch_client=client if watch_enabled else None,
+                                watch_shelf=watch_shelf if watch_enabled else None)
+        return
+    if not kobo_shelf or not client.is_configured():
         return
 
     # Prefer the known BookOrbit book id (filenames like "Title - Author.epub"
     # don't reliably resolve via BookOrbit's title-based search).
-    use_id = (is_bookorbit or is_kavita or strict_selection) and ebook_source_id and hasattr(client, "add_book_id_to_shelf")
+    use_id = bool(ebook_source_id and hasattr(client, "add_book_id_to_shelf"))
     if strict_selection and not use_id:
         return
     try:
-        if use_id and not strict_selection:
+        if use_id and not strict_selection and (is_bookorbit or is_kavita):
             added = client.add_book_id_to_shelf(ebook_source_id, kobo_shelf)
         elif web.defer_shelf_add(web.database_service, book, web.get_current_user_id()):
-            added = True
+            return
+        elif not is_bookorbit and not is_kavita and ebook_source_id:
+            reader_id = web.get_current_user_id()
+            added = add_grimmory_shelf_assignment(
+                web.database_service, client, book, ebook_source_id, kobo_shelf, reader_id, reader_id
+            )
         elif use_id:
             added = client.add_book_id_to_shelf(ebook_source_id, kobo_shelf)
         else:

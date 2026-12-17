@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import os
 import time
 import logging
@@ -1493,12 +1494,22 @@ class BookloreClient:
                     if len(candidate_mappings) == 1 and candidate_mappings[0] is mapping
                 ]
                 if len(candidates) != 1 or candidates[0] in claimed_ids:
+                    get_persistent_condition_logger().warn(
+                        logger, f"grimmory-unresolved:{mapping.abs_id}",
+                        "Grimmory mapping has unresolved ebook identity for %s; use Re-link Ebook to verify the correct edition",
+                        mapping.abs_id,
+                    )
                     continue
                 source_id = candidates[0]
                 remote = by_id.get(source_id)
                 canonical_source = normalize_ebook_source(source)
                 claim = getattr(self.db, "backfill_ebook_source_id_if_unclaimed", None)
                 if not callable(claim) or not claim(mapping.abs_id, source_id, canonical_source):
+                    get_persistent_condition_logger().warn(
+                        logger, f"grimmory-unresolved:{mapping.abs_id}",
+                        "Grimmory mapping has unresolved ebook identity for %s; use Re-link Ebook to verify the correct edition",
+                        mapping.abs_id,
+                    )
                     continue
                 claimed_ids.add(source_id)
                 mapping.ebook_source = canonical_source
@@ -1509,6 +1520,10 @@ class BookloreClient:
                     getattr(mapping, "abs_id", "?"), source_id,
                 )
 
+            get_persistent_condition_logger().resolve(
+                logger, f"grimmory-unresolved:{mapping.abs_id}",
+                "Grimmory mapping ebook identity resolved for %s", mapping.abs_id,
+            )
             # A known id missing from the refreshed catalog is not a rename. Do not
             # fall back to filename and risk silently relinking another resource.
             if not remote:
@@ -3895,11 +3910,76 @@ class BookloreClient:
 
         return self._get_shelf_id(shelf_name)
 
+    def shelf_account_key(self) -> Optional[str]:
+        """Identify the remote account without storing its credentials."""
+        if not self.base_url or not self.username:
+            return None
+        return hashlib.sha256(
+            json.dumps([self.base_url, self.username], ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+
+    def shelf_target_identity(self, shelf_name: str) -> Optional[dict]:
+        """Read the exact account and shelf identity without creating a shelf."""
+        account = self.shelf_account_key()
+        shelf_id = self._get_shelf_id(shelf_name) if account and shelf_name else None
+        if not shelf_id:
+            return None
+        return {"account_key": account, "shelf_id": str(shelf_id), "shelf_name": shelf_name}
+
+    def shelf_assignment_evidence(self, book_id: str | int, shelf_name: str) -> Optional[dict]:
+        """Prove absence on a shelf or of the shelf itself; failed reads are unknown."""
+        try:
+            account = self.shelf_account_key()
+            if not account or not shelf_name:
+                return None
+            shelves_response = self._make_request("GET", "/api/v1/shelves")
+            if shelves_response is None or shelves_response.status_code != 200:
+                return None
+            shelves = self._parse_json_response(shelves_response, "Grimmory shelves list")
+            if not isinstance(shelves, list) or any(
+                not isinstance(shelf, dict) or not isinstance(shelf.get("name"), str)
+                or not shelf.get("id") for shelf in shelves
+            ):
+                return None
+            targets = [shelf for shelf in shelves if shelf["name"] == shelf_name]
+            if not targets:
+                return {"shelf_absent": True, "account_key": account}
+            if len(targets) != 1:
+                return None
+            shelf_id = targets[0]["id"]
+            response = self._make_request("GET", f"/api/v1/shelves/{shelf_id}/books")
+            if response is None or response.status_code != 200:
+                return None
+            books = self._parse_json_response(response, "Grimmory shelf membership")
+            # Do not infer absence from a partial page or an unrecognized payload.
+            if not isinstance(books, list) or any(
+                not isinstance(book, dict) or book.get("id") is None for book in books
+            ):
+                return None
+            if any(str(book["id"]) == str(book_id) for book in books):
+                return None
+            return {"created_by_bridge": True, "account_key": account, "shelf_id": str(shelf_id)}
+        except Exception:
+            logger.warning("Grimmory shelf membership could not be verified", exc_info=True)
+            return None
+
+    def shelf_assignment_matches(self, assignment: dict) -> bool:
+        """Check the recorded account and stable shelf identity before cleanup."""
+        if not assignment.get("account_key") or not assignment.get("shelf_id"):
+            return False
+        if self.shelf_account_key() != assignment["account_key"]:
+            return False
+        shelf_id = self._get_shelf_id(assignment["shelf_name"])
+        return shelf_id is not None and str(shelf_id) == assignment["shelf_id"]
+
     def add_to_shelf(self, ebook_filename, shelf_name=None):
         """Add a book to a shelf, creating the shelf if it doesn't exist."""
-        shelf_name = (
-            shelf_name or resolve_setting(self._creds, "BOOKLORE_SHELF_NAME", "")
-        ).strip() or "Kobo"
+        shelf_name = str((
+            resolve_setting(self._creds, "BOOKLORE_SHELF_NAME", "")
+            if shelf_name is None else shelf_name
+        ) or "").strip()
+        if not shelf_name:
+            return False
 
         try:
             # Find the book
@@ -3939,9 +4019,12 @@ class BookloreClient:
 
     def add_book_id_to_shelf(self, book_id: str | int, shelf_name: Optional[str] = None) -> bool:
         """Add a known Grimmory book id to a shelf, creating the shelf if it doesn't exist."""
-        shelf_name = (
-            shelf_name or resolve_setting(self._creds, "BOOKLORE_SHELF_NAME", "")
-        ).strip() or "Kobo"
+        shelf_name = str((
+            resolve_setting(self._creds, "BOOKLORE_SHELF_NAME", "")
+            if shelf_name is None else shelf_name
+        ) or "").strip()
+        if not shelf_name:
+            return False
         if book_id in (None, ""):
             return False
         try:
@@ -3964,17 +4047,24 @@ class BookloreClient:
             logger.error(f"❌ Error adding Grimmory book {book_id} to shelf: {e}", exc_info=True)
             return False
 
-    def remove_book_id_from_shelf(self, book_id: str | int, shelf_name: Optional[str] = None) -> bool:
+    def remove_book_id_from_shelf(self, book_id: str | int, shelf_name: Optional[str] = None,
+                                  *, expected_shelf_id: Optional[str] = None) -> bool:
         """Remove a known Grimmory book id from a shelf."""
-        shelf_name = (
-            shelf_name or resolve_setting(self._creds, "BOOKLORE_SHELF_NAME", "")
-        ).strip() or "Kobo"
+        shelf_name = str((
+            resolve_setting(self._creds, "BOOKLORE_SHELF_NAME", "")
+            if shelf_name is None else shelf_name
+        ) or "").strip()
+        if not shelf_name:
+            return False
         if book_id in (None, ""):
             return False
         try:
             shelf_id = self._get_shelf_id(shelf_name)
             if not shelf_id:
                 logger.warning(f"⚠️ Shelf '{shelf_name}' not found")
+                return False
+            if expected_shelf_id is not None and str(shelf_id) != str(expected_shelf_id):
+                logger.warning("Preserving Grimmory shelf membership: shelf identity changed")
                 return False
             response = self._make_request("POST", "/api/v1/books/shelves", {
                 "bookIds": [int(book_id)],
@@ -3993,9 +4083,12 @@ class BookloreClient:
 
     def remove_from_shelf(self, ebook_filename, shelf_name=None):
         """Remove a book from a shelf."""
-        shelf_name = (
-            shelf_name or resolve_setting(self._creds, "BOOKLORE_SHELF_NAME", "")
-        ).strip() or "Kobo"
+        shelf_name = str((
+            resolve_setting(self._creds, "BOOKLORE_SHELF_NAME", "")
+            if shelf_name is None else shelf_name
+        ) or "").strip()
+        if not shelf_name:
+            return False
 
         try:
             # Find the book

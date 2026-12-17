@@ -1,0 +1,69 @@
+{% extends base_template %}
+{% set active_page = 'settings' %}
+{% block title %}{{ _('Mapping Maintenance') }} · BookBridge{% endblock %}
+{% block content %}
+<main class="container" style="max-width: 1200px; margin: 24px auto; padding: 0 16px;">
+    <h1>{{ _('Mapping Maintenance') }}</h1>
+    <p>{{ _('Manage the shared catalog independently of your personal Library. No reading progress is shown here.') }}</p>
+    {% for category, message in get_flashed_messages(with_categories=true) %}
+    <p role="status" class="flash flash-{{ category }}">{{ message }}</p>
+    {% endfor %}
+    <nav aria-label="{{ _('Mapping filters') }}" style="display:flex; gap:12px; flex-wrap:wrap; margin:16px 0;">
+        {% for value, label in [('all', _('All mappings')), ('orphans', _('Orphans')), ('unresolved', _('Unresolved ebooks'))] %}
+        <a class="btn" {% if filter_name == value %}aria-current="page"{% endif %} href="{{ url_for('mapping_maintenance', filter=value) }}">{{ label }}</a>
+        {% endfor %}
+    </nav>
+    <p>{{ _('Orphans include mappings with no claimants or a source that returned 404 for its recorded account. Unknown, permission-denied and unavailable sources are not treated as missing. Check sources on a mapping to refresh its status; results expire after ten minutes.') }}</p>
+    <p>{{ _('A catalog deletion removes the mapping, alignment, claims and linked progress for everyone. It does not delete source media. External shelves without reliable ownership evidence are left alone.') }}</p>
+    {% set status_labels = {'unknown': _('Unknown / not checked'), 'not_applicable': _('Not applicable'), 'unresolved': _('Unresolved identity'), 'missing': _('Missing (404 from source account)'), 'permission': _('Permission denied'), 'unavailable': _('Temporarily unavailable'), 'available': _('Available')} %}
+    {% for row in rows %}
+    <section class="panel" style="padding:16px; margin:12px 0; border:1px solid var(--border, #777); border-radius:8px;">
+        <h2 style="font-size:1.1rem; margin:0 0 8px;">{{ row.title }}</h2>
+        <p><small>{{ row.id }}</small> · {{ _('Status') }}: {{ row.status or _('Unknown') }}{% if row.orphan %} · <strong>{{ _('Orphan') }}</strong>{% endif %}</p>
+        <p>{{ _('Claimants') }}:
+        {% for claimant in row.claimants %}{{ claimant.username }}{% if not claimant.active %} ({{ _('disabled') }}){% endif %}{% if not loop.last %}, {% endif %}
+        {% else %}<strong>{{ _('None') }}</strong>{% endfor %}</p>
+        <dl style="margin:12px 0;">
+            {% for kind, label in [('audio', _('Audio')), ('ebook', _('Ebook'))] %}
+            <dt><strong>{{ label }}</strong></dt>
+            <dd style="margin:0 0 6px;">{{ row.sources[kind][0] or '—' }}{% if row.sources[kind][1] %} · {{ row.sources[kind][1] }}{% endif %} · {{ status_labels[row.availability[kind]] }}</dd>
+            {% endfor %}
+        </dl>
+        <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+            <form method="POST" action="{{ url_for('mapping_maintenance_action', abs_id=row.id) }}">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <input type="hidden" name="action" value="check">
+                <input type="hidden" name="filter" value="{{ filter_name }}">
+                <button type="submit" class="btn">{{ _('Check sources') }}</button>
+            </form>
+            {% if actor and not row.claimed %}
+            <form method="POST" action="{{ url_for('mapping_maintenance_action', abs_id=row.id) }}">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <input type="hidden" name="action" value="claim">
+                <input type="hidden" name="filter" value="{{ filter_name }}">
+                <button type="submit" class="btn">{{ _('Claim for me') }}</button>
+            </form>
+            {% endif %}
+            {% if row.unresolved %}
+            <a class="btn" href="{{ url_for('relink_grimmory_ebook', abs_id=row.id, maintenance=1) }}">{{ _('Re-link Ebook') }}</a>
+            {% endif %}
+            <details>
+                <summary>{{ _('Delete Mapping') }}</summary>
+                <form method="POST" action="{{ url_for('mapping_maintenance_action', abs_id=row.id) }}">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                    <input type="hidden" name="action" value="delete">
+                    <input type="hidden" name="filter" value="{{ filter_name }}">
+                    <input type="hidden" name="revision" value="{{ row.revision }}">
+                    <label><input type="checkbox" name="confirm" value="delete" required> {{ _('Delete this mapping for all claimants, not just my Library.') }}</label>
+                    <button class="btn btn-danger" type="submit">{{ _('Confirm catalog deletion') }}</button>
+                </form>
+            </details>
+        </div>
+        {% if row.claimed and row.claimants|length > 1 %}
+        <p><small>{{ _('To remove just your own claim, use Delete Mapping from your personal Library instead.') }}</small></p>
+        {% endif %}
+    </section>
+    {% else %}<p>{{ _('No mappings in this view.') }}</p>{% endfor %}
+    <a href="{{ url_for('settings') }}">{{ _('Back to Settings') }}</a>
+</main>
+{% endblock %}

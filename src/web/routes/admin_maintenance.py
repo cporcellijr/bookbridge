@@ -23,6 +23,8 @@ def register(app: Any, web_module: Any) -> None:
     _WEB_MODULE = web_module
     _bind_auth_web_module(web_module)
     rules = (
+        ('/admin/mappings', 'mapping_maintenance', mapping_maintenance, ['GET']),
+        ('/admin/mappings/<abs_id>', 'mapping_maintenance_action', mapping_maintenance_action, ['POST']),
         ('/api/admin/backfill-series', 'api_series_backfill', api_series_backfill, ['POST']),
         ('/api/admin/audio-repoint/plan', 'api_audio_repoint_plan', api_audio_repoint_plan, ['GET', 'POST']),
         ('/api/admin/audio-repoint/apply', 'api_audio_repoint_apply', api_audio_repoint_apply, ['POST']),
@@ -35,6 +37,55 @@ def register(app: Any, web_module: Any) -> None:
         else:
             app.add_url_rule(rule, endpoint, view, methods=methods)
 
+
+
+@admin_required
+def mapping_maintenance():
+    """Display the shared catalog without projecting private reading state."""
+    from src.web.mapping_maintenance import catalog_rows
+    web = _web_server()
+    user = web.current_user()
+    rows = catalog_rows(web.database_service, user.id if user else None)
+    filter_name = web.request.args.get("filter", "all")
+    if filter_name == "orphans":
+        rows = [row for row in rows if row["orphan"]]
+    elif filter_name == "unresolved":
+        rows = [row for row in rows if row["unresolved"]]
+    else:
+        filter_name = "all"
+    return web.render_template("mapping_maintenance.html", base_template=web.ui_template("base.html"),
+                               rows=rows, filter_name=filter_name, actor=user)
+
+
+@admin_required
+def mapping_maintenance_action(abs_id):
+    from src.web.mapping_maintenance import check_sources, mapping_revision, remember_check
+    web = _web_server()
+    db = web.database_service
+    user = web.current_user()
+    book = db.get_book(abs_id)
+    if not book:
+        return ("Mapping not found", 404)
+    action = web.request.form.get("action")
+    if action == "claim":
+        if not user or not db.claim_catalog_mapping(user.id, abs_id):
+            return ("The mapping or account is no longer available", 409)
+        web.flash("Mapping claimed for your library.", "success")
+    elif action == "check":
+        revision = mapping_revision(book, db.get_book_user_ids(abs_id))
+        result = check_sources(db, web.container.user_client_registry(), book)
+        remember_check(user.id if user else None, revision, result)
+    elif action == "delete":
+        claimants = set(db.get_book_user_ids(abs_id))
+        revision = mapping_revision(book, claimants)
+        if web.request.form.get("confirm") != "delete" or web.request.form.get("revision") != revision:
+            return ("Confirm deletion using the current mapping and claimant list.", 409)
+        if not web._delete_or_unlink_book(user, abs_id, book, catalog_delete=True, expected_claimants=claimants):
+            return ("Mapping changed during deletion; reload and confirm again.", 409)
+        web.flash("Catalog mapping deleted for all claimants.", "success")
+    else:
+        return ("Unknown maintenance action", 400)
+    return web.redirect(web.url_for("mapping_maintenance", filter=web.request.form.get("filter", "all")))
 
 
 @admin_required

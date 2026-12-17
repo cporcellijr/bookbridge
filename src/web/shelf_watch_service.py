@@ -6,6 +6,7 @@ from importlib import import_module
 from typing import Any
 
 from src.services.audio_source_adapters import AudioResult
+from src.services.aligned_shelf import add_grimmory_shelf_assignment, shared_grimmory_shelf_configured
 
 
 @dataclass
@@ -30,12 +31,14 @@ def _shelf_watch_clients_for(meta: dict, *, clients=None, credentials=None):
         clients = web.uc()
     client_name, prefix, setting, default = {
         'bookorbit': ('bookorbit_client', 'BOOKORBIT', 'BOOKORBIT_SHELF_NAME', 'Kobo'),
-        'booklore': ('booklore_client', 'BOOKLORE', 'BOOKLORE_SHELF_NAME', 'Kobo'),
+        'booklore': ('booklore_client', 'BOOKLORE', 'BOOKLORE_SHELF_NAME', ''),
         'kavita': ('kavita_client', 'KAVITA', 'KAVITA_COLLECTION_NAME', 'BookBridge'),
     }[source]
     destination = (web.user_setting(setting, default) if credentials is None
                    else resolve_setting(credentials, setting, default))
     watch = (meta.get('watch_shelf') or web.os.environ.get(f'{prefix}_SHELF_WATCH_NAME') or '').strip() or 'Up Next'
+    if source == 'booklore':
+        return getattr(clients, client_name), watch, (destination or '').strip()
     return getattr(clients, client_name), watch, (meta.get('destination_shelf') or destination or '').strip() or default
 
 
@@ -336,9 +339,12 @@ def _complete_shelf_watch_approval(meta: dict, *, book: object = None, db: Any =
         else:
             library_client, watch_shelf, kobo_shelf = _shelf_watch_clients_for(
                 meta, clients=clients, credentials=credentials)
-        if not library_client or not library_client.is_configured():
-            return False
         source = _watch_library_key(meta.get('source_name') or 'BookLore')
+        if source == 'booklore' and not kobo_shelf and shared_grimmory_shelf_configured():
+            web.defer_shelf_add(db, book, uid, watch_client=library_client, watch_shelf=watch_shelf)
+            return False
+        if not library_client or not kobo_shelf or not library_client.is_configured():
+            return False
         book_id = meta.get('grimmory_id')
         if book_id:
             # Exact provider book identity takes priority over filename.
@@ -346,10 +352,17 @@ def _complete_shelf_watch_approval(meta: dict, *, book: object = None, db: Any =
                           if source in ('bookorbit', 'kavita') else watch_shelf == kobo_shelf)
             if same_shelf:
                 return True
-            if not web.defer_shelf_add(db, book, uid):
-                if not library_client.add_book_id_to_shelf(book_id, kobo_shelf):
-                    web.logger.warning("Shelf-watch approval failed to add %s:%s to '%s'", source, book_id, kobo_shelf)
-                    return False
+            if web.defer_shelf_add(db, book, uid, watch_client=library_client, watch_shelf=watch_shelf):
+                return False
+            if source == 'booklore':
+                added = add_grimmory_shelf_assignment(
+                    db, library_client, book, book_id, kobo_shelf, uid, uid
+                )
+            else:
+                added = library_client.add_book_id_to_shelf(book_id, kobo_shelf)
+            if not added:
+                web.logger.warning("Shelf-watch approval failed to add %s:%s to '%s'", source, book_id, kobo_shelf)
+                return False
             if not library_client.remove_book_id_from_shelf(book_id, watch_shelf):
                 web.logger.warning("Shelf-watch approval failed to remove %s:%s from '%s'", source, book_id, watch_shelf)
                 return False

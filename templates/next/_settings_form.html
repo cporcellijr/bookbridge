@@ -2469,6 +2469,11 @@
                 </div>
                 <div class="section-body">
                     <div class="help-text full-width">{{ _('One-off actions. Nothing here is a setting, and nothing needs saving.') }}</div>
+                    <div class="form-group full-width">
+                        <label>{{ _('Mapping Maintenance') }}</label>
+                        <a class="btn btn-secondary" href="{{ url_for('mapping_maintenance') }}">{{ _('Manage catalog mappings') }}</a>
+                        <p class="help-text">{{ _('Inspect claimants and source availability, claim existing mappings, and repair or delete catalog entries.') }}</p>
+                    </div>
                     <div class="form-group full-width mt-20">
                         <label>{{ _('Suggestion Cleanup') }}</label>
                         <div class="cleanup-group">

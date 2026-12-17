@@ -1763,6 +1763,63 @@ class TestMultiUserAuth(unittest.TestCase):
         self._login()
         self.assertEqual(self.client.get('/settings', follow_redirects=False).status_code, 200)
 
+    def test_mapping_maintenance_is_admin_only_and_claim_is_personal(self):
+        from src.db.models import BookAlignment
+        admin = self.svc.get_user_by_username("admin")
+        reader = self.svc.create_user("reader", "pw", role="user")
+        other = self.svc.create_user("other", "pw", role="user")
+        self.svc.save_book(Book(abs_id="shared-maintenance", abs_title="Other Reader Book",
+                                ebook_filename="book.epub", ebook_source="Grimmory", user_id=reader.id))
+        self.svc.save_state(State("shared-maintenance", "kosync", percentage=0.731234, user_id=reader.id))
+        with self.svc.get_session() as db:
+            db.add(BookAlignment("shared-maintenance", '[{"char": 3, "time": 5}]'))
+        self.client.post("/login", data={"username": "reader", "password": "pw"})
+        self.assertEqual(self.client.get("/admin/mappings").status_code, 403)
+        for action in ("claim", "check", "delete"):
+            self.assertEqual(self.client.post("/admin/mappings/shared-maintenance", data={"action": action}).status_code, 403)
+        self.client.post("/logout")
+        self.client.post("/login", data={"username": "other", "password": "pw"})
+        self.assertEqual(self.client.get("/book/shared-maintenance/relink-ebook").status_code, 403)
+        self.client.post("/logout")
+        self._login()
+        page = self.client.get("/admin/mappings")
+        self.assertEqual(page.status_code, 200)
+        self.assertIn(b"Other Reader Book", page.data)
+        self.assertIn(b"Re-link Ebook", page.data)
+        self.assertNotIn(b"0.731234", page.data)
+        self.assertNotIn(b"Other Reader Book", self.client.get("/admin/mappings?filter=orphans").data)
+        self.assertEqual(self.client.post("/admin/mappings/shared-maintenance", data={"action": "claim"}).status_code, 302)
+        self.assertEqual(set(self.svc.get_book_user_ids("shared-maintenance")), {admin.id, reader.id})
+        self.assertNotIn(other.id, self.svc.get_book_user_ids("shared-maintenance"))
+        self.assertTrue(self.svc.has_alignment("shared-maintenance"))
+        self.assertAlmostEqual(self.svc.get_state("shared-maintenance", "kosync", user_id=reader.id).percentage, .731234)
+
+    def test_mapping_maintenance_orphans_and_explicit_catalog_delete(self):
+        from src.web.mapping_maintenance import mapping_revision
+        self.mock_container.mock_sync_manager.epub_cache_dir = Path(self.tmp)
+        self.mock_container.epub_cache_dir = lambda: Path(self.tmp)
+        admin = self.svc.get_user_by_username("admin")
+        reader = self.svc.create_user("reader", "pw", role="user")
+        self.svc.save_book(Book(abs_id="shared-catalog", abs_title="Shared Catalog",
+                                ebook_filename="book.epub", user_id=reader.id))
+        self.svc.link_user_book(admin.id, "shared-catalog")
+        self.svc.save_book(Book(abs_id="orphan-catalog", abs_title="Unclaimed Catalog", user_id=reader.id))
+        self.svc.unlink_user_book(reader.id, "orphan-catalog")
+        self._login()
+        page = self.client.get("/admin/mappings?filter=orphans")
+        self.assertIn(b"Unclaimed Catalog", page.data)
+        self.assertNotIn(b"Shared Catalog", page.data)
+        revision = mapping_revision(self.svc.get_book("shared-catalog"), [admin.id, reader.id])
+        self.assertEqual(self.client.post("/admin/mappings/shared-catalog", data={"action": "delete"}).status_code, 409)
+        self.assertIsNotNone(self.svc.get_book("shared-catalog"))
+        self.client.post("/delete/shared-catalog")
+        self.assertEqual(self.svc.get_book_user_ids("shared-catalog"), [reader.id])
+        self.assertEqual(self.client.post("/admin/mappings/shared-catalog", data={"action": "delete", "confirm": "delete", "revision": revision}).status_code, 409)
+        revision = mapping_revision(self.svc.get_book("shared-catalog"), [reader.id])
+        self.assertEqual(self.client.post("/admin/mappings/shared-catalog", data={"action": "delete", "confirm": "delete", "revision": revision}).status_code, 302)
+        self.assertIsNone(self.svc.get_book("shared-catalog"))
+        self.assertEqual(self.svc.get_book_user_ids("shared-catalog"), [])
+
     def test_admin_reset_password(self):
         self.mock_container.user_client_registry = MagicMock(return_value=MagicMock())
         u = self.svc.create_user("reg2", "old", role="user")

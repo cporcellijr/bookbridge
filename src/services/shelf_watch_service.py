@@ -25,7 +25,7 @@ from typing import Optional
 from src.db.models import PendingSuggestion
 from src.utils.ebook_sources import is_grimmory_source, watch_suggestion_key
 from src.utils.language_key import language_key
-from src.services.aligned_shelf import defer_shelf_add
+from src.services.aligned_shelf import add_grimmory_shelf_assignment, defer_shelf_add, shared_grimmory_shelf_configured
 from src.utils.config_loader import env_truthy
 from src.utils.logging_utils import get_persistent_condition_logger
 from src.utils.series_metadata import extract_series_from_library_detail
@@ -228,11 +228,13 @@ class ShelfWatchService:
             if self._source_name == 'Kavita'
             else f'{self._env_prefix}_SHELF_NAME'
         )
-        default_name = 'BookBridge' if self._source_name == 'Kavita' else 'Kobo'
+        default_name = {'Kavita': 'BookBridge', 'BookOrbit': 'Kobo'}.get(self._source_name, '')
         try:
             from src.utils.user_config import user_setting
             return (user_setting(setting_key) or default_name).strip()
         except Exception:
+            if self._source_name == 'BookLore':
+                return ''
             return (os.environ.get(setting_key) or default_name).strip()
 
     def runs_in_global_cycle(self) -> bool:
@@ -1380,12 +1382,26 @@ class ShelfWatchService:
 
     def _move_shelf(self, filename: str, from_shelf: str, to_shelf: str,
                     client=None, book=None, user_id: int = None) -> None:
-        if not from_shelf or not to_shelf or from_shelf == to_shelf:
+        if not from_shelf or from_shelf == to_shelf:
+            return
+        if not to_shelf:
+            if (self._source_name == 'BookLore'
+                    and shared_grimmory_shelf_configured()):
+                defer_shelf_add(self.database_service, book, user_id,
+                                watch_client=client or self.booklore_client, watch_shelf=from_shelf)
             return
         lib_client = client or self.booklore_client
         try:
-            if defer_shelf_add(self.database_service, book, user_id):
-                moved = lib_client.remove_from_shelf(filename, from_shelf)
+            if defer_shelf_add(self.database_service, book, user_id,
+                               watch_client=lib_client, watch_shelf=from_shelf):
+                return
+            source_id = getattr(book, 'ebook_source_id', None)
+            if self._source_name == 'BookLore' and isinstance(source_id, (str, int)) and source_id:
+                moved = add_grimmory_shelf_assignment(
+                    self.database_service, lib_client, book, source_id, to_shelf, user_id, user_id
+                )
+                if moved:
+                    moved = lib_client.remove_book_id_from_shelf(source_id, from_shelf)
             else:
                 moved = lib_client.move_between_shelves(filename, from_shelf, to_shelf)
             if not moved:

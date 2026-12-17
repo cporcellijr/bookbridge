@@ -105,7 +105,11 @@ def _spawn_user_background(fn, *args, label="background"):
     """
     web = _web_server()
     batch_token = None
+    report_match = label == "batch-match-process" and fn is web._process_batch_queue
+    kwargs = {}
+    submitted_items = None
     if label in web._VISIBLE_BATCH_LABELS and args and isinstance(args[0], list) and args[0]:
+        submitted_items = args[0]
         owner = web.current_user()
         batch_token = web.uuid.uuid4().hex
         # Only retain display metadata, never file paths or service credentials.
@@ -116,21 +120,52 @@ def _spawn_user_background(fn, *args, label="background"):
         ]
         with web._VISIBLE_BATCH_LOCK:
             web._VISIBLE_BATCHES[batch_token] = {
-                'user_id': owner.id if owner else None,
+                'user_id': owner.id if owner else web.get_current_user_id(),
                 'label': web._VISIBLE_BATCH_LABELS[label],
                 'items': safe_items,
                 'current': -1,
+                'submitted_at': web.time.time(),
             }
         args = (_visible_batch_items(args[0], batch_token), *args[1:])
 
+    if report_match and batch_token is not None:
+        from src.web.match_queue_store import _retain_rejected_match
+
+        def report(item: dict, state: str, reason: str | None) -> None:
+            if state == "rejected":
+                reason = reason or "The selected mapping could not be saved."
+                try:
+                    if not _retain_rejected_match(item, reason):
+                        web.logger.warning("Batch Match could not restore rejected queue item")
+                except Exception:
+                    web.logger.warning("Batch Match could not restore rejected queue item", exc_info=True)
+            with web._VISIBLE_BATCH_LOCK:
+                batch = web._VISIBLE_BATCHES.get(batch_token)
+                if batch is not None and batch['current'] >= 0:
+                    batch['items'][batch['current']].update(outcome=state, reason=reason)
+        kwargs["report"] = report
+
     def finish_visible_batch():
         if batch_token is not None:
+            if report_match and submitted_items is not None:
+                with web._VISIBLE_BATCH_LOCK:
+                    active = web._VISIBLE_BATCHES.get(batch_token)
+                    unfinished = [i for i, item in enumerate(active['items']) if not item.get('outcome')] if active else []
+                for index in unfinished:
+                    reason = "The batch stopped before this selection could be confirmed. Check your Library and retry."
+                    with web._VISIBLE_BATCH_LOCK:
+                        active['current'] = index
+                    report(submitted_items[index], "rejected", reason)
             with web._VISIBLE_BATCH_LOCK:
-                web._VISIBLE_BATCHES.pop(batch_token, None)
+                batch = web._VISIBLE_BATCHES.pop(batch_token, None)
+                if report_match and batch:
+                    previous = web._LAST_MATCH_BATCHES.get(batch['user_id'])
+                    if not previous or previous['submitted_at'] <= batch['submitted_at']:
+                        web._LAST_MATCH_BATCHES[batch['user_id']] = batch
 
     if web._BACKGROUND_TASKS_SYNCHRONOUS:
         try:
-            fn(*args)
+            fn(*args, **kwargs)
         except Exception as e:
             web.logger.error("%s failed: %s", label, e, exc_info=True)
         finally:
@@ -152,17 +187,47 @@ def _spawn_user_background(fn, *args, label="background"):
         tok_uid = web.set_current_user_id(user_id)
         tok_creds = web.set_current_user_credentials(creds)
         try:
-            fn(*args)
+            fn(*args, **kwargs)
         except Exception as e:
             web.logger.error("%s failed: %s", label, e, exc_info=True)
         finally:
-            web.reset_current_user_credentials(tok_creds)
-            web.reset_current_user_id(tok_uid)
-            web._active_bundle.reset(tok_bundle)
-            finish_visible_batch()
+            try:
+                finish_visible_batch()
+            finally:
+                web.reset_current_user_credentials(tok_creds)
+                web.reset_current_user_id(tok_uid)
+                web._active_bundle.reset(tok_bundle)
 
     try:
         _get_background_executor().submit(runner)
     except Exception:
         finish_visible_batch()
         raise
+
+
+def match_batch_summary(user_id: int | None) -> dict | None:
+    """Return the latest actual Match All outcomes for this reader."""
+    web = _web_server()
+    with web._VISIBLE_BATCH_LOCK:
+        candidates = [
+            batch for batch in web._VISIBLE_BATCHES.values()
+            if batch['user_id'] == user_id and batch['label'] == 'Match batch'
+            and 'submitted_at' in batch
+        ]
+        previous = web._LAST_MATCH_BATCHES.get(user_id)
+        if previous:
+            candidates.append(previous)
+        if not candidates:
+            return None
+        latest = max(candidates, key=lambda batch: batch['submitted_at'])
+        if latest is previous:
+            web._LAST_MATCH_BATCHES.pop(user_id, None)
+        counts = {"completed": 0, "processing": 0, "rejected": 0, "waiting": 0}
+        for item in latest["items"]:
+            counts[item.get("outcome") or "waiting"] += 1
+        counts["rejections"] = [
+            {"title": item.get("abs_title") or item.get("audio_title") or item.get("title") or item.get("abs_id"),
+             "reason": item.get("reason")}
+            for item in latest["items"] if item.get("outcome") == "rejected"
+        ]
+        return counts

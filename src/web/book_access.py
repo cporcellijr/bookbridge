@@ -183,12 +183,12 @@ def _get_visible_kosync_document_or_response(doc_hash: str):
     return doc, None
 
 
-def _delete_or_unlink_book(user, abs_id, book) -> None:
+def _delete_or_unlink_book(user, abs_id, book, *, catalog_delete=False, expected_claimants=None) -> bool | None:
     """Shared catalog: drop the user's claim (+ their progress) when other users
     still claim the book; otherwise fully delete it."""
     web = _web_server()
     claimants = web.database_service.get_book_user_ids(abs_id)
-    if user is not None:
+    if user is not None and not catalog_delete:
         source = getattr(book, "audio_source", None)
         source_id = getattr(book, "audio_source_id", None)
         if not source and getattr(book, "sync_mode", None) != "ebook_only" and not abs_id.startswith("ebook-"):
@@ -204,12 +204,21 @@ def _delete_or_unlink_book(user, abs_id, book) -> None:
             web.database_service.record_audio_autolink_removal(
                 user.id, source, str(source_id), getattr(state, "percentage", None),
             )
-    if user is not None and user.id in claimants and len(claimants) > 1:
+    if not catalog_delete and user is not None and user.id in claimants and len(claimants) > 1:
         web.database_service.unlink_user_book(user.id, abs_id)
         web.database_service.delete_states_for_book(abs_id, user_id=user.id)
         web.database_service.remove_pending_shelf_adds(abs_id, user.id)
         return
     worker_cancelled = web.manager.cancel_background_job(abs_id)
+    if catalog_delete:
+        from src.web.mapping_maintenance import mapping_fields
+        if not web.database_service.delete_book_with_kosync_data(
+            abs_id, kosync_doc_id=book.kosync_doc_id, user_id=None,
+            expected_fields=mapping_fields(book), expected_claimants=expected_claimants,
+        ):
+            return False
+        web.cleanup_mapping_resources(book, defer_audio_cache=worker_cancelled, catalog_delete=True)
+        return True
     web.database_service.delete_book_with_kosync_data(
         abs_id,
         kosync_doc_id=getattr(book, 'kosync_doc_id', None),

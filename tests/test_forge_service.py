@@ -1271,6 +1271,7 @@ class TestShelveForgedEbook(unittest.TestCase):
         env_patcher.start()
         self.addCleanup(env_patcher.stop)
         self.mock_booklore = MagicMock()
+        self.mock_booklore._creds = {"BOOKLORE_SHELF_NAME": "Reading"}
         self.mock_bookorbit = MagicMock()
         self.service = ForgeService(
             database_service=MagicMock(),
@@ -1298,12 +1299,29 @@ class TestShelveForgedEbook(unittest.TestCase):
         self.mock_bookorbit.add_book_id_to_shelf.assert_not_called()
 
     def test_shelves_on_grimmory_when_configured(self):
-        # Shelf name is resolved by the per-user client from its own creds now,
-        # so the worker calls add_to_shelf with just the filename.
+        # The explicit per-user shelf is resolved before the API is called.
         self.mock_booklore.is_configured.return_value = True
         self.service._shelve_forged_ebook(self._book(ebook_source="Booklore"), "book.epub")
-        self.mock_booklore.add_to_shelf.assert_called_once_with("book.epub")
+        self.mock_booklore.add_to_shelf.assert_called_once_with("book.epub", "Reading")
         self.mock_bookorbit.add_book_id_to_shelf.assert_not_called()
+
+    def test_blank_grimmory_forge_shelf_is_disabled(self):
+        self.mock_booklore._creds = {"BOOKLORE_SHELF_NAME": ""}
+        self.service._shelve_forged_ebook(self._book(ebook_source="Booklore", ebook_source_id="42"), "book.epub")
+        self.mock_booklore.add_to_shelf.assert_not_called()
+        self.mock_booklore.add_book_id_to_shelf.assert_not_called()
+
+    def test_grimmory_forge_defers_for_mapping_reader_not_ambient_reader(self):
+        from src.utils.user_context import set_current_user_id, reset_current_user_id
+        book = self._book(ebook_source="Booklore", ebook_source_id="42")
+        book.user_id = 7
+        token = set_current_user_id(99)
+        try:
+            with patch("src.services.forge_service.defer_shelf_add", return_value=True) as defer:
+                self.service._shelve_forged_ebook(book, "book.epub")
+                defer.assert_called_once_with(self.service.database_service, book, 7)
+        finally:
+            reset_current_user_id(token)
 
     def test_bookorbit_source_uses_bookorbit_by_id(self):
         self.mock_bookorbit.is_configured.return_value = True

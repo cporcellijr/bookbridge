@@ -126,6 +126,7 @@ class JobQueueRouteTests(unittest.TestCase):
         import src.web_server as ws
         with ws._VISIBLE_BATCH_LOCK:
             ws._VISIBLE_BATCHES.clear()
+            ws._LAST_MATCH_BATCHES.clear()
         self.init_patch.stop()
         for key, value in self.orig_env.items():
             if value is None:
@@ -787,6 +788,52 @@ class JobQueueRouteTests(unittest.TestCase):
         self.assertEqual(seen, [(0, "Safe batch title"), (1, "Safe batch title")])
         self.assertFalse(ws._VISIBLE_BATCHES)
 
+    def test_rejected_match_persists_with_reader_scoped_retry(self):
+        from types import SimpleNamespace
+        from src import web_server as ws
+        from src.web import match_queue_processor
+        path = Path(self.tmp) / "match_queue.json"
+        items = [
+            {"abs_id": "conflict", "bridge_key": "conflict", "abs_title": "Alice conflict", "user_id": self.alice.id},
+            {"abs_id": "success", "bridge_key": "success", "abs_title": "Alice success", "user_id": self.alice.id},
+            {"abs_id": "conflict", "bridge_key": "conflict", "abs_title": "Bob private", "user_id": self.bob.id},
+        ]
+        path.write_text(json.dumps({"items": items}), encoding="utf-8")
+        queue_path = patch("src.web.match_queue_store._match_queue_file_path", return_value=path)
+        queue_path.start()
+        self.addCleanup(queue_path.stop)
+        self.client.post("/login", data={"username": "alice", "password": "pw-alice"})
+        def match(item, **kwargs):
+            if item["abs_id"] == "conflict":
+                return None, ws._AUDIO_MATCH_CONFLICT
+            return SimpleNamespace(status="active"), None
+        with patch.object(match_queue_processor, "_process_batch_item", side_effect=match):
+            self.client.post("/suggestions", data={"action": "process_queue"})
+        page = self.client.get("/suggestions").get_data(as_text=True)
+        self.assertIn(ws._AUDIO_MATCH_CONFLICT, page)
+        self.assertIn("1 completed, 0 accepted for processing, 1 rejected", page)
+        self.assertNotIn("Bob private", page)
+        for url in ("/suggestions", "/job-queue"):
+            page = self.client.get(url).get_data(as_text=True)
+            self.assertIn(ws._AUDIO_MATCH_CONFLICT, page)
+            self.assertNotIn("1 completed, 0 accepted for processing, 1 rejected", page)
+            self.assertNotIn("Bob private", page)
+        self.client.post("/logout")
+        self.client.post("/login", data={"username": "bob", "password": "pw-bob"})
+        with patch.object(match_queue_processor, "_process_batch_item") as match:
+            self.client.post("/suggestions", data={"action": "retry_rejected_match", "queue_key": "conflict"})
+            match.assert_not_called()
+        page = self.client.get("/job-queue").get_data(as_text=True)
+        self.assertNotIn(ws._AUDIO_MATCH_CONFLICT, page)
+        self.assertIn("Bob private", page)
+        self.client.post("/logout")
+        self.client.post("/login", data={"username": "alice", "password": "pw-alice"})
+        with patch.object(match_queue_processor, "_process_batch_item", return_value=(SimpleNamespace(status="active"), None)) as match:
+            self.client.post("/suggestions", data={"action": "retry_rejected_match", "queue_key": "conflict"})
+            match.assert_called_once()
+        remaining = json.loads(path.read_text(encoding="utf-8"))["items"]
+        self.assertEqual(remaining, [items[2]])
+
     def test_active_batch_is_private_to_its_owner(self):
         import src.web_server as ws
         with ws._VISIBLE_BATCH_LOCK:
@@ -1059,3 +1106,18 @@ class AcquisitionJobOrderingTests(unittest.TestCase):
                                          {"b1": "active", "b2": "processing"})
         self.assertEqual([job["id"] for job in ordered], ["choice", "linked-processing", "running", "done"])
         self.assertEqual([job["done"] for job in ordered], [False, False, False, True])
+
+
+def test_match_batch_summary_running_is_repeatable_finished_is_one_shot_per_reader():
+    from src import web_server as ws
+    from src.web.background_tasks import match_batch_summary
+    active = {"user_id": 1, "label": "Match batch", "submitted_at": 2,
+              "items": [{"outcome": "processing"}]}
+    finished = {"user_id": 2, "label": "Match batch", "submitted_at": 1,
+                "items": [{"outcome": "completed"}]}
+    with patch.object(ws, "_VISIBLE_BATCHES", {"a": active}), patch.object(ws, "_LAST_MATCH_BATCHES", {2: finished}):
+        assert match_batch_summary(1)["processing"] == 1
+        assert match_batch_summary(1)["processing"] == 1
+        assert match_batch_summary(2)["completed"] == 1
+        assert match_batch_summary(2) is None
+        assert match_batch_summary(1)["processing"] == 1

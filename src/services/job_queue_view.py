@@ -84,8 +84,8 @@ def build_job_queue_view(staged_items: list[dict], batches: list[dict],
         # A missing or duplicate identifier cannot be safely moved by a request.
         can_reorder = bool(isinstance(key, str) and key and staged_keys.count(key) == 1)
         pending.append(_entry(
-            _title(item), "Add Book", "staged",
-            detail="In Add Book; not yet submitted for processing",
+            _title(item), "Add Book", "rejected" if item.get("queue_error") else "staged",
+            detail=(item.get("queue_error") or "In Add Book; not yet submitted for processing"),
             epub3=item.get("readalong_epub_requested"), order=idx,
             queue_key=key if can_reorder else None,
             can_move_up=can_reorder and idx > 1,

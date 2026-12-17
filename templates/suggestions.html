@@ -219,6 +219,7 @@
 
 {% block content %}
 <div class="suggestions-wrap">
+    {% include '_match_batch_summary.html' %}
     {% set tabs_shown = available_tabs|default(['pairs', 'ebook_only', 'search']) %}
     <div class="page-header">
         {% if 'pairs' in tabs_shown %}

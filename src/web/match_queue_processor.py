@@ -21,7 +21,7 @@ def _hash_watched_queue_ebook(item):
     )
 
 
-def _library_check_blocks_queue_item(item, clients, *, watch=False) -> bool:
+def _library_check_blocks_queue_item(item, clients, *, watch=False) -> str | None:
     """Drop a confirmed outside book; retry unverified books without losing queue ownership."""
     web = _web_server()
     from src.web.shelf_watch_service import bookorbit_queue_library_status
@@ -29,14 +29,14 @@ def _library_check_blocks_queue_item(item, clients, *, watch=False) -> bool:
 
     state = bookorbit_queue_library_status(item, clients)
     if state == "allowed":
-        return False
+        return None
     key = item.get('watch_review_source_id') if watch else item.get('bridge_key')
     if state == "outside":
         if watch:
             web.logger.warning("Watch queue rejected book outside BookOrbit discovery libraries: %s", key)
         else:
             web.logger.warning("Discover queue rejected book outside BookOrbit discovery libraries: %s", key)
-        return True
+        return "The selected book is outside your BookOrbit discovery libraries."
 
     # The draining action has already removed this reader's queued items. An
     # unreadable detail is not a confirmed library change; retain exactly this
@@ -53,7 +53,7 @@ def _library_check_blocks_queue_item(item, clients, *, watch=False) -> bool:
         "BookOrbit library verification unavailable; queued item retained for retry: %s",
         key, every=1000000000,
     )
-    return True
+    return "BookOrbit library verification is unavailable. Retry when BookOrbit is reachable."
 
 
 def _process_watch_queue_item(item, mode, forge_stage_mode=None):
@@ -77,7 +77,7 @@ def _process_watch_queue_item(item, mode, forge_stage_mode=None):
         with db.watch_approval_lock():
             if not _match_queue_item_visible(item, uid, include_legacy):
                 web.logger.warning('Watch queue rejected item outside reader scope: %s', key)
-                return
+                return None, "This approval is not owned by the current reader."
             uid = db._resolve_uid(uid)
             pending = db.get_watch_suggestion(key, user_id=uid)
             if (not pending or pending.status != 'pending'
@@ -85,9 +85,10 @@ def _process_watch_queue_item(item, mode, forge_stage_mode=None):
                     or pending.action_source_id != key
                     or not watch_queue_ebook(item, web._watch_suggestion_review(key, enrich=False))):
                 web.logger.warning('Watch queue rejected stale or changed approval: %s', key)
-                return
-        if _library_check_blocks_queue_item(item, web.uc(), watch=True):
-            return
+                return None, "The watched-book approval is stale. Review the current suggestion."
+        reason = _library_check_blocks_queue_item(item, web.uc(), watch=True)
+        if reason:
+            return None, reason
         item = dict(item, ebook_source_path="")
         with db.watch_approval_scope():
             if mode == 'forge_only':
@@ -100,20 +101,20 @@ def _process_watch_queue_item(item, mode, forge_stage_mode=None):
                     and str(held.ebook_source_file_id or '') == str(item.get('ebook_source_file_id') or '')
                     and not watch_mapping_matches(held, item)):
                 web.logger.warning('Watch queue rejected ebook already mapped to another audiobook: %s', key)
-                return
+                return None, "This ebook is already linked to another audiobook. The existing link was not changed."
             existing = db.get_book(item['bridge_key'])
             if existing is None and item['audio_source'] in web._LIBRARY_AUDIO_SOURCES:
                 existing = db.get_book_by_audio_source(item['audio_source'], item['audio_source_id'])
             if existing and existing.ebook_filename:
                 if not watch_mapping_matches(existing, item):
                     web.logger.warning('Watch queue rejected conflicting mapping: %s', key)
-                    return
+                    return None, "The existing mapping conflicts with the selected pair."
                 if existing.status == 'forging':
-                    return
+                    return None, "This mapping is already forging. Retry when it finishes."
                 if existing.status != 'error' and existing.kosync_doc_id and not existing.kosync_doc_id.startswith('forging_'):
                     web._claim_book_for_user_id(uid, existing.abs_id)
                     finish_watch_approval(db, pending, item, existing, uid, web.uc(), shelve_reading)
-                    return
+                    return existing, None
             # Forge completion must consume the suggestion only after the final mapping
             # is saved; persist its approval before starting a worker.
             if mode == 'forge_match' and not item.get('storyteller_uuid'):
@@ -133,8 +134,11 @@ def _process_watch_queue_item(item, mode, forge_stage_mode=None):
             book = processor([item], _watch_validated=True)
             if book:
                 finish_watch_approval(db, pending, item, book, uid, web.uc(), shelve_reading)
+                return book, None
+            return None, "The watched-book mapping could not be saved. Review its source and existing links."
     except Exception:
         web.logger.warning('Watch queue approval failed; suggestion remains retryable: %s', key, exc_info=True)
+        return None, "The watched-book approval failed. Review the suggestion and retry."
 
 
 def _record_watch_forge_job(item: dict, book, job) -> bool:
@@ -265,233 +269,245 @@ def _process_forge_only_queue(queue_items, forge_stage_mode=None, *, _watch_vali
             web.logger.error("❌ Forge only failed for '%s': %s", web.sanitize_log_data(title), e, exc_info=True)
 
 
-def _process_batch_queue(queue_items, *, _watch_validated=False):
-    """Background processor for the batch-match 'Process Queue' action.
+def _process_batch_queue(queue_items, *, _watch_validated=False, report=None):
+    """Process each selected item independently; report the actual onboarding result."""
+    web = _web_server()
+    for item in queue_items:
+        try:
+            book, reason = _process_batch_item(item, _watch_validated=_watch_validated)
+        except Exception:
+            web.logger.exception("Batch Match failed for '%s'", web.sanitize_log_data(item.get('abs_id')))
+            if _watch_validated:
+                raise
+            book, reason = None, "Matching failed unexpectedly. Check the selected sources and retry."
+        if _watch_validated:
+            return book
+        if report is not None:
+            state = ("rejected" if reason or not book else
+                     "processing" if getattr(book, 'status', None) in ('pending', 'processing', 'forging', 'error', 'failed')
+                     else "completed")
+            report(item, state, reason)
 
-    Runs each item's onboarding (artifact download, hash, transcript ingest, save,
-    collection/shelf) off the request thread via _spawn_user_background, so the page
-    redirects immediately and books appear on the dashboard as each finishes.
-    """
+
+def _process_batch_item(item: dict, *, _watch_validated: bool = False) -> tuple:
+    """Return the saved mapping or a user-facing reason that it was not saved."""
     web = _web_server()
     from src.db.models import Book
     clients = web.uc()
-    for item in queue_items:
-        if item.get('watch_review_source_id') and not _watch_validated:
-            _process_watch_queue_item(item, 'match')
-            continue
-        if not _watch_validated and _library_check_blocks_queue_item(item, clients):
-            continue
-        if not item.get('audio_source'):
-            # No audio: ebook-only / storyteller-only item — match only.
-            saved_book = web._create_ebook_only_mapping_from_queue_item(item)
-            if saved_book:
-                web._shelve_saved_ebook(saved_book)
-            continue
-        if item.get('audio_only'):
-            web._create_audio_only_mapping_from_queue_item(item)
-            continue
-        audio_source = item.get('audio_source') or 'ABS'
-        if web._normalize_text_source_type(item.get('ebook_source')) == "BookFusion" and item.get('ebook_source_id'):
-            saved_book, err_msg, _err_code = web._create_or_update_bookfusion_progress_mapping(
-                audio_source=audio_source,
-                audio_source_id=item.get('audio_source_id') or item.get('abs_id'),
-                audio_title=item.get('audio_title') or item.get('abs_title'),
-                audio_cover_url=item.get('audio_cover_url') or item.get('cover_url'),
-                audio_duration=web._parse_audio_duration(item.get('audio_duration') or item.get('duration')),
-                audio_provider_book_id=item.get('audio_provider_book_id'),
-                audio_provider_file_id=item.get('audio_provider_file_id'),
-                bookfusion_id=item.get('ebook_source_id'),
-                bookfusion_title=item.get('ebook_display_name') or item.get('ebook_filename'),
-                storyteller_uuid=item.get('storyteller_uuid'),
-            )
-            if err_msg:
-                web.logger.warning(
-                    "⚠️ Batch Match skipped BookFusion link for '%s': %s",
-                    web.sanitize_log_data(item.get('audio_title') or item.get('abs_title') or item.get('abs_id')),
-                    err_msg,
-                )
-            elif saved_book:
-                web._claim_book_for_user_id(web.get_current_user_id(), saved_book.abs_id)
-            continue
-        if audio_source in web._LIBRARY_AUDIO_SOURCES:
-            saved_book, err_msg, _err_code = web._create_or_update_library_audio_mapping(
-                audio_source=audio_source,
-                audio_source_id=item.get('audio_source_id'),
-                audio_title=item.get('audio_title'),
-                audio_cover_url=item.get('audio_cover_url'),
-                audio_duration=web._parse_audio_duration(item.get('audio_duration')),
-                audio_provider_book_id=item.get('audio_provider_book_id'),
-                audio_provider_file_id=item.get('audio_provider_file_id'),
-                ebook_filename=item.get('ebook_filename'),
-                ebook_source=item.get('ebook_source'),
-                ebook_source_id=item.get('ebook_source_id'),
-                storyteller_uuid=item.get('storyteller_uuid'),
-                ebook_source_path=item.get('ebook_source_path'),
-                ebook_source_file_id=item.get('ebook_source_file_id'),
-                **({'watch_review': True} if item.get('watch_review_source_id') else {}),
-            )
-            if err_msg:
-                web.logger.warning(
-                    "⚠️ Batch Match skipped %s audiobook '%s': %s",
-                    web._audio_source_display_name(audio_source),
-                    web.sanitize_log_data(item.get('audio_title') or item.get('audio_source_id')),
-                    err_msg,
-                )
-            elif saved_book:
-                web._claim_book_for_user_id(web.get_current_user_id(), saved_book.abs_id)
-                if audio_source == 'BookOrbit' and item.get('readalong_epub_requested'):
-                    web._record_readalong_intent_for_match(saved_book.abs_id)
-                if _watch_validated:
-                    return saved_book
-            continue
-
-        ebook_filename = item['ebook_filename']
-        storyteller_uuid = item.get('storyteller_uuid', '')
-        original_ebook_filename = item['ebook_filename']
-        duration = item['duration']
-        booklore_id = None
-        watch_review = bool(item.get('watch_review_source_id'))
-        kosync_doc_id = _hash_watched_queue_ebook(item) if watch_review else None
-        if watch_review and not kosync_doc_id:
+    if item.get('watch_review_source_id') and not _watch_validated:
+        return _process_watch_queue_item(item, 'match')
+    if not _watch_validated:
+        reason = _library_check_blocks_queue_item(item, clients)
+        if reason:
+            return None, reason
+    if not item.get('audio_source'):
+        # No audio: ebook-only / storyteller-only item — match only.
+        saved_book = web._create_ebook_only_mapping_from_queue_item(item)
+        if saved_book:
+            web._shelve_saved_ebook(saved_book)
+        return saved_book, None if saved_book else "Ebook mapping could not be saved. Verify the selected ebook and existing links."
+    if item.get('audio_only'):
+        saved_book = web._create_audio_only_mapping_from_queue_item(item)
+        return saved_book, None if saved_book else "Audiobook mapping could not be saved. Verify the selected audiobook and existing links."
+    audio_source = item.get('audio_source') or 'ABS'
+    if web._normalize_text_source_type(item.get('ebook_source')) == "BookFusion" and item.get('ebook_source_id'):
+        saved_book, err_msg, _err_code = web._create_or_update_bookfusion_progress_mapping(
+            audio_source=audio_source,
+            audio_source_id=item.get('audio_source_id') or item.get('abs_id'),
+            audio_title=item.get('audio_title') or item.get('abs_title'),
+            audio_cover_url=item.get('audio_cover_url') or item.get('cover_url'),
+            audio_duration=web._parse_audio_duration(item.get('audio_duration') or item.get('duration')),
+            audio_provider_book_id=item.get('audio_provider_book_id'),
+            audio_provider_file_id=item.get('audio_provider_file_id'),
+            bookfusion_id=item.get('ebook_source_id'),
+            bookfusion_title=item.get('ebook_display_name') or item.get('ebook_filename'),
+            storyteller_uuid=item.get('storyteller_uuid'),
+        )
+        if err_msg:
             web.logger.warning(
-                "Batch Match skipped unavailable watched ebook for '%s' (%s:%s)",
-                web.sanitize_log_data(item.get('abs_title') or item.get('abs_id')),
-                item.get('ebook_source'), item.get('ebook_source_id'),
+                "⚠️ Batch Match skipped BookFusion link for '%s': %s",
+                web.sanitize_log_data(item.get('audio_title') or item.get('abs_title') or item.get('abs_id')),
+                err_msg,
             )
-            continue
-
-        if storyteller_uuid:
-            # Storyteller Tri-Link Logic (mirrors match POST handler)
-            try:
-                web.logger.info(f"🔍 Batch Match: Using Storyteller Artifact '{storyteller_uuid}' for '{item['abs_title']}'")
-
-                target_filename, _target_path = web._download_storyteller_artifact(
-                    storyteller_uuid,
-                    item.get('abs_title'),
-                    original_ebook_filename=ebook_filename,
-                    **({'strict_selection': True} if watch_review else {}),
-                )
-                if target_filename:
-                    original_ebook_filename = ebook_filename  # Preserve original (may be empty for storyteller-only)
-                    ebook_filename = target_filename  # Override filename (artifact or original under NO_EPUB_CACHE)
-
-                    if not watch_review:
-                        kosync_doc_id = web._compute_storyteller_trilink_kosync_id(
-                            original_ebook_filename,
-                            target_filename,
-                            "Batch Match Tri-Link",
-                        )
-                else:
-                    web.logger.warning(f"⚠️ Failed to obtain Storyteller artifact '{storyteller_uuid}' for '{item['abs_title']}', skipping")
-                    continue
-            except Exception as e:
-                web.logger.error(f"❌ Storyteller Tri-Link failed for '{item['abs_title']}': {e}", exc_info=True)
-                continue
-        elif not watch_review:
-            # Standard path: Get booklore_id if available for API-based hash computation
-            if clients.booklore_client.is_configured():
-                book = clients.booklore_client.find_book_by_filename(ebook_filename)
-                if book:
-                    booklore_id = book.get('id')
-
-            # Compute KOSync ID (Grimmory API first, filesystem fallback)
-            _item_ebook_source = (item.get('ebook_source') or '').strip() or None
-            kosync_doc_id = web.get_kosync_id_for_ebook(
-                ebook_filename,
-                item.get('ebook_source_id') if web.is_grimmory_source(_item_ebook_source) else booklore_id,
-                bookorbit_id=item.get('ebook_source_id') if _item_ebook_source == 'BookOrbit' else None,
-                kavita_id=item.get('ebook_source_id') if _item_ebook_source == 'Kavita' else None,
-                source_path=item.get('ebook_source_path'),
-                ebook_source_file_id=item.get('ebook_source_file_id'),
+        elif saved_book:
+            web._claim_book_for_user_id(web.get_current_user_id(), saved_book.abs_id)
+        return saved_book, err_msg or (None if saved_book else "BookFusion mapping could not be saved.")
+    if audio_source in web._LIBRARY_AUDIO_SOURCES:
+        saved_book, err_msg, _err_code = web._create_or_update_library_audio_mapping(
+            audio_source=audio_source,
+            audio_source_id=item.get('audio_source_id'),
+            audio_title=item.get('audio_title'),
+            audio_cover_url=item.get('audio_cover_url'),
+            audio_duration=web._parse_audio_duration(item.get('audio_duration')),
+            audio_provider_book_id=item.get('audio_provider_book_id'),
+            audio_provider_file_id=item.get('audio_provider_file_id'),
+            ebook_filename=item.get('ebook_filename'),
+            ebook_source=item.get('ebook_source'),
+            ebook_source_id=item.get('ebook_source_id'),
+            storyteller_uuid=item.get('storyteller_uuid'),
+            ebook_source_path=item.get('ebook_source_path'),
+            ebook_source_file_id=item.get('ebook_source_file_id'),
+            **({'watch_review': True} if item.get('watch_review_source_id') else {}),
+        )
+        if err_msg:
+            web.logger.warning(
+                "⚠️ Batch Match skipped %s audiobook '%s': %s",
+                web._audio_source_display_name(audio_source),
+                web.sanitize_log_data(item.get('audio_title') or item.get('audio_source_id')),
+                err_msg,
             )
+        elif saved_book:
+            web._claim_book_for_user_id(web.get_current_user_id(), saved_book.abs_id)
+            if audio_source == 'BookOrbit' and item.get('readalong_epub_requested'):
+                web._record_readalong_intent_for_match(saved_book.abs_id)
+        return saved_book, err_msg or (None if saved_book else "Library audiobook mapping could not be saved.")
 
-        if not kosync_doc_id:
-            web.logger.warning(f"⚠️ Could not compute KOSync ID for {web.sanitize_log_data(ebook_filename)}, skipping")
-            continue
+    ebook_filename = item['ebook_filename']
+    storyteller_uuid = item.get('storyteller_uuid', '')
+    original_ebook_filename = item['ebook_filename']
+    duration = item['duration']
+    booklore_id = None
+    watch_review = bool(item.get('watch_review_source_id'))
+    kosync_doc_id = _hash_watched_queue_ebook(item) if watch_review else None
+    if watch_review and not kosync_doc_id:
+        web.logger.warning(
+            "Batch Match skipped unavailable watched ebook for '%s' (%s:%s)",
+            web.sanitize_log_data(item.get('abs_title') or item.get('abs_id')),
+            item.get('ebook_source'), item.get('ebook_source_id'),
+        )
+        return None, "The selected watched ebook is unavailable. Review its current file and retry."
 
-        # Hash Preservation for Batch Match: respect existing hash
-        # (including manual overrides) to prevent re-match from reverting.
-        current_book_entry = web.database_service.get_book(item['abs_id'])
-        from src.utils.provider_ebook_files import same_ebook_selection
-        same_selection = same_pinned_watch_ebook if watch_review else same_ebook_selection
-        if current_book_entry and current_book_entry.kosync_doc_id and same_selection(
-            current_book_entry, original_ebook_filename or ebook_filename, item.get('ebook_source'), item.get('ebook_source_id'), item.get('ebook_source_file_id'),
-        ):
-            web.logger.info(f"🔄 Preserving existing hash '{current_book_entry.kosync_doc_id}' for '{item['abs_id']}' instead of new hash '{kosync_doc_id}'")
-            kosync_doc_id = current_book_entry.kosync_doc_id
-        access = web._existing_mapping_access(
+    if storyteller_uuid:
+        # Storyteller Tri-Link Logic (mirrors match POST handler)
+        try:
+            web.logger.info(f"🔍 Batch Match: Using Storyteller Artifact '{storyteller_uuid}' for '{item['abs_title']}'")
+
+            target_filename, _target_path = web._download_storyteller_artifact(
+                storyteller_uuid,
+                item.get('abs_title'),
+                original_ebook_filename=ebook_filename,
+                **({'strict_selection': True} if watch_review else {}),
+            )
+            if target_filename:
+                original_ebook_filename = ebook_filename  # Preserve original (may be empty for storyteller-only)
+                ebook_filename = target_filename  # Override filename (artifact or original under NO_EPUB_CACHE)
+
+                if not watch_review:
+                    kosync_doc_id = web._compute_storyteller_trilink_kosync_id(
+                        original_ebook_filename,
+                        target_filename,
+                        "Batch Match Tri-Link",
+                    )
+            else:
+                web.logger.warning(f"⚠️ Failed to obtain Storyteller artifact '{storyteller_uuid}' for '{item['abs_title']}', skipping")
+                return None, "Storyteller could not provide the selected edition."
+        except Exception as e:
+            web.logger.error(f"❌ Storyteller Tri-Link failed for '{item['abs_title']}': {e}", exc_info=True)
+            return None, "Storyteller edition download failed. Check the connection and retry."
+    elif not watch_review:
+        # Standard path: Get booklore_id if available for API-based hash computation
+        if clients.booklore_client.is_configured():
+            book = clients.booklore_client.find_book_by_filename(ebook_filename)
+            if book:
+                booklore_id = book.get('id')
+
+        # Compute KOSync ID (Grimmory API first, filesystem fallback)
+        _item_ebook_source = (item.get('ebook_source') or '').strip() or None
+        kosync_doc_id = web.get_kosync_id_for_ebook(
+            ebook_filename,
+            item.get('ebook_source_id') if web.is_grimmory_source(_item_ebook_source) else booklore_id,
+            bookorbit_id=item.get('ebook_source_id') if _item_ebook_source == 'BookOrbit' else None,
+            kavita_id=item.get('ebook_source_id') if _item_ebook_source == 'Kavita' else None,
+            source_path=item.get('ebook_source_path'),
+            ebook_source_file_id=item.get('ebook_source_file_id'),
+        )
+
+    if not kosync_doc_id:
+        web.logger.warning(f"⚠️ Could not compute KOSync ID for {web.sanitize_log_data(ebook_filename)}, skipping")
+        return None, "Could not identify the ebook file. Check that the selected edition is available."
+
+    # Hash Preservation for Batch Match: respect existing hash
+    # (including manual overrides) to prevent re-match from reverting.
+    current_book_entry = web.database_service.get_book(item['abs_id'])
+    from src.utils.provider_ebook_files import same_ebook_selection
+    same_selection = same_pinned_watch_ebook if watch_review else same_ebook_selection
+    if current_book_entry and current_book_entry.kosync_doc_id and same_selection(
+        current_book_entry, original_ebook_filename or ebook_filename, item.get('ebook_source'), item.get('ebook_source_id'), item.get('ebook_source_file_id'),
+    ):
+        web.logger.info(f"🔄 Preserving existing hash '{current_book_entry.kosync_doc_id}' for '{item['abs_id']}' instead of new hash '{kosync_doc_id}'")
+        kosync_doc_id = current_book_entry.kosync_doc_id
+    access = web._existing_mapping_access(
+        current_book_entry,
+        ebook_filename=ebook_filename,
+        audio_source_id=item['abs_id'],
+        storyteller_uuid=storyteller_uuid or None,
+        ebook_source=item.get('ebook_source'),
+        ebook_source_id=item.get('ebook_source_id'),
+        ebook_source_file_id=item.get('ebook_source_file_id'),
+    )
+    if access == "deny":
+        return None, "The existing mapping is not accessible for this selection."
+    if access == "join":
+        web._claim_book_for_user_id(web.get_current_user_id(), item['abs_id'])
+        return current_book_entry, None
+
+    if web._conflicting_audio_mapping(web.database_service.get_book_by_kosync_id(kosync_doc_id), item['abs_id']):
+        web.logger.warning("Batch Match skipped '%s': %s", web.sanitize_log_data(item['abs_id']), web._AUDIO_MATCH_CONFLICT)
+        return None, web._AUDIO_MATCH_CONFLICT
+
+    item_details = clients.abs_client.get_item_details(item['abs_id'])
+    chapters = item_details.get('media', {}).get('chapters', []) if item_details else []
+    storyteller_manifest = web.ingest_storyteller_transcripts(
+        item['abs_id'],
+        item.get('abs_title', ''),
+        chapters
+    )
+    transcript_source = web._storyteller_transcript_source(storyteller_uuid, storyteller_manifest)
+
+    resolved_status = "pending"
+    if current_book_entry is not None:
+        web._preserve_or_reset_mapping_status(
             current_book_entry,
-            ebook_filename=ebook_filename,
-            audio_source_id=item['abs_id'],
-            storyteller_uuid=storyteller_uuid or None,
-            ebook_source=item.get('ebook_source'),
-            ebook_source_id=item.get('ebook_source_id'),
-            ebook_source_file_id=item.get('ebook_source_file_id'),
-        )
-        if access == "deny":
-            continue
-        if access == "join":
-            web._claim_book_for_user_id(web.get_current_user_id(), item['abs_id'])
-            if _watch_validated:
-                return current_book_entry
-            continue
-
-        if web._conflicting_audio_mapping(web.database_service.get_book_by_kosync_id(kosync_doc_id), item['abs_id']):
-            web.logger.warning("Batch Match skipped '%s': %s", web.sanitize_log_data(item['abs_id']), web._AUDIO_MATCH_CONFLICT)
-            continue
-
-        item_details = clients.abs_client.get_item_details(item['abs_id'])
-        chapters = item_details.get('media', {}).get('chapters', []) if item_details else []
-        storyteller_manifest = web.ingest_storyteller_transcripts(
-            item['abs_id'],
-            item.get('abs_title', ''),
-            chapters
-        )
-        transcript_source = web._storyteller_transcript_source(storyteller_uuid, storyteller_manifest)
-
-        resolved_status = "pending"
-        if current_book_entry is not None:
-            web._preserve_or_reset_mapping_status(
-                current_book_entry,
-                kosync_doc_id=kosync_doc_id,
-                ebook_filename=ebook_filename,
-                audio_source_id=item['abs_id'],
-                storyteller_uuid=storyteller_uuid or None,
-                ebook_source=item.get('ebook_source'),
-                ebook_source_id=item.get('ebook_source_id'),
-            )
-            resolved_status = current_book_entry.status or "pending"
-            if resolved_status == "active":
-                storyteller_manifest = storyteller_manifest or current_book_entry.transcript_file
-                transcript_source = transcript_source or current_book_entry.transcript_source
-                storyteller_uuid = storyteller_uuid or current_book_entry.storyteller_uuid
-
-        # Create Book object and save to database service
-        book = Book(
-            abs_id=item['abs_id'],
-            abs_title=item['abs_title'],
-            audio_source="ABS",
-            audio_source_id=item['abs_id'],
-            audio_title=item['abs_title'],
-            audio_cover_url=item.get('cover_url'),
-            audio_duration=duration,
-            audio_provider_book_id=item['abs_id'],
-            ebook_filename=ebook_filename,
             kosync_doc_id=kosync_doc_id,
-            transcript_file=storyteller_manifest,
-            status=resolved_status,
-            duration=duration,
-            transcript_source=transcript_source,
+            ebook_filename=ebook_filename,
+            audio_source_id=item['abs_id'],
             storyteller_uuid=storyteller_uuid or None,
-            original_ebook_filename=original_ebook_filename,
             ebook_source=item.get('ebook_source'),
             ebook_source_id=item.get('ebook_source_id'),
-            ebook_source_file_id=item.get('ebook_source_file_id'),
         )
+        resolved_status = current_book_entry.status or "pending"
+        if resolved_status == "active":
+            storyteller_manifest = storyteller_manifest or current_book_entry.transcript_file
+            transcript_source = transcript_source or current_book_entry.transcript_source
+            storyteller_uuid = storyteller_uuid or current_book_entry.storyteller_uuid
 
-        saved_book = web.database_service.save_book(book)
-        if watch_review and not saved_book:
-            continue
+    # Create Book object and save to database service
+    book = Book(
+        abs_id=item['abs_id'],
+        abs_title=item['abs_title'],
+        audio_source="ABS",
+        audio_source_id=item['abs_id'],
+        audio_title=item['abs_title'],
+        audio_cover_url=item.get('cover_url'),
+        audio_duration=duration,
+        audio_provider_book_id=item['abs_id'],
+        ebook_filename=ebook_filename,
+        kosync_doc_id=kosync_doc_id,
+        transcript_file=storyteller_manifest,
+        status=resolved_status,
+        duration=duration,
+        transcript_source=transcript_source,
+        storyteller_uuid=storyteller_uuid or None,
+        original_ebook_filename=original_ebook_filename,
+        ebook_source=item.get('ebook_source'),
+        ebook_source_id=item.get('ebook_source_id'),
+        ebook_source_file_id=item.get('ebook_source_file_id'),
+    )
+
+    saved_book = web.database_service.save_book(book)
+    if not saved_book:
+        return None, "The mapping could not be saved. Verify the selected sources and existing links."
+    try:
         kindle_discovery.forget_replaced_ebook(web.database_service, current_book_entry, book)
         web._claim_book_for_user_id(web.get_current_user_id(), book.abs_id)
 
@@ -518,8 +534,9 @@ def _process_batch_queue(queue_items, *, _watch_validated=False):
             if device_doc and device_doc.document_hash != kosync_doc_id:
                  web.database_service.dismiss_suggestion(device_doc.document_hash)
         except Exception: pass
-        if _watch_validated:
-            return saved_book
+    except Exception:
+        web.logger.warning("Mapping saved but a follow-up action failed for '%s'", web.sanitize_log_data(item.get('abs_id')), exc_info=True)
+    return saved_book, None
 
 
 def _process_forge_match_queue(queue_items, *, _watch_validated=False):

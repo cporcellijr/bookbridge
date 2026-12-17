@@ -34,6 +34,32 @@ class MembershipsMixin:
         if not exists:
             self._notify_catalog_change()
 
+    def get_catalog_claimants(self) -> dict:
+        """Catalog maintenance metadata only: no reading progress or credentials."""
+        with self.get_session() as session:
+            rows = session.query(UserBook.abs_id, User.id, User.username, User.active).join(
+                User, User.id == UserBook.user_id
+            ).order_by(User.username).all()
+            result = defaultdict(list)
+            for abs_id, uid, username, active in rows:
+                result[abs_id].append(dict(id=uid, username=username, active=bool(active)))
+            return dict(result)
+
+    def claim_catalog_mapping(self, user_id: int, abs_id: str) -> bool:
+        """Claim an existing mapping for just this active account."""
+        with self.get_session() as session:
+            user = session.get(User, user_id)
+            book = session.get(Book, abs_id)
+            if not user or not user.active or not book:
+                return False
+            exists = session.query(UserBook).filter_by(user_id=user_id, abs_id=abs_id).first()
+            if not exists:
+                session.add(UserBook(user_id=user_id, abs_id=abs_id))
+            self._clear_mapped_audio_removal_in_session(session, user_id, book)
+        if not exists:
+            self._notify_catalog_change()
+        return True
+
     def link_book_to_all_active_users(self, abs_id: str) -> int:
         """Claim one book for every active user. Returns links created.
 

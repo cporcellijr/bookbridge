@@ -871,6 +871,57 @@ class BooksMixin:
         return bool(updated)
 
 
+    def relink_legacy_grimmory_ebook(
+        self, expected: Book, source_id: str, filename: str, candidate_hash: str,
+        *, actor_id: Optional[int] = None,
+    ) -> bool:
+        """Atomically claim an unowned source ID without changing positional identity."""
+        from sqlalchemy import func
+        from sqlalchemy.orm import aliased
+
+        from src.utils.ebook_sources import is_grimmory_source
+        if (not is_grimmory_source(expected.ebook_source) or expected.ebook_source_id
+                or not source_id or not filename or not candidate_hash):
+            return False
+        other = aliased(Book)
+        conflict = (
+            (func.lower(func.trim(other.ebook_source)).in_(("booklore", "grimmory"))
+             & (other.ebook_source_id == source_id))
+            | (other.kosync_doc_id == candidate_hash)
+        )
+        with self._ebook_source_claim_lock:
+            with self.get_session() as session:
+                query = session.query(Book).filter(
+                    Book.abs_id == expected.abs_id,
+                    (Book.ebook_source_id.is_(None)) | (Book.ebook_source_id == ""),
+                    ~session.query(other.abs_id).filter(other.abs_id != expected.abs_id, conflict).exists(),
+                    ~session.query(KosyncDocument.document_hash).filter(
+                        KosyncDocument.document_hash == candidate_hash,
+                        KosyncDocument.linked_abs_id.isnot(None),
+                        KosyncDocument.linked_abs_id != expected.abs_id,
+                    ).exists(),
+                )
+                if actor_id is not None:
+                    query = query.filter(session.query(User.id).filter(
+                        User.id == actor_id, User.active == 1,
+                        (User.role == "admin") | session.query(UserBook.user_id).filter(
+                            UserBook.user_id == actor_id, UserBook.abs_id == expected.abs_id,
+                        ).exists(),
+                    ).exists())
+                for field in (*_EBOOK_INPUT_RECOVERY_IDENTITY_FIELDS, "status", "storyteller_uuid",
+                              "audio_provider_book_id", "audio_provider_file_id"):
+                    query = query.filter(getattr(Book, field) == getattr(expected, field))
+                updated = query.update({
+                    Book.ebook_source_id: source_id,
+                    Book.ebook_source: "Booklore",
+                    Book.ebook_filename: filename,
+                    Book.original_ebook_filename: expected.original_ebook_filename or expected.ebook_filename,
+                }, synchronize_session=False)
+        if updated:
+            self._notify_catalog_change()
+        return bool(updated)
+
+
     def _find_ebook_only_duplicate(self, keep_book) -> Optional[str]:
         """Find an ebook-only mapping pointing at the same source ebook.
 
@@ -978,13 +1029,22 @@ class BooksMixin:
         return deleted
 
     def delete_book_with_kosync_data(
-        self, abs_id: str, kosync_doc_id: str | None = None, user_id: int | None = None
+        self, abs_id: str, kosync_doc_id: str | None = None, user_id: int | None = None,
+        *, expected_fields: dict | None = None, expected_claimants: set[int] | None = None,
     ) -> bool:
         """Delete a book and its KoSync progress in one transaction, so a failure keeps both.
 
         The KoSync hashes are gathered before the book delete unlinks its documents (#358).
         """
         with self.get_session() as session:
+            if expected_fields is not None:
+                current = session.get(Book, abs_id)
+                if current is None or any(getattr(current, field) != value for field, value in expected_fields.items()):
+                    return False
+            if expected_claimants is not None:
+                claimants = {row[0] for row in session.query(UserBook.user_id).filter_by(abs_id=abs_id)}
+                if claimants != expected_claimants:
+                    return False
             self._delete_kosync_data_in_session(session, abs_id, kosync_doc_id, user_id)
             deleted = self._delete_book_in_session(session, abs_id)
 

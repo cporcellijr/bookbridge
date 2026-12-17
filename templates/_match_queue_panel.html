@@ -17,6 +17,15 @@
         <p class="queue-item-ebook" title="{{ item.ebook_filename }}">📖 {{ item.ebook_display_name or item.ebook_filename }}{% if item.readalong_epub_requested %} <span class="source-badge" title="{{ _('A read-along EPUB will be generated for BookOrbit once this book finishes forging') }}">🔊 {{ _('Read-along') }}</span>{% endif %}</p>
         {% endif %}
     </div>
+    {% if item.queue_error %}
+    <div class="queue-action-note" role="status"><strong>{{ _('Rejected') }}</strong>: {{ item.queue_error }}
+        <form method="POST" action="/suggestions">
+            <input type="hidden" name="action" value="retry_rejected_match">
+            <input type="hidden" name="queue_key" value="{{ item.bridge_key or item.abs_id }}">
+            <button type="submit" class="btn btn-small">{{ _('Retry') }}</button>
+        </form>
+    </div>
+    {% endif %}
     <form method="POST" action="/suggestions" class="inline-form">
         <input type="hidden" name="action" value="remove_from_queue">
         <input type="hidden" name="abs_id" value="{{ item.abs_id }}">

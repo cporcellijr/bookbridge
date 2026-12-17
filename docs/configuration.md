@@ -328,9 +328,9 @@ Grimmory is a supported ebook and audiobook source. You can use it for ebook syn
 | Server URL | `BOOKLORE_SERVER` | empty | Grimmory base URL. |
 | Username | `BOOKLORE_USER` | empty | Grimmory username. |
 | Password | `BOOKLORE_PASSWORD` | empty | Grimmory password. |
-| Shelf Name | `BOOKLORE_SHELF_NAME` | `Kobo` | Shelf used for matched ebooks. |
+| Shelf Name | `BOOKLORE_SHELF_NAME` | empty | Explicit destination shelf for matched ebooks. Blank disables matched-book shelving; existing saved names are retained. |
 | Add matched books to the shelf only once they are aligned | `BOOKLORE_SHELF_REQUIRE_ALIGNMENT` | `false` | Global. A newly matched audiobook-and-ebook pair joins the shelf only once it has a fine-grained alignment map (forced alignment or the standard Whisper/lexical one, the same bar as read-along generation; a coarse fallback map does not count), checked every sync cycle. Covers manual matches, approved and auto-matched suggestions, "Up Next" auto-matches and Forge & Match. Each book is added once, with the matching reader's own Grimmory login and Shelf Name, so taking it off the shelf later sticks. Ebook-only matches and ebooks without a recorded Grimmory id are shelved at match time as before. Turning the option off shelves every book still waiting. |
-| Shelf Owner | `BOOKLORE_SHELF_OWNER` | empty | Global, used with the aligned-only shelving option above, for a shelf that one Grimmory account owns and other readers only see. The BookBridge user whose own Grimmory login adds the waiting books, to the global Shelf Name, and removes such a book when its match is deleted. While the name is not an active BookBridge user the shelf is left alone and the books keep waiting. Empty uses each reader's own login and shelf. |
+| Shelf Owner | `BOOKLORE_SHELF_OWNER` | empty | Global, used with the aligned-only shelving option above, for a shelf that one Grimmory account owns and other readers only see. The BookBridge user whose own Grimmory login adds the waiting books, to the global Shelf Name, and removes a membership when its match is deleted only if the recorded account, shelf and creation evidence establish ownership. While the name is not an active BookBridge user the shelf is left alone and the books keep waiting. Empty uses each reader's own login and shelf. |
 | Library ID | `BOOKLORE_LIBRARY_ID` | empty | Optional library restriction. |
 | Record Reading Sessions | `GRIMMORY_READING_SESSIONS` | `true` | Sends reading or listening session updates back to Grimmory. |
 | Highlight Sync | `BOOKLORE_ANNOTATION_SYNC` | `false` | Enables Grimmory web-reader highlight/note relay for this reader. Requires the current Bridge Sync plugin for KOReader device annotations. |
@@ -1004,7 +1004,7 @@ settings read only at startup, which restart the app when saved in Settings.
 | `BOOKLORE_WEB_URL` | empty | server |  |
 | [`BOOKLORE_USER`](#grimmory) | empty | each reader | yes |
 | [`BOOKLORE_PASSWORD`](#grimmory) | empty | each reader | yes |
-| [`BOOKLORE_SHELF_NAME`](#grimmory) | `Kobo` | each reader | yes |
+| [`BOOKLORE_SHELF_NAME`](#grimmory) | empty | each reader | yes |
 | [`BOOKLORE_LIBRARY_ID`](#grimmory) | empty | each reader |  |
 | [`GRIMMORY_READING_SESSIONS`](#grimmory) | `true` | server |  |
 | [`BOOKLORE_ANNOTATION_SYNC`](#grimmory) | `false` | each reader |  |
