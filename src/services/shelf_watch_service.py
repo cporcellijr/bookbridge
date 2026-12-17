@@ -319,8 +319,9 @@ class ShelfWatchService:
         """Map an in-progress BookOrbit audiobook the reader is listening to.
 
         One ebook edition grouped by BookOrbit: edition link (needs the reading-watch toggle).
-        Zero or several editions with the reader's audio auto-link on: an ebook candidate is left
-        for Discover; none creates an audio-only mapping. Returns how many audiobooks were mapped.
+        Zero or several editions with the reader's audio auto-link on: a unique 100% BookOrbit
+        ebook match is paired, any other ebook candidate goes to Matches to review, and none
+        creates an audio-only mapping. Returns how many audiobooks were mapped.
         """
         edition_enabled = self._reading_watch_enabled()
         auto_link = self._audio_autolink_enabled()
@@ -435,14 +436,9 @@ class ShelfWatchService:
                     logger.warning("Audio auto-link: ebook search failed for '%s'; deferring", title, exc_info=True)
                     return 0, candidate_pool
             if (scan or {}).get('matches'):
-                logger.info(
-                    "🎧 Audio auto-link: '%s' (bookorbit:%s) has an ebook candidate; left for Discover",
-                    title, audio_id,
-                )
-                self.database_service.upsert_shelf_watch_scan(
-                    self._scan_key(throttle_key), title, top_score=None, status='suggested', user_id=user_id,
-                )
-                return 0, candidate_pool
+                return self._resolve_listening_ebook_matches(
+                    client, audio, audio_id, title, scan, throttle_key, user_id,
+                ), candidate_pool
         saved = BookMappingService.auto_link_audio(
             self.database_service, user_id=user_id, audio_source='BookOrbit',
             audio_source_id=audio_id, title=title or f"BookOrbit {audio_id}",
@@ -452,6 +448,72 @@ class ShelfWatchService:
         # The reader was not linked (checked above), so this is a new link.
         self.book_mapping_service._automatch_progress_trackers(saved, user_id=user_id)
         return 1, candidate_pool
+
+    def _resolve_listening_ebook_matches(self, client, audio: dict, audio_id: str, title: str,
+                                         scan: dict, throttle_key: str, user_id: int) -> int:
+        """Map a unique, eligible 100% ebook match; put anything else in Matches to review.
+
+        Returns 1 when the audiobook was mapped, else 0.
+        """
+        matches = scan['matches']
+        top = matches[0]
+        top_score = float(top.get('score') or 0.0)
+        unique = len(matches) == 1 or float(matches[1].get('score') or 0.0) < top_score
+        if top_score >= 100.0 and unique and self._map_listening_ebook_match(client, audio, audio_id, top, user_id):
+            self.database_service.upsert_shelf_watch_scan(
+                self._scan_key(throttle_key), title, top_score=top_score, status='auto_matched', user_id=user_id,
+            )
+            return 1
+        logger.info(
+            "🎧 Audio auto-link: '%s' (bookorbit:%s) has an ebook candidate; left for Discover",
+            title, audio_id,
+        )
+        bridge_key = scan.get('bridge_key') or f"bookorbit:{audio_id}"
+        # An existing row may be a dismissal or a "never"; leave the reader's choice alone.
+        if not self.database_service.suggestion_exists(bridge_key, user_id=user_id):
+            self.database_service.save_pending_suggestion(PendingSuggestion(
+                source_id=bridge_key,
+                title=title,
+                author=scan.get('audio_author') or '',
+                cover_url=scan.get('audio_cover_url') or '',
+                matches_json=json.dumps(matches),
+                source='bookorbit',
+            ), user_id=user_id)
+        self.database_service.upsert_shelf_watch_scan(
+            self._scan_key(throttle_key), title, top_score=top_score, status='suggested', user_id=user_id,
+        )
+        return 0
+
+    def _map_listening_ebook_match(self, client, audio: dict, audio_id: str, match: dict,
+                                   user_id: int) -> bool:
+        """Pair the audiobook with one BookOrbit ebook match the reader hasn't mapped yet."""
+        ebook_id = str(match.get('source_id') or '').strip()
+        filename = match.get('ebook_filename') or ''
+        if match.get('source') != 'BookOrbit' or not ebook_id or not filename:
+            return False
+        if self._is_already_mapped(ebook_id, filename, user_id=user_id):
+            return False
+        audio_language = language_key(audio.get('language'))
+        ebook_language = language_key(match.get('language'))
+        if audio_language and ebook_language and audio_language != ebook_language:
+            return False
+        if hasattr(client, 'discovery_book_allowed') and not client.discovery_book_allowed(ebook_id):
+            return False
+        saved = self.book_mapping_service.create_audio_mapping_from_match(
+            audio_source='BookOrbit', audio_source_id=audio_id,
+            audio_title=audio.get('title') or match.get('display_name') or '',
+            ebook_filename=filename, ebook_source='BookOrbit', ebook_source_id=ebook_id,
+            booklore_ebook_id=ebook_id, ebook_source_file_id=match.get('source_file_id'),
+            user_id=user_id,
+        )
+        if not saved:
+            return False
+        logger.info(
+            "🎧 Audio auto-link: paired '%s' (bookorbit:%s) with '%s' (score=%s) for reader %s",
+            audio.get('title'), audio_id, filename, match.get('score'), user_id,
+        )
+        self._request_readalong_for_audio_match(saved)
+        return True
 
     def _audio_mapped_for_reader(self, audio_id: str, ebook_id: str, user_id: Optional[int]) -> bool:
         """True when listening-watch should leave this BookOrbit audiobook alone.

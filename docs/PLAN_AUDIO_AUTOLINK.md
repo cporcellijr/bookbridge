@@ -88,10 +88,11 @@ Reusable pieces:
   `AUDIO_AUTOLINK_ENABLED` is on: run the Discover scanner (`_scan_single_audiobook` with a lazily
   built `_build_ebook_candidate_pool`, once per pass; when that pool is empty — always on BookOrbit,
   whose ebook list has no file names — a title search via `get_searchable_ebooks(title)`, and a raised
-  search error defers) → matches → **create nothing**, log
-  `🎧 Audio auto-link: … has an ebook candidate; left for Discover` and throttle (decided 2026-12-16:
-  Discover keeps audio-first results in a web-layer cache, `src/web/suggestions_state_store.py`, and its
-  own scan already lists the pair; extracting that store was declined); no matches → audio-only mapping
+  search error defers) → a unique top match at score 100 that is an unmapped BookOrbit ebook (same
+  language, allowed library) → full audio+ebook mapping (`🎧 Audio auto-link: paired …`, owner decision
+  2026-12-16 evening); any other match → log `🎧 Audio auto-link: … has an ebook candidate; left for
+  Discover`, save an ordinary `PendingSuggestion` (`bookorbit:<id>`, shown in Matches to review; an
+  existing dismissed/ignored row is left alone) and throttle; no matches → audio-only mapping
   (`audio_source='BookOrbit'`) + `link_user_book`.
 - The new path must run when the reader has auto-link on even if `BOOKORBIT_READING_WATCH_ENABLED` is
   off; check how `_run_reading_watch` is reached when shelf-watch itself is disabled.

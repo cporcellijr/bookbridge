@@ -213,6 +213,58 @@ def test_bookorbit_scanner_match_creates_nothing_and_throttles(orbit, caplog):
     assert orbit.db.get_book(f"bookorbit:{ORBIT_ID}") is None
     assert orbit.scanner._scan_single_audiobook.call_count == 1
     assert "🎧 Audio auto-link: 'Audio Title' (bookorbit:5114) has an ebook candidate; left for Discover" in caplog.text
+    review = orbit.db.get_all_pending_suggestions(user_id=orbit.user.id)
+    assert [(s.source_id, s.source, s.matches) for s in review] == [
+        (f"bookorbit:{ORBIT_ID}", "bookorbit", [{"filename": "a.epub"}])]
+
+
+def _orbit_match(source_id="6346", score=100.0, source="BookOrbit"):
+    return {"ebook_filename": f"{source_id}.epub", "source": source, "source_id": source_id,
+            "source_file_id": "f1", "language": "", "score": score}
+
+
+def test_bookorbit_unique_exact_ebook_match_is_paired_not_reviewed(orbit, caplog):
+    """Live 12-16: a unique 100% ebook match was only logged 'left for Discover'; no
+    review entry and no mapping were created, so the reader saw nothing."""
+    orbit.scanner._scan_single_audiobook.return_value = {"matches": [_orbit_match(), _orbit_match("7", 80.0)]}
+    with caplog.at_level("INFO"):
+        assert _run(orbit) == 1
+    call = orbit.mapping.create_audio_mapping_from_match.call_args.kwargs
+    assert (call["audio_source"], call["audio_source_id"], call["ebook_source"], call["ebook_source_id"],
+            call["ebook_filename"], call["ebook_source_file_id"], call["user_id"]) == (
+        "BookOrbit", ORBIT_ID, "BookOrbit", "6346", "6346.epub", "f1", orbit.user.id)
+    assert orbit.db.get_all_pending_suggestions(user_id=orbit.user.id) == []
+    scan = orbit.db.get_shelf_watch_scan("bookorbit:audio-autolink:5114", user_id=orbit.user.id)
+    assert scan.last_status == "auto_matched"
+    assert "left for Discover" not in caplog.text
+
+
+@pytest.mark.parametrize("matches, mapped", [
+    ([_orbit_match(), _orbit_match("7")], None),          # tied at 100
+    ([_orbit_match(score=95.0)], None),                   # not exact
+    ([_orbit_match(source="Storyteller")], None),         # not a BookOrbit ebook
+    ([_orbit_match()], False),                            # pairing failed
+])
+def test_bookorbit_other_ebook_matches_go_to_review(orbit, matches, mapped):
+    orbit.scanner._scan_single_audiobook.return_value = {"matches": matches}
+    if mapped is False:
+        orbit.mapping.create_audio_mapping_from_match.return_value = None
+    else:
+        orbit.mapping.create_audio_mapping_from_match.side_effect = AssertionError("must not pair")
+    assert _run(orbit) == 0
+    review = orbit.db.get_all_pending_suggestions(user_id=orbit.user.id)
+    assert [(s.source_id, s.matches) for s in review] == [(f"bookorbit:{ORBIT_ID}", matches)]
+    assert orbit.db.get_book(f"bookorbit:{ORBIT_ID}") is None
+
+
+def test_bookorbit_review_entry_keeps_an_earlier_dismissal(orbit):
+    orbit.db.save_pending_suggestion(PendingSuggestion(
+        source_id=f"bookorbit:{ORBIT_ID}", title="Audio Title", status="dismissed", source="bookorbit",
+    ), user_id=orbit.user.id)
+    orbit.scanner._scan_single_audiobook.return_value = {"matches": [_orbit_match(score=90.0)]}
+    assert _run(orbit) == 0
+    assert orbit.db.get_all_pending_suggestions(user_id=orbit.user.id) == []
+    assert orbit.db.suggestion_exists(f"bookorbit:{ORBIT_ID}", user_id=orbit.user.id)
 
 
 def test_bookorbit_progress_floor_cap_and_removal_marker(orbit):
