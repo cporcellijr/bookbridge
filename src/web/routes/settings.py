@@ -2,6 +2,12 @@
 
 from typing import Any
 
+from src.web.service_visibility import all_services_visible, server_service_visibility
+
+
+# Connection-test IDs differ from three existing Settings tab IDs.
+_SERVICE_TABS = {"abs": "audiobookshelf", "kosync": "koreader", "booklore": "grimmory"}
+
 
 _WEB_MODULE = None
 
@@ -303,7 +309,21 @@ def settings():
     except Exception:
         primary_admin_id = None
 
-    response = web.make_response(web.render_template(web.ui_template('settings.html'),
+    template = web.ui_template('settings.html')
+    context = {}
+    if template == 'next/settings.html':
+        try:
+            rows = server_service_visibility(web.database_service)
+        except Exception:
+            # Settings is where an admin repairs things, so it must still open.
+            web.logger.warning("⚠️ Could not work out which services are in use; showing every service", exc_info=True)
+            rows = all_services_visible()
+        context['service_visibility'] = {
+            _SERVICE_TABS.get(row['key'], row['key']): row
+            for row in rows
+            if row['key'] != 'shelfmark'
+        }
+    response = web.make_response(web.render_template(template,
                          message=message,
                          is_error=is_error,
                          users=users,
@@ -316,6 +336,7 @@ def settings():
                          merged_values=web.merged_setting_values(web.os.environ),
                          merged_mixed=web.merged_mixed_settings(web.os.environ),
                          setting_defaults={**{k: web.DEFAULT_CONFIG.get(k, '') for k in sorted(web.KNOWN_SETTING_KEYS)},
-                                           **web.merged_setting_values(web.DEFAULT_CONFIG)}))
+                                           **web.merged_setting_values(web.DEFAULT_CONFIG)},
+                         **context))
     response.headers['Cache-Control'] = 'no-store, max-age=0'
     return response

@@ -150,12 +150,19 @@ def reset_preview(abs_id: str) -> object:
     """Read the effective reset choice without writing progress or settings."""
     web = _web_server()
     user = web.current_user()
-    if not web.database_service.get_book(abs_id):
+    book = web.database_service.get_book(abs_id)
+    if not book:
         return web.jsonify({"error": "book not found"}), 404
     if not web._user_may_modify_book(user, abs_id):
         return web.jsonify({"error": "book not available for this user"}), 403
+    user_id = user.id if user else None
+    try:
+        clients = web._scan_user_clients().sync_clients
+    except PermissionError:
+        clients = {}  # the reset itself refuses this reader; only their own links matter here
     response = web.jsonify({
-        "mode": bookorbit_reset_mode(web.database_service, user.id if user else None),
+        "mode": bookorbit_reset_mode(web.database_service, user_id),
+        "bookorbit_linked": bool(web.manager.bookorbit_reset_applies(book, user_id, clients)),
     })
     response.headers["Cache-Control"] = "no-store"
     return response

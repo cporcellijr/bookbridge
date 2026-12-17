@@ -10,10 +10,11 @@ The pages under **Using BookBridge** walk through the screens you use every day:
 The **Account** page is where you manage your own login and reader-specific setup.
 
 - **My Integrations** lets you save your own service usernames, passwords, tokens, API keys, and per-user sync toggles. The cards here use the same names and order as **Settings → Services**, so it is always clear which side holds what: Settings has the server connection, your Account has your login.
+- In the New UI, your integration menu shows only your saved, enabled connections. Open **Add integration** to set up an allowed service or re-enable one you disabled; **Cancel setup** restores that group’s saved form values. A partially saved connection is marked **Incomplete setup**. **Show all integrations** reveals the allowed menu links until you reload. On phones, use the Integrations menu button. Server-disabled services are unavailable, except that a connected Kindle can still be disconnected. Classic My Integrations and the admin reader editor retain their original layout.
 - **Display** holds your interface, theme and library look. See [Display](using/display.md).
 - **Reading preferences**, at the top of My Integrations, are how you want your own books handled. Each starts at **Server default**, which follows Settings; choose On or Off to decide for yourself. See [KOReader devices](using/koreader-devices.md#choose-what-your-devices-share).
 - **Connect a KOReader device** gives the address to enter in KOReader and the Bridge Sync plugin download. See [KOReader devices](using/koreader-devices.md#connect-a-device).
-- Your own switch for a service applies only while that service is switched on in **Settings**. If it is switched off there, your switch is greyed out with the reason — and your saved settings come back untouched if it is switched on again.
+- Your own switch for a service applies only while that service is switched on in **Settings**. If it is switched off there, the New UI lists the service as not available on this server (Classic greys out the switch). Your saved settings come back untouched if it is switched on again.
 - Admins can still manage the same fields for any reader from **Settings → Users → (user) → Integrations**.
 - Shared engine settings, such as service URLs, poll intervals, and daemon behavior, still live in **Settings**.
 - BookFusion can be linked from **My Integrations** with the device-link button; a separate Calibre API key enables uploading local EPUBs to BookFusion.

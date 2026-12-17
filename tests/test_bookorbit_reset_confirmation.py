@@ -27,7 +27,7 @@ def test_reset_dialog_cancel_and_confirm():
     script = env.get_template("next/_reset_confirmation_script.html").render()
     harness = r"""
 const assert = require('node:assert/strict');
-let requests = [], posts = [], dialogs = [], alerts = [], savedMode = 'progress';
+let requests = [], posts = [], dialogs = [], alerts = [], savedMode = 'progress', linked = true;
 class Element {
     constructor(tag) {
         this.tag = tag;
@@ -52,7 +52,7 @@ const document = {createElement: tag => new Element(tag), body: new Element('bod
 const alert = message => alerts.push(message);
 const fetch = async (url, options) => {
     requests.push([url, options]);
-    return {ok: savedMode !== 'unavailable', json: async () => ({mode: savedMode})};
+    return {ok: savedMode !== 'unavailable', json: async () => ({mode: savedMode, bookorbit_linked: linked})};
 };
 (async () => {
     await clearPosition('bookorbit:123');
@@ -73,11 +73,24 @@ const fetch = async (url, options) => {
     assert.deepEqual(posts, [{action: '/clear-progress/bookorbit%3A123', method: 'POST',
                               fields: [['confirmed_bookorbit_mode', 'state']]}]);
 
-    savedMode = 'unavailable';
+    linked = false;
+    for (const choice of ['progress', 'state']) {
+        savedMode = choice;
+        await clearPosition('bookorbit:123');
+        assert.equal(dialogs.at(-1).children[0].textContent, 'Clear all progress for this book?');
+        dialogs.at(-1).children[1].listeners.click();
+    }
+    linked = undefined;
     await clearPosition('bookorbit:123');
-    assert.equal(dialogs.length, 2);
+    assert.equal(dialogs.length, 4);
     assert.equal(posts.length, 1);
     assert.equal(alerts.length, 1);
+
+    savedMode = 'unavailable';
+    await clearPosition('bookorbit:123');
+    assert.equal(dialogs.length, 4);
+    assert.equal(posts.length, 1);
+    assert.equal(alerts.length, 2);
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """
     result = subprocess.run([node, "-e", script + "\n" + harness],

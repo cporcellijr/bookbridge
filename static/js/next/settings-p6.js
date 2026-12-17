@@ -6,22 +6,11 @@
     try { requestedField = decodeURIComponent(location.hash.slice(1)); }
     catch (error) { requestedField = ''; }
 
-    const serviceTests = {
-        audiobookshelf: 'abs',
-        koreader: 'kosync',
-        storyteller: 'storyteller',
-        grimmory: 'booklore',
-        bookfusion: 'bookfusion',
-        kindle: 'kindle',
-        bookorbit: 'bookorbit',
-        kavita: 'kavita',
-        readest: 'readest',
-        cwa: 'cwa',
-        hardcover: 'hardcover',
-        storygraph: 'storygraph',
-        goodreads: 'goodreads',
-        fable: 'fable'
-    };
+    // The server supplies the connection-test key and saved placement on each link.
+    const serviceTests = Object.fromEntries(
+        Array.from(document.querySelectorAll('.settings-service-tab[data-svc]'),
+            link => [link.dataset.svc, link.dataset.connectionKey])
+    );
     const aliases = {
         integrations: 'audiobookshelf',
         general: 'audiobookshelf',
@@ -31,8 +20,13 @@
         tools: 'maintenance'
     };
     const serviceNames = Object.keys(serviceTests);
-    const pageNames = ['sync', 'library', 'alignment', 'ai', 'system', 'maintenance', 'users', 'logs'];
+    const pageNames = ['sync', 'library', 'alignment', 'ai', 'system', 'maintenance', 'users', 'logs', 'add_service'];
     let alignHealthLoaded = false;
+
+    function defaultPage() {
+        const first = document.querySelector('.settings-service-tab[data-placement="sidebar"]');
+        return first ? first.dataset.tab : 'add_service';
+    }
 
     function selectedPage(name) {
         if (/^[A-Z][A-Z0-9_]*$/.test(name)) {
@@ -47,7 +41,7 @@
         }
         const canonical = aliases[name] || name;
         return serviceNames.includes(canonical) || pageNames.includes(canonical)
-            ? canonical : 'audiobookshelf';
+            ? canonical : defaultPage();
     }
 
     function mountSettingsNavigation() {
@@ -129,6 +123,9 @@
             if (active) link.setAttribute('aria-current', 'page');
             else link.removeAttribute('aria-current');
         });
+        const back = document.getElementById('settings-gallery-back');
+        const serviceLink = servicePage && document.querySelector('.settings-service-tab[data-tab="' + page + '"]');
+        if (back) back.hidden = !serviceLink || serviceLink.dataset.placement !== 'gallery';
         const current = document.getElementById('settings-section-current');
         const activeLabel = document.querySelector('.settings-tab.active .settings-tab-label');
         if (current && activeLabel) current.textContent = activeLabel.textContent;
@@ -145,7 +142,7 @@
         if (form) form.style.display = (page === 'users' || page === 'logs') ? 'none' : '';
         const bar = document.querySelector('.submit-bar');
         // Maintenance has nothing to save (Classic hides the bar there too).
-        if (bar) bar.style.display = page === 'maintenance' ? 'none' : '';
+        if (bar) bar.style.display = (page === 'maintenance' || page === 'add_service') ? 'none' : '';
         const returnTab = document.getElementById('return_tab');
         if (returnTab) returnTab.value = page;
         const fragment = preserveFieldHash ? name : page;
@@ -158,6 +155,53 @@
         }
     }
     window.showSettingsTab = showSettingsTab;
+
+    function focusServicePanel(page) {
+        const section = document.querySelector('.settings-section[data-service-page="' + page + '"]');
+        const heading = section && section.querySelector('.section-header h3');
+        if (heading) {
+            heading.tabIndex = -1;
+            heading.focus();
+        }
+    }
+
+    function mountServiceGallery() {
+        const heading = document.getElementById('settings-gallery-heading');
+        document.querySelectorAll('[data-gallery-tab]').forEach(function (entry) {
+            entry.addEventListener('click', function () {
+                showSettingsTab(entry.dataset.galleryTab);
+                focusServicePanel(entry.dataset.galleryTab);
+            });
+        });
+        const back = document.getElementById('settings-gallery-back');
+        if (back) back.addEventListener('click', function () {
+            const active = document.querySelector('.settings-service-tab.active');
+            const section = active && document.querySelector('.settings-section[data-service-page="' + active.dataset.tab + '"]');
+            // Restore only this service's saved form values; the shared dirty tracker
+            // and change handlers keep other unsaved edits and dependent controls intact.
+            if (section) section.querySelectorAll('[name]').forEach(function (field) {
+                if (!initialFieldValues.has(field)) return;
+                const saved = initialFieldValues.get(field);
+                if (settingFieldValue(field) === saved) return;
+                if (field.type === 'checkbox' || field.type === 'radio') field.checked = saved;
+                else field.value = saved;
+                field.dispatchEvent(new Event('input', { bubbles: true }));
+                field.dispatchEvent(new Event('change', { bubbles: true }));
+            });
+            showSettingsTab('add_service');
+            heading?.focus();
+        });
+        const add = document.querySelector('.settings-tab[data-tab="add_service"]');
+        if (add) add.addEventListener('click', function () { heading?.focus(); });
+        const showAll = document.getElementById('settings-show-all');
+        if (showAll) showAll.addEventListener('click', function () {
+            const reveal = showAll.getAttribute('aria-pressed') !== 'true';
+            showAll.setAttribute('aria-pressed', String(reveal));
+            document.querySelectorAll('.settings-service-tab[data-placement="gallery"]').forEach(function (link) {
+                link.hidden = !reveal;
+            });
+        });
+    }
 
     function connectionState(section) {
         const header = section.querySelector(':scope > .section-header');
@@ -274,6 +318,8 @@
             });
             panel.style.display = matches ? 'block' : 'none';
         });
+        const back = document.getElementById('settings-gallery-back');
+        if (back) back.hidden = true;
         const form = document.getElementById('settingsForm');
         if (form) form.style.display = '';
         const bar = document.querySelector('.submit-bar');
@@ -286,14 +332,21 @@
         mountSectionToggle();
         disableServiceHeaderCollapse();
         buildServiceNavigation();
-        showSettingsTab(requestedField || 'audiobookshelf',
+        mountServiceGallery();
+        showSettingsTab(requestedField || defaultPage(),
             /^[A-Z][A-Z0-9_]*$/.test(requestedField));
-        focusRequestedField(requestedField);
+        if (!focusRequestedField(requestedField) && requestedField && serviceNames.includes(selectedPage(requestedField))) {
+            focusServicePanel(selectedPage(requestedField));
+        }
         window.addEventListener('hashchange', function () {
             let fragment = '';
             try { fragment = decodeURIComponent(location.hash.slice(1)); }
             catch (error) { fragment = ''; }
-            if (!focusRequestedField(fragment)) showSettingsTab(fragment || 'audiobookshelf');
+            if (!focusRequestedField(fragment)) {
+                showSettingsTab(fragment || defaultPage());
+                const page = selectedPage(fragment);
+                if (serviceNames.includes(page)) focusServicePanel(page);
+            }
         });
     });
 }());

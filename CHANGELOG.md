@@ -8,7 +8,10 @@ All notable changes to BookBridge will be documented in this file.
 
 ### Added
 
-- **Choose how resetting a book affects BookOrbit.** In My Integrations → BookOrbit → Advanced, choose Clear progress (the default, which returns the book to the start without requesting history deletion) or Clear state (which also marks the book unread and requests deletion of its BookOrbit reading sessions, page statistics and reading history). Each reader controls their own choice. Both interfaces explain the effect before resetting, and report incomplete resets.
+- **Settings shows the connections you use.** In the New UI, set up additional services or restore disabled ones under Add service. Partially set up services are marked Incomplete setup. Show all services reveals the full menu for the current page, and search still finds every setting. My Integrations now also shows only your own connections, with Add integration and Show all integrations for services your administrator allows. Hidden values are kept, and linked Kindles can still be disconnected. Classic Settings, Classic My Integrations and the admin reader editor are unchanged.
+
+- **Choose how resetting a book affects BookOrbit.** In My Integrations → BookOrbit → Advanced, choose Clear progress (the default, which returns the book to the start without requesting history deletion) or Clear state (which also marks the book unread and requests deletion of its BookOrbit reading sessions, page statistics and reading history). Each reader controls their own choice. Both interfaces explain the BookOrbit effect before resetting a book linked to your BookOrbit account, and report incomplete resets.
+
 - **Audiobooks you start listening to can link themselves.** Turn on My Integrations → Audiobook discovery → Auto-link audiobooks I start listening to, and an Audiobookshelf or BookOrbit audiobook you start (past 1%, before 70%) that BookBridge doesn't know yet is added for you, so its progress reaches your trackers and stats without a trip to Discover. If BookBridge finds an ebook for it, it still leaves that pairing to Discover for you to approve; with no ebook, it is added as audio-only. A book you removed stays removed until you have listened at least 1% further. Off by default (#698).
 
 ### Fixed

@@ -44,6 +44,23 @@
 
         <form method="POST" action="/settings" class="settings-form" id="settingsForm">
 
+{% if settings_next %}
+            <div class="tab-panel" data-panel="add_service">
+                <h3 id="settings-gallery-heading" tabindex="-1">{{ _('Add service') }}</h3>
+                <p>{{ _('Choose a service to set up or restore. It appears in Connections after you save its setup.') }}</p>
+                <div class="settings-service-gallery">
+                    {% for tab, service in service_visibility.items() if service.location == 'gallery' %}
+                    <button type="button" class="settings-gallery-entry" data-gallery-tab="{{ tab }}">
+                        <span>{{ _(service.name) }}</span>
+                        <span class="settings-gallery-status">{{ _('Disabled') if service.status == 'disabled' else _('Not set up') }}</span>
+                    </button>
+                    {% else %}
+                    <p>{{ _('All services are already in Connections.') }}</p>
+                    {% endfor %}
+                </div>
+            </div>
+            <button type="button" id="settings-gallery-back" hidden>{{ _('Cancel setup') }}</button>
+{% endif %}
             <div class="tab-panel active" data-panel="integrations">
 {% if settings_next %}
             <div class="settings-section section-highlight" data-svc="audiobookshelf" data-service-page="audiobookshelf">

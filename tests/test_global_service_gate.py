@@ -203,6 +203,8 @@ class TestIntegrationPageRendering(unittest.TestCase):
             account_user=user,
             target_user=user,
             user_test_services={},
+            # The route omits services that are off server-wide from the reader's rows.
+            service_visibility={},
         )
         self.assertIn('class="group group--off"', html)
         self.assertIn('<input type="hidden" name="STORYTELLER_ENABLED" value="on">', html)

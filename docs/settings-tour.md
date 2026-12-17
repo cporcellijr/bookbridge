@@ -15,6 +15,8 @@ A few things work the same on every tab:
 - **RESTART** marks a setting that BookBridge reads at startup. Saving a change to it restarts BookBridge, which takes a few seconds. Everything else applies as soon as you save.
 - **DEFAULT FOR READERS** marks a setting each reader can override for themselves under My Integrations → Reading preferences.
 
+In the New UI, **Connections** lists only services with saved setup. Open **Add service** to set up a new service or restore a disabled one with its saved values. A service appears in Connections after you save; partial setup gets an **Incomplete setup** badge. **Show all services** reveals every connection link until you reload. On a phone, open the section selector to reach these controls. Search and bookmarks still reach every service, and Classic Settings keeps its original layout.
+
 The app connections at the top of the sidebar are covered in [Connecting your apps](apps/index.md). The tabs below them:
 
 ## Reading & Sync
