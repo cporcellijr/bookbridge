@@ -2674,6 +2674,12 @@ class EbookParser:
 
             clean_xpath, target_text_index, target_offset = self._split_xpath_text_node_offset(relative_path)
 
+            # A locator naming only the DocFragment (Kavita's default ``DocFragment[1].0``) is that chapter's start.
+            if not clean_xpath and not target_offset:
+                for item in spine_map:
+                    if item['spine_index'] == spine_index:
+                        return item['start']
+
             if clean_xpath.startswith('/'):
                 clean_xpath = '.' + clean_xpath
 
