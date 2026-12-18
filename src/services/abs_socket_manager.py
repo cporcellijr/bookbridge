@@ -18,6 +18,7 @@ import os
 import threading
 import time
 
+from src.api.api_clients import is_abs_disabled_value
 from src.services.abs_socket_listener import ABSSocketListener
 from src.utils.config_loader import env_truthy
 from src.utils.logging_utils import get_persistent_condition_logger
@@ -174,10 +175,15 @@ class ABSSocketManager:
         targets: list[tuple] = []
         seen_tokens: set[str] = set()
 
-        if global_token and self._is_scope_enabled(None):
+        global_configured = (
+            bool(global_server.strip() and global_token)
+            and not is_abs_disabled_value(global_server)
+            and not is_abs_disabled_value(global_token)
+        )
+        if global_configured and self._is_scope_enabled(None):
             targets.append((None, global_server, global_token))
             seen_tokens.add(global_token)
-        elif global_token:
+        elif global_configured:
             logger.info(
                 "🔌 ABS Socket.IO: global/admin ABS listener not started — Audiobookshelf is switched off for the primary admin (per-user listeners are unaffected)"
             )
@@ -272,7 +278,7 @@ class ABSSocketManager:
                     "switched off for every configured scope"
                 )
             else:
-                logger.warning(
+                logger.info(
                     "ABS Socket.IO: no configured ABS token found — no listeners started"
                 )
             return

@@ -2369,7 +2369,7 @@ if __name__ == '__main__':
     # Start ABS Socket.IO listener for real-time / instant sync
     instant_sync_enabled = env_truthy('INSTANT_SYNC_ENABLED', 'true')
     abs_socket_enabled = env_truthy('ABS_SOCKET_ENABLED', 'true')
-    if instant_sync_enabled and abs_socket_enabled and container.abs_client().is_configured():
+    if instant_sync_enabled and abs_socket_enabled:
         from src.services.abs_socket_manager import ABSSocketManager
         abs_socket_manager = ABSSocketManager(
             database_service=database_service,
@@ -2377,7 +2377,6 @@ if __name__ == '__main__':
             user_client_registry=container.user_client_registry(),
         )
         abs_socket_manager.start()
-        logger.info("🔌 ABS Socket.IO listeners started (instant sync enabled, per-user)")
     elif not instant_sync_enabled:
         logger.info("ℹ️ ABS Socket.IO listener disabled (INSTANT_SYNC_ENABLED=false)")
     elif not abs_socket_enabled:

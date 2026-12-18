@@ -18,6 +18,8 @@ All notable changes to BookBridge will be documented in this file.
 
 ### Fixed
 
+- **Audiobookshelf instant sync works with reader-only credentials.** Individual readers get their own instant-sync listeners even when the administrator has no ABS key, including when readers add their keys after startup. (#703)
+
 - **Blank Grimmory shelf names disable shelving.** Matching, shelf watch and deferred aligned shelving no longer silently use a shelf called Kobo. Deleting a mapping removes only recorded Grimmory memberships with evidence that BookBridge added them to the same remote account and shelf; ambiguous older memberships are preserved. Existing explicit settings are not rewritten. (#702)
 - **Batch Match reports unsuccessful selections.** Rejected items remain in your queue with their reason and Retry/Remove controls; Discover and Processing show actual matching outcomes rather than predicted successes. (#700)
 - **Repair renamed legacy Grimmory ebooks without rebuilding alignment.** Re-link Ebook lets a reader or administrator choose a remote edition and verifies compatibility with the original EPUB before saving its stable identity, preserving existing alignment, progress, transcript and KoSync association. Incompatible or conflicting selections are refused. (#699)
