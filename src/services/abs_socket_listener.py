@@ -159,6 +159,8 @@ class ABSSocketListener:
                 )
                 if resp.status_code == 200:
                     user_data = resp.json()
+                    # ABS 2.x init carries no mediaProgress; without this baseline the first change is dropped.
+                    self._seed_user_progress_snapshots(user_data)
                     username = user_data.get("username", "unknown")
                     abs_type = user_data.get("type", "unknown")
                     legacy_token = user_data.get("token")
@@ -259,7 +261,7 @@ class ABSSocketListener:
             if isinstance(data, dict):
                 user = data.get("user", {})
                 if isinstance(user, dict):
-                    username = user.get("username", "unknown")
+                    username = user.get("username") or data.get("username") or "unknown"
                     # ABS 2.x sends only userId/username at the top level, without mediaProgress.
                     user_obj = user or {"id": data.get("userId")}
             self._seed_user_progress_snapshots(user_obj)
