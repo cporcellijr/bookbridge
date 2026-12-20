@@ -325,6 +325,8 @@ class ShelfWatchService:
         ebook match is paired, any other ebook candidate goes to Matches to review, and none
         creates an audio-only mapping. Returns how many audiobooks were mapped.
         """
+        if not env_truthy('BOOKORBIT_AUDIO_ENABLED', 'true'):
+            return 0
         edition_enabled = self._reading_watch_enabled()
         auto_link = self._audio_autolink_enabled()
         if not edition_enabled and not auto_link:

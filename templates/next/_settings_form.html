@@ -647,6 +647,13 @@
                         </div>
                     </div>
 
+                    <div class="checkbox-wrapper full-width">
+                        <input type="checkbox" id="bookorbit_audio_enabled" name="BOOKORBIT_AUDIO_ENABLED"
+                            {% if get_val('BOOKORBIT_AUDIO_ENABLED', 'true')|lower in ['true','1','yes','on'] %}checked{% endif %}>
+                        <label for="bookorbit_audio_enabled">{{ _('Use BookOrbit as an audiobook source') }}</label>
+                    </div>
+                    <div class="help-text full-width">{{ _('Include BookOrbit audiobooks in discovery, auto-matching, listening watch, and audio progress sync. Turn this off to use BookOrbit for ebooks only (for example, when Audiobookshelf handles your audiobooks from the same library).') }}</div>
+
                     <!-- Separator -->
                     <div class="full-width" style="margin: 10px 0; border-top: 1px solid rgba(255,255,255,0.1);"></div>
                     <h4 class="full-width" style="font-size: 14px; color: #fff; margin-bottom: -10px;">{{ _('Books You Start Reading') }}</h4>

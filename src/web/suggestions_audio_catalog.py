@@ -2,6 +2,8 @@
 
 from importlib import import_module
 
+from src.utils.config_loader import env_truthy
+
 _WEB_MODULE = None
 
 def _web_server():
@@ -104,7 +106,7 @@ def get_searchable_audiobooks(search_term, source_states=None, abs_catalog=None,
                 clients.booklore_client, web.container.data_dir(), catalog_items=catalog,
             )
         _bo_client = getattr(clients, "bookorbit_client", None)
-        if _bo_client and _bo_client.is_configured():
+        if _bo_client and _bo_client.is_configured() and env_truthy("BOOKORBIT_AUDIO_ENABLED", "true"):
             if full_refresh:
                 _bo_client.get_all_books(force_refresh=True)
             adapters["BookOrbit"] = web.BookOrbitAudioSourceAdapter(_bo_client, web.container.data_dir())
@@ -122,7 +124,9 @@ def get_searchable_audiobooks(search_term, source_states=None, abs_catalog=None,
             )
             return []
         web.logger.debug("Could not build user-scoped audio adapters, falling back to globals: %s", e)
-        adapters = web.container.audio_source_adapters() if hasattr(web.container, "audio_source_adapters") else {}
+        adapters = dict(web.container.audio_source_adapters()) if hasattr(web.container, "audio_source_adapters") else {}
+        if not env_truthy("BOOKORBIT_AUDIO_ENABLED", "true"):
+            adapters.pop("BookOrbit", None)
     results = []
     seen = set()
     per_adapter_counts = {}

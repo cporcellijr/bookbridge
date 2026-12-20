@@ -6,6 +6,7 @@ from typing import Optional
 from src.api.bookorbit_client import BookOrbitClient
 from src.db.models import Book, State
 from src.sync_clients.sync_client_interface import SyncClient, SyncResult, UpdateProgressRequest, ServiceState
+from src.utils.config_loader import env_truthy
 from src.utils.ebook_utils import EbookParser
 from src.utils.logging_utils import get_persistent_condition_logger
 from src.utils.progress_metadata import parse_service_timestamp
@@ -34,7 +35,7 @@ class BookOrbitAudioSyncClient(SyncClient):
         self.delta_abs_thresh = float(os.getenv("SYNC_DELTA_ABS_SECONDS", 60))
 
     def is_configured(self) -> bool:
-        return self.client.is_configured()
+        return env_truthy("BOOKORBIT_AUDIO_ENABLED", "true") and self.client.is_configured()
 
     def check_connection(self):
         return self.client.check_connection()

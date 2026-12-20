@@ -2149,6 +2149,8 @@ def _auto_map_ebook_to_audiobook(doc_hash_val, epub_filename, candidate, reason,
 
 def _bookorbit_edition_audio_candidate(epub_filename, doc_hash=None, *, ebook_identity=None):
     """The one unmapped BookOrbit audiobook BookOrbit groups with this EPUB as an edition, else None."""
+    if not env_truthy("BOOKORBIT_AUDIO_ENABLED", "true"):
+        return None
     source, source_id = (ebook_identity[:2] if ebook_identity is not None
                          else _resolve_library_ebook_source(epub_filename, doc_hash))
     if source != "BookOrbit":

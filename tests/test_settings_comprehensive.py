@@ -93,6 +93,7 @@ class TestSettingsComprehensive(unittest.TestCase):
             'STORYTELLER_POLL_WAIT_FOR_SETTLE',
             'BOOKLORE_SHELF_WATCH_ENABLED',
             'BOOKORBIT_ENABLED',
+            'BOOKORBIT_AUDIO_ENABLED',
             'BOOKORBIT_READING_SESSIONS',
             'BOOKORBIT_SHELF_WATCH_ENABLED',
             'BOOKORBIT_SHELF_WATCH_READALONG',
