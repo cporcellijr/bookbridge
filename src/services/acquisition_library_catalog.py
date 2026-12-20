@@ -14,6 +14,7 @@ from src.services.audio_source_adapters import (
     ABSAudioSourceAdapter, BookLoreAudioSourceAdapter, BookOrbitAudioSourceAdapter,
 )
 from src.services.readalong_delivery import is_generated_readalong_epub
+from src.utils.config_loader import env_truthy
 from src.utils.series_metadata import extract_series_from_library_detail
 
 logger = logging.getLogger(__name__)
@@ -132,6 +133,8 @@ def search_reader_library(clients: Any, media_kind: str, query: str) -> tuple[li
             ("BookOrbit", "bookorbit_client", lambda c: BookOrbitAudioSourceAdapter(c, Path("."))),
         )
         for source, name, make in factories:
+            if source == "BookOrbit" and not env_truthy("BOOKORBIT_AUDIO_ENABLED", "true"):
+                continue
             client = getattr(clients, name, None)
             if not _usable(client):
                 continue

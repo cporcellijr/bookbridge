@@ -1774,9 +1774,13 @@ class SyncManager:
 
     @property
     def active_audio_source_adapters(self):
+        bookorbit_audio_on = env_truthy("BOOKORBIT_AUDIO_ENABLED", "true")
         bundle = self.active_client_bundle
         if bundle is None:
-            return getattr(self, "audio_source_adapters", {}) or {}
+            adapters = dict(getattr(self, "audio_source_adapters", {}) or {})
+            if not bookorbit_audio_on:
+                adapters.pop("BookOrbit", None)
+            return adapters
 
         adapters = {}
         abs_client = getattr(bundle, "abs_client", None)
@@ -1791,7 +1795,7 @@ class SyncManager:
             )
 
         bookorbit_client = getattr(bundle, "bookorbit_client", None)
-        if bookorbit_client is not None:
+        if bookorbit_client is not None and bookorbit_audio_on:
             adapters["BookOrbit"] = BookOrbitAudioSourceAdapter(
                 bookorbit_client,
                 self.data_dir or Path("/data"),

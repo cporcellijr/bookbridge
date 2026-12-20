@@ -22,6 +22,7 @@ from src.utils.audio_bookmark_sources import (
     ABS_AUDIO_SOURCE, AUDIO_NOTE_MARKER, BOOKORBIT_AUDIO_SOURCE, GRIMMORY_AUDIO_SOURCE,
     HIGHLIGHT_BOOKMARK_MARKER,
 )
+from src.utils.config_loader import env_truthy
 from src.utils.logging_utils import get_persistent_condition_logger
 from src.utils.sentence_range import sentence_range
 from src.utils.user_config import resolve_setting
@@ -186,6 +187,8 @@ class AudioBookmarkSync:
 
     def sync_user(self, user_id: int, creds: dict) -> bool:
         """Scan one user's recently active books; True when any highlight changed."""
+        if not env_truthy("BOOKORBIT_AUDIO_ENABLED", "true"):
+            return False
         if not self._truthy(resolve_setting(creds, SETTING_KEY, "false")):
             return False
         client = BookOrbitClient(credentials=creds)
