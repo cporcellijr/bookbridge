@@ -796,7 +796,8 @@ class ShelfWatchService:
         and shelved within the TTL is missing from it; the entry itself is the
         authoritative match. Returns a match dict, or None to fall back to the scan.
         """
-        if self._source_name != 'BookOrbit' or active_client is None:
+        if (self._source_name != 'BookOrbit' or active_client is None
+                or not env_truthy('BOOKORBIT_AUDIO_ENABLED', 'true')):
             return None
         try:
             info = active_client.get_audiobook_info(grimmory_id)

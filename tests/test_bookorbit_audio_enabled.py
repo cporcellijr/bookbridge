@@ -200,6 +200,21 @@ def test_shelf_watch_listening_watch_skips_when_bookorbit_audio_disabled(monkeyp
     client.list_continue_listening_books.assert_not_called()
 
 
+@pytest.mark.parametrize("value, expected_calls", [("false", 0), ("true", 1)])
+def test_shelf_watch_same_entry_audio_match_respects_toggle(monkeypatch, value, expected_calls):
+    monkeypatch.setenv("BOOKORBIT_AUDIO_ENABLED", value)
+
+    svc = ShelfWatchService.__new__(ShelfWatchService)
+    svc._source_name = "BookOrbit"
+    client = MagicMock()
+    client.get_audiobook_info.return_value = {"tracks": [{"id": 1}], "duration_seconds": 60}
+
+    match = svc._same_entry_audio_match({"title": "Book"}, "42", client)
+
+    assert client.get_audiobook_info.call_count == expected_calls
+    assert (match is None) == (expected_calls == 0)
+
+
 def test_kosync_bookorbit_edition_audio_candidate_skipped_when_disabled(monkeypatch):
     from src.api import kosync_server
 

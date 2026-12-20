@@ -389,7 +389,7 @@ BookOrbit is a supported ebook and audiobook source. You can use it for ebook sy
 | Setting | Env Var | Default | Notes |
 | --- | --- | --- | --- |
 | Enable | `BOOKORBIT_ENABLED` | `false` | Turns on BookOrbit support. |
-| Use BookOrbit as an audiobook source | `BOOKORBIT_AUDIO_ENABLED` | `true` | Includes BookOrbit audiobooks in discovery, auto-matching, listening watch, audio bookmark sync, and audio progress sync. Turn off to use BookOrbit for ebooks only (e.g. when Audiobookshelf handles audiobooks from a shared library). |
+| Use BookOrbit as an audiobook source | `BOOKORBIT_AUDIO_ENABLED` | `true` | Includes BookOrbit audiobooks in discovery, auto-matching, listening watch, audio bookmark sync, and audio progress sync. Turn off to use BookOrbit for ebooks only (e.g. when Audiobookshelf handles audiobooks from a shared library). Books already linked to a BookOrbit audiobook stop syncing their audio side while it is off. |
 | Server URL | `BOOKORBIT_SERVER` | empty | BookOrbit base URL. |
 | Username | `BOOKORBIT_USER` | empty | BookOrbit username. |
 | Password | `BOOKORBIT_PASSWORD` | empty | BookOrbit password. |
