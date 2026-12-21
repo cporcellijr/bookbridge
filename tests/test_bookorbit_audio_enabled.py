@@ -335,3 +335,69 @@ def test_settings_form_renders_and_saves_bookorbit_audio_enabled_live(monkeypatc
         src.db.migration_utils.initialize_database = orig_init_db
         import shutil
         shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+@pytest.mark.parametrize("value, expected", [("false", False), ("true", True), ("on", True)])
+def test_sync_client_supports_book_follows_toggle_live(monkeypatch, value, expected):
+    """The global cycle keeps clients built at startup, so the per-book filter must apply the toggle."""
+    monkeypatch.setenv("BOOKORBIT_AUDIO_ENABLED", value)
+    client = _make_audio_sync_client()
+    assert client.supports_book(SimpleNamespace(audio_source="BookOrbit")) is expected
+
+
+def test_new_bookorbit_audio_mappings_refused_when_disabled(monkeypatch):
+    from src.services.book_mapping_service import BookMappingService, new_bookorbit_audio_blocked
+
+    monkeypatch.setenv("BOOKORBIT_AUDIO_ENABLED", "false")
+    assert new_bookorbit_audio_blocked("BookOrbit", None) is True
+    assert new_bookorbit_audio_blocked("BookOrbit", object()) is False  # existing mappings stay editable
+    assert new_bookorbit_audio_blocked("ABS", None) is False
+
+    db = MagicMock()
+    db.get_book.return_value = None
+    db.get_book_by_audio_source.return_value = None
+    service = BookMappingService(db, None, MagicMock(), None, {})
+    assert service.create_audio_mapping_from_match(
+        audio_source="BookOrbit", audio_source_id="7", audio_title="Book",
+        ebook_filename="Book.epub", kosync_doc_id="hash",
+    ) is None
+    assert BookMappingService.create_audio_only_mapping(
+        db, bridge_key="bookorbit:7", audio_source="BookOrbit", audio_source_id="7",
+        title="Book", default_cover="",
+    ) is None
+    db.save_book.assert_not_called()
+    db.create_book_with_kosync_claim.assert_not_called()
+
+    monkeypatch.setenv("BOOKORBIT_AUDIO_ENABLED", "true")
+    assert new_bookorbit_audio_blocked("BookOrbit", None) is False
+
+
+def test_acquisition_refuses_pairing_a_bookorbit_audiobook_when_disabled(monkeypatch):
+    from src.services.acquisition_service import AcquisitionService
+    from src.services.book_mapping_service import BOOKORBIT_AUDIO_OFF_MESSAGE
+
+    monkeypatch.setenv("BOOKORBIT_AUDIO_ENABLED", "false")
+    svc = AcquisitionService.__new__(AcquisitionService)
+    svc._audio_book = lambda *_a: None
+    svc._ebook_book = lambda *_a: None
+    svc._abs_copy_of = lambda *_a: None
+    svc.book_mapping_service = MagicMock()
+
+    abs_id, reason = svc._pair_books(1, ("BookOrbit", "7"), ("BookOrbit", "8", "Book.epub"), "Book", MagicMock())
+
+    assert (abs_id, reason) == (None, BOOKORBIT_AUDIO_OFF_MESSAGE)
+    svc.book_mapping_service.create_audio_mapping_from_match.assert_not_called()
+
+
+@pytest.mark.parametrize("value, expected", [("false", 0), ("true", 1)])
+def test_audio_repoint_offers_no_bookorbit_targets_when_disabled(monkeypatch, value, expected):
+    from src.services.audio_repoint_service import AudioRepointService
+
+    monkeypatch.setenv("BOOKORBIT_AUDIO_ENABLED", value)
+    svc = AudioRepointService.__new__(AudioRepointService)
+    svc.bookorbit_client = MagicMock()
+    svc.bookorbit_client.is_configured.return_value = True
+    svc.bookorbit_client._info_offers_kind = lambda info, kind: True
+    svc.bookorbit_client.get_all_books.return_value = [{"id": 7, "title": "Book"}]
+
+    assert len(svc._audiobook_catalog()) == expected

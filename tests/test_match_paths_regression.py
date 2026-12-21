@@ -994,6 +994,46 @@ class TestMatchPathsRegression(unittest.TestCase):
             stage_mode="hardlink",
         )
 
+    def test_new_bookorbit_audio_mappings_refused_while_bookorbit_audio_is_off(self):
+        """#705: stale Discover entries and queued matches must not create a BookOrbit audio mapping."""
+        db = self.mock_container.mock_database_service
+        db.get_book.return_value = None
+        db.get_book_by_audio_source.return_value = None
+        with patch.dict(os.environ, {"BOOKORBIT_AUDIO_ENABLED": "false"}), self.app.test_request_context():
+            only = web_server._create_or_update_audio_only_mapping(
+                audio_source="BookOrbit", audio_source_id="7264", audio_title="Example")
+            paired = web_server._create_or_update_library_audio_mapping(
+                audio_source="BookOrbit", audio_source_id="7264", audio_title="Example",
+                audio_cover_url=None, audio_duration=None, audio_provider_book_id=None,
+                audio_provider_file_id=None, ebook_filename="Example.epub", ebook_source="BookOrbit",
+                ebook_source_id="7265", storyteller_uuid=None)
+        for saved, message, code in (only, paired):
+            self.assertIsNone(saved)
+            self.assertEqual(code, 409)
+            self.assertIn("BookOrbit audiobooks are turned off", message)
+        db.save_book.assert_not_called()
+
+    def test_existing_bookorbit_audio_mapping_still_updates_while_bookorbit_audio_is_off(self):
+        db = self.mock_container.mock_database_service
+        db.get_book.return_value = Book(abs_id="bookorbit:7264", audio_source="BookOrbit", audio_source_id="7264",
+                                        sync_mode="audiobook_only", status="active")
+        db.save_book.side_effect = lambda book: book
+        self.mock_container.mock_bookorbit_client.get_audiobook_info.return_value = {"duration_seconds": 100.0}
+        with patch.dict(os.environ, {"BOOKORBIT_AUDIO_ENABLED": "false"}), self.app.test_request_context():
+            saved, message, _code = web_server._create_or_update_audio_only_mapping(
+                audio_source="BookOrbit", audio_source_id="7264", audio_title="Example")
+        self.assertIsNotNone(saved, message)
+
+    def test_forge_search_audio_omits_bookorbit_while_bookorbit_audio_is_off(self):
+        self.mock_container.mock_bookorbit_client.search_audiobooks.return_value = [{"id": "7", "title": "Orbit Audio"}]
+        self.mock_container.mock_abs_client.get_all_audiobooks.return_value = []
+        counts = {}
+        for value in ("true", "false"):
+            with patch.dict(os.environ, {"BOOKORBIT_AUDIO_ENABLED": value}):
+                payload = self.client.get("/api/forge/search_audio?q=orbit").get_json()
+            counts[value] = sum(1 for row in payload if row["audio_source"] == "BookOrbit")
+        self.assertEqual(counts, {"true": 1, "false": 0})
+
     def test_forge_search_audio_includes_booklore_results(self):
         self.mock_container.mock_booklore_client.search_audiobooks.return_value = [
             {

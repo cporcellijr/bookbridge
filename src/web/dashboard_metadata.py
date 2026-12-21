@@ -105,11 +105,10 @@ def _series_dom_id(series_key: str) -> str:
     """Build a deterministic, collision-free ASCII DOM id for a normalized series key."""
     slug = re.sub(r"[^a-z0-9]+", "-", series_key).strip("-")
     digest = hashlib.sha256(series_key.encode("utf-8")).hexdigest()[:10]
-    if not slug:
-        return f"series-h-{digest}"
-    if "-" not in series_key and slug == series_key.replace(" ", "-"):
+    if "-" not in series_key and slug and slug == series_key.replace(" ", "-"):
         return f"series-{slug}"
-    return f"series-{slug}-{digest}"
+    # A plain slug never holds "--", so hashed ids can't collide with one.
+    return f"series-{slug}--{digest}" if slug else f"series--{digest}"
 
 
 def _finalize_series_group(group: dict) -> None:

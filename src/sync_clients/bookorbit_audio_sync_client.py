@@ -44,6 +44,8 @@ class BookOrbitAudioSyncClient(SyncClient):
         return {"audiobook"}
 
     def supports_book(self, book: Book) -> bool:
+        if not env_truthy("BOOKORBIT_AUDIO_ENABLED", "true"):
+            return False
         if self._database_service is None or self._user_id is None:
             return getattr(book, "audio_source", None) == "BookOrbit"
         return bool(self._resolve_book_id(book))

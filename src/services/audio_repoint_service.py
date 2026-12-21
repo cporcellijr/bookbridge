@@ -29,6 +29,7 @@ import re
 from typing import Any, Callable, Optional
 
 from src.db.models import Book
+from src.utils.config_loader import env_truthy
 from src.utils.string_utils import calculate_similarity
 
 logger = logging.getLogger(__name__)
@@ -108,7 +109,7 @@ class AudioRepointService:
 
     def _audiobook_catalog(self) -> list[dict]:
         client = self.bookorbit_client
-        if client is None or not client.is_configured():
+        if client is None or not client.is_configured() or not env_truthy("BOOKORBIT_AUDIO_ENABLED", "true"):
             return []
         catalog = []
         for info in client.get_all_books() or []:

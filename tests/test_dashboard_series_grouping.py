@@ -371,6 +371,14 @@ class TestSeriesGrouping(unittest.TestCase):
         # Deterministic across calls (localStorage expansion keys stay stable).
         self.assertEqual(dom_ids, [group["dom_id"] for group in self.group(flat)])
 
+    def test_hashed_dom_ids_cannot_collide_with_plain_slugs(self):
+        from src.web.dashboard_metadata import _series_dom_id
+        hashed = _series_dom_id("c++")
+        tail = hashed.rsplit("-", 1)[1]
+        self.assertNotEqual(hashed, _series_dom_id(f"c {tail}"))
+        self.assertEqual(_series_dom_id("the expanse"), "series-the-expanse")
+        self.assertRegex(_series_dom_id("シリーズ甲"), r"^series--[0-9a-f]{10}$")
+
     def test_mixed_series_and_flat_preserved(self):
         flat = [
             _make_mapping(abs_id="solo", series_name=None, display_title="Lone Wolf"),

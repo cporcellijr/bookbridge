@@ -68,6 +68,9 @@ def _create_or_update_library_audio_mapping(
         web.database_service.get_book(bridge_key)
         or web.database_service.get_book_by_audio_source(audio_source, audio_source_id)
     )
+    from src.services.book_mapping_service import BOOKORBIT_AUDIO_OFF_MESSAGE, new_bookorbit_audio_blocked
+    if new_bookorbit_audio_blocked(audio_source, existing_book):
+        return None, BOOKORBIT_AUDIO_OFF_MESSAGE, 409
 
     resolved_ebook_filename = (ebook_filename or "").strip() or None
     original_ebook_filename = resolved_ebook_filename
@@ -303,6 +306,9 @@ def _create_or_update_audio_only_mapping(
         web.database_service.get_book(bridge_key)
         or web.database_service.get_book_by_audio_source(audio_source, audio_source_id)
     )
+    from src.services.book_mapping_service import BOOKORBIT_AUDIO_OFF_MESSAGE, new_bookorbit_audio_blocked
+    if new_bookorbit_audio_blocked(audio_source, existing_book):
+        return None, BOOKORBIT_AUDIO_OFF_MESSAGE, 409
 
     if existing_book is not None and not web._acting_user_may_modify_book(existing_book.abs_id):
         # An audio-only re-match strips the text side, so it only leaves another

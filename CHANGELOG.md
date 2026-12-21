@@ -8,7 +8,7 @@ All notable changes to BookBridge will be documented in this file.
 
 ### Added
 
-- **Use BookOrbit for ebooks only.** Turn off Settings → BookOrbit → Use BookOrbit as an audiobook source when Audiobookshelf handles your audiobooks from the same library. BookOrbit audiobooks then stop appearing in Discover and Auto-Match and are skipped by listening watch, audio bookmark sync and audio progress sync, while BookOrbit ebook sync is unaffected. Books already linked to a BookOrbit audiobook stop syncing their audio side while it is off. On by default. Contributed by [@poife](https://github.com/poife) in #705.
+- **Use BookOrbit for ebooks only.** Turn off Settings → BookOrbit → Use BookOrbit as an audiobook source when Audiobookshelf handles your audiobooks from the same library. BookOrbit audiobooks then stop appearing in Discover, Auto-Match, Forge and audio repoint, are not paired when a requested book arrives, and are skipped by listening watch, audio bookmark sync and audio progress sync, while BookOrbit ebook sync is unaffected. Books already linked to a BookOrbit audiobook stop syncing their audio side while it is off. On by default. Contributed by [@poife](https://github.com/poife) in #705.
 
 - **Japanese interface.** Choose Japanese under Account → Language → Interface language. Contributed by [@poife](https://github.com/poife) in #706.
 
@@ -22,7 +22,7 @@ All notable changes to BookBridge will be documented in this file.
 
 ### Fixed
 
-- **Self-hosted Readest receives sync.** A new Settings → Readest → Readest API URL sends book and highlight sync to your own Readest server; before, only sign-in followed the Supabase URL and sync still went to the public Readest service. (#708)
+- **Self-hosted Readest receives sync.** A new Settings → Readest → Readest API URL sends book and highlight sync to your own Readest server, and Test connection checks that the address answers; before, only sign-in followed the Supabase URL and sync still went to the public Readest service. (#708)
 - **Series with non-Latin names stay separate.** Two series whose names are written entirely in Japanese, Chinese, Cyrillic or other non-Latin script, or that differ only in punctuation (C++ and C#), were merged into one series card and toggled each other. Contributed by [@poife](https://github.com/poife) in #713.
 - **Series titles fit narrow series cards.** In the New UI Cards view, series titles, authors and Next lines were squeezed into a column a couple of characters wide; narrow series cards now put the cover stack above the text. Contributed by [@poife](https://github.com/poife) in #711.
 

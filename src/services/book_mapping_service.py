@@ -16,12 +16,27 @@ from typing import Any, Optional
 
 from src.db.models import Book
 from src.utils.audio_duration import mapping_audio_duration
+from src.utils.config_loader import env_truthy
 from src.utils.ebook_utils import is_comic_ebook_filename
 from src.utils.ebook_sources import is_grimmory_source
 from src.utils.logging_utils import get_persistent_condition_logger, sanitize_log_data
 from src.utils.series_metadata import resolve_series_for_book
 
 logger = logging.getLogger(__name__)
+
+BOOKORBIT_AUDIO_OFF_MESSAGE = (
+    "BookOrbit audiobooks are turned off (Settings → BookOrbit → Use BookOrbit as an audiobook source)."
+)
+
+
+def new_bookorbit_audio_blocked(audio_source: Optional[str], existing_book: Any) -> bool:
+    """Whether this would create a new BookOrbit audiobook mapping while BookOrbit audio is switched off."""
+    if existing_book is not None or str(audio_source or "").strip().lower() != "bookorbit":
+        return False
+    if env_truthy("BOOKORBIT_AUDIO_ENABLED", "true"):
+        return False
+    logger.info("🎧 BookOrbit audio is off: not creating a BookOrbit audiobook mapping")
+    return True
 
 
 class BookMappingService:
@@ -288,6 +303,8 @@ class BookMappingService:
             target_book.audio_source = "BookOrbit"
             target_book.audio_provider_book_id = str(audio_provider_book_id or audio_source_id)
             target_book.audio_cover_url = audio_cover_url or target_book.audio_cover_url
+            if new_bookorbit_audio_blocked(audio_source, existing_book):
+                return None
         else:
             bridge_key = audio_source_id
             existing_book = self.database_service.get_book(bridge_key)
@@ -485,6 +502,8 @@ class BookMappingService:
         user_id: Optional[int] = None, create_only: bool = False,
     ) -> Optional[Book]:
         """Save an audio-only mapping; callers own authorization and provider side effects."""
+        if new_bookorbit_audio_blocked(audio_source, existing_book):
+            return None
         target_book = existing_book or Book(abs_id=bridge_key, sync_mode="audiobook_only")
         if existing_book is None and user_id is not None:
             target_book.user_id = user_id

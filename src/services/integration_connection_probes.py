@@ -455,7 +455,7 @@ def _test_hardcover(enabled: bool, token: str) -> dict:
     return {"ok": False, "message": f"API returned {r.status_code}"}
 
 
-def _test_readest(email: str, password: str, supabase_url: str) -> dict:
+def _test_readest(email: str, password: str, supabase_url: str, api_url: str = "") -> dict:
     """Validate Readest credentials by logging in — without persisting tokens."""
     from src.api.readest_client import ReadestClient
     email = (email or "").strip()
@@ -464,8 +464,12 @@ def _test_readest(email: str, password: str, supabase_url: str) -> dict:
     creds = {"READEST_EMAIL": email, "READEST_PASSWORD": password}
     if supabase_url:
         creds["READEST_SUPABASE_URL"] = supabase_url
+    if api_url:
+        creds["READEST_API_URL"] = api_url
     client = ReadestClient(credentials=creds)  # no db/user_id → no persistence
     if client.login(email, password, persist=False):
+        if not client.api_reachable():
+            return {"ok": False, "message": f"Signed in as {email}, but no Readest sync API answered at {client._api_url()}"}
         return {"ok": True, "message": f"Signed in to Readest as {email}"}
     return {"ok": False, "message": "Login rejected — check email/password (Google sign-in accounts have no password)"}
 

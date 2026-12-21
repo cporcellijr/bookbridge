@@ -141,6 +141,17 @@ class ReadestClient:
             self._persist_tokens(data, identity=(email, password))
         return True
 
+    def api_reachable(self) -> bool:
+        """Whether a Readest sync API answers at the configured URL (unauthenticated, read-only)."""
+        try:
+            resp = requests.get(f"{self._api_url()}/sync", params={"type": "books", "since": "0"},
+                                timeout=_REQUEST_TIMEOUT)
+        except Exception:
+            logger.warning("Readest API check failed for %s", self._api_url(), exc_info=True)
+            return False
+        # A real sync endpoint refuses an unauthenticated read with a JSON error; a wrong URL is a 404 page.
+        return resp.status_code in (401, 403) and "json" in resp.headers.get("Content-Type", "")
+
     def _token_is_fresh(self) -> bool:
         if not self._access_token():
             return False
