@@ -267,6 +267,7 @@ receive copies of your books. It is not a progress sync source.
 | Account Email | `READEST_EMAIL` | empty | Per-reader. The Readest account email. |
 | Account Password | `READEST_PASSWORD` | empty | Per-reader. Used to refresh cloud-sync tokens. |
 | Supabase URL | `READEST_SUPABASE_URL` | `https://readest.supabase.co` | Leave as default unless you self-host Readest. |
+| Readest API URL | `READEST_API_URL` | `https://web.readest.com/api` | Where book and highlight sync is sent. Leave as default unless you self-host Readest (your server's web address followed by `/api`). |
 | Supabase Anon Key | `READEST_SUPABASE_ANON_KEY` | empty | Optional override for self-hosted Readest. |
 | Upload Matched Books | `READEST_UPLOAD_ON_MATCH` | `false` | Per-reader. Uploads a book to Readest at the moment you match it. |
 | Upload Currently Reading | `READEST_UPLOAD_READING` | `false` | Per-reader. Timed sweep that uploads books you are part-way through. |
@@ -1134,6 +1135,7 @@ settings read only at startup, which restart the app when saved in Settings.
 | [`READEST_EMAIL`](#readest) | empty | each reader |  |
 | [`READEST_PASSWORD`](#readest) | empty | each reader |  |
 | [`READEST_SUPABASE_URL`](#readest) | `https://readest.supabase.co` | server |  |
+| [`READEST_API_URL`](#readest) | `https://web.readest.com/api` | server |  |
 | [`READEST_SUPABASE_ANON_KEY`](#readest) | empty | server |  |
 | [`READEST_UPLOAD_ON_MATCH`](#readest) | `false` | each reader |  |
 | [`READEST_GROUP_NAME`](#readest) | `BookBridge` | each reader |  |

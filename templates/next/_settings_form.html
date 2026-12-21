@@ -805,6 +805,12 @@
                             placeholder="https://readest.supabase.co">
                         <div class="help-text">{{ _('Leave as default unless you self-host Readest.') }}</div>
                     </div>
+                    <div class="form-group full-width">
+                        <label>{{ _('Readest API URL (advanced)') }}</label>
+                        <input type="text" name="READEST_API_URL" value="{{ get_val('READEST_API_URL', 'https://web.readest.com/api') }}"
+                            placeholder="https://web.readest.com/api">
+                        <div class="help-text">{{ _('Where book and highlight sync is sent. Leave as default unless you self-host Readest; a self-hosted server uses its web address followed by /api.') }}</div>
+                    </div>
                 </div>
             </div>
 
