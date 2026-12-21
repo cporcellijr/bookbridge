@@ -47,13 +47,14 @@ def _error_detail(response: requests.Response) -> tuple[str, str]:
 
 
 def _rejects_reasoning_effort(param: str, message: str) -> bool:
-    """Whether a 400 is about reasoning_effort: named as the param, or (LiteLLM, Gemini) only in the message."""
+    """Whether a 400 is about reasoning_effort: named as the param, or (LiteLLM, Gemini, Azure) only in the message."""
     if param:
         return param == "reasoning_effort"
     text = message.lower()
     return (
         ("reasoning_effort" in text
-         and ("unsupported parameter" in text or "does not support parameters" in text))
+         and ("unsupported parameter" in text or "does not support parameters" in text
+              or "unrecognized request argument" in text))
         or ("thinking level" in text and "not supported for this model" in text)
         or "thinking is not supported for this model" in text
         or "does not support thinking" in text

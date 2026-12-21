@@ -102,8 +102,20 @@ class LocalWhisperProvider(TranscriptionProvider):
         
         if compute_type == 'auto':
             compute_type = 'float16' if device == 'cuda' else 'int8'
-        
+            if device == 'cuda' and not self._cuda_supports_float16():
+                compute_type = 'float32'
+                logger.info("🎮 This GPU has no fast float16; using compute_type=float32")
+
         return device, compute_type
+
+    @staticmethod
+    def _cuda_supports_float16() -> bool:
+        """False only when CTranslate2 says the GPU lacks float16 (older cards refuse to load the model)."""
+        try:
+            import ctranslate2
+            return 'float16' in ctranslate2.get_supported_compute_types('cuda')
+        except Exception:
+            return True
     
     def _get_model(self):
         """Lazy-load the Whisper model."""

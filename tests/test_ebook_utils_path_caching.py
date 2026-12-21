@@ -179,3 +179,17 @@ def test_path_cache_enforces_configured_capacity():
         assert "a.epub" in parser._path_cache
         assert "b.epub" not in parser._path_cache
         assert "c.epub" in parser._path_cache
+
+
+def test_a_folder_named_like_the_book_is_never_resolved():
+    """An unpacked EPUB folder 'Book.epub' is not the book: the real file is found, else nothing."""
+    with tempfile.TemporaryDirectory() as tmp:
+        parser = _parser_with_dirs(Path(tmp))
+        (Path(tmp) / "books" / "A" / "Book.epub").mkdir(parents=True)
+        with pytest.raises(FileNotFoundError):
+            parser.resolve_book_path("Book.epub")
+
+        real = Path(tmp) / "books" / "B" / "Book.epub"
+        real.parent.mkdir()
+        real.write_bytes(b"epub content")
+        assert parser.resolve_book_path("Book.epub") == real

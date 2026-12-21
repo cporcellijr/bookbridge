@@ -2719,8 +2719,12 @@ class BookOrbitClient:
     # Ebook download (for KOSync hash computation in BookMappingService)
     # ------------------------------------------------------------------
 
-    def download_book(self, book_id, ebook_filename=None, ebook_file_id=None) -> Optional[bytes]:
-        """Download the primary ebook file's bytes, or None."""
+    def download_book(self, book_id, ebook_filename=None, ebook_file_id=None, *,
+                      quiet_oversize: bool = False) -> Optional[bytes]:
+        """Download the primary ebook file's bytes, or None.
+
+        quiet_oversize: the caller copes with a file over the in-memory cap, so log that at INFO.
+        """
         if ebook_filename:
             from src.utils.provider_ebook_files import select_ebook_file
             file = select_ebook_file(self.get_book_detail(book_id, force=True, fresh_only=True), "BookOrbit", ebook_filename, ebook_file_id)
@@ -2747,7 +2751,7 @@ class BookOrbitClient:
             if raw_len is not None:
                 try:
                     if int(raw_len) > self.MAX_EBOOK_MEMORY_BYTES:
-                        logger.error(
+                        (logger.info if quiet_oversize else logger.error)(
                             "BookOrbit: ebook file %s exceeds in-memory limit (%s > %d bytes); use download_ebook_to_path",
                             file_id, raw_len, self.MAX_EBOOK_MEMORY_BYTES,
                         )
@@ -2762,7 +2766,7 @@ class BookOrbitClient:
                         continue
                     total += len(chunk)
                     if total > self.MAX_EBOOK_MEMORY_BYTES:
-                        logger.error(
+                        (logger.info if quiet_oversize else logger.error)(
                             "BookOrbit: ebook file %s exceeded in-memory limit (%d bytes) during stream",
                             file_id, self.MAX_EBOOK_MEMORY_BYTES,
                         )
@@ -2771,7 +2775,7 @@ class BookOrbitClient:
                 return b"".join(chunks)
             content = resp.content
             if len(content) > self.MAX_EBOOK_MEMORY_BYTES:
-                logger.error(
+                (logger.info if quiet_oversize else logger.error)(
                     "BookOrbit: ebook file %s exceeds in-memory limit (%d > %d bytes)",
                     file_id, len(content), self.MAX_EBOOK_MEMORY_BYTES,
                 )

@@ -118,6 +118,14 @@ def is_in_hidden_folder(path, root) -> bool:
 _GENERATED_CACHE_FILENAME_RE = re.compile(r"^.+_(?:direct|cwa|abs_search)\.[A-Za-z0-9]+$")
 
 
+def is_regular_file(path: Path) -> bool:
+    """Whether path is a regular file (False on stat errors): unpacked EPUB folders are named *.epub too."""
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
 def is_managed_cache_filename(filename: str) -> bool:
     """True when ``filename`` is one the bridge generates into the epub cache.
 
@@ -339,7 +347,7 @@ class EbookParser:
         for d in self.search_dirs():
             try:
                 if d.exists():
-                    result = next(d.glob(f"**/{safe_name}"))
+                    result = next(p for p in d.glob(f"**/{safe_name}") if is_regular_file(p))
                     self._remember_resolved_path(filename, result)
                     self._note_calibre_book(filename, result)
                     return result
@@ -354,7 +362,7 @@ class EbookParser:
                 if not d.exists():
                     continue
                 for f in d.rglob("*"):
-                    if f.name == filename:
+                    if f.name == filename and is_regular_file(f):
                         self._remember_resolved_path(filename, f)
                         self._note_calibre_book(filename, f)
                         return f
@@ -3474,6 +3482,9 @@ def resolve_ebook_identifiers(
     try:
         from src.utils.provider_ebook_files import mapped_ebook_selection
         selection = mapped_ebook_selection(book) if source in {"bookorbit", "booklore", "grimmory"} else {}
+        if source == "bookorbit":
+            # A read-along primary can exceed the in-memory cap; the local read above already ran (#11376).
+            selection["quiet_oversize"] = True
         content = client.download_book(source_id, **selection)
     except Exception as exc:
         logger.warning("Library download for ebook metadata failed (%s/%s): %s", source, source_id, exc, exc_info=True)

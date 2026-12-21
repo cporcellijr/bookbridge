@@ -22,6 +22,11 @@ All notable changes to BookBridge will be documented in this file.
 
 ### Fixed
 
+- **Local Whisper works on GPUs without fast float16.** With the compute type on auto, transcription on older NVIDIA cards stopped with "Requested float16 compute type, but the target device or backend do not support efficient float16 computation". BookBridge now uses float32 on those cards.
+- **Story recaps and AI matching work with Azure-style OpenAI-compatible servers.** A server that answers "Unrecognized request argument supplied: reasoning_effort" now gets the request again without that setting instead of failing every call.
+- **Shelf watch pairs BookOrbit read-alongs over 100 MB.** It skipped them with "could not compute kosync id"; the file is now read from disk instead of memory. Tracker matching no longer logs an "exceeds in-memory limit" error for such a book; it uses the ebook's own details as before.
+- **Unpacked EPUB folders are never mistaken for books.** A folder whose name ends in .epub in your ebook directory logged "Is a directory" each time a KOReader document was looked up, and could be picked when a book was looked up by name; it is now skipped.
+
 - **Self-hosted Readest receives sync.** A new Settings → Readest → Readest API URL sends book and highlight sync to your own Readest server, and Test connection checks that the address answers; before, only sign-in followed the Supabase URL and sync still went to the public Readest service. (#708)
 - **Series with non-Latin names stay separate.** Two series whose names are written entirely in Japanese, Chinese, Cyrillic or other non-Latin script, or that differ only in punctuation (C++ and C#), were merged into one series card and toggled each other. Contributed by [@poife](https://github.com/poife) in #713.
 - **Series titles fit narrow series cards.** In the New UI Cards view, series titles, authors and Next lines were squeezed into a column a couple of characters wide; narrow series cards now put the cover stack above the text. Contributed by [@poife](https://github.com/poife) in #711.

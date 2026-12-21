@@ -106,14 +106,17 @@ class BookMappingService:
         if not client or not client.is_configured():
             return None
         try:
+            from src.utils.provider_ebook_files import hash_selected_ebook
             if ebook_source_file_id and (source_name == 'BookOrbit' or is_grimmory_source(source_name)):
-                from src.utils.provider_ebook_files import hash_selected_ebook
                 return hash_selected_ebook(client, self.ebook_parser, source_ebook_id, ebook_filename, ebook_source_file_id)
             elif source_name == 'CWA':
                 content = self._download_cwa_book(client, source_ebook_id)
             elif source_name == 'BookOrbit' and ebook_filename:
                 # The entry's primary file may be a generated read-along, not the saved filename.
-                content = client.download_book(source_ebook_id, ebook_filename=ebook_filename)
+                content = client.download_book(source_ebook_id, ebook_filename=ebook_filename, quiet_oversize=True)
+                if not content:
+                    # A read-along can exceed download_book's in-memory cap: stream it to disk.
+                    return hash_selected_ebook(client, self.ebook_parser, source_ebook_id, ebook_filename)
             else:
                 content = client.download_book(source_ebook_id)
         except Exception as e:

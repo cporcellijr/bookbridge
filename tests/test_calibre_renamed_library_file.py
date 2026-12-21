@@ -234,6 +234,19 @@ class TestRecordedCalibreIds:
 
         assert db.get_calibre_book_id("Book - Author.epub") is None
 
+    def test_a_name_recorded_by_another_thread_meanwhile_is_not_an_error(self, db, caplog):
+        """Fleet #11499: '❌ Database error: (sqlite3.IntegrityError) UNIQUE constraint failed:
+        calibre_library_files.filename' when two threads recorded the same name at once."""
+        from unittest.mock import patch
+        from sqlalchemy.orm import Query
+
+        db.remember_calibre_book_id("Book - Author.epub", "494")
+        with patch.object(Query, "first", return_value=None), caplog.at_level("ERROR"):
+            db.remember_calibre_book_id("Book - Author.epub", "495")
+
+        assert "Database error" not in caplog.text
+        assert db.get_calibre_book_id("Book - Author.epub") is None
+
     def test_an_unknown_name_has_no_id(self, db):
         assert db.get_calibre_book_id("Other - Author.epub") is None
 

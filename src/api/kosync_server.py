@@ -60,7 +60,7 @@ from src.utils.user_config import (
 from src.utils.string_utils import calculate_similarity, clean_book_title
 from src.utils.ebook_sources import is_grimmory_source
 from src.utils.service_names import AUDIO_CLIENT_KEYS, SERVICE_DISPLAY_NAMES
-from src.utils.ebook_utils import LRUCache
+from src.utils.ebook_utils import LRUCache, is_regular_file
 from src.services import kosync_device_arbiter, observation_trail
 from src.services.llm_matching import judge_best_candidate
 from src.db.models import State
@@ -4358,12 +4358,15 @@ def _scan_directory_for_hash(scan_dir, doc_hash: str) -> Optional[str]:
     known = _database_service.get_kosync_document(doc_hash)
     if known and known.filename and known.mtime is not None:
         for epub_path in scan_dir.rglob("*.epub"):
-            if epub_path.name == known.filename and epub_path.stat().st_mtime == known.mtime:
+            if (epub_path.name == known.filename and is_regular_file(epub_path)
+                    and epub_path.stat().st_mtime == known.mtime):
                 logger.info(f"📚 Matched EPUB via DB hash lookup: {epub_path.name}")
                 return epub_path.name
 
     count = 0
     for epub_path in scan_dir.rglob("*.epub"):
+        if not is_regular_file(epub_path):
+            continue
         count += 1
         if count % 100 == 0:
             logger.debug(f"Checked {count} local EPUBs...")

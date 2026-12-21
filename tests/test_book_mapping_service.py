@@ -236,8 +236,28 @@ def test_bookorbit_ebook_hashes_the_saved_file_not_the_entrys_primary():
     svc._user_client_registry = registry
 
     assert svc._compute_kosync_id('Title.epub', '7280', 'BookOrbit', user_id=2) == 'plainhash'
-    orbit.download_book.assert_called_once_with('7280', ebook_filename='Title.epub')
+    orbit.download_book.assert_called_once_with('7280', ebook_filename='Title.epub', quiet_oversize=True)
     parser.get_kosync_id_from_bytes.assert_called_once_with('Title.epub', b'plain-epub-bytes')
+
+
+def test_bookorbit_ebook_over_the_in_memory_cap_is_hashed_from_disk():
+    """Fleet #11461: "Shelf-watch: could not compute kosync id for '... War (readaloud).epub'
+    (source_id=538); skipping mapping" after download_book refused a 758 MB read-along."""
+    from types import SimpleNamespace
+
+    orbit = MagicMock()
+    orbit.is_configured.return_value = True
+    orbit.download_book.return_value = None
+    orbit.download_ebook_to_path.side_effect = lambda _id, _name, target, **_kw: target.write_bytes(b'big') or True
+    registry = MagicMock()
+    registry.get_clients.return_value = SimpleNamespace(bookorbit_client=orbit)
+    svc, _db, _bl, parser, _abs = _build_service(kosync_id='unused')
+    parser.get_kosync_id.return_value = 'readalonghash'
+    svc._user_client_registry = registry
+
+    assert svc._compute_kosync_id('War (readaloud).epub', '538', 'BookOrbit', user_id=2) == 'readalonghash'
+    assert orbit.download_ebook_to_path.call_args.args[:2] == ('538', 'War (readaloud).epub')
+    assert parser.get_kosync_id.call_args.args[0].name == 'War (readaloud).epub'
 
 
 def test_audio_mapping_pairs_an_abs_audiobook_with_a_cwa_ebook():

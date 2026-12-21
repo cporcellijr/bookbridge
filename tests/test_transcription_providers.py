@@ -66,10 +66,12 @@ class TestLocalWhisperProvider(unittest.TestCase):
         self.assertIn("LocalWhisper", provider.get_name())
 
     @staticmethod
-    def _fake_cuda_env(libs_bundled: bool, device_count: int = 0):
+    def _fake_cuda_env(libs_bundled: bool, device_count: int = 0,
+                       compute_types=("float16", "float32", "int8")):
         """Simulate CUDA libs and visible GPU (both required for CUDA to work in the container)"""
         mock_ct2 = MagicMock()
         mock_ct2.get_cuda_device_count.return_value = device_count
+        mock_ct2.get_supported_compute_types.return_value = set(compute_types)
         return (
             patch("utils.transcription_providers.importlib.util.find_spec",
                   return_value=MagicMock() if libs_bundled else None),
@@ -87,6 +89,19 @@ class TestLocalWhisperProvider(unittest.TestCase):
 
         self.assertEqual(device, "cuda")
         self.assertEqual(compute_type, "float16")  # Default for GPU in auto mode
+
+    @patch("utils.transcription_providers.logger")
+    def test_get_device_config_auto_gpu_without_float16_uses_float32(self, mock_logger):
+        """Fleet #11525: 'Requested float16 compute type, but the target device or backend
+        do not support efficient float16 computation.' failed every transcription."""
+        provider = LocalWhisperProvider()
+        find_spec, ct2 = self._fake_cuda_env(libs_bundled=True, device_count=1,
+                                             compute_types=("float32", "int8", "int8_float32"))
+
+        with find_spec, ct2:
+            device, compute_type = provider._get_device_config()
+
+        self.assertEqual((device, compute_type), ("cuda", "float32"))
 
     @patch("utils.transcription_providers.logger")
     def test_get_device_config_auto_cpu_no_libs(self, mock_logger):
