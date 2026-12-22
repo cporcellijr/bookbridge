@@ -22,6 +22,7 @@ All notable changes to BookBridge will be documented in this file.
 
 ### Fixed
 
+- **Bridge Sync works with hostnames only your VPN or proxy can look up.** With a Tailscale MagicDNS address, Bridge Sync stopped with "DNS lookup failed" before trying to connect, even when KOReader's own progress sync worked. It now tries the connection. Update Bridge Sync to 0.9.32. (#521)
 - **Local Whisper works on GPUs without fast float16.** With the compute type on auto, transcription on older NVIDIA cards stopped with "Requested float16 compute type, but the target device or backend do not support efficient float16 computation". BookBridge now uses float32 on those cards.
 - **Story recaps and AI matching work with Azure-style OpenAI-compatible servers.** A server that answers "Unrecognized request argument supplied: reasoning_effort" now gets the request again without that setting instead of failing every call.
 - **Shelf watch pairs BookOrbit read-alongs over 100 MB.** It skipped them with "could not compute kosync id"; the file is now read from disk instead of memory. Tracker matching no longer logs an "exceeds in-memory limit" error for such a book; it uses the ebook's own details as before.
