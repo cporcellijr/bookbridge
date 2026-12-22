@@ -274,11 +274,16 @@ class TestIntegrationsServiceList(unittest.TestCase):
                 self.assertEqual(response.headers["Cache-Control"], "no-store")
 
     def test_headless_gallery_cancel_show_all_and_mobile(self):
+        import sys
         node = shutil.which("node")
+        if sys.platform == "linux":
+            fallback = shutil.which("google-chrome") or shutil.which("chromium")
+        else:
+            fallback = shutil.which("chromium") or shutil.which("google-chrome")
         chrome = next((str(path) for path in (
             Path("C:/Program Files/Google/Chrome/Application/chrome.exe"),
             Path("C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe"),
-        ) if path.is_file()), shutil.which("chromium") or shutil.which("google-chrome"))
+        ) if path.is_file()), fallback)
         if not node or not chrome:
             self.skipTest("Chrome/Edge/Chromium and Node 24 required for browser check")
         if subprocess.run([node, "-e", "process.exit(typeof WebSocket === 'function' ? 0 : 1)"],

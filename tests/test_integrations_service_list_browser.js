@@ -6,14 +6,23 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 const [chrome, profile, base] = process.argv.slice(2);
-const browser = spawn(chrome, ['--headless=new', '--disable-gpu', '--no-first-run',
+
+const chromeArgs = ['--headless=new', '--disable-gpu', '--no-first-run',
     '--disable-background-networking', '--no-default-browser-check',
-    '--remote-debugging-port=0', '--user-data-dir=' + profile, 'about:blank'],
-    { stdio: 'ignore' });
+    '--remote-debugging-port=0', '--user-data-dir=' + profile, 'about:blank'];
+// The isolated CI browser serves only the local test fixture.
+if (process.platform === 'linux' && process.env.CI) {
+    chromeArgs.unshift('--no-sandbox', '--disable-dev-shm-usage');
+}
+
+const browser = spawn(chrome, chromeArgs, { stdio: ['ignore', 'ignore', 'inherit'] });
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 async function until(fn) {
     for (let i = 0; i < 100; i++) {
+        if (browser.exitCode !== null || browser.signalCode !== null) {
+            throw new Error(`Chrome exited: code=${browser.exitCode}, signal=${browser.signalCode}`);
+        }
         try { const value = await fn(); if (value) return value; } catch (error) { /* navigating */ }
         await sleep(100);
     }
