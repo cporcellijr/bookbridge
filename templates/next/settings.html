@@ -3,6 +3,13 @@
 {% set active_page = 'settings' %}
 {% block title %}{{ _('Settings - BookBridge') }}{% endblock %}
 
+{% macro service_attributes(tab) -%}
+data-connection-key="{{ service_visibility[tab].key }}" data-placement="{{ service_visibility[tab].location }}"{% if service_visibility[tab].location == 'gallery' %} hidden{% endif %}
+{%- endmacro %}
+{% macro incomplete_badge(tab) -%}
+{% if service_visibility[tab].status == 'incomplete' %}<span class="settings-incomplete">{{ _('Incomplete setup') }}</span>{% endif %}
+{%- endmacro %}
+
 {% block rail_nav %}
             <div class="settings-rail-nav" id="settings-rail-slot">
                 <div class="settings-navigation" id="settings-navigation">
@@ -12,20 +19,22 @@
                 <nav class="settings-menu" aria-label="{{ _('Settings sections') }}" data-test-label="{{ _('Test') }}" data-enabled-label="{{ _('Enabled') }}" data-disabled-label="{{ _('Disabled') }}">
                 <div class="settings-nav-group" role="group" aria-label="{{ _('Connections') }}">
                 <h3 class="settings-nav-heading">{{ _('Connections') }}</h3>
-                <a href="#audiobookshelf" class="settings-tab settings-service-tab active" data-tab="audiobookshelf" data-svc="audiobookshelf" onclick="showSettingsTab('audiobookshelf'); return false;"><span class="settings-tab-label">{{ _('Audiobookshelf') }}</span><span class="next-connection-status" data-state="off" aria-live="polite"></span></a>
-                <a href="#koreader" class="settings-tab settings-service-tab" data-tab="koreader" data-svc="koreader" onclick="showSettingsTab('koreader'); return false;"><span class="settings-tab-label">{{ _('KOReader / KoSync') }}</span><span class="next-connection-status" data-state="off" aria-live="polite"></span></a>
-                <a href="#storyteller" class="settings-tab settings-service-tab" data-tab="storyteller" data-svc="storyteller" onclick="showSettingsTab('storyteller'); return false;"><span class="settings-tab-label">{{ _('Storyteller') }}</span><span class="next-connection-status" data-state="off" aria-live="polite"></span></a>
-                <a href="#grimmory" class="settings-tab settings-service-tab" data-tab="grimmory" data-svc="grimmory" onclick="showSettingsTab('grimmory'); return false;"><span class="settings-tab-label">{{ _('Grimmory') }}</span><span class="next-connection-status" data-state="off" aria-live="polite"></span></a>
-                <a href="#bookfusion" class="settings-tab settings-service-tab" data-tab="bookfusion" data-svc="bookfusion" onclick="showSettingsTab('bookfusion'); return false;"><span class="settings-tab-label">{{ _('BookFusion') }}</span><span class="next-connection-status" data-state="off" aria-live="polite"></span></a>
-                <a href="#kindle" class="settings-tab settings-service-tab" data-tab="kindle" data-svc="kindle" onclick="showSettingsTab('kindle'); return false;"><span class="settings-tab-label">{{ _('Kindle') }}</span><span class="next-connection-status" data-state="off" aria-live="polite"></span></a>
-                <a href="#bookorbit" class="settings-tab settings-service-tab" data-tab="bookorbit" data-svc="bookorbit" onclick="showSettingsTab('bookorbit'); return false;"><span class="settings-tab-label">{{ _('BookOrbit') }}</span><span class="next-connection-status" data-state="off" aria-live="polite"></span></a>
-                <a href="#kavita" class="settings-tab settings-service-tab" data-tab="kavita" data-svc="kavita" onclick="showSettingsTab('kavita'); return false;"><span class="settings-tab-label">{{ _('Kavita') }}</span><span class="next-connection-status" data-state="off" aria-live="polite"></span></a>
-                <a href="#readest" class="settings-tab settings-service-tab" data-tab="readest" data-svc="readest" onclick="showSettingsTab('readest'); return false;"><span class="settings-tab-label">{{ _('Readest') }}</span><span class="next-connection-status" data-state="off" aria-live="polite"></span></a>
-                <a href="#cwa" class="settings-tab settings-service-tab" data-tab="cwa" data-svc="cwa" onclick="showSettingsTab('cwa'); return false;"><span class="settings-tab-label">{{ _('Calibre-Web Automated') }}</span><span class="next-connection-status" data-state="off" aria-live="polite"></span></a>
-                <a href="#hardcover" class="settings-tab settings-service-tab" data-tab="hardcover" data-svc="hardcover" onclick="showSettingsTab('hardcover'); return false;"><span class="settings-tab-label">{{ _('Hardcover') }}</span><span class="next-connection-status" data-state="off" aria-live="polite"></span></a>
-                <a href="#storygraph" class="settings-tab settings-service-tab" data-tab="storygraph" data-svc="storygraph" onclick="showSettingsTab('storygraph'); return false;"><span class="settings-tab-label">{{ _('StoryGraph') }}</span><span class="next-connection-status" data-state="off" aria-live="polite"></span></a>
-                <a href="#goodreads" class="settings-tab settings-service-tab" data-tab="goodreads" data-svc="goodreads" onclick="showSettingsTab('goodreads'); return false;"><span class="settings-tab-label">{{ _('Goodreads') }}</span><span class="next-connection-status" data-state="off" aria-live="polite"></span></a>
-                <a href="#fable" class="settings-tab settings-service-tab" data-tab="fable" data-svc="fable" onclick="showSettingsTab('fable'); return false;"><span class="settings-tab-label">{{ _('Fable') }}</span><span class="next-connection-status" data-state="off" aria-live="polite"></span></a>
+                <a href="#audiobookshelf" class="settings-tab settings-service-tab" data-tab="audiobookshelf" data-svc="audiobookshelf" {{ service_attributes('audiobookshelf') }} onclick="showSettingsTab('audiobookshelf'); return false;"><span class="settings-tab-label">{{ _('Audiobookshelf') }}</span><span class="next-connection-status" data-state="off" aria-live="polite"></span>{{ incomplete_badge('audiobookshelf') }}</a>
+                <a href="#koreader" class="settings-tab settings-service-tab" data-tab="koreader" data-svc="koreader" {{ service_attributes('koreader') }} onclick="showSettingsTab('koreader'); return false;"><span class="settings-tab-label">{{ _('KOReader / KoSync') }}</span><span class="next-connection-status" data-state="off" aria-live="polite"></span>{{ incomplete_badge('koreader') }}</a>
+                <a href="#storyteller" class="settings-tab settings-service-tab" data-tab="storyteller" data-svc="storyteller" {{ service_attributes('storyteller') }} onclick="showSettingsTab('storyteller'); return false;"><span class="settings-tab-label">{{ _('Storyteller') }}</span><span class="next-connection-status" data-state="off" aria-live="polite"></span>{{ incomplete_badge('storyteller') }}</a>
+                <a href="#grimmory" class="settings-tab settings-service-tab" data-tab="grimmory" data-svc="grimmory" {{ service_attributes('grimmory') }} onclick="showSettingsTab('grimmory'); return false;"><span class="settings-tab-label">{{ _('Grimmory') }}</span><span class="next-connection-status" data-state="off" aria-live="polite"></span>{{ incomplete_badge('grimmory') }}</a>
+                <a href="#bookfusion" class="settings-tab settings-service-tab" data-tab="bookfusion" data-svc="bookfusion" {{ service_attributes('bookfusion') }} onclick="showSettingsTab('bookfusion'); return false;"><span class="settings-tab-label">{{ _('BookFusion') }}</span><span class="next-connection-status" data-state="off" aria-live="polite"></span>{{ incomplete_badge('bookfusion') }}</a>
+                <a href="#kindle" class="settings-tab settings-service-tab" data-tab="kindle" data-svc="kindle" {{ service_attributes('kindle') }} onclick="showSettingsTab('kindle'); return false;"><span class="settings-tab-label">{{ _('Kindle') }}</span><span class="next-connection-status" data-state="off" aria-live="polite"></span>{{ incomplete_badge('kindle') }}</a>
+                <a href="#bookorbit" class="settings-tab settings-service-tab" data-tab="bookorbit" data-svc="bookorbit" {{ service_attributes('bookorbit') }} onclick="showSettingsTab('bookorbit'); return false;"><span class="settings-tab-label">{{ _('BookOrbit') }}</span><span class="next-connection-status" data-state="off" aria-live="polite"></span>{{ incomplete_badge('bookorbit') }}</a>
+                <a href="#kavita" class="settings-tab settings-service-tab" data-tab="kavita" data-svc="kavita" {{ service_attributes('kavita') }} onclick="showSettingsTab('kavita'); return false;"><span class="settings-tab-label">{{ _('Kavita') }}</span><span class="next-connection-status" data-state="off" aria-live="polite"></span>{{ incomplete_badge('kavita') }}</a>
+                <a href="#readest" class="settings-tab settings-service-tab" data-tab="readest" data-svc="readest" {{ service_attributes('readest') }} onclick="showSettingsTab('readest'); return false;"><span class="settings-tab-label">{{ _('Readest') }}</span><span class="next-connection-status" data-state="off" aria-live="polite"></span>{{ incomplete_badge('readest') }}</a>
+                <a href="#cwa" class="settings-tab settings-service-tab" data-tab="cwa" data-svc="cwa" {{ service_attributes('cwa') }} onclick="showSettingsTab('cwa'); return false;"><span class="settings-tab-label">{{ _('Calibre-Web Automated') }}</span><span class="next-connection-status" data-state="off" aria-live="polite"></span>{{ incomplete_badge('cwa') }}</a>
+                <a href="#hardcover" class="settings-tab settings-service-tab" data-tab="hardcover" data-svc="hardcover" {{ service_attributes('hardcover') }} onclick="showSettingsTab('hardcover'); return false;"><span class="settings-tab-label">{{ _('Hardcover') }}</span><span class="next-connection-status" data-state="off" aria-live="polite"></span>{{ incomplete_badge('hardcover') }}</a>
+                <a href="#storygraph" class="settings-tab settings-service-tab" data-tab="storygraph" data-svc="storygraph" {{ service_attributes('storygraph') }} onclick="showSettingsTab('storygraph'); return false;"><span class="settings-tab-label">{{ _('StoryGraph') }}</span><span class="next-connection-status" data-state="off" aria-live="polite"></span>{{ incomplete_badge('storygraph') }}</a>
+                <a href="#goodreads" class="settings-tab settings-service-tab" data-tab="goodreads" data-svc="goodreads" {{ service_attributes('goodreads') }} onclick="showSettingsTab('goodreads'); return false;"><span class="settings-tab-label">{{ _('Goodreads') }}</span><span class="next-connection-status" data-state="off" aria-live="polite"></span>{{ incomplete_badge('goodreads') }}</a>
+                <a href="#fable" class="settings-tab settings-service-tab" data-tab="fable" data-svc="fable" {{ service_attributes('fable') }} onclick="showSettingsTab('fable'); return false;"><span class="settings-tab-label">{{ _('Fable') }}</span><span class="next-connection-status" data-state="off" aria-live="polite"></span>{{ incomplete_badge('fable') }}</a>
+                <a href="#add_service" class="settings-tab" data-tab="add_service" onclick="showSettingsTab('add_service'); return false;"><span class="settings-tab-label">{{ _('Add service') }}</span></a>
+                <button type="button" id="settings-show-all" aria-pressed="false" class="settings-show-all">{{ _('Show all settings') }}</button>
                 </div>
                 <div class="settings-nav-group" role="group" aria-label="{{ _('Sync & library') }}"><h3 class="settings-nav-heading">{{ _('Sync & library') }}</h3>
                 <a href="#sync" class="settings-tab" data-tab="sync" onclick="showSettingsTab('sync'); return false;"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#processing"></use></svg><span class="settings-tab-label">{{ _('🔄 Reading &amp; Sync')|replace('🔄', '')|trim }}</span></a>
@@ -45,10 +54,16 @@
 {% endblock %}
 
 {% block head %}
+<script>
+            document.documentElement.classList.add('bb-setting-context-pending');
+            document.addEventListener('DOMContentLoaded', () => document.documentElement.classList.remove('bb-setting-context-pending'), {once: true});
+        </script>
 {% set settings_next = true %}{% include "next/_settings_styles.html" %}
 {% endblock %}
 
 {% block content %}
+<script id="bb-setting-context" type="application/json" data-advanced-label="{{ _('Show advanced settings') }}" data-simple-label="{{ _('Hide advanced settings') }}">{{ setting_context|default({})|tojson }}</script>
+
 {% set settings_next = true %}{% include "next/_settings_form.html" %}
 {% endblock %}
 {% block scripts %}{% include "next/_settings_scripts.html" %}<script src="/static/js/next/settings-p6.js" defer></script>{% endblock %}

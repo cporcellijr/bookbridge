@@ -1,0 +1,13 @@
+{% if discover_process_summary or (discover_process_submitted is defined and discover_process_submitted is not none) %}
+<div class="discover-process-summary" role="status"{% if discover_process_submitted is defined and discover_process_submitted is not none %} data-just-submitted{% endif %}>
+    {% if discover_process_summary %}
+    {{ _('Last match batch: %(completed)s completed, %(processing)s accepted for processing, %(rejected)s rejected, %(waiting)s awaiting result.', completed=discover_process_summary.completed, processing=discover_process_summary.processing, rejected=discover_process_summary.rejected, waiting=discover_process_summary.waiting) }}
+    {% if discover_process_summary.rejections %}
+    <ul>{% for item in discover_process_summary.rejections %}<li>{{ item.title }}: {{ item.reason }}</li>{% endfor %}</ul>
+    {% endif %}
+    {% else %}
+    {{ _('%(count)s submitted for matching. Results will appear in Processing.', count=discover_process_submitted) }}
+    {% endif %}
+    <a href="{{ url_for('job_queue_page') }}">{{ _('View Processing') }}</a>
+</div>
+{% endif %}

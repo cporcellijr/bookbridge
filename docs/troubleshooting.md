@@ -50,7 +50,7 @@ the corrected alignment accounts for timestamp gaps between audio chapters.
 
 ### KOReader sends progress under the wrong book
 
-Install the current **Bridge Sync** plugin (0.9.31) on each device. Close affected managed books, then run
+Install the current **Bridge Sync** plugin (0.9.32) on each device. Close affected managed books, then run
 **Bridge Sync → Settings → Reading stats & status → Sync stats now** to repair their saved book identities.
 Positions and highlights are retained; do not delete the books' metadata to repair
 the checksum. The plugin also uses KOReader's metadata handling when managed books
@@ -98,6 +98,7 @@ are renamed, replaced or removed.
 ### Grimmory or BookOrbit audiobook links are not syncing
 
 - Confirm the source is enabled and the audiobook still exists in the selected Grimmory or BookOrbit library.
+- For BookOrbit audio, ensure **Use BookOrbit as an audiobook source** is on in Settings → BookOrbit.
 - For Grimmory, run **Refresh Grimmory Cache** after moving, rescanning, or replacing items.
 - For BookOrbit, confirm the item is still visible in BookOrbit and retry the matching or sync flow.
 - If the old source item was deleted and recreated with a new ID, rematch that book.
@@ -162,6 +163,8 @@ To find the books affected, look in **Logs** for the reason followed by the retr
 Match the book by hand with **Link to Hardcover** or **Link to StoryGraph** on its card.
 New progress posts after the usual cooldown once the book is matched.
 
+Automatic tracker matching also remembers a successful search with no confident match for seven days. Relinking the ebook or audiobook allows an immediate new search. Connection failures and rate limits are retried sooner.
+
 ### Highlights or notes are not syncing
 
 - Update the **Bridge Sync** KOReader plugin to the current release or newer on every KOReader device that should sync annotations.
@@ -188,6 +191,7 @@ plugins read the wrong one. Install **BridgeSync 0.9.12** or later on the device
 
 ### Books are not appearing in Readest
 
+- If you self-host Readest, check **Readest API URL** in Settings → Readest and use **Test connection**.
 - Uploading is off by default. Enable **Upload matched books to Readest** and/or **Upload
   books you are currently reading** in that reader's **Account → My Integrations**.
 - The currently-reading sweep only sends books with a reading position above 0% and below
@@ -276,6 +280,7 @@ Work through it in this order:
 
 ### Connecting a Kindle or Kobo over Tailscale
 
+- If Bridge Sync reports **DNS lookup failed** for a MagicDNS hostname while KOReader's own progress sync works, update Bridge Sync to 0.9.32. It now tries the configured connection directly.
 - Use the server's **Tailscale IP** (or MagicDNS name), not its LAN IP. The LAN address is
   unreachable once the device leaves the network.
 - The port still has to be the one you published. Tailscale does not change port mapping,
@@ -340,6 +345,7 @@ Useful places to look:
 - Storyteller transcript ingest
 - Library refreshes
 - Background job failures
+- `Slow database session` messages, which identify sessions held for at least five seconds and report the caller, duration, commit time and thread.
 
 ---
 

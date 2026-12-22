@@ -15,6 +15,7 @@ from src.utils.fixed_page_progress import (
     percentage_from_cbz_page,
 )
 from src.utils.progress_metadata import parse_service_timestamp
+from src.utils.logging_utils import get_persistent_condition_logger
 from src.utils.ebook_sources import is_grimmory_source, normalize_ebook_source
 from src.sync_clients.sync_client_interface import (
     LocatorResult,
@@ -76,6 +77,12 @@ class BookloreSyncClient(SyncClient):
         exact_resolver = getattr(self.booklore_client, "find_book_by_filename_exact", None)
         target = exact_resolver(epub) if callable(exact_resolver) else None
         if not isinstance(target, dict) or target.get("id") in (None, ""):
+            if isinstance(source, str) and is_grimmory_source(source):
+                get_persistent_condition_logger().warn(
+                    logger, f"grimmory-legacy-unresolved:{book.abs_id}",
+                    "Grimmory mapping '%s' has no exact ebook identity; use Re-link Ebook to repair it.",
+                    book.abs_id,
+                )
             return None
 
         book_id = str(target["id"])

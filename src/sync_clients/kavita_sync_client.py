@@ -1,6 +1,7 @@
 """Kavita progress adapter built on its KOReader-sync endpoint."""
 
 import logging
+from pathlib import Path
 from typing import Optional
 
 from src.db.models import Book, State
@@ -21,7 +22,7 @@ class KavitaSyncClient(KoSyncSyncClient):
 
     def __init__(self, kavita_kosync_client, ebook_parser):
         super().__init__(kavita_kosync_client, ebook_parser)
-        self._locator_pct_cache: dict[tuple[str, str], float] = {}
+        self._locator_pct_cache: dict[tuple[str, int, int, str], Optional[float]] = {}
 
     def supports_fixed_page_progress(self) -> bool:
         """Kavita's KoSync-compatible transport does not use KOReader page mode."""
@@ -52,21 +53,32 @@ class KavitaSyncClient(KoSyncSyncClient):
         filename = self._epub_filename(book)
         if not filename or not xpath:
             return None
-        cache_key = (str(filename), str(xpath))
-        if cache_key in self._locator_pct_cache:
-            return self._locator_pct_cache[cache_key]
         try:
-            index = self.ebook_parser.resolve_xpath_to_index(filename, xpath)
-            if index is None:
-                return None
             path = self.ebook_parser.resolve_book_path(filename)
-            full_text, _mapping = self.ebook_parser.extract_text_and_map(path)
+            if not path:
+                return None
+            try:
+                stat = Path(path).stat()
+                cache_key = (str(path), stat.st_mtime_ns, stat.st_size, str(xpath))
+            except OSError:
+                cache_key = None
+            if cache_key is not None and cache_key in self._locator_pct_cache:
+                return self._locator_pct_cache[cache_key]
+            # Validate the EPUB before resolving the locator. A failed parse
+            # must not become a cached negative result after a successful retry.
+            full_text, mapping = self.ebook_parser.extract_text_and_map(path)
             if not full_text:
                 return None
-            percentage = max(0, min(int(index), len(full_text) - 1)) / float(len(full_text))
-            if len(self._locator_pct_cache) >= 1024:
-                self._locator_pct_cache.clear()
-            self._locator_pct_cache[cache_key] = percentage
+            index = self.ebook_parser.resolve_xpath_to_index(filename, xpath, raise_on_error=True)
+            percentage = None
+            if index is not None:
+                percentage = max(0, min(int(index), len(full_text) - 1)) / float(len(full_text))
+            if cache_key is not None and mapping:
+                after = Path(path).stat()
+                if (after.st_mtime_ns, after.st_size) == cache_key[1:3]:
+                    if len(self._locator_pct_cache) >= 1024:
+                        self._locator_pct_cache.clear()
+                    self._locator_pct_cache[cache_key] = percentage
             return percentage
         except Exception as exc:
             logger.debug("Kavita locator percentage unavailable for '%s': %s", filename, exc)

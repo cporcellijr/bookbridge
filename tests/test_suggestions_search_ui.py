@@ -175,10 +175,13 @@ class SearchTemplateGuardTests(unittest.TestCase):
     def test_match_all_return_clears_the_last_search(self):
         source = _source()
         self.assertIn(
-            "if (document.querySelector('.discover-process-summary')) tabState.search.q = '';",
+            "if (document.querySelector('.discover-process-summary[data-just-submitted]')) tabState.search.q = '';",
             source,
         )
-        self.assertIn('class="discover-process-summary"', (_TEMPLATES / "next" / "suggestions.html").read_text(encoding="utf-8"))
+        summary = (_TEMPLATES / "_match_batch_summary.html").read_text(encoding="utf-8")
+        self.assertIn('class="discover-process-summary"', summary)
+        self.assertIn('{% if discover_process_submitted is defined and discover_process_submitted is not none %} data-just-submitted{% endif %}', summary)
+        self.assertIn('_match_batch_summary.html', (_TEMPLATES / "next" / "suggestions.html").read_text(encoding="utf-8"))
 
     def test_no_template_links_to_the_removed_page(self):
         for path in _TEMPLATES.rglob("*.html"):

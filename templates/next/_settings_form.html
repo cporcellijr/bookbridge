@@ -44,6 +44,23 @@
 
         <form method="POST" action="/settings" class="settings-form" id="settingsForm">
 
+{% if settings_next %}
+            <div class="tab-panel" data-panel="add_service">
+                <h3 id="settings-gallery-heading" tabindex="-1">{{ _('Add service') }}</h3>
+                <p>{{ _('Choose a service to set up or restore. It appears in Connections after you save its setup.') }}</p>
+                <div class="settings-service-gallery">
+                    {% for tab, service in service_visibility.items() if service.location == 'gallery' %}
+                    <button type="button" class="settings-gallery-entry" data-gallery-tab="{{ tab }}">
+                        <span>{{ _(service.name) }}</span>
+                        <span class="settings-gallery-status">{{ _('Disabled') if service.status == 'disabled' else _('Not set up') }}</span>
+                    </button>
+                    {% else %}
+                    <p>{{ _('All services are already in Connections.') }}</p>
+                    {% endfor %}
+                </div>
+            </div>
+            <button type="button" id="settings-gallery-back" hidden>{{ _('Cancel setup') }}</button>
+{% endif %}
             <div class="tab-panel active" data-panel="integrations">
 {% if settings_next %}
             <div class="settings-section section-highlight" data-svc="audiobookshelf" data-service-page="audiobookshelf">
@@ -630,6 +647,13 @@
                         </div>
                     </div>
 
+                    <div class="checkbox-wrapper full-width">
+                        <input type="checkbox" id="bookorbit_audio_enabled" name="BOOKORBIT_AUDIO_ENABLED"
+                            {% if get_val('BOOKORBIT_AUDIO_ENABLED', 'true')|lower in ['true','1','yes','on'] %}checked{% endif %}>
+                        <label for="bookorbit_audio_enabled">{{ _('Use BookOrbit as an audiobook source') }}</label>
+                    </div>
+                    <div class="help-text full-width">{{ _('Include BookOrbit audiobooks in discovery, auto-matching, listening watch, and audio progress sync. Turn this off to use BookOrbit for ebooks only (for example, when Audiobookshelf handles your audiobooks from the same library).') }}</div>
+
                     <!-- Separator -->
                     <div class="full-width" style="margin: 10px 0; border-top: 1px solid rgba(255,255,255,0.1);"></div>
                     <h4 class="full-width" style="font-size: 14px; color: #fff; margin-bottom: -10px;">{{ _('Books You Start Reading') }}</h4>
@@ -780,6 +804,12 @@
                         <input type="text" name="READEST_SUPABASE_URL" value="{{ get_val('READEST_SUPABASE_URL', 'https://readest.supabase.co') }}"
                             placeholder="https://readest.supabase.co">
                         <div class="help-text">{{ _('Leave as default unless you self-host Readest.') }}</div>
+                    </div>
+                    <div class="form-group full-width">
+                        <label>{{ _('Readest API URL (advanced)') }}</label>
+                        <input type="text" name="READEST_API_URL" value="{{ get_val('READEST_API_URL', 'https://web.readest.com/api') }}"
+                            placeholder="https://web.readest.com/api">
+                        <div class="help-text">{{ _('Where book and highlight sync is sent. Leave as default unless you self-host Readest; a self-hosted server uses its web address followed by /api.') }}</div>
                     </div>
                 </div>
             </div>
@@ -2452,6 +2482,11 @@
                 </div>
                 <div class="section-body">
                     <div class="help-text full-width">{{ _('One-off actions. Nothing here is a setting, and nothing needs saving.') }}</div>
+                    <div class="form-group full-width">
+                        <label>{{ _('Mapping Maintenance') }}</label>
+                        <a class="btn btn-secondary" href="{{ url_for('mapping_maintenance') }}">{{ _('Manage catalog mappings') }}</a>
+                        <p class="help-text">{{ _('Inspect claimants and source availability, claim existing mappings, and repair or delete catalog entries.') }}</p>
+                    </div>
                     <div class="form-group full-width mt-20">
                         <label>{{ _('Suggestion Cleanup') }}</label>
                         <div class="cleanup-group">

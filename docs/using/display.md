@@ -48,3 +48,5 @@ Further down:
 | **Behaviour** | Whether the reading-now card appears at all. |
 
 The library style, cover and card choices shape the New interface's Library.
+
+To change the language of the interface, open **Account → Language → Interface language**. Japanese is available alongside the other interface languages.

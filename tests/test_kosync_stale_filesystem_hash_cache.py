@@ -156,6 +156,36 @@ class TestHashCacheAcrossMethodSwitch(unittest.TestCase):
             self._scan("0" * 32)
         self.assertIsNone(self.db.get_kosync_document(self.content_hash).user_id)
 
+    def test_a_folder_named_like_an_epub_is_skipped_without_an_error(self):
+        """Fleet #11365: '❌ Error computing hash for ...epub: [Errno 21] Is a directory'."""
+        (self.scan_dir / "Harry Potter - EBOOK" / "and the Prisoner of Azkaban.epub").mkdir(parents=True)
+        self._use("content")
+        with self.assertNoLogs("src.utils.ebook_utils", level=logging.ERROR):
+            self.assertEqual(self._scan(self.content_hash), NAME)
+            self.assertIsNone(self._scan("0" * 32))
+
+    def test_a_folder_cached_by_an_older_release_is_not_returned(self):
+        folder = self.scan_dir / "Old.epub"
+        folder.mkdir()
+        self.db.upsert_kosync_hash_metadata("f" * 32, "Old.epub", "filesystem",
+                                            mtime=folder.stat().st_mtime, hash_method="filename")
+        self._use("filename")
+        self.assertIsNone(self._scan("f" * 32))
+
+    def test_an_unreadable_entry_does_not_end_the_scan(self):
+        unreadable = self.scan_dir / "Locked.epub"
+        unreadable.write_bytes(b"x")
+        real_is_file = Path.is_file
+
+        def is_file(path, *args, **kwargs):
+            if path.name == "Locked.epub":
+                raise PermissionError(13, "Permission denied")
+            return real_is_file(path, *args, **kwargs)
+        self._use("content")
+        with patch.object(Path, "is_file", is_file):
+            self.assertEqual(self._scan(self.content_hash), NAME)
+            self.assertIsNone(self._scan("0" * 32))
+
     def test_parser_failure_ends_the_directory_scan_without_raising(self):
         self.container.ebook_parser.side_effect = RuntimeError("parser down")
         self.assertIsNone(self._scan(self.content_hash))

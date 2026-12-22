@@ -123,6 +123,31 @@ class TestP8Finish(unittest.TestCase):
         self.assertIn(".book-hero { grid-template-columns: minmax(0,150px) minmax(0,1fr); }", block(finish, 760))
         self.assertIn(".book-hero { grid-template-columns: minmax(0,90px) minmax(0,1fr); }", block(finish, 640))
 
+    def test_narrow_series_cards_stack_header_vertically_without_squeezing_title(self):
+        """Covers grid tracks (130-280px) leave <40px beside the 66px stack; stack vertically when narrow."""
+        base = source("static/css/next.css")
+        self.assertIn(".library-page .series-group { min-width: 0; container-type: inline-size; }", base)
+        self.assertIn('.library-page[data-view="list"] .series-group { width: 100%; }', base)
+        self.assertIn(".series-info { flex: 1; min-width: 0; display: grid; gap: 5px; overflow-wrap: break-word; }", base)
+        self.assertIn(
+            ".library-page.grouping-off .series-group, .grouping-off .series-group "
+            "{ container-type: normal; display: contents; }",
+            base,
+        )
+        start = base.index("@container (max-width: 319px) {")
+        narrow = base[start:base.index("\n}", start)]
+        self.assertIn(
+            ".library-page .series-header:not(.series-strip) { position: relative; flex-direction: column;",
+            narrow,
+        )
+        self.assertIn(".library-page .series-header:not(.series-strip) > .series-stack { align-self: center; }", narrow)
+        self.assertIn(".library-page .series-header:not(.series-strip) > .series-info { width: 100%; }", narrow)
+        self.assertIn(
+            ".library-page .series-header:not(.series-strip) > :last-child "
+            "{ position: absolute; top: 12px; right: 12px; }",
+            narrow,
+        )
+
     def test_discover_chip_text_is_unchanged_and_visuals_use_new_tokens(self):
         scripts = discover_template_source("next/_discover_scripts.html")
         css = source("static/css/next-finish.css")

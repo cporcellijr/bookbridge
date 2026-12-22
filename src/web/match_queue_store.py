@@ -133,6 +133,8 @@ def _clear_match_queue_for_user_id(user_id) -> None:
             item for item in _read_match_queue_unlocked()
             if _normalize_match_queue_user_id(item.get('user_id')) != normalized_user_id
         ])
+    with web._VISIBLE_BATCH_LOCK:
+        web._LAST_MATCH_BATCHES.pop(normalized_user_id, None)
 
 
 def _load_match_queue() -> list:
@@ -301,9 +303,48 @@ def _match_queue_drain() -> list:
                 drained.append(item)
             else:
                 preserved.append(item)
-        _write_match_queue_unlocked(preserved)
-        return drained
+        return drained if _write_match_queue_unlocked(preserved) else []
 
+
+
+def _retain_rejected_match(item: dict, reason: str) -> bool:
+    """Restore a failed submission only to its owning reader's durable queue."""
+    web = _web_server()
+    user_id, include_legacy = _match_queue_scope()
+    if not _match_queue_item_visible(item, user_id, include_legacy):
+        return False
+    key = item.get('bridge_key') or item.get('abs_id')
+    if not key:
+        return False
+    rejected = _match_queue_stamp(dict(item, queue_error=str(reason)), user_id)
+    with web.MATCH_QUEUE_LOCK:
+        items = _read_match_queue_unlocked()
+        for idx, current in enumerate(items):
+            if (_match_queue_item_visible(current, user_id, include_legacy)
+                    and (current.get('bridge_key') or current.get('abs_id')) == key):
+                # An intervening queue edit wins; the transient retry restores
+                # the exact submitted item, which can safely acquire its reason.
+                if current == item or current == _match_queue_stamp(item, user_id):
+                    items[idx] = rejected
+                    return _write_match_queue_unlocked(items)
+                return False
+        return _write_match_queue_unlocked([*items, rejected])
+
+
+def _drain_rejected_match(queue_key: str) -> list[dict]:
+    """Atomically take one rejected item for an explicit retry."""
+    web = _web_server()
+    user_id, include_legacy = _match_queue_scope()
+    with web.MATCH_QUEUE_LOCK:
+        items = _read_match_queue_unlocked()
+        matches = [i for i, item in enumerate(items)
+                   if _match_queue_item_visible(item, user_id, include_legacy)
+                   and item.get('queue_error')
+                   and (item.get('bridge_key') or item.get('abs_id')) == queue_key]
+        if len(matches) != 1:
+            return []
+        item = items.pop(matches[0])
+        return [item] if _write_match_queue_unlocked(items) else []
 
 def _match_queue_response():
     """Re-render the queue panel fragment for an XHR add/remove/clear (so the page

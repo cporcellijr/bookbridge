@@ -16,12 +16,27 @@ from typing import Any, Optional
 
 from src.db.models import Book
 from src.utils.audio_duration import mapping_audio_duration
+from src.utils.config_loader import env_truthy
 from src.utils.ebook_utils import is_comic_ebook_filename
 from src.utils.ebook_sources import is_grimmory_source
 from src.utils.logging_utils import get_persistent_condition_logger, sanitize_log_data
 from src.utils.series_metadata import resolve_series_for_book
 
 logger = logging.getLogger(__name__)
+
+BOOKORBIT_AUDIO_OFF_MESSAGE = (
+    "BookOrbit audiobooks are turned off (Settings → BookOrbit → Use BookOrbit as an audiobook source)."
+)
+
+
+def new_bookorbit_audio_blocked(audio_source: Optional[str], existing_book: Any) -> bool:
+    """Whether this would create a new BookOrbit audiobook mapping while BookOrbit audio is switched off."""
+    if existing_book is not None or str(audio_source or "").strip().lower() != "bookorbit":
+        return False
+    if env_truthy("BOOKORBIT_AUDIO_ENABLED", "true"):
+        return False
+    logger.info("🎧 BookOrbit audio is off: not creating a BookOrbit audiobook mapping")
+    return True
 
 
 class BookMappingService:
@@ -91,14 +106,17 @@ class BookMappingService:
         if not client or not client.is_configured():
             return None
         try:
+            from src.utils.provider_ebook_files import hash_selected_ebook
             if ebook_source_file_id and (source_name == 'BookOrbit' or is_grimmory_source(source_name)):
-                from src.utils.provider_ebook_files import hash_selected_ebook
                 return hash_selected_ebook(client, self.ebook_parser, source_ebook_id, ebook_filename, ebook_source_file_id)
             elif source_name == 'CWA':
                 content = self._download_cwa_book(client, source_ebook_id)
             elif source_name == 'BookOrbit' and ebook_filename:
                 # The entry's primary file may be a generated read-along, not the saved filename.
-                content = client.download_book(source_ebook_id, ebook_filename=ebook_filename)
+                content = client.download_book(source_ebook_id, ebook_filename=ebook_filename, quiet_oversize=True)
+                if not content:
+                    # A read-along can exceed download_book's in-memory cap: stream it to disk.
+                    return hash_selected_ebook(client, self.ebook_parser, source_ebook_id, ebook_filename)
             else:
                 content = client.download_book(source_ebook_id)
         except Exception as e:
@@ -167,6 +185,11 @@ class BookMappingService:
                 sync_clients = dict(self.sync_clients) if self.sync_clients else {}
         except Exception:
             return
+        self.run_tracker_automatch(sync_clients, book)
+
+    @staticmethod
+    def run_tracker_automatch(sync_clients: dict, book: Book) -> None:
+        """Auto-match ``book`` on every configured progress tracker in ``sync_clients``."""
         hardcover = sync_clients.get('Hardcover')
         if hardcover and hardcover.is_configured():
             try:
@@ -283,6 +306,8 @@ class BookMappingService:
             target_book.audio_source = "BookOrbit"
             target_book.audio_provider_book_id = str(audio_provider_book_id or audio_source_id)
             target_book.audio_cover_url = audio_cover_url or target_book.audio_cover_url
+            if new_bookorbit_audio_blocked(audio_source, existing_book):
+                return None
         else:
             bridge_key = audio_source_id
             existing_book = self.database_service.get_book(bridge_key)
@@ -468,6 +493,109 @@ class BookMappingService:
             pass
 
         return saved_book
+
+    @staticmethod
+    def create_audio_only_mapping(
+        database_service: Any, *, bridge_key: str, audio_source: str,
+        audio_source_id: str, title: str, default_cover: str,
+        existing_book: Optional[Book] = None, audio_cover_url: Optional[str] = None,
+        audio_duration: Optional[float] = None,
+        audio_provider_book_id: Optional[str] = None,
+        audio_provider_file_id: Optional[str] = None,
+        user_id: Optional[int] = None, create_only: bool = False,
+    ) -> Optional[Book]:
+        """Save an audio-only mapping; callers own authorization and provider side effects."""
+        if new_bookorbit_audio_blocked(audio_source, existing_book):
+            return None
+        target_book = existing_book or Book(abs_id=bridge_key, sync_mode="audiobook_only")
+        if existing_book is None and user_id is not None:
+            target_book.user_id = user_id
+        target_book.abs_id = bridge_key
+        target_book.abs_title = title or target_book.abs_title or bridge_key
+        target_book.audio_source = audio_source
+        target_book.audio_source_id = audio_source_id
+        target_book.audio_title = title or target_book.audio_title or target_book.abs_title
+        target_book.audio_cover_url = audio_cover_url or target_book.audio_cover_url or default_cover
+        if audio_duration is not None:
+            target_book.audio_duration = audio_duration
+            target_book.duration = audio_duration
+        target_book.audio_provider_book_id = str(audio_provider_book_id or audio_source_id)
+        target_book.audio_provider_file_id = (
+            str(audio_provider_file_id) if audio_provider_file_id else None
+        )
+
+        # A deliberate audio-only rematch must not leave stale text-side metadata
+        # visible or active in the mapping.
+        for field_name in (
+            "ebook_filename",
+            "ebook_source",
+            "ebook_source_id",
+            "ebook_source_file_id",
+            "original_ebook_filename",
+            "kosync_doc_id",
+            "transcript_file",
+            "transcript_source",
+            "storyteller_uuid",
+            "bookfusion_id",
+            "abs_ebook_item_id",
+        ):
+            setattr(target_book, field_name, None)
+        target_book.status = "active"
+        target_book.sync_mode = "audiobook_only"
+
+        saved_book = database_service.save_book(target_book, create_only=True) if create_only else database_service.save_book(target_book)
+        return saved_book
+
+    @staticmethod
+    def auto_link_audio(
+        database_service: Any, *, user_id: int, audio_source: str,
+        audio_source_id: str, title: str, audio_duration: Optional[float] = None,
+        audio_provider_file_id: Optional[str] = None, create: bool = True,
+        sync_clients: Optional[dict] = None,
+    ) -> Optional[Book]:
+        """Claim a shared audio mapping or exclusively create a new audio-only mapping.
+
+        A new link is auto-matched on the reader's progress trackers in ``sync_clients``.
+        """
+        if user_id is None:
+            return None
+        bridge_key = audio_source_id if audio_source == "ABS" else f"{audio_source.lower()}:{audio_source_id}"
+        existing = (database_service.get_book(bridge_key)
+                    or database_service.get_book_by_audio_source(audio_source, audio_source_id))
+        if audio_source == "BookOrbit":
+            existing = database_service.find_book_by_reader_bookorbit_audio_id(user_id, audio_source_id)
+        if existing is not None and database_service.is_user_linked(user_id, existing.abs_id):
+            return existing
+        if existing is None:
+            if not create:
+                return None
+            cover = (f"/api/cover-proxy/{audio_source_id}" if audio_source == "ABS"
+                     else f"/api/bookorbit/audiobook-cover/{audio_source_id}")
+            saved = BookMappingService.create_audio_only_mapping(
+                database_service, bridge_key=bridge_key, audio_source=audio_source,
+                audio_source_id=audio_source_id, title=title, default_cover=cover,
+                audio_duration=audio_duration, audio_provider_file_id=audio_provider_file_id,
+                user_id=user_id, create_only=True,
+            )
+            if saved is None:
+                existing = (database_service.find_book_by_reader_bookorbit_audio_id(user_id, audio_source_id)
+                            if audio_source == "BookOrbit" else database_service.get_book(bridge_key))
+                if existing is not None and database_service.is_user_linked(user_id, existing.abs_id):
+                    return None
+            else:
+                existing = saved
+            if existing is None:
+                return None
+        if audio_source == "BookOrbit":
+            database_service.set_user_bookorbit_link(
+                user_id, existing.abs_id, audio_id=audio_source_id, title=title,
+            )
+        database_service.link_user_book(user_id, existing.abs_id)
+        logger.info("🎧 Audio auto-link: linked '%s' (%s:%s) for reader %s",
+                    sanitize_log_data(title), audio_source, audio_source_id, user_id)
+        if sync_clients:
+            BookMappingService.run_tracker_automatch(sync_clients, existing)
+        return existing
 
     def create_ebook_only_mapping(
         self,

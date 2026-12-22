@@ -260,7 +260,7 @@ def inject_global_vars():
             'DATA_DIR': '/data',
             'BOOKS_DIR': '/books',
             'ABS_COLLECTION_NAME': 'Synced with KOReader',
-            'BOOKLORE_SHELF_NAME': 'Kobo',
+            'BOOKLORE_SHELF_NAME': '',
             'SYNC_PERIOD_MINS': '5',
             'SYNC_DELTA_ABS_SECONDS': '60',
             'SYNC_DELTA_KOSYNC_PERCENT': '0.5',

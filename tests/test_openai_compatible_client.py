@@ -154,6 +154,7 @@ class TestOpenAICompatibleClient(_EnvGuard):
         for message in (
             "litellm.UnsupportedParamsError: does not support parameters: ['reasoning_effort']",
             "Unsupported parameter: 'reasoning_effort'",
+            "Unrecognized request argument supplied: reasoning_effort",
             "Thinking level 'none' is not supported for this model",
             "Thinking is not supported for this model",
             "model chat does not support thinking",

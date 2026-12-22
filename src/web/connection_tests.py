@@ -98,6 +98,7 @@ def _run_test_connection(service: str, payload: dict):
             _coerce_test_str(data.get('READEST_EMAIL')),
             _coerce_test_str(data.get('READEST_PASSWORD')),
             _normalize_test_url(data.get('READEST_SUPABASE_URL')),
+            _normalize_test_url(data.get('READEST_API_URL')),
         ),
         'hardcover': lambda data: _test_hardcover(
             _coerce_test_bool(data.get('HARDCOVER_ENABLED')),

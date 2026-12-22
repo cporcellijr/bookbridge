@@ -458,6 +458,10 @@ def _build_dashboard_mapping(
         "has_local_epub": bool(book.original_ebook_filename or book.ebook_filename),
         "ebook_source": getattr(book, "ebook_source", None),
         "ebook_source_id": getattr(book, "ebook_source_id", None),
+        "grimmory_identity_unresolved": (
+            str(getattr(book, "ebook_source", "") or "").strip().lower() in ("booklore", "grimmory")
+            and bool(book.ebook_filename) and not str(getattr(book, "ebook_source_id", "") or "").strip()
+        ),
         "kosync_doc_id": book.kosync_doc_id,
         "transcript_file": book.transcript_file,
         "status": book.status,

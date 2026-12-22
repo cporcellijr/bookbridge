@@ -19,6 +19,8 @@ import requests
 from src.utils.string_utils import author_match_floor, calculate_similarity, clean_book_title, same_volume
 from src.utils.user_config import resolve_setting
 
+from src.utils.tracker_match_misses import mark_lookup_failed
+
 logger = logging.getLogger(__name__)
 
 FABLE_API = "https://api.fable.co"
@@ -229,6 +231,8 @@ class FableClient:
             return []
         params = urlencode({"auto": query, "include": "out_of_catalog", "type": "book", "limit": 20, "offset": 0})
         data = self._api("GET", f"/api/books/search/?{params}")
+        if not isinstance(data, dict) or not isinstance(data.get("response"), dict):
+            mark_lookup_failed()
         books = (((data or {}).get("response") or {}).get("books") or []) if isinstance(data, dict) else []
         return [book for book in map(self._parse_book, books) if book]
 

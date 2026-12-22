@@ -3,6 +3,8 @@
 import time
 from importlib import import_module
 
+from flask_babel import gettext as _
+
 _WEB_MODULE = None
 
 def _web_server():
@@ -54,8 +56,21 @@ def _apply_user_integrations(user_id, own_account: bool = True):
     libraries.
     """
     web = _web_server()
-    from src.utils.user_config import PER_USER_FIELD_GROUPS
+    from src.utils.user_config import (
+        BOOKORBIT_RESET_MODE, PER_USER_FIELD_GROUPS, normalize_bookorbit_reset_mode,
+    )
     values = {}
+    if not own_account and BOOKORBIT_RESET_MODE in web.request.form:
+        return _('Only the reader can change their BookOrbit reset preference.')
+    if own_account and BOOKORBIT_RESET_MODE in web.request.form:
+        values[BOOKORBIT_RESET_MODE] = normalize_bookorbit_reset_mode(
+            web.request.form.get(BOOKORBIT_RESET_MODE)
+        )
+        # A preference-only submission must not clear any integration fields.
+        if not any(key in web.request.form for _, fields in PER_USER_FIELD_GROUPS
+                   for key, _, _ in fields):
+            web.database_service.set_user_credentials(user_id, values)
+            return None
     for _group, fields in PER_USER_FIELD_GROUPS:
         for key, _label, ftype in fields:
             if ftype == 'bool':

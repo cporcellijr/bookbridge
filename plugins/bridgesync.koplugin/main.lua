@@ -16,7 +16,6 @@ local sha2 = require("ffi/sha2")
 local md5 = sha2.md5
 local FFIUtil = require("ffi/util")
 local buffer = require("string.buffer")
-local socket = require("socket")
 local json = require("json")
 local APIClient = require("bridge_api_client")
 local BridgeAnnotations = require("bridge_annotations")
@@ -579,7 +578,9 @@ function BridgeSync:_extractHost()
     return tostring(self.server_url or ""):match("^https?://([^/%:]+)")
 end
 
-function BridgeSync:_preflightNetwork(allow_dns_retry)
+-- No DNS check here: a hostname only a proxy or VPN can resolve (Tailscale MagicDNS) fails
+-- a lookup although requests to it work, and the API client reports real failures itself.
+function BridgeSync:_preflightNetwork()
     if not NetworkMgr:isConnected() then
         return false, _("WiFi is not connected")
     end
@@ -587,21 +588,6 @@ function BridgeSync:_preflightNetwork(allow_dns_retry)
     local host = self:_extractHost()
     if not host or host == "" then
         return false, T(_("Server URL is invalid: %1"), self.server_url ~= "" and self.server_url or _("Not set"))
-    end
-
-    if host:match("^%d+%.%d+%.%d+%.%d+$") then
-        return true
-    end
-
-    local resolved_ip = socket.dns.toip(host)
-    if not resolved_ip then
-        if allow_dns_retry then
-            -- Right after wake DNS can miss transiently; let the request proceed and rely on
-            -- the API client's connection-failure retries instead of aborting the whole sync.
-            self:logWarn(T(_("DNS lookup failed for %1; proceeding, will retry"), host))
-            return true
-        end
-        return false, T(_("DNS lookup failed for %1"), host)
     end
 
     return true
@@ -2412,7 +2398,7 @@ function BridgeSync:syncFromBridge(silent, refresh_browser)
         return false
     end
 
-    local network_ok, network_err = self:_preflightNetwork(silent)
+    local network_ok, network_err = self:_preflightNetwork()
     if not network_ok then
         self:logWarn(network_err)
         if not silent then
@@ -3618,7 +3604,7 @@ function BridgeSync:syncReadingStats(silent)
         return false
     end
 
-    local network_ok, network_err = self:_preflightNetwork(silent)
+    local network_ok, network_err = self:_preflightNetwork()
     if not network_ok then
         self:logWarn(network_err)
         if not silent then

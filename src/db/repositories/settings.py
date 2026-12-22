@@ -7,6 +7,7 @@ import logging
 logger = logging.getLogger('src.db.database_service')
 
 _PENDING_SHELF_ADDS_KEY = "BOOKLORE_SHELF_PENDING_ADDS"
+_PENDING_SHELF_ORIGINS_KEY = "BOOKLORE_SHELF_PENDING_ORIGINS"
 
 _SHELF_ASSIGNMENTS_KEY = "BOOKLORE_SHELF_ASSIGNMENTS"
 
@@ -100,9 +101,24 @@ class SettingsMixin:
             for abs_id, user_id in self.get_json_setting(_PENDING_SHELF_ADDS_KEY, default=[])
         ]
 
-    def add_pending_shelf_add(self, abs_id: str, user_id: Optional[int]) -> None:
+    def get_pending_shelf_origin(self, abs_id: str, user_id: Optional[int]) -> Optional[dict]:
+        """Return the verified origin of a deferred shelf move, if one was recorded."""
+        origins = self.get_json_setting(_PENDING_SHELF_ORIGINS_KEY, default=[])
+        if not isinstance(origins, list):
+            return None
+        return next((entry for entry in origins if isinstance(entry, dict)
+                     and entry.get("abs_id") == abs_id and entry.get("user_id") == user_id), None)
+
+    def add_pending_shelf_add(self, abs_id: str, user_id: Optional[int], *, origin: Optional[dict] = None) -> None:
         """Defer a book's Grimmory shelf add for ``user_id`` until it is aligned."""
         with self._pending_shelf_adds_lock:
+            if origin and not self.get_pending_shelf_origin(abs_id, user_id):
+                origins = self.get_json_setting(_PENDING_SHELF_ORIGINS_KEY, default=[])
+                if not isinstance(origins, list):
+                    origins = []
+                self.set_json_setting(_PENDING_SHELF_ORIGINS_KEY, origins + [
+                    dict(origin, abs_id=abs_id, user_id=user_id)
+                ])
             pending = self.get_pending_shelf_adds()
             if (abs_id, user_id) not in pending:
                 self.set_json_setting(_PENDING_SHELF_ADDS_KEY, pending + [(abs_id, user_id)])
@@ -119,6 +135,14 @@ class SettingsMixin:
             ]
             if len(kept) != len(pending):
                 self.set_json_setting(_PENDING_SHELF_ADDS_KEY, kept)
+            origins = self.get_json_setting(_PENDING_SHELF_ORIGINS_KEY, default=[])
+            if isinstance(origins, list):
+                kept_origins = [
+                    entry for entry in origins if not isinstance(entry, dict)
+                    or entry.get("abs_id") != abs_id or not (all_users or entry.get("user_id") == user_id)
+                ]
+                if len(kept_origins) != len(origins):
+                    self.set_json_setting(_PENDING_SHELF_ORIGINS_KEY, kept_origins)
 
     def get_shelf_assignments(self, abs_id: Optional[str] = None) -> list[dict]:
         """Return recorded successful Grimmory shelf targets."""
@@ -135,13 +159,17 @@ class SettingsMixin:
     def record_shelf_assignment(
         self, abs_id: str, reader_id: Optional[int], target_user_id: Optional[int],
         shelf_name: str, source_id: Optional[str] = None,
+        evidence: Optional[dict] = None,
     ) -> None:
-        """Remember where a deferred Grimmory shelf add actually succeeded."""
+        """Remember a successful target and, when proven, new membership ownership."""
         entry = {
             "abs_id": abs_id, "reader_id": reader_id,
             "target_user_id": target_user_id, "shelf_name": shelf_name,
-            "source_id": source_id,
+            "source_id": source_id, "created_by_bridge": False,
         }
+        if evidence:
+            entry.update({key: evidence[key] for key in
+                          ("created_by_bridge", "account_key", "shelf_id")})
         with self._pending_shelf_adds_lock:
             assignments = self.get_shelf_assignments()
             if entry not in assignments:

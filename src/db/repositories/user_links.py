@@ -1,4 +1,5 @@
 from typing import List, Optional
+from sqlalchemy.orm import Session
 from ..models import (
     Book,
     User,
@@ -278,6 +279,8 @@ class UserLinksMixin:
                     existing.author = author
                 existing.updated_at = utcnow()
             session.flush()
+            if a_id and session.query(UserBook).filter_by(user_id=user_id, abs_id=abs_id).first():
+                self._clear_audio_autolink_removal_in_session(session, user_id, "BookOrbit", a_id)
             return self._serialize_bookorbit_link(existing)
 
     def delete_user_bookorbit_link(self, user_id: int, abs_id: str) -> bool:
@@ -405,17 +408,25 @@ class UserLinksMixin:
         Prefers the active user's ``UserBookOrbitLink``; falls back to the
         shared legacy ``Book.audio_source_id`` for single-user / old rows.
         """
+        with self.get_session() as session:
+            return self._resolve_bookorbit_audio_id_in_session(session, user_id, book)
+
+    def _resolve_bookorbit_audio_id_in_session(
+        self, session: Session, user_id: int, book: Book,
+    ) -> Optional[str]:
+        """Use the same reader identity rules inside a mapping transaction."""
         abs_id = getattr(book, "abs_id", None)
         if user_id is not None and abs_id:
-            link = self.get_user_bookorbit_link(user_id, abs_id)
+            # Include claims created earlier in the current transaction.
+            session.flush()
+            link = session.query(UserBookOrbitLink).filter_by(user_id=user_id, abs_id=abs_id).first()
             if link is not None:
-                return str(link["audio_id"]) if link.get("audio_id") else None
-            claimant_ids = self.get_book_user_ids(abs_id)
+                return str(link.audio_id) if link.audio_id else None
+            claimant_ids = [row[0] for row in session.query(UserBook.user_id).filter_by(abs_id=abs_id).all()]
             if len(claimant_ids) > 1 or (
                 len(claimant_ids) == 1 and claimant_ids[0] != user_id
             ):
                 return None
-        # Fallback: legacy shared Book fields
         if getattr(book, "audio_source", None) == "BookOrbit":
             val = getattr(book, "audio_provider_book_id", None) or getattr(book, "audio_source_id", None)
             if val:
@@ -452,6 +463,30 @@ class UserLinksMixin:
             for book in books:
                 session.expunge(book)
             return books
+
+    def find_book_by_reader_bookorbit_audio_id(self, user_id: int, audio_id: str) -> Optional[Book]:
+        """Find a reader's exact audio identity, including a previously unlinked book."""
+        books = self.find_books_by_bookorbit_id(user_id, audio_id)
+        bridge = self.get_book(f"bookorbit:{audio_id}")
+        if bridge and all(book.abs_id != bridge.abs_id for book in books):
+            books.append(bridge)
+        matches = []
+        for book in books:
+            link = self.get_user_bookorbit_link(user_id, book.abs_id)
+            if link and link.get("audio_id") and str(link["audio_id"]) == str(audio_id):
+                matches.append((book, True))
+                continue
+            if link and link.get("audio_id"):
+                continue
+            if (book.audio_source == "BookOrbit" and str(audio_id) in (
+                    str(book.audio_source_id), str(book.audio_provider_book_id))
+                    or book.abs_id == f"bookorbit:{audio_id}"):
+                matches.append((book, False))
+        if not matches:
+            return None
+        return max(matches, key=lambda match: (
+            self.is_user_linked(user_id, match[0].abs_id), match[1],
+        ))[0]
 
     def get_book_user_ids(self, abs_id: str) -> List[int]:
         """All user ids that have claimed this book."""

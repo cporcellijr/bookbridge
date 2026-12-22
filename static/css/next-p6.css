@@ -176,3 +176,37 @@
 
 .integrations-wrap .group--off { display: none; }
 .integrations-wrap .integrations-off-summary { margin: 18px 0 0; color: var(--text-2); font-size: 13px; line-height: 1.5; }
+
+/* Saved service placement only affects navigation, never the form controls. */
+.settings-navigation .settings-service-tab[hidden], .view #settings-gallery-back[hidden] { display: none; }
+.settings-navigation .settings-show-all { min-height: 44px; padding: 8px 12px; text-align: left; border: 1px solid var(--line); border-radius: 8px; background: transparent; color: var(--text-2); cursor: pointer; }
+.settings-navigation .settings-show-all[aria-pressed="true"] { background: var(--info-bg); color: var(--text); }
+.settings-navigation .settings-incomplete { font-size: 12px; font-weight: 600; color: var(--text); }
+.view .settings-service-gallery { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap: 10px; margin-top: 16px; }
+.view .settings-service-gallery .settings-gallery-entry { display: flex; flex-direction: column; align-items: flex-start; gap: 5px; min-height: 66px; padding: 14px; border: 1px solid var(--line-2); border-radius: 10px; background: var(--surface); color: var(--text); text-align: left; cursor: pointer; }
+.view .settings-gallery-entry:hover { border-color: var(--info); }
+.view .settings-gallery-status { font-size: 12px; color: var(--text-2); }
+.view #settings-gallery-back { margin-bottom: 12px; min-height: 44px; padding: 8px 12px; border: 1px solid var(--line-2); border-radius: 8px; background: var(--surface); color: var(--text); cursor: pointer; }
+
+/* Presentation-only settings visibility: successful form controls stay in place. */
+.bb-setting-context-pending #settingsForm,
+.bb-setting-context-pending #integrations-form,
+.bb-setting-context-pending .settings-menu { visibility: hidden; }
+#settingsForm [data-context-row][hidden],
+#integrations-form [data-context-row][hidden],
+#settingsForm [data-context-section][hidden],
+#settingsForm [data-context-details][hidden],
+#settingsForm .context-advanced-toggle[hidden],
+#integrations-form .context-advanced-toggle[hidden],
+.settings-navigation .settings-tab[hidden] { display: none !important; }
+#settingsForm .context-advanced-toggle,
+#integrations-form .context-advanced-toggle {
+    grid-column: 1 / -1; justify-self: start; min-height: 44px;
+}
+#settingsForm .bb-context-revealed,
+#integrations-form .bb-context-revealed { display: revert !important; }
+#settingsForm .section-body.bb-context-revealed { display: grid !important; }
+#settingsForm .dynamic-group.bb-context-revealed { display: contents !important; }
+#integrations-form .integration-search-hidden,
+#integrations-form .integration-context-hidden { display: none !important; }
+#integrations-form [data-context-details][hidden] { display: none !important; }

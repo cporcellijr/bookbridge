@@ -243,7 +243,7 @@ BookFusion is a supported ebook progress and highlight source. BookBridge can al
 
 ### Kindle
 
-Stock Kindle e-readers and Kindle apps sync reading position, and optionally highlights and notes, for books you sent with Send to Kindle. Each reader connects their own Amazon account (amazon.com only) under **Account → My Integrations → Kindle**; the connection details are written by that sign-in and are not settings you edit. See [Kindle](apps/kindle.md).
+Stock Kindle sync, sending books and connecting devices have been disabled since 7.17.1. BookBridge retains saved Kindle connections so readers can disconnect them from **Account → My Integrations → Kindle**. The settings below describe the former integration and do not activate it. See [Kindle](apps/kindle.md).
 
 | Setting | Env Var | Default | Notes |
 | --- | --- | --- | --- |
@@ -267,6 +267,7 @@ receive copies of your books. It is not a progress sync source.
 | Account Email | `READEST_EMAIL` | empty | Per-reader. The Readest account email. |
 | Account Password | `READEST_PASSWORD` | empty | Per-reader. Used to refresh cloud-sync tokens. |
 | Supabase URL | `READEST_SUPABASE_URL` | `https://readest.supabase.co` | Leave as default unless you self-host Readest. |
+| Readest API URL | `READEST_API_URL` | `https://web.readest.com/api` | Where book and highlight sync is sent. Leave as default unless you self-host Readest (your server's web address followed by `/api`). |
 | Supabase Anon Key | `READEST_SUPABASE_ANON_KEY` | empty | Optional override for self-hosted Readest. |
 | Upload Matched Books | `READEST_UPLOAD_ON_MATCH` | `false` | Per-reader. Uploads a book to Readest at the moment you match it. |
 | Upload Currently Reading | `READEST_UPLOAD_READING` | `false` | Per-reader. Timed sweep that uploads books you are part-way through. |
@@ -328,9 +329,9 @@ Grimmory is a supported ebook and audiobook source. You can use it for ebook syn
 | Server URL | `BOOKLORE_SERVER` | empty | Grimmory base URL. |
 | Username | `BOOKLORE_USER` | empty | Grimmory username. |
 | Password | `BOOKLORE_PASSWORD` | empty | Grimmory password. |
-| Shelf Name | `BOOKLORE_SHELF_NAME` | `Kobo` | Shelf used for matched ebooks. |
+| Shelf Name | `BOOKLORE_SHELF_NAME` | empty | Explicit destination shelf for matched ebooks. Blank disables matched-book shelving; existing saved names are retained. |
 | Add matched books to the shelf only once they are aligned | `BOOKLORE_SHELF_REQUIRE_ALIGNMENT` | `false` | Global. A newly matched audiobook-and-ebook pair joins the shelf only once it has a fine-grained alignment map (forced alignment or the standard Whisper/lexical one, the same bar as read-along generation; a coarse fallback map does not count), checked every sync cycle. Covers manual matches, approved and auto-matched suggestions, "Up Next" auto-matches and Forge & Match. Each book is added once, with the matching reader's own Grimmory login and Shelf Name, so taking it off the shelf later sticks. Ebook-only matches and ebooks without a recorded Grimmory id are shelved at match time as before. Turning the option off shelves every book still waiting. |
-| Shelf Owner | `BOOKLORE_SHELF_OWNER` | empty | Global, used with the aligned-only shelving option above, for a shelf that one Grimmory account owns and other readers only see. The BookBridge user whose own Grimmory login adds the waiting books, to the global Shelf Name, and removes such a book when its match is deleted. While the name is not an active BookBridge user the shelf is left alone and the books keep waiting. Empty uses each reader's own login and shelf. |
+| Shelf Owner | `BOOKLORE_SHELF_OWNER` | empty | Global, used with the aligned-only shelving option above, for a shelf that one Grimmory account owns and other readers only see. The BookBridge user whose own Grimmory login adds the waiting books, to the global Shelf Name, and removes a membership when its match is deleted only if the recorded account, shelf and creation evidence establish ownership. While the name is not an active BookBridge user the shelf is left alone and the books keep waiting. Empty uses each reader's own login and shelf. |
 | Library ID | `BOOKLORE_LIBRARY_ID` | empty | Optional library restriction. |
 | Record Reading Sessions | `GRIMMORY_READING_SESSIONS` | `true` | Sends reading or listening session updates back to Grimmory. |
 | Highlight Sync | `BOOKLORE_ANNOTATION_SYNC` | `false` | Enables Grimmory web-reader highlight/note relay for this reader. Requires the current Bridge Sync plugin for KOReader device annotations. |
@@ -389,6 +390,7 @@ BookOrbit is a supported ebook and audiobook source. You can use it for ebook sy
 | Setting | Env Var | Default | Notes |
 | --- | --- | --- | --- |
 | Enable | `BOOKORBIT_ENABLED` | `false` | Turns on BookOrbit support. |
+| Use BookOrbit as an audiobook source | `BOOKORBIT_AUDIO_ENABLED` | `true` | Includes BookOrbit audiobooks in discovery, auto-matching, listening watch, audio bookmark sync, and audio progress sync. Turn off to use BookOrbit for ebooks only (e.g. when Audiobookshelf handles audiobooks from a shared library). Books already linked to a BookOrbit audiobook stop syncing their audio side while it is off. |
 | Server URL | `BOOKORBIT_SERVER` | empty | BookOrbit base URL. |
 | Username | `BOOKORBIT_USER` | empty | BookOrbit username. |
 | Password | `BOOKORBIT_PASSWORD` | empty | BookOrbit password. |
@@ -761,6 +763,7 @@ Enabled under **Settings → Library & Matching**. The Discover page (Pairs and 
 | Setting | Env Var | Default | Notes |
 | --- | --- | --- | --- |
 | Enable Suggestions | `SUGGESTIONS_ENABLED` | `false` | Enables Discover's suggestions and background suggestion discovery. |
+| Auto-link audiobooks I start listening to | `AUDIO_AUTOLINK_ENABLED` | `false` | Per-reader, under My Integrations → Audiobook discovery. Links newly started Audiobookshelf and BookOrbit audiobooks; a unique exact BookOrbit ebook match is paired automatically. See [automatic audiobook linking](user-guide.md#audiobooks-you-start-listening-to). |
 | Auto-match suggestions at or above a score | `SUGGESTIONS_AUTO_MATCH_ENABLED` | `false` | Links a book automatically when a scan finds a candidate at or above the threshold; lower-scoring suggestions stay on the page for review. |
 | Auto-Match Threshold (%) | `SUGGESTIONS_AUTO_MATCH_THRESHOLD` | `100` | 100 links only exact matches (an identifier agreement, or an identical title and author). Below 95 the top candidate is often a different book. |
 | Also generate a read-along EPUB for books auto-matched to a BookOrbit audiobook | `SUGGESTIONS_AUTO_MATCH_READALONG` | `false` | Requests a [read-along EPUB](user-guide.md#read-along-epubs-for-bookorbit) for each auto-match to a BookOrbit audiobook, generated once alignment finishes. |
@@ -796,7 +799,7 @@ audio ↔ text alignment; it runs locally by default and needs no external servi
 | Whisper Language | `WHISPER_LANGUAGE` | empty | Local Whisper only. Blank uses the ebook's language, or detects each chunk's language when the ebook names none; a code such as `ru` or `en` fixes it for every book. Applies to new transcriptions; saved transcripts are reused. |
 | Skip music and silence | `WHISPER_VAD_FILTER` | `false` | Local Whisper only. Uses voice activity detection to reduce transcription over music and silence while preserving audio timestamps. Check quiet narration before enabling broadly. Applies to new transcriptions. |
 | Whisper Device | `WHISPER_DEVICE` | `auto` | `auto`, `cpu`, or `cuda`. |
-| Whisper Compute Type | `WHISPER_COMPUTE_TYPE` | `auto` | Precision mode for local Whisper. |
+| Whisper Compute Type | `WHISPER_COMPUTE_TYPE` | `auto` | Precision mode for local Whisper. Auto uses float32 on NVIDIA GPUs that lack efficient float16 support. |
 | Whisper.cpp URL | `WHISPER_CPP_URL` | empty | Full endpoint URL, including the path — e.g. `http://HOST:8080/v1/audio/transcriptions`. |
 | Whisper.cpp Timeout | `WHISPER_CPP_TIMEOUT` | `600` | Seconds to wait for a single transcription request. Raise it for slow servers or long uploads. |
 | Split Uploads | `WHISPER_CPP_CHUNK_MINUTES` | `0` | Split each upload into sub-requests of this many minutes and offset the returned timestamps. `0` disables. |
@@ -1004,7 +1007,7 @@ settings read only at startup, which restart the app when saved in Settings.
 | `BOOKLORE_WEB_URL` | empty | server |  |
 | [`BOOKLORE_USER`](#grimmory) | empty | each reader | yes |
 | [`BOOKLORE_PASSWORD`](#grimmory) | empty | each reader | yes |
-| [`BOOKLORE_SHELF_NAME`](#grimmory) | `Kobo` | each reader | yes |
+| [`BOOKLORE_SHELF_NAME`](#grimmory) | empty | each reader | yes |
 | [`BOOKLORE_LIBRARY_ID`](#grimmory) | empty | each reader |  |
 | [`GRIMMORY_READING_SESSIONS`](#grimmory) | `true` | server |  |
 | [`BOOKLORE_ANNOTATION_SYNC`](#grimmory) | `false` | each reader |  |
@@ -1031,6 +1034,7 @@ settings read only at startup, which restart the app when saved in Settings.
 | Variable | Default | Applies to | Restart |
 | --- | --- | --- | --- |
 | [`BOOKORBIT_ENABLED`](#bookorbit) | `false` | server and each reader |  |
+| [`BOOKORBIT_AUDIO_ENABLED`](#bookorbit) | `true` | server |  |
 | [`BOOKORBIT_SERVER`](#bookorbit) | empty | server |  |
 | `BOOKORBIT_WEB_URL` | empty | server |  |
 | [`BOOKORBIT_USER`](#bookorbit) | empty | each reader |  |
@@ -1133,6 +1137,7 @@ settings read only at startup, which restart the app when saved in Settings.
 | [`READEST_PASSWORD`](#readest) | empty | each reader |  |
 | [`READEST_SUPABASE_URL`](#readest) | `https://readest.supabase.co` | server |  |
 | [`READEST_SUPABASE_ANON_KEY`](#readest) | empty | server |  |
+| [`READEST_API_URL`](#readest) | `https://web.readest.com/api` | server |  |
 | [`READEST_UPLOAD_ON_MATCH`](#readest) | `false` | each reader |  |
 | [`READEST_GROUP_NAME`](#readest) | `BookBridge` | each reader |  |
 | [`READEST_UPLOAD_READING`](#readest) | `false` | each reader |  |
@@ -1264,6 +1269,7 @@ settings read only at startup, which restart the app when saved in Settings.
 | [`REPROCESS_ON_CLEAR_IF_NO_ALIGNMENT`](#advanced-toggles) | `true` | server |  |
 | [`FUZZY_MATCH_THRESHOLD`](#sync-tuning) | `80` | server | yes |
 | [`SUGGESTIONS_ENABLED`](#suggestions) | `false` | server |  |
+| [`AUDIO_AUTOLINK_ENABLED`](#suggestions) | `false` | each reader |  |
 | [`SUGGESTIONS_AUTO_MATCH_ENABLED`](#suggestions) | `false` | server |  |
 | [`SUGGESTIONS_AUTO_MATCH_THRESHOLD`](#suggestions) | `100` | server |  |
 | [`SUGGESTIONS_AUTO_MATCH_READALONG`](#suggestions) | `false` | server |  |

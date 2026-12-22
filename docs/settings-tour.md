@@ -15,6 +15,8 @@ A few things work the same on every tab:
 - **RESTART** marks a setting that BookBridge reads at startup. Saving a change to it restarts BookBridge, which takes a few seconds. Everything else applies as soon as you save.
 - **DEFAULT FOR READERS** marks a setting each reader can override for themselves under My Integrations → Reading preferences.
 
+In the New UI, **Connections** lists only services with saved setup. Open **Add service** to set up a new service or restore a disabled one with its saved values. A service appears in Connections after you save; partial setup gets an **Incomplete setup** badge. **Show all settings** reveals all connection links, contextual settings and advanced controls for this page view. Settings that do not apply to your setup (such as audio alignment in an ebook-only library) are hidden by default. Common controls stay visible; use **Show advanced settings** within a section to adjust its tuning knobs. Saved non-default choices remain visible, and hidden fields keep their saved values. Search by label or setting name, press Enter to focus a result, or use Ctrl K or a field bookmark. Clearing search or choosing another section restores the normal view without discarding your edits. On a phone, open the section selector to reach these controls. Search and bookmarks still reach every service, and Classic Settings keeps its original layout.
+
 The app connections at the top of the sidebar are covered in [Connecting your apps](apps/index.md). The tabs below them:
 
 ## Reading & Sync
@@ -80,6 +82,8 @@ One-off actions you run by hand. Nothing here is a setting, and nothing needs sa
 ![Settings, Maintenance](assets/guide/settings-maintenance.webp){ .bb-shot loading=lazy }
 
 Clear stale Discover suggestions, re-import Storyteller transcripts, move matched audiobooks from Audiobookshelf to BookOrbit without losing progress, fill in series details, and review cached files that may no longer be needed.
+
+**Manage catalog mappings** lets administrators check shared mappings and their claimants, verify source availability, claim an existing mapping, and remove a catalog entry with confirmation. See [Library maintenance](user-guide.md#library-maintenance).
 
 ## Users and Logs
 

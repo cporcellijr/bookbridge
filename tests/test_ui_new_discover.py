@@ -226,7 +226,7 @@ class TestNewDiscover(unittest.TestCase):
         self.assertTrue(response.location.endswith('/'))
         spawn.assert_called_once()
 
-    def test_new_processing_summary_counts_ebook_only_as_added_to_library(self):
+    def test_new_processing_summary_reports_submission_not_predicted_outcome(self):
         from src import web_server as web
         self.service.set_user_credential(self.reader.id, 'UI_MODE', 'new')
         self._login('ui-reader')
@@ -239,7 +239,7 @@ class TestNewDiscover(unittest.TestCase):
             })
             response = self.client.post('/suggestions', data={'action': 'process_queue'}, follow_redirects=True)
         self.assertEqual(response.status_code, 200)
-        self.assertIn(b'Adding 1 to your Library and 0 to Processing in the background', response.data)
+        self.assertIn(b'1 submitted for matching. Results will appear in Processing.', response.data)
         self.assertIn(b'/job-queue', response.data)
         spawn.assert_called_once()
         self.assertEqual(len(spawn.call_args.args[1]), 1)

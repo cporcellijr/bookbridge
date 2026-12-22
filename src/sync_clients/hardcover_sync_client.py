@@ -8,6 +8,7 @@ from src.api.hardcover_client import HardcoverClient, HardcoverRateLimitError
 from src.db.models import Book, State, HardcoverDetails
 from src.services.llm_matching import craft_search_terms, judge_best_candidate, tracker_match_enabled
 from src.sync_clients.sync_client_interface import SyncClient, SyncResult, UpdateProgressRequest, ServiceState
+from src.utils.tracker_match_misses import mark_lookup_failed, miss_active, record_miss, track_lookup_failures
 from src.utils.ebook_utils import EbookParser, resolve_ebook_identifiers
 from src.utils.logging_utils import get_persistent_condition_logger, sanitize_log_data
 from src.utils.user_config import resolve_setting
@@ -119,6 +120,7 @@ class HardcoverSyncClient(SyncClient):
 
         return title, author, isbn, asin
 
+    @track_lookup_failures
     def _automatch_hardcover(self, book, *, add_to_shelf=True):
         """
         Match a book with Hardcover using various search strategies.
@@ -132,10 +134,14 @@ class HardcoverSyncClient(SyncClient):
         if existing_details:
             return  # Already matched
 
+        if miss_active(self.database_service, "hardcover", book):
+            return
+
         title, author, isbn, asin = self._gather_match_metadata(book)
         meta = {'title': title}  # keep log statements below working without an ABS item
 
         if not title:
+            record_miss(self.database_service, "hardcover", book)
             return
 
         # Try different search strategies in order of preference
@@ -224,6 +230,9 @@ class HardcoverSyncClient(SyncClient):
                     exc_info=True,
                 )
                 return
+            if candidates is None:
+                mark_lookup_failed()
+                candidates = []
             conf_min = float(os.environ.get('OLLAMA_JUDGE_CONFIDENCE_MIN', 85))
             idx = judge_best_candidate(self.ollama_client, craft_title, craft_author, candidates, conf_min,
                                        isbn=(isbn or asin or ''))
@@ -231,6 +240,7 @@ class HardcoverSyncClient(SyncClient):
                 logger.info(
                     f"🧠 Hardcover: LLM found no confident match for '{sanitize_log_data(title)}'; leaving for manual"
                 )
+                record_miss(self.database_service, "hardcover", book)
                 return
             try:
                 match = self.hardcover_client.resolve_match_for_book(candidates[idx])
@@ -273,6 +283,7 @@ class HardcoverSyncClient(SyncClient):
             logger.info(f"📚 Hardcover: '{sanitize_log_data(meta.get('title'))}' matched by {matched_by}")
         else:
             logger.warning(f"⚠️ Hardcover: No match found for '{sanitize_log_data(meta.get('title'))}'")
+            record_miss(self.database_service, "hardcover", book)
 
     @staticmethod
     def _use_shelved_edition(details: HardcoverDetails, user_book: dict) -> None:

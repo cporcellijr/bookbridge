@@ -819,8 +819,8 @@ class KOReaderDeviceSyncService:
 
         book_id = str(getattr(book, "ebook_source_id", "") or "").strip()
         if not book_id:
-            match = self.booklore_client.find_book_by_filename(source_filename, allow_refresh=False)
-            book_id = str((match or {}).get("id") or "").strip()
+            match = self.booklore_client.find_book_by_filename_exact(source_filename, allow_refresh=False)
+            book_id = str(match.get("id") or "").strip() if isinstance(match, dict) else ""
         if not book_id:
             return False
 

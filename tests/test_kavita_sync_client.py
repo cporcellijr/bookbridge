@@ -124,3 +124,86 @@ def test_cbz_read_is_percentage_only_without_epub_xpath_resolution():
     assert state.current["xpath"] is None
     parser.resolve_xpath_to_index.assert_not_called()
     parser.extract_text_and_map.assert_not_called()
+
+
+def test_unresolvable_locator_is_not_re_resolved_every_poll(tmp_path):
+    """#697: an xpath that never resolves re-parsed the EPUB on every poll."""
+    api = MagicMock()
+    api.is_configured.return_value = True
+    api.get_progress_with_metadata.return_value = (0.40, "/body/DocFragment[9]/nowhere", {})
+    parser = MagicMock()
+    parser.resolve_xpath_to_index.return_value = None
+    path = tmp_path / "book.epub"
+    path.write_bytes(b"original")
+    parser.resolve_book_path.return_value = path
+    parser.extract_text_and_map.return_value = ("x" * 200, [{}])
+    client = KavitaSyncClient(api, parser)
+
+    for _ in range(3):
+        state = client.get_service_state(_book(), SimpleNamespace(percentage=0.40, xpath="old"))
+        assert state.current["pct"] == 0.40
+
+    parser.resolve_xpath_to_index.assert_called_once()
+    parser.extract_text_and_map.assert_called_once_with(path)
+
+    path.write_bytes(b"replacement with a different size")
+    parser.resolve_xpath_to_index.return_value = 50
+    assert client.get_service_state(_book(), None).current["pct"] == 0.25
+    assert parser.resolve_xpath_to_index.call_count == 2
+
+
+def test_missing_epub_recovers_when_file_appears(tmp_path):
+    api = MagicMock()
+    api.get_progress_with_metadata.return_value = (0.40, "/body/DocFragment[9]/nowhere", {})
+    parser = MagicMock()
+    path = tmp_path / "book.epub"
+    parser.resolve_book_path.return_value = path
+    parser.resolve_xpath_to_index.return_value = None
+    parser.extract_text_and_map.return_value = ("", [])
+    client = KavitaSyncClient(api, parser)
+
+    assert client.get_service_state(_book(), None).current["pct"] == 0.40
+    path.write_bytes(b"available")
+    parser.resolve_xpath_to_index.return_value = 50
+    parser.extract_text_and_map.return_value = ("x" * 200, [{}])
+    assert client.get_service_state(_book(), None).current["pct"] == 0.25
+    assert client.get_service_state(_book(), None).current["pct"] == 0.25
+    parser.resolve_xpath_to_index.assert_called_once()
+
+
+def test_transient_epub_parse_failure_is_not_cached(tmp_path):
+    api = MagicMock()
+    api.get_progress_with_metadata.return_value = (0.40, "/body/DocFragment[1]/body/p[1].0", {})
+    parser = MagicMock()
+    path = tmp_path / "book.epub"
+    path.write_bytes(b"unchanged file")
+    parser.resolve_book_path.return_value = path
+    parser.resolve_xpath_to_index.return_value = 50
+    parser.extract_text_and_map.side_effect = [("", []), ("x" * 200, [{}])]
+    client = KavitaSyncClient(api, parser)
+
+    assert client.get_service_state(_book(), None).current["pct"] == 0.40
+    parser.resolve_xpath_to_index.assert_not_called()
+    assert client.get_service_state(_book(), None).current["pct"] == 0.25
+    assert client.get_service_state(_book(), None).current["pct"] == 0.25
+    parser.resolve_xpath_to_index.assert_called_once()
+
+
+def test_transient_resolver_parse_failure_is_not_cached(tmp_path, monkeypatch):
+    from src.utils.ebook_utils import EbookParser
+
+    path = tmp_path / "book.epub"
+    path.write_bytes(b"unchanged")
+    parser = EbookParser.__new__(EbookParser)
+    monkeypatch.setattr(parser, "resolve_book_path", lambda _: path)
+    results = iter([("x" * 200, [{}]), ("", []),
+                    ("x" * 200, [{}]), ("x" * 200, [{}])])
+    monkeypatch.setattr(parser, "extract_text_and_map", lambda _: next(results))
+    monkeypatch.setattr(parser, "_resolve_xpath_target_node", lambda *args: (None, None, None))
+    api = MagicMock()
+    api.get_progress_with_metadata.return_value = (0.4, "/body/DocFragment[1]/body/p[1].0", {})
+    client = KavitaSyncClient(api, parser)
+    assert client.get_service_state(_book(), None).current["pct"] == 0.4
+    assert not client._locator_pct_cache
+    assert client.get_service_state(_book(), None).current["pct"] == 0.4
+    assert len(client._locator_pct_cache) == 1

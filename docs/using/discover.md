@@ -58,6 +58,8 @@ Books group by series; untick **Group by series** for a flat list. Each tab reme
 
 **Match All** links everything in the queue. With a Storyteller account, **Create Storyteller Edition & Match All** has Storyteller build a read-along edition first. When the queue holds a BookOrbit audiobook, you can tick **Also generate read-along EPUBs** to get a [read-along EPUB](../user-guide.md#read-along-epubs-for-bookorbit) too.
 
+The result reports which matches succeeded and which failed. Rejected items stay in the queue with their reason and **Retry** and **Remove** actions.
+
 New links then show in [Processing](processing.md) while BookBridge lines up the audiobook with the text. An ebook-only or audio-only link starts syncing straight away.
 
 ??? info "Other options"

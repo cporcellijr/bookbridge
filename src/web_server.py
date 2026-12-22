@@ -154,6 +154,7 @@ MATCH_QUEUE_LOCK = threading.RLock()
 # This does not control, persist, or reorder the workers.
 _VISIBLE_BATCH_LOCK = threading.Lock()
 _VISIBLE_BATCHES = {}
+_LAST_MATCH_BATCHES = {}
 _VISIBLE_BATCH_LABELS = {
     'batch-forge-match': 'Forge & Match batch',
     'batch-match-process': 'Match batch',
@@ -410,7 +411,7 @@ def setup_dependencies(app, test_container=None):
     FUZZY_MATCH_THRESHOLD = _get_float_env("FUZZY_MATCH_THRESHOLD", 0.8)
 
     ABS_COLLECTION_NAME = os.environ.get("ABS_COLLECTION_NAME", "Synced with KOReader")
-    BOOKLORE_SHELF_NAME = os.environ.get("BOOKLORE_SHELF_NAME", "Kobo")
+    BOOKLORE_SHELF_NAME = os.environ.get("BOOKLORE_SHELF_NAME", "")
     MONITOR_INTERVAL = int(os.environ.get("MONITOR_INTERVAL", "3600"))
 
     logger.info(f"🔄 Globals reloaded from settings (ABS_SERVER={ABS_API_URL})")
@@ -526,7 +527,7 @@ ABS_LIBRARY_ID = os.environ.get("ABS_LIBRARY_ID")
 ABS_COLLECTION_NAME = os.environ.get("ABS_COLLECTION_NAME", "Synced with KOReader")
 
 # Grimmory shelf name for auto-adding matched books
-BOOKLORE_SHELF_NAME = os.environ.get("BOOKLORE_SHELF_NAME", "Kobo")
+BOOKLORE_SHELF_NAME = os.environ.get("BOOKLORE_SHELF_NAME", "")
 
 
 
@@ -2368,7 +2369,7 @@ if __name__ == '__main__':
     # Start ABS Socket.IO listener for real-time / instant sync
     instant_sync_enabled = env_truthy('INSTANT_SYNC_ENABLED', 'true')
     abs_socket_enabled = env_truthy('ABS_SOCKET_ENABLED', 'true')
-    if instant_sync_enabled and abs_socket_enabled and container.abs_client().is_configured():
+    if instant_sync_enabled and abs_socket_enabled:
         from src.services.abs_socket_manager import ABSSocketManager
         abs_socket_manager = ABSSocketManager(
             database_service=database_service,
@@ -2376,7 +2377,6 @@ if __name__ == '__main__':
             user_client_registry=container.user_client_registry(),
         )
         abs_socket_manager.start()
-        logger.info("🔌 ABS Socket.IO listeners started (instant sync enabled, per-user)")
     elif not instant_sync_enabled:
         logger.info("ℹ️ ABS Socket.IO listener disabled (INSTANT_SYNC_ENABLED=false)")
     elif not abs_socket_enabled:

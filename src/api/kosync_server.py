@@ -34,7 +34,7 @@ from src.utils.language_key import language_key
 from src.api.hardcover_client import HardcoverClient
 from src.utils.cache_paths import safe_cache_path
 from src.utils.config_loader import env_truthy
-from src.utils.kosync_canonical import load_persisted_pair
+from src.utils.kosync_canonical import canonical_file_key, load_persisted_pair
 from src.utils.kosync_headers import BRIDGE_INTERNAL_HEADER, hash_kosync_key
 from src.utils.logging_utils import get_persistent_condition_logger
 from src.utils.progress_metadata import (
@@ -60,7 +60,7 @@ from src.utils.user_config import (
 from src.utils.string_utils import calculate_similarity, clean_book_title
 from src.utils.ebook_sources import is_grimmory_source
 from src.utils.service_names import AUDIO_CLIENT_KEYS, SERVICE_DISPLAY_NAMES
-from src.utils.ebook_utils import LRUCache
+from src.utils.ebook_utils import LRUCache, is_regular_file
 from src.services import kosync_device_arbiter, observation_trail
 from src.services.llm_matching import judge_best_candidate
 from src.db.models import State
@@ -169,6 +169,8 @@ _BRIDGESYNC_LOG_MAX_PAYLOAD_BYTES = 64 * 1024
 # GET frequently misses. Both XPaths are part of the key, so a new device PUT or
 # a new bridge sync produces a new key on its own. The TTL only exists so a
 # re-stamped EPUB behind an unchanged hash cannot pin a stale answer forever.
+# Valid identical locators have an additional file-version key and can remain
+# cached until that file changes or the bounded LRU evicts them.
 _XPATH_INDEX_CACHE: "OrderedDict[tuple, tuple]" = OrderedDict()
 _XPATH_INDEX_CACHE_LOCK = threading.Lock()
 _XPATH_INDEX_CACHE_MAX_SIZE = 512
@@ -190,14 +192,15 @@ def _xpath_index_cache_get(
         entry = _XPATH_INDEX_CACHE.get(key)
         if entry is not None:
             device_index, synced_index, stored_at = entry
-            if now - stored_at <= _XPATH_INDEX_CACHE_TTL_SECONDS:
+            versioned_success = len(key) == 5 and device_index is not None and synced_index is not None
+            if versioned_success or now - stored_at <= _XPATH_INDEX_CACHE_TTL_SECONDS:
                 _XPATH_INDEX_CACHE.move_to_end(key)
                 return device_index, synced_index
             _XPATH_INDEX_CACHE.pop(key, None)
 
     # RAM miss. The persistent lookup runs OUTSIDE the cache lock — that lock is
     # never held across I/O. A cache read must not raise into the GET path.
-    if not isinstance(key, tuple) or len(key) != 4:
+    if not isinstance(key, tuple) or len(key) not in (4, 5):
         return None
     try:
         if _container is None:
@@ -205,8 +208,8 @@ def _xpath_index_cache_get(
         parser = _container.ebook_parser()
     except Exception:
         return None
-    persisted = load_persisted_pair(key, parser)
-    if persisted is None:
+    persisted = load_persisted_pair(key[:4], parser)
+    if persisted is None or (len(key) == 5 and canonical_file_key(parser, key[1]) != key[4]):
         return None
     _xpath_index_cache_put(key, persisted[0], persisted[1])
     return persisted
@@ -2146,6 +2149,8 @@ def _auto_map_ebook_to_audiobook(doc_hash_val, epub_filename, candidate, reason,
 
 def _bookorbit_edition_audio_candidate(epub_filename, doc_hash=None, *, ebook_identity=None):
     """The one unmapped BookOrbit audiobook BookOrbit groups with this EPUB as an edition, else None."""
+    if not env_truthy("BOOKORBIT_AUDIO_ENABLED", "true"):
+        return None
     source, source_id = (ebook_identity[:2] if ebook_identity is not None
                          else _resolve_library_ebook_source(epub_filename, doc_hash))
     if source != "BookOrbit":
@@ -4353,12 +4358,15 @@ def _scan_directory_for_hash(scan_dir, doc_hash: str) -> Optional[str]:
     known = _database_service.get_kosync_document(doc_hash)
     if known and known.filename and known.mtime is not None:
         for epub_path in scan_dir.rglob("*.epub"):
-            if epub_path.name == known.filename and epub_path.stat().st_mtime == known.mtime:
+            if (epub_path.name == known.filename and is_regular_file(epub_path)
+                    and epub_path.stat().st_mtime == known.mtime):
                 logger.info(f"📚 Matched EPUB via DB hash lookup: {epub_path.name}")
                 return epub_path.name
 
     count = 0
     for epub_path in scan_dir.rglob("*.epub"):
+        if not is_regular_file(epub_path):
+            continue
         count += 1
         if count % 100 == 0:
             logger.debug(f"Checked {count} local EPUBs...")
@@ -5196,20 +5204,42 @@ def _book_states_response(doc_id, book):
                     device_filename = _cached_filename(device_doc_id)
                     comparable = device_filename == filename
 
-                if comparable:
+                identical = sibling_xpath == synced_xpath
+                if comparable and (not identical or sibling_is_ahead):
                     cache_key = (state_doc_id, filename, sibling_xpath, synced_xpath)
-                    cached = _xpath_index_cache_get(cache_key)
-                    if cached is not None:
-                        sibling_index, synced_index = cached
-                    else:
+                    parser = None
+                    file_key = None
+                    if identical:
                         parser = _container.ebook_parser()
-                        sibling_index = parser.resolve_xpath_to_index(filename, sibling_xpath)
-                        synced_index = parser.resolve_xpath_to_index(filename, synced_xpath)
-                        _xpath_index_cache_put(cache_key, sibling_index, synced_index)
+                        file_key = canonical_file_key(parser, filename)
+                        if file_key is not None:
+                            cache_key += (file_key,)
+
+                    if identical and file_key is None:
+                        # No accessible comparable file: retain percentage ordering.
+                        sibling_index = synced_index = None
+                    else:
+                        cached = _xpath_index_cache_get(cache_key)
+                        if cached is not None:
+                            sibling_index, synced_index = cached
+                        else:
+                            parser = parser if parser is not None else _container.ebook_parser()
+                            sibling_index = parser.resolve_xpath_to_index(filename, sibling_xpath)
+                            synced_index = (sibling_index if identical
+                                            else parser.resolve_xpath_to_index(filename, synced_xpath))
+                            if identical and canonical_file_key(parser, filename) != file_key:
+                                sibling_index = synced_index = None
+                            else:
+                                _xpath_index_cache_put(cache_key, sibling_index, synced_index)
 
                     if sibling_index is not None and synced_index is not None:
-                        resolved_is_ahead = sibling_index > synced_index
-                        if resolved_is_ahead != sibling_is_ahead:
+                        resolved_is_ahead = not identical and sibling_index > synced_index
+                        if sibling_xpath == synced_xpath and sibling_is_ahead:
+                            logger.info(
+                                "🔀 KOSync: identical XPath overrides percentage for %s: device_pct=%.4f synced_pct=%.4f",
+                                doc_id, sibling_pct, synced_pct,
+                            )
+                        elif resolved_is_ahead != sibling_is_ahead:
                             logger.info(
                                 "🔀 KOSync: canonical XPath order overrides percentage for %s: "
                                 "device_index=%d synced_index=%d device_pct=%.4f synced_pct=%.4f "

@@ -7,6 +7,7 @@ import threading
 import time
 import traceback
 from contextlib import ExitStack, contextmanager, nullcontext
+from datetime import timedelta
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Optional
@@ -45,7 +46,10 @@ from src.utils.user_context import (
     set_current_user_credentials, reset_current_user_credentials,
 )
 from src.utils.config_loader import env_truthy
-from src.utils.user_config import user_preference_enabled
+from src.utils.time_utils import utcnow
+from src.utils.user_config import (
+    BOOKORBIT_CLEAR_STATE, bookorbit_reset_mode, user_preference_enabled, user_setting,
+)
 from src.utils.storyteller_transcript import StorytellerTranscript
 # Logging utilities (placed at top to ensure availability during sync)
 from src.utils.cache_paths import safe_cache_path, is_plain_basename
@@ -200,6 +204,9 @@ _AUDIO_SOURCE_CLIENT_ATTR = {
     "Storyteller": "storyteller_client",
     "BookLore": "booklore_client",
 }
+
+
+AUDIO_AUTOLINK_ABS_THROTTLE = timedelta(hours=24)
 
 
 class SyncManager:
@@ -1767,9 +1774,13 @@ class SyncManager:
 
     @property
     def active_audio_source_adapters(self):
+        bookorbit_audio_on = env_truthy("BOOKORBIT_AUDIO_ENABLED", "true")
         bundle = self.active_client_bundle
         if bundle is None:
-            return getattr(self, "audio_source_adapters", {}) or {}
+            adapters = dict(getattr(self, "audio_source_adapters", {}) or {})
+            if not bookorbit_audio_on:
+                adapters.pop("BookOrbit", None)
+            return adapters
 
         adapters = {}
         abs_client = getattr(bundle, "abs_client", None)
@@ -1784,7 +1795,7 @@ class SyncManager:
             )
 
         bookorbit_client = getattr(bundle, "bookorbit_client", None)
-        if bookorbit_client is not None:
+        if bookorbit_client is not None and bookorbit_audio_on:
             adapters["BookOrbit"] = BookOrbitAudioSourceAdapter(
                 bookorbit_client,
                 self.data_dir or Path("/data"),
@@ -3006,36 +3017,39 @@ class SyncManager:
         """
         bundle_token = None
         library_token = None
+        user_token = None
+        credentials_token = None
         if user_id is not None and self.user_client_registry is not None:
             try:
                 bundle = self.user_client_registry.get_clients(user_id)
                 bundle_token = _client_bundle_override.set(bundle)
                 library_token = _library_service_override.set(getattr(bundle, "library_service", None))
+                user_token = set_current_user_id(user_id)
+                credentials_token = set_current_user_credentials(getattr(bundle, "credentials", None))
             except Exception as exc:
                 logger.warning("Suggestion discovery could not scope clients for user %s: %s", user_id, exc, exc_info=True)
                 return
 
-        if not env_truthy("SUGGESTIONS_ENABLED", "true"):
-            if library_token is not None:
-                _library_service_override.reset(library_token)
-            if bundle_token is not None:
-                _client_bundle_override.reset(bundle_token)
-            return
-
         try:
+            auto_link = str(user_setting("AUDIO_AUTOLINK_ENABLED", "false")).strip().lower() in ("true", "1", "yes", "on")
+            if not auto_link and not env_truthy("SUGGESTIONS_ENABLED", "true"):
+                return
+            in_flight_key = (user_id, abs_id) if auto_link else abs_id
             with self._suggestion_lock:
-                if abs_id in self._suggestion_in_flight:
+                if in_flight_key in self._suggestion_in_flight:
                     return
                 if self.database_service.suggestion_exists(abs_id, user_id=user_id):
                     return
                 all_books = self.database_service.get_all_books()
                 if any(b.abs_id == abs_id for b in all_books):
-                    return
-                self._suggestion_in_flight.add(abs_id)
+                    if not auto_link or self.database_service.is_user_linked(user_id, abs_id):
+                        return
+                self._suggestion_in_flight.add(in_flight_key)
 
             try:
                 # Skip books that are mostly finished
                 abs_client = self.active_abs_client
+                progress_data = None
                 if abs_client:
                     progress_data = abs_client.get_progress(abs_id)
                     if progress_data:
@@ -3047,22 +3061,51 @@ class SyncManager:
                 logger.info(
                     f"ABS Socket.IO: Queuing suggestion discovery for unknown book '{abs_id[:12]}...'"
                 )
-                self._create_suggestion(abs_id, None, user_id=user_id)
+                if auto_link:
+                    if not progress_data or not self.database_service.audio_autolink_allowed(
+                        user_id, "ABS", abs_id, progress_data.get("progress", 0),
+                    ):
+                        return
+                    if self._abs_autolink_throttled(abs_id, user_id):
+                        return
+                self._create_suggestion(abs_id, progress_data if auto_link else None, user_id=user_id)
             finally:
                 with self._suggestion_lock:
-                    self._suggestion_in_flight.discard(abs_id)
+                    self._suggestion_in_flight.discard(in_flight_key)
         finally:
+            if credentials_token is not None:
+                reset_current_user_credentials(credentials_token)
+            if user_token is not None:
+                reset_current_user_id(user_token)
             if library_token is not None:
                 _library_service_override.reset(library_token)
             if bundle_token is not None:
                 _client_bundle_override.reset(bundle_token)
+
+    @staticmethod
+    def _abs_autolink_throttle_key(abs_id: str) -> str:
+        """Throttle-table key for ABS auto-link; cannot collide with ShelfWatchService's bare or source-prefixed keys."""
+        return f"audio-autolink:abs:{abs_id}"
+
+    def _abs_autolink_throttled(self, abs_id: str, user_id) -> bool:
+        """True when a recent auto-link attempt for this item ended for a reason that will not change soon."""
+        scan = self.database_service.get_shelf_watch_scan(self._abs_autolink_throttle_key(abs_id), user_id=user_id)
+        last = getattr(scan, "last_scan_at", None)
+        return bool(last) and (utcnow() - last) < AUDIO_AUTOLINK_ABS_THROTTLE
+
+    def _abs_autolink_throttle(self, abs_id: str, title, user_id, status: str) -> None:
+        """Remember that auto-link gave up on this item so the next cycles skip it."""
+        self.database_service.upsert_shelf_watch_scan(
+            self._abs_autolink_throttle_key(abs_id), title or abs_id, top_score=None, status=status, user_id=user_id,
+        )
 
     def check_for_suggestions(self, abs_progress_map, active_books):
         """Check for unmapped books with progress and create suggestions."""
         suggestions_enabled_val = os.environ.get("SUGGESTIONS_ENABLED", "true")
         logger.debug(f"SUGGESTIONS_ENABLED env var is: '{suggestions_enabled_val}'")
         
-        if not env_truthy("SUGGESTIONS_ENABLED", "true"):
+        auto_link = str(user_setting("AUDIO_AUTOLINK_ENABLED", "false")).strip().lower() in ("true", "1", "yes", "on")
+        if not auto_link and not env_truthy("SUGGESTIONS_ENABLED", "true"):
             return
 
         try:
@@ -3094,6 +3137,20 @@ class SyncManager:
             logger.debug(f"Checking for suggestions: {len(abs_progress_map)} books with progress, {len(mapped_ids)} already mapped")
 
             for abs_id, item_data in abs_progress_map.items():
+                if auto_link:
+                    if abs_id in mapped_ids and self.database_service.is_user_linked(owner_id, abs_id):
+                        continue
+                    if item_data.get("isFinished"):
+                        continue
+                    duration = item_data.get("duration") or 0
+                    current_time = item_data.get("currentTime") or 0
+                    pct = item_data.get("progress")
+                    if pct is None:
+                        pct = current_time / duration if duration > 0 else 0
+                    if (self.database_service.audio_autolink_allowed(owner_id, "ABS", abs_id, pct)
+                            and not self._abs_autolink_throttled(abs_id, owner_id)):
+                        self._create_suggestion(abs_id, item_data, user_id=owner_id)
+                    continue
                 if abs_id in mapped_ids:
                     logger.debug(f"Skipping {abs_id}: already mapped")
                     continue
@@ -3156,6 +3213,16 @@ class SyncManager:
             logger.debug(f"Suggestion for '{title}': dropped {len(matches) - len(kept)} hit(s) by another author or volume")
         return kept
 
+    def _reader_sync_clients(self, user_id: Optional[int]) -> dict:
+        """The reader's own sync clients (the global ones without multi-user); {} when they can't be resolved."""
+        if user_id is None or self.user_client_registry is None:
+            return dict(self.sync_clients or {})
+        try:
+            return dict(self.user_client_registry.get_clients(user_id).sync_clients or {})
+        except Exception as exc:
+            logger.warning("Audio auto-link: could not load trackers for user %s: %s", user_id, exc, exc_info=True)
+            return {}
+
     def _create_suggestion(self, abs_id, progress_data, user_id=None):
         """Create a new suggestion for an unmapped book."""
         logger.info(f"🔍 Found potential new book for suggestion: '{abs_id}'")
@@ -3177,6 +3244,32 @@ class SyncManager:
 
             media = item.get('media', {})
             metadata = media.get('metadata', {})
+            auto_link = str(user_setting("AUDIO_AUTOLINK_ENABLED", "false")).strip().lower() in ("true", "1", "yes", "on")
+            if auto_link:
+                from src.services.book_mapping_service import BookMappingService
+
+                progress_data = progress_data or {}
+                duration = progress_data.get("duration") or 0
+                pct = progress_data.get("progress")
+                if pct is None:
+                    pct = (progress_data.get("currentTime") or 0) / duration if duration > 0 else 0
+                if progress_data.get("isFinished") or not self.database_service.audio_autolink_allowed(
+                    user_id, "ABS", abs_id, pct,
+                ):
+                    return
+                library_id = user_setting("ABS_LIBRARY_ID", "")
+                if library_id and str(item.get("libraryId") or "") != str(library_id):
+                    self._abs_autolink_throttle(abs_id, metadata.get("title"), user_id, "outside_library")
+                    return
+                if not (media.get("duration") or media.get("audioFiles")):
+                    self._abs_autolink_throttle(abs_id, metadata.get("title"), user_id, "no_audio")
+                    return
+                if BookMappingService.auto_link_audio(
+                    self.database_service, user_id=user_id, audio_source="ABS",
+                    audio_source_id=abs_id, title=metadata.get("title") or abs_id, create=False,
+                    sync_clients=self._reader_sync_clients(user_id),
+                ) is not None:
+                    return
             title = metadata.get('title')
             author = metadata.get('authorName')
             # Use local proxy for cover image to ensure accessibility
@@ -3193,6 +3286,7 @@ class SyncManager:
             logger.debug(f"Checking suggestions for '{title}' (Search: '{search_title}', Author: {author})")
             
             matches = []
+            search_failed = False
             
             found_filenames = set()
             
@@ -3215,6 +3309,7 @@ class SyncManager:
                                  "confidence": "high" if search_title.lower() in b.get('title', '').lower() else "medium"
                              })
                 except Exception as e:
+                    search_failed = True
                     logger.warning(f"⚠️ Grimmory search failed during suggestion: {e}", exc_info=True)
 
             # 2b. Search Local Filesystem
@@ -3239,6 +3334,7 @@ class SyncManager:
                             })
                     logger.debug(f"Filesystem found {fs_matches} matches")
                 except Exception as e:
+                    search_failed = True
                     logger.warning(f"⚠️ Filesystem search failed during suggestion: {e}", exc_info=True)
             
             # 2c. ABS Direct Match (check if audiobook item has ebook files)
@@ -3258,6 +3354,7 @@ class SyncManager:
                                 "confidence": "high"
                             })
                 except Exception as e:
+                    search_failed = True
                     logger.warning(f"⚠️ ABS Direct search failed during suggestion: {e}", exc_info=True)
             
             # 2d. CWA Search (Calibre-Web Automated via OPDS)
@@ -3280,6 +3377,7 @@ class SyncManager:
                                 "confidence": "high" if search_title.lower() in cr.get('title', '').lower() else "medium"
                             })
                 except Exception as e:
+                    search_failed = True
                     logger.warning(f"⚠️ CWA search failed during suggestion: {e}", exc_info=True)
 
             # 2e. ABS Search (search other libraries for matching ebook)
@@ -3303,6 +3401,7 @@ class SyncManager:
                                     "confidence": "medium"
                                 })
                 except Exception as e:
+                    search_failed = True
                     logger.warning(f"⚠️ ABS Search failed during suggestion: {e}", exc_info=True)
             
             matches = self._screen_suggestion_matches(title, author, matches)
@@ -3310,6 +3409,19 @@ class SyncManager:
             # 3. Save to DB
             if not matches:
                 logger.debug(f"No matches found for '{title}', skipping suggestion creation")
+                if auto_link and not search_failed and self.database_service.audio_autolink_allowed(
+                    user_id, "ABS", abs_id, pct,
+                ):
+                    BookMappingService.auto_link_audio(
+                        self.database_service, user_id=user_id, audio_source="ABS",
+                        audio_source_id=abs_id, title=title or abs_id,
+                        audio_duration=media.get("duration") or duration or None,
+                        sync_clients=self._reader_sync_clients(user_id),
+                    )
+                return
+
+            if auto_link and not env_truthy("SUGGESTIONS_ENABLED", "true"):
+                self._abs_autolink_throttle(abs_id, title, user_id, "suggestions_off")
                 return
 
             suggestion = PendingSuggestion(
@@ -6349,7 +6461,8 @@ class SyncManager:
                         and not fixed_page_book):
                     for client_name_key, client_state in decision_config.items():
                          percentage_delta = self._state_percentage_delta(client_state)
-                         if percentage_delta > 0:
+                         # The no-change skip below rounds the same way; float noise must not cost a parse.
+                         if percentage_delta > 0 and round(client_state.delta, 4) != 0:
                              try:
                                  # Ensure file is available locally (download if needed)
                                  epub_path = self._get_local_epub(book.original_ebook_filename or book.ebook_filename)
@@ -6357,10 +6470,8 @@ class SyncManager:
                                      logger.warning(f"⚠️ Could not locate or download EPUB for '{book.ebook_filename}'")
                                      continue
 
-                                 # Use existing ebook_parser which has caching
-                                 full_text, _ = self.ebook_parser.extract_text_and_map(epub_path)
-                                 if full_text:
-                                     total_chars = len(full_text)
+                                 total_chars = self.ebook_parser.get_text_length(epub_path)
+                                 if total_chars:
                                      char_delta = int(percentage_delta * total_chars)
 
                                      if char_delta >= self.delta_chars_thresh:
@@ -7391,7 +7502,98 @@ class SyncManager:
 
         return None
 
-    def clear_progress(self, abs_id, user_id=None, sync_clients=None):
+    @staticmethod
+    def _reset_bookorbit_entries(book: Book, applicable_clients: dict) -> dict[str, bool]:
+        """Put the book's BookOrbit entries back to unread and never-opened.
+
+        The 0% write that runs before this stays as the fallback when the reset fails.
+        The ebook and audio sides can share one entry, which is then reset once.
+        """
+        entries = {}
+        results = {}
+        for name in ('BookOrbit', 'BookOrbitAudio'):
+            client = applicable_clients.get(name)
+            if client is None:
+                continue
+            try:
+                entry_id = client.resolve_bookorbit_book_id(book)
+            except Exception as e:
+                logger.warning(f"⚠️ Could not resolve the BookOrbit entry for '{name}': {e}", exc_info=True)
+                results[name] = False
+                continue
+            if entry_id is not None:
+                entries.setdefault(str(entry_id), client.client)
+            else:
+                results[name] = False
+        for entry_id, bookorbit_client in entries.items():
+            try:
+                results[entry_id] = bool(bookorbit_client.reset_reading_state(entry_id))
+                if results[entry_id]:
+                    logger.info(
+                        f"🧽 BookOrbit entry {entry_id} reset to unread for "
+                        f"'{sanitize_log_data(book.abs_title)}'"
+                    )
+            except Exception as e:
+                results[entry_id] = False
+                logger.warning(f"⚠️ Error resetting BookOrbit entry {entry_id}: {e}", exc_info=True)
+        return results
+
+    def _linked_bookorbit_reset_sides(self, book: Book, user_id: int | None) -> dict[str, str]:
+        """Identify the reader's resolved BookOrbit entries even without active clients."""
+        sides = {}
+        sync_mode = getattr(book, 'sync_mode', 'audiobook')
+        ebook_source = (getattr(book, 'ebook_source', None) or '').lower()
+        if sync_mode != 'audiobook_only' and ebook_source in ('', 'bookorbit'):
+            ebook_id = self.database_service.resolve_bookorbit_ebook_id(user_id, book)
+            if ebook_id:
+                sides['BookOrbit'] = str(ebook_id)
+
+        if sync_mode != 'ebook_only':
+            if getattr(book, 'audio_source', None) == 'BookOrbit':
+                audio_id = self.database_service.resolve_bookorbit_audio_id(user_id, book)
+                if audio_id:
+                    sides['BookOrbitAudio'] = str(audio_id)
+            elif user_id is not None:
+                companion_id = self.database_service.resolve_companion_audio(user_id, book, 'BookOrbit')
+                if companion_id:
+                    sides['BookOrbitAudio'] = str(companion_id)
+        return sides
+
+    @staticmethod
+    def _reset_applicable_clients(book: Book, clients: dict) -> dict:
+        """The clients a reset of ``book`` writes to: configured, right sync type, book supported."""
+        def _client_is_configured(client) -> bool:
+            is_configured = getattr(client, "is_configured", None)
+            if not callable(is_configured):
+                return True
+            try:
+                return bool(is_configured())
+            except Exception as e:
+                logger.debug("Skipping progress reset for client with failed configuration check: %s", e, exc_info=True)
+                return False
+
+        sync_type = 'ebook' if getattr(book, 'sync_mode', 'audiobook') == 'ebook_only' else 'audiobook'
+        return {
+            name: client for name, client in clients.items()
+            if (
+                _client_is_configured(client)
+                and sync_type in client.get_supported_sync_types()
+                and client.supports_book(book)
+            )
+        }
+
+    def bookorbit_reset_applies(self, book: Book, user_id: int | None, sync_clients: dict) -> bool:
+        """Whether this reader's reset would reach BookOrbit, by the same test clear_progress uses."""
+        if self._linked_bookorbit_reset_sides(book, user_id):
+            return True
+        bookorbit = {name: client for name, client in (sync_clients or {}).items()
+                     if name in ('BookOrbit', 'BookOrbitAudio')}
+        return bool(self._reset_applicable_clients(book, bookorbit))
+
+    def clear_progress(self, abs_id: str, user_id: int | None = None,
+                       sync_clients: dict | None = None,
+                       confirmed_bookorbit_mode: str | None = None,
+                       personal_clients_available: bool = True) -> dict:
         """
         Clear progress data for a specific book and reset sync clients to 0%.
 
@@ -7401,6 +7603,10 @@ class SyncManager:
                 the shared KOSync document (which other users may share) intact.
             sync_clients: When given, reset progress through this bundle (the
                 acting user's clients) instead of the global/admin clients.
+            confirmed_bookorbit_mode: The mode described to the reader, not
+                an override. A mismatch aborts a BookOrbit-linked reset before writes.
+            personal_clients_available: False when the route fell back to global
+                clients; such clients must never perform a native state reset.
 
         Returns:
             dict: Summary of cleared data
@@ -7415,6 +7621,19 @@ class SyncManager:
                 book = self.database_service.get_book(abs_id)
                 if not book:
                     raise ValueError(f"Book not found: {abs_id}")
+
+                applicable_clients = self._reset_applicable_clients(book, clients)
+                linked_sides = self._linked_bookorbit_reset_sides(book, user_id)
+                bookorbit_involved = bool(linked_sides or
+                                          {'BookOrbit', 'BookOrbitAudio'}.intersection(applicable_clients))
+                mode = None
+                if bookorbit_involved:
+                    mode = bookorbit_reset_mode(self.database_service, user_id)
+                    if confirmed_bookorbit_mode is not None and confirmed_bookorbit_mode != mode:
+                        return {'confirmation_required': True}
+                    # Never apply a reader's destructive preference to global clients.
+                    if mode == BOOKORBIT_CLEAR_STATE and (sync_clients is None or not personal_clients_available):
+                        return {'personal_clients_unavailable': True}
 
                 # Clear states for this book (scoped to the user when given)
                 cleared_count = self.database_service.delete_states_for_book(abs_id, user_id=user_id)
@@ -7456,25 +7675,6 @@ class SyncManager:
                 locator = LocatorResult(percentage=0.0)
                 request = UpdateProgressRequest(locator_result=locator, txt="", previous_location=None)
 
-                def _client_is_configured(client) -> bool:
-                    is_configured = getattr(client, "is_configured", None)
-                    if not callable(is_configured):
-                        return True
-                    try:
-                        return bool(is_configured())
-                    except Exception as e:
-                        logger.debug("Skipping progress reset for client with failed configuration check: %s", e)
-                        return False
-
-                applicable_clients = {
-                    name: client for name, client in clients.items()
-                    if (
-                        _client_is_configured(client)
-                        and ('ebook' if getattr(book, 'sync_mode', 'audiobook') == 'ebook_only' else 'audiobook') in client.get_supported_sync_types()
-                        and client.supports_book(book)
-                    )
-                }
-
                 for client_name, client in applicable_clients.items():
                     if client_name == 'ABS' and book.sync_mode == 'ebook_only':
                         logger.debug(f"'{book.abs_title}' Ebook-only mode - skipping ABS progress reset")
@@ -7496,6 +7696,20 @@ class SyncManager:
                             'message': str(e)
                         }
                         logger.warning(f"⚠️ Error resetting '{client_name}': {e}", exc_info=True)
+
+                bookorbit_reset_results = {}
+                bookorbit_reset_skipped = []
+                if mode == BOOKORBIT_CLEAR_STATE:
+                    bookorbit_reset_results = self._reset_bookorbit_entries(book, applicable_clients)
+                    # A disabled side sharing an entry already attempted through
+                    # the other side does not represent an additional native reset.
+                    bookorbit_reset_skipped = [
+                        name for name, entry_id in linked_sides.items()
+                        if name not in applicable_clients and entry_id not in bookorbit_reset_results
+                    ]
+                    if bookorbit_reset_skipped:
+                        logger.warning("BookOrbit reading-state reset skipped for '%s': %s",
+                                       sanitize_log_data(abs_id), ", ".join(bookorbit_reset_skipped))
 
                 reset_time = time.time()
                 reset_snapshots_saved = 0
@@ -7542,6 +7756,8 @@ class SyncManager:
                     'database_reset_snapshots_saved': reset_snapshots_saved,
                     'kosync_progress_rows_reset': kosync_progress_rows_reset,
                     'client_reset_results': reset_results,
+                    'bookorbit_reset_results': bookorbit_reset_results,
+                    'bookorbit_reset_skipped': bookorbit_reset_skipped,
                     'successful_resets': sum(1 for r in reset_results.values() if r['success']),
                     'total_clients': len(reset_results)
                 }
@@ -7580,7 +7796,8 @@ class SyncManager:
                         self.database_service.save_book(book)
                     logger.info("   ✅ Reset progress to 0% (Smart re-process disabled)")
 
-                logger.info(f"✅ Progress clearing completed for '{sanitize_log_data(book.abs_title)}'")
+                if not bookorbit_reset_skipped:
+                    logger.info(f"✅ Progress clearing completed for '{sanitize_log_data(book.abs_title)}'")
                 logger.info(f"   Database states cleared: {cleared_count}")
                 logger.info(f"   Client resets: {summary['successful_resets']}/{summary['total_clients']} successful")
 

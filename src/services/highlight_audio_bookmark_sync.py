@@ -25,6 +25,7 @@ from src.services.audio_bookmark_sync import (
 from src.services.highlights_markdown import book_document_md5s
 from src.services.readalong_segments import _map_fits_epub
 from src.utils.audio_bookmark_sources import AUDIO_NOTE_MARKER, HIGHLIGHT_BOOKMARK_MARKER
+from src.utils.config_loader import env_truthy
 from src.utils.logging_utils import get_persistent_condition_logger
 from src.utils.user_config import resolve_setting
 
@@ -132,8 +133,11 @@ class HighlightAudioBookmarkSync:
         abs_client = ABSClient(credentials=creds)
         gr_client = BookloreClient(credentials=creds)
         # Pick providers before the per-cycle cap so a service this reader has off takes no slots.
-        providers = tuple(p for p, c in ((PROVIDER, bo_client), (ABS_PROVIDER, abs_client),
-                                         (GRIMMORY_PROVIDER, gr_client)) if c.is_configured())
+        bookorbit_audio_on = env_truthy("BOOKORBIT_AUDIO_ENABLED", "true")
+        providers = tuple(
+            p for p, c in ((PROVIDER, bo_client), (ABS_PROVIDER, abs_client), (GRIMMORY_PROVIDER, gr_client))
+            if c.is_configured() and (p != PROVIDER or bookorbit_audio_on)
+        )
         books = candidate_audio_books(self._db, user_id, providers) if providers else []
         if not books:
             return False

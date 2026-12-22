@@ -256,6 +256,12 @@
                 {% endif %}
 
                 {# [CHANGED] Show Grimmory if state exists OR if it was successfully linked/resolved #}
+                {% if mapping.grimmory_identity_unresolved %}
+                <a class="service-item" href="{{ url_for('relink_grimmory_ebook', abs_id=mapping.abs_id) }}" title="{{ _('Grimmory ebook identity unresolved') }}">
+                    <img src="/static/grimmory.webp" alt="Grimmory" class="service-icon">
+                    <span class="service-name">{{ _('Re-link Ebook') }}</span>
+                </a>
+                {% endif %}
                 {% if integrations.booklore and (mapping.states.booklore is defined or mapping.booklore_id) %}
                 <a href="{{ mapping.booklore_url|default('#') }}" target="_blank" rel="noopener noreferrer"
                     class="service-item" title="{{ _('Open in Grimmory') }}">
@@ -4060,17 +4066,7 @@
                 window.addEventListener('resize', onMove);
             }
 
-            function clearPosition(absId) {
-                if (!confirm({{ _('Clear all progress for this book?')|tojson }})) {
-                    return;
-                }
-                // Preserve the original redirect-to-home behaviour of the POST form.
-                const form = document.createElement('form');
-                form.method = 'POST';
-                form.action = '/clear-progress/' + absId;
-                document.body.appendChild(form);
-                form.submit();
-            }
+            {% include "next/_reset_confirmation_script.html" %}
 
             function remapAlignment(absId, btn) {
                 btn.disabled = true;

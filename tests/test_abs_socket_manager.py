@@ -1,11 +1,14 @@
 """Tests for ABSSocketManager — per-user ABS Socket.IO listener orchestration."""
 
+import ast
 import os
+from pathlib import Path
 import threading
 import unittest
 from unittest.mock import MagicMock, patch
 
 from src.services.abs_socket_manager import ABSSocketManager
+from src.utils.config_loader import env_truthy
 from src.utils.user_config import _ALLOW_GLOBAL_FALLBACK_KEY
 
 
@@ -55,6 +58,19 @@ class TestABSSocketManagerTargets(unittest.TestCase):
         with patch.dict(os.environ, {"ABS_KEY": ""}):
             mgr = ABSSocketManager(self.db, self.sync, user_client_registry=None)
             self.assertEqual(mgr._listener_targets(), [])
+
+    def test_invalid_global_credentials_do_not_start_a_listener_even_on_fail_open(self):
+        """Removing the web startup gate must not start invalid global sockets."""
+        mgr = ABSSocketManager(self.db, self.sync, user_client_registry=None)
+        for overrides in (
+            {"ABS_SERVER": ""},
+            {"ABS_SERVER": "disabled"},
+            {"ABS_KEY": "disabled"},
+        ):
+            with self.subTest(overrides=overrides), patch.dict(
+                os.environ, {"ABS_ENABLED": "true", **overrides}
+            ):
+                self.assertEqual(mgr._listener_targets(), [])
 
     def test_adds_per_user_listener_for_distinct_token(self):
         """A regular user with their own ABS token gets a scoped listener."""
@@ -429,6 +445,75 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class TestABSSocketManagerStartupWiring(unittest.TestCase):
+    """Exercise the real web-server startup block without starting other daemons."""
+
+    def setUp(self):
+        env = patch.dict(os.environ, {
+            "ABS_SERVER": "http://abs.local",
+            "ABS_KEY": "",
+            "INSTANT_SYNC_ENABLED": "true",
+            "ABS_SOCKET_ENABLED": "true",
+        })
+        env.start()
+        self.addCleanup(env.stop)
+        self.db = MagicMock()
+        self.db.list_users.return_value = [_user(2)]
+        self.db.get_user.return_value = _user(2)
+        self.container = MagicMock()
+        self.container.abs_client.return_value.is_configured.return_value = False
+        self.registry = self.container.user_client_registry.return_value
+        self.startup_logger = MagicMock()
+
+    def _startup(self):
+        path = Path(__file__).resolve().parents[1] / "src" / "web_server.py"
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        main = next(node for node in tree.body if isinstance(node, ast.If)
+                    and ast.unparse(node.test) == "__name__ == '__main__'")
+        start = next(i for i, node in enumerate(main.body)
+                     if isinstance(node, ast.Assign)
+                     and isinstance(node.targets[0], ast.Name)
+                     and node.targets[0].id == "instant_sync_enabled")
+        block = ast.Module(body=main.body[start:start + 3], type_ignores=[])
+        namespace = {
+            "env_truthy": env_truthy,
+            "container": self.container,
+            "database_service": self.db,
+            "manager": MagicMock(),
+            "logger": self.startup_logger,
+            "abs_socket_manager": None,
+        }
+        exec(compile(block, str(path), "exec"), namespace)
+        return namespace["abs_socket_manager"]
+
+    def test_reader_only_credentials_start_listener_at_boot(self):
+        self.registry.get_clients.return_value = _bundle("reader-token")
+        with patch.object(ABSSocketManager, "_spawn_supervisor") as spawn:
+            manager = self._startup()
+        self.assertIsInstance(manager, ABSSocketManager)
+        spawn.assert_called_once_with(2, "http://abs.local", "reader-token")
+
+    def test_first_reader_key_added_after_boot_starts_listener(self):
+        self.registry.get_clients.return_value = _bundle(None, configured=False)
+        with patch.object(ABSSocketManager, "_spawn_supervisor") as spawn:
+            manager = self._startup()
+            self.assertIsInstance(manager, ABSSocketManager)
+            spawn.assert_not_called()
+            self.assertFalse(any("listeners started" in str(call.args[0])
+                                 for call in self.startup_logger.info.call_args_list))
+            self.registry.get_clients.return_value = _bundle("reader-token")
+            manager.refresh_user(2)
+        spawn.assert_called_once_with(2, "http://abs.local", "reader-token")
+
+    def test_disabled_instant_sync_switches_prevent_manager_start(self):
+        self.registry.get_clients.return_value = _bundle("reader-token")
+        for flag in ("INSTANT_SYNC_ENABLED", "ABS_SOCKET_ENABLED"):
+            with self.subTest(flag=flag), patch.dict(os.environ, {flag: "false"}):
+                with patch.object(ABSSocketManager, "_spawn_supervisor") as spawn:
+                    self.assertIsNone(self._startup())
+                spawn.assert_not_called()
+
+
 class TestABSSocketManagerStartDiagnostics(unittest.TestCase):
     """`start()` must not blame a missing token when one is configured."""
 
@@ -451,15 +536,16 @@ class TestABSSocketManagerStartDiagnostics(unittest.TestCase):
         self.assertIn("switched off for every configured scope", joined)
         self.assertNotIn("no configured ABS token found", joined)
 
-    def test_genuinely_missing_token_keeps_the_original_warning(self):
+    def test_genuinely_missing_token_is_informational(self):
         mgr = self._manager_with_no_targets()
         with patch.dict(os.environ, {"ABS_KEY": ""}):
-            with self.assertLogs("src.services.abs_socket_manager", level="WARNING") as logs:
+            with self.assertLogs("src.services.abs_socket_manager", level="INFO") as logs:
                 mgr.start()
         self.assertIn(
             "ABS Socket.IO: no configured ABS token found — no listeners started",
             "\n".join(logs.output),
         )
+        self.assertEqual([record.levelname for record in logs.records], ["INFO"])
 
 
 class TestABSSocketManagerCredentialRefresh(unittest.TestCase):

@@ -1,5 +1,7 @@
 """Dashboard series grouping and display-metadata resolution helpers, moved from web_server."""
 
+import hashlib
+import re
 from importlib import import_module
 
 _WEB_MODULE = None
@@ -99,9 +101,18 @@ def _series_preview_books(children: list, next_index: "int | None",
     return preview, total - len(window)
 
 
+def _series_dom_id(series_key: str) -> str:
+    """Build a deterministic, collision-free ASCII DOM id for a normalized series key."""
+    slug = re.sub(r"[^a-z0-9]+", "-", series_key).strip("-")
+    digest = hashlib.sha256(series_key.encode("utf-8")).hexdigest()[:10]
+    if "-" not in series_key and slug and slug == series_key.replace(" ", "-"):
+        return f"series-{slug}"
+    # A plain slug never holds "--", so hashed ids can't collide with one.
+    return f"series-{slug}--{digest}" if slug else f"series--{digest}"
+
+
 def _finalize_series_group(group: dict) -> None:
     """Compute aggregate display fields for a series group in-place."""
-    web = _web_server()
     from collections import Counter
     children = group["children"]
     children.sort(key=lambda c: (
@@ -186,7 +197,7 @@ def _finalize_series_group(group: dict) -> None:
         "added_at_unix": added_at_unix,
         "stack_cover_urls": [c.get("cover_url") for c in children[:3] if c.get("cover_url")],
         "section_bucket": "finished" if finished == total else "in_progress" if in_progress else "not_started",
-        "dom_id": "series-" + web.re.sub(r"[^a-z0-9]+", "-", group["series_key"]).strip("-"),
+        "dom_id": _series_dom_id(group["series_key"]),
     })
 
 

@@ -95,6 +95,9 @@ class ReadestClient:
     def _supabase_url(self) -> str:
         return self._r("READEST_SUPABASE_URL", "https://readest.supabase.co")
 
+    def _api_url(self) -> str:
+        return self._r("READEST_API_URL", _READEST_BASE_URL).rstrip("/")
+
     def _anon_key(self) -> str:
         return self._r("READEST_SUPABASE_ANON_KEY") or _DEFAULT_ANON_KEY
 
@@ -137,6 +140,17 @@ class ReadestClient:
         if persist:
             self._persist_tokens(data, identity=(email, password))
         return True
+
+    def api_reachable(self) -> bool:
+        """Whether a Readest sync API answers at the configured URL (unauthenticated, read-only)."""
+        try:
+            resp = requests.get(f"{self._api_url()}/sync", params={"type": "books", "since": "0"},
+                                timeout=_REQUEST_TIMEOUT)
+        except Exception:
+            logger.warning("Readest API check failed for %s", self._api_url(), exc_info=True)
+            return False
+        # A real sync endpoint refuses an unauthenticated read with a JSON error; a wrong URL is a 404 page.
+        return resp.status_code in (401, 403) and "json" in resp.headers.get("Content-Type", "")
 
     def _token_is_fresh(self) -> bool:
         if not self._access_token():
@@ -276,7 +290,7 @@ class ReadestClient:
         }
         try:
             resp = requests.get(
-                f"{_READEST_BASE_URL}/sync",
+                f"{self._api_url()}/sync",
                 params=params,
                 headers=self._auth_headers(),
                 timeout=_REQUEST_TIMEOUT,
@@ -304,7 +318,7 @@ class ReadestClient:
             return False
         try:
             resp = requests.post(
-                f"{_READEST_BASE_URL}/sync",
+                f"{self._api_url()}/sync",
                 json={"notes": notes, "books": [], "configs": []},
                 headers=self._auth_headers(),
                 timeout=_REQUEST_TIMEOUT,
@@ -335,7 +349,7 @@ class ReadestClient:
         }
         try:
             resp = requests.get(
-                f"{_READEST_BASE_URL}/sync",
+                f"{self._api_url()}/sync",
                 params=params,
                 headers=self._auth_headers(),
                 timeout=_REQUEST_TIMEOUT,
@@ -370,7 +384,7 @@ class ReadestClient:
             return False
         try:
             resp = requests.post(
-                f"{_READEST_BASE_URL}/sync",
+                f"{self._api_url()}/sync",
                 json={"books": records, "notes": [], "configs": []},
                 headers=self._auth_headers(),
                 timeout=_REQUEST_TIMEOUT,
@@ -418,7 +432,7 @@ class ReadestClient:
             return None
         try:
             resp = requests.post(
-                f"{_READEST_BASE_URL}/storage/upload",
+                f"{self._api_url()}/storage/upload",
                 json={"fileName": file_name, "fileSize": file_size, "bookHash": book_hash},
                 headers=self._auth_headers(),
                 timeout=_REQUEST_TIMEOUT,
@@ -507,7 +521,7 @@ class ReadestClient:
             return None
         try:
             resp = requests.get(
-                f"{_READEST_BASE_URL}/storage/list",
+                f"{self._api_url()}/storage/list",
                 params={"bookHash": book_hash},
                 headers=self._auth_headers(),
                 timeout=_REQUEST_TIMEOUT,
@@ -535,7 +549,7 @@ class ReadestClient:
         encoded_key = urllib.parse.quote(file_key, safe="")
         try:
             resp = requests.delete(
-                f"{_READEST_BASE_URL}/storage/delete?fileKey={encoded_key}",
+                f"{self._api_url()}/storage/delete?fileKey={encoded_key}",
                 headers=self._auth_headers(),
                 timeout=_REQUEST_TIMEOUT,
             )

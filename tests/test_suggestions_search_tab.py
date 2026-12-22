@@ -28,6 +28,9 @@ class SearchTabBase(unittest.TestCase):
         self.reg = self.svc.create_user("reg", "pw", role="user")
         self.mock_container = MockContainer()
         self.mock_container.mock_database_service = self.svc
+        self.mock_container.data_dir = lambda: Path(self.tmp)
+        self.mock_container.books_dir = lambda: Path(self.tmp)
+        self.mock_container.epub_cache_dir = lambda: Path(self.tmp)
 
         import src.db.migration_utils
         self._orig_init = src.db.migration_utils.initialize_database

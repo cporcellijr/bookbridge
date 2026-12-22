@@ -2,6 +2,8 @@
 
 from typing import Any
 
+from src.utils.config_loader import env_truthy
+
 
 _WEB_MODULE = None
 
@@ -122,7 +124,7 @@ def forge_search_audio():
                 web.logger.warning(f"⚠️ Forge audio Grimmory search failed: {e}", exc_info=True)
 
         _bo_client = getattr(clients, "bookorbit_client", None)
-        if _bo_client and _bo_client.is_configured():
+        if _bo_client and _bo_client.is_configured() and env_truthy("BOOKORBIT_AUDIO_ENABLED", "true"):
             try:
                 for book in _bo_client.search_audiobooks(query, fuzzy=True) or []:
                     book_id = str(book.get("id") or "").strip()

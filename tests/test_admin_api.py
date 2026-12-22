@@ -184,6 +184,14 @@ class TestAdminApi(unittest.TestCase):
                               json={"KOSYNC_ENABLED": True})
         self.assertEqual(r.status_code, 404)
 
+    def test_provisioning_cannot_change_reader_owned_reset_mode(self):
+        reader = self.db.create_user("reset-reader", "password", role="user")
+        self.db.set_user_credential(reader.id, "BOOKORBIT_RESET_MODE", "progress")
+        response = self.client.patch('/api/v1/admin/users/reset-reader/integrations',
+                                     headers=self._h(), json={"BOOKORBIT_RESET_MODE": "state"})
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(self.db.get_user_credential(reader.id, "BOOKORBIT_RESET_MODE"), "progress")
+
     def test_patch_integrations_validates_values_by_declared_type(self):
         self.client.put('/api/v1/admin/users/r@example.com', headers=self._h(), json={"password": "pw pw pw"})
         uid = self.db.get_user_by_username("r@example.com").id

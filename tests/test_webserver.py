@@ -641,6 +641,9 @@ class CleanFlaskIntegrationTest(unittest.TestCase):
         import src.web_server
         original_get_kosync = src.web_server.get_kosync_id_for_ebook
         src.web_server.get_kosync_id_for_ebook = Mock(return_value='test-kosync-id')
+        shelf = patch.dict(os.environ, {"BOOKLORE_SHELF_NAME": "Synced"})
+        shelf.start()
+        self.addCleanup(shelf.stop)
 
         try:
             # Configure mocks
@@ -692,7 +695,7 @@ class CleanFlaskIntegrationTest(unittest.TestCase):
             self.assertIsNone(saved_book.transcript_file)
 
             self.mock_abs_client.add_to_collection.assert_called_once_with('test-audiobook-123', 'Synced with KOReader')
-            self.mock_booklore_client.add_to_shelf.assert_called_once_with('test-book.epub', 'Kobo')
+            self.mock_booklore_client.add_to_shelf.assert_called_once_with('test-book.epub', 'Synced')
             self.mock_storyteller_client.add_to_collection.assert_not_called()
 
             print("[OK] Match endpoint test passed with clean DI")
@@ -2202,7 +2205,8 @@ class CleanFlaskIntegrationTest(unittest.TestCase):
         # (user_id None / global clients here since auth is disabled in tests).
         from unittest.mock import ANY
         self.mock_manager.clear_progress.assert_called_once_with(
-            'clear-test-book', user_id=None, sync_clients=ANY)
+            'clear-test-book', user_id=None, sync_clients=ANY, confirmed_bookorbit_mode='progress',
+            personal_clients_available=False)
 
         print("[OK] Clear progress endpoint test passed with clean DI")
 

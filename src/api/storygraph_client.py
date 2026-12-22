@@ -10,6 +10,7 @@ from bs4 import BeautifulSoup
 
 from src.utils.string_utils import author_match_floor, calculate_similarity, clean_book_title, same_volume
 from src.utils.user_config import resolve_setting
+from src.utils.tracker_match_misses import mark_lookup_failed
 
 _AUDIO_FORMAT_MAP = (
     ("digital audiobook", "Digital Audiobook"),
@@ -351,9 +352,15 @@ class StorygraphClient:
 
         resp = self._request(f"/browse?search_term={requests.utils.quote(query)}")
         if not resp or resp.status_code != 200:
+            mark_lookup_failed()
             return []
 
         soup = BeautifulSoup(resp.text, "html.parser")
+        response_url = getattr(resp, "url", None)
+        if ((isinstance(response_url, str) and urlparse(response_url).path.rstrip("/") == "/users/sign_in")
+                or soup.select_one('form[action*="/users/sign_in"] input[type="password"]')):
+            mark_lookup_failed()
+            return []
         results = []
         seen_ids = set()
 

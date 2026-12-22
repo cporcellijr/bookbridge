@@ -20,6 +20,8 @@ BookBridge relays highlights and notes through Readest's cloud sync, and can upl
 
 **Upload: max books per run** caps each upload sweep so a first run cannot fill an account; 0 pauses uploads.
 
+For a self-hosted Readest server, set **Readest API URL** to its web address followed by `/api`. Configure its Supabase URL and anon key for sign-in as needed. Save Settings and use **Test connection** to check that the configured API answers. The public Readest API (`https://web.readest.com/api`) is the default.
+
 ## 2. Add your login (each reader)
 
 **Account → My Integrations → Readest**

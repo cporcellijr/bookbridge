@@ -9,6 +9,8 @@ from src.api.fable_client import FableClient
 from src.db.models import Book, FableDetails, State
 from src.services.llm_matching import craft_search_terms, judge_best_candidate, tracker_match_enabled
 from src.sync_clients.sync_client_interface import ServiceState, SyncClient, SyncResult, UpdateProgressRequest
+from src.utils.tracker_match_misses import (fingerprint, lookup_failed as request_failed, mark_lookup_failed,
+                                           miss_active, record_miss, track_lookup_failures)
 from src.utils.ebook_utils import resolve_ebook_identifiers
 from src.utils.string_utils import author_match_floor, calculate_similarity, clean_book_title, same_volume
 
@@ -36,7 +38,7 @@ class FableSyncClient(SyncClient):
         self.booklore_client = booklore_client
         self.bookorbit_client = bookorbit_client
         self.kavita_client = kavita_client
-        self._match_misses: dict[str, float] = {}
+        self._match_misses: dict[str, tuple[str, float]] = {}
         self._match_misses_lock = threading.Lock()
 
     def is_configured(self) -> bool:
@@ -105,8 +107,10 @@ class FableSyncClient(SyncClient):
             library = self.fable_client.library()
         except Exception as exc:
             logger.warning("Fable: could not read your lists for matching: %s", exc, exc_info=True)
+            mark_lookup_failed()
             return None
         if not isinstance(library, list):
+            mark_lookup_failed()
             return None
         if isbn:
             for book in library:
@@ -139,19 +143,26 @@ class FableSyncClient(SyncClient):
                 return looked_up
         return best
 
-    def _match_miss_active(self, abs_id: str) -> bool:
+    def _match_miss_active(self, book: Book) -> bool:
         with self._match_misses_lock:
-            retry_after = self._match_misses.get(abs_id)
-            if retry_after is None:
+            miss = self._match_misses.get(book.abs_id)
+            if miss is None:
                 return False
-            if time.monotonic() >= retry_after:
-                del self._match_misses[abs_id]
+            identity, retry_after = miss
+            if identity != fingerprint(book) or time.monotonic() >= retry_after:
+                del self._match_misses[book.abs_id]
                 return False
             return True
 
-    def _record_match_miss(self, abs_id: str, label: str) -> None:
+    def _record_match_miss(self, book: Book, label: str) -> None:
+        failed = request_failed()
+        delay = 15 * 60 if failed else _MATCH_MISS_RETRY_SECONDS
         with self._match_misses_lock:
-            self._match_misses[abs_id] = time.monotonic() + _MATCH_MISS_RETRY_SECONDS
+            self._match_misses[book.abs_id] = (fingerprint(book), time.monotonic() + delay)
+        if failed:
+            logger.info("Fable: lookup failed while matching '%s'; next automatch attempt in %d min", label, delay // 60)
+            return
+        record_miss(self.database_service, "fable", book)
         logger.info("Fable: no match for '%s'; next automatch attempt in %dh",
                     label, _MATCH_MISS_RETRY_SECONDS // 3600)
 
@@ -159,18 +170,21 @@ class FableSyncClient(SyncClient):
         with self._match_misses_lock:
             self._match_misses.pop(abs_id, None)
 
+    @track_lookup_failures
     def _automatch(self, book: Book) -> FableDetails | None:
         if not self.database_service or not self.is_configured():
             return None
         existing = self.database_service.get_fable_details(book.abs_id)
         if existing:
             return existing
-        if self._match_miss_active(book.abs_id):
+        if miss_active(self.database_service, "fable", book):
+            return None
+        if self._match_miss_active(book):
             logger.debug("Fable: automatch for '%s' skipped after a recent miss", book.abs_id)
             return None
         title, author, isbn, asin = self._match_metadata(book)
         if not title:
-            self._record_match_miss(book.abs_id, book.abs_title or book.abs_id)
+            self._record_match_miss(book, book.abs_title or book.abs_id)
             return None
         match = None
         matched_by = None
@@ -181,16 +195,25 @@ class FableSyncClient(SyncClient):
             matched_by = "your_list"
         for strategy, query in (("isbn", isbn), ("asin", asin)) if not match else ():
             if query:
-                match = self._pick(self.fable_client.search_books(query), title, author)
+                results = self.fable_client.search_books(query)
+                if results is None:
+                    mark_lookup_failed()
+                match = self._pick(results, title, author)
                 if match:
                     matched_by = strategy
                     break
         if not match and not use_llm:
-            match = self._pick(self.fable_client.search_books(f"{title} {author}"), title, author, 0.65)
+            results = self.fable_client.search_books(f"{title} {author}")
+            if results is None:
+                mark_lookup_failed()
+            match = self._pick(results, title, author, 0.65)
             matched_by = "title_author" if match else None
         if not match and use_llm:
             craft_title, craft_author = craft_search_terms(self.ollama_client, title, author)
             candidates = self.fable_client.search_books(craft_title)
+            if candidates is None:
+                mark_lookup_failed()
+                candidates = []
             confidence = float(os.environ.get("OLLAMA_JUDGE_CONFIDENCE_MIN", 85))
             index = judge_best_candidate(self.ollama_client, craft_title, craft_author,
                                          candidates, confidence, isbn=isbn or asin or "")
@@ -198,7 +221,7 @@ class FableSyncClient(SyncClient):
                 match = candidates[index]
                 matched_by = "title_author_llm"
         if not match or not match.get("book_id"):
-            self._record_match_miss(book.abs_id, title)
+            self._record_match_miss(book, title)
             return None
         book_id = str(match["book_id"])
         full = self.fable_client.get_book(book_id) or match

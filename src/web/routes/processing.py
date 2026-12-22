@@ -3,6 +3,7 @@
 from typing import Any
 
 from src.services.job_queue_view import order_acquisition_jobs
+from src.web.background_tasks import match_batch_summary
 
 
 _WEB_MODULE = None
@@ -112,7 +113,7 @@ def job_queue_page():
     }
     if web.request.args.get("acquisition_fragment") == "1":
         return web.render_template("_acquisition_jobs_panel.html", **panel_context)
-    return web.render_template(web.ui_template('job_queue.html'), queue_view=snapshot, **panel_context)
+    return web.render_template(web.ui_template('job_queue.html'), queue_view=snapshot, discover_process_summary=match_batch_summary(user_id), **panel_context)
 
 
 def job_queue_reorder():

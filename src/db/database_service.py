@@ -5,7 +5,9 @@ Direct model-based interface without dictionary conversions.
 
 import json
 import logging
+import sys
 import threading
+import time
 from pathlib import Path
 from typing import Callable, List
 from contextlib import contextmanager
@@ -30,6 +32,8 @@ from .models import (
 
 logger = logging.getLogger(__name__)
 
+SLOW_SESSION_SECONDS = 5.0
+
 from .repositories.tracker_details import TrackerDetailsMixin
 from .repositories.booklore import BookloreMixin
 from .repositories.embeddings import EmbeddingsMixin
@@ -50,6 +54,7 @@ from .repositories.koreader_stats import KOReaderStatsMixin
 from .repositories.reading_sessions import ReadingSessionsMixin
 from .repositories.annotations import AnnotationsMixin
 from .repositories.audio_bookmarks import AudioBookmarksMixin
+from .repositories.audio_autolink import AudioAutolinkMixin
 from .repositories.advanced_queries import AdvancedQueriesMixin
 from .repositories.acquisition import AcquisitionMixin
 from .repositories.state import StateMixin
@@ -78,6 +83,7 @@ class DatabaseService(
     ReadingSessionsMixin,
     AnnotationsMixin,
     AudioBookmarksMixin,
+    AudioAutolinkMixin,
     AdvancedQueriesMixin,
     AcquisitionMixin,
     StateMixin,
@@ -214,9 +220,12 @@ class DatabaseService(
     @contextmanager
     def get_session(self):
         """Context manager for database sessions with automatic commit/rollback."""
+        started = time.monotonic()
+        commit_started = None
         session = self.db_manager.get_session()
         try:
             yield session
+            commit_started = time.monotonic()
             session.commit()
             written = session.info.pop("progress_written", None)
             if written:
@@ -227,6 +236,15 @@ class DatabaseService(
             raise
         finally:
             session.close()
+            ended = time.monotonic()
+            if ended - started >= SLOW_SESSION_SECONDS:
+                # Frame 1 is contextlib's __exit__, frame 2 the function holding the session.
+                logger.info(
+                    "🐢 Slow database session: %.1fs in %s (commit %.1fs, thread %s)",
+                    ended - started, sys._getframe(2).f_code.co_name,
+                    ended - commit_started if commit_started is not None else 0.0,
+                    threading.current_thread().name,
+                )
 
     @classmethod
     def _note_progress_written(cls, abs_ids) -> None:

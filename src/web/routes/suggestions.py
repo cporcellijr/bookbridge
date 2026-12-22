@@ -3,6 +3,8 @@
 from typing import Any
 
 from src.services.ebook_discovery import PairedEbooks
+from src.web.background_tasks import match_batch_summary
+from src.web.match_queue_store import _drain_rejected_match
 
 _WEB_MODULE = None
 
@@ -346,14 +348,13 @@ def suggestions_page():
             web.flash(f"Forging {len(_queue_items)} edition(s) in the background…", "info")
             return web.redirect(web.url_for('index'))
 
-        elif action == 'process_queue':
-            _queue_items = web._match_queue_drain()
+        elif action in ('process_queue', 'retry_rejected_match'):
+            _queue_items = (web._match_queue_drain() if action == 'process_queue'
+                            else _drain_rejected_match(web.request.form.get('queue_key', '')))
             web._apply_queue_readalong_request(_queue_items)
             web._spawn_user_background(web._process_batch_queue, _queue_items, label="batch-match-process")
             if web.ui_template('suggestions.html') == 'next/suggestions.html':
-                # Ebook-only and audio-only items become Library books directly; the rest go through Processing.
-                added = sum(1 for item in _queue_items if not item.get('audio_source') or item.get('audio_only'))
-                web.session['discover_process_summary'] = {'added': added, 'sent': len(_queue_items) - added}
+                web.session['discover_process_submitted'] = len(_queue_items)
                 return web.redirect(web.url_for('suggestions'))
             web.flash(f"Processing {len(_queue_items)} book(s) in the background…", "info")
             return web.redirect(web.url_for('index'))
@@ -536,8 +537,8 @@ def suggestions_page():
     scan_results = [filtered for item in scan_results if (filtered := paired_ebooks.filter_suggestion(item))]
     return web.render_template(
         template_name,
-        discover_process_summary=(web.session.pop('discover_process_summary', None)
-                                  if template_name == 'next/suggestions.html' else None),
+        discover_process_summary=match_batch_summary(user_id),
+        discover_process_submitted=web.session.pop('discover_process_submitted', None),
         suggestions=web._sanitize_cover_urls(scan_results),
         queue=web._sanitize_cover_urls(web._load_match_queue()),
         scan_has_run=bool(suggestions_state.get('scan_has_run', False)),

@@ -362,6 +362,294 @@ class TestMultiUserAuth(unittest.TestCase):
         self.assertEqual(self.svc.get_user_credential(alice.id, 'KOSYNC_USER'), 'alice-ko')
         self.mock_container.mock_user_client_registry.invalidate.assert_called_with(alice.id)
 
+    def test_bookorbit_reset_preference_is_reader_owned_across_interfaces(self):
+        from lxml import html
+
+        alice = self.svc.create_user("alice-reset", "pw", role="user")
+        bob = self.svc.create_user("bob-reset", "pw", role="user")
+        admin = self.svc.get_user_by_username("admin")
+        key = "BOOKORBIT_RESET_MODE"
+        self.svc.set_user_credential(admin.id, key, "state")
+        self.svc.set_user_credentials(alice.id, {
+            "BOOKORBIT_ENABLED": "true", "BOOKORBIT_API_KEY": "alice-token",
+            "BOOKORBIT_USER": "alice-orbit", "KOREADER_STATUS_SYNC_ENABLED": "false",
+        })
+        self.client.post('/login', data={'username': alice.username, 'password': 'pw'})
+
+        def selected():
+            page = self.client.get('/account/integrations')
+            self.assertEqual(page.status_code, 200)
+            return html.fromstring(page.data).xpath(
+                '//select[@name="BOOKORBIT_RESET_MODE"]/option[@selected]/@value')
+
+        with patch.dict(os.environ, {"BOOKORBIT_RESET_MODE": "state", "BOOKORBIT_ENABLED": "true"}):
+            self.assertEqual(selected(), ["progress"])
+            before = self.svc.get_user_credentials(alice.id)
+            self.assertEqual(self.client.post('/account/integrations', data={key: "state"}).status_code, 200)
+            self.assertEqual(self.svc.get_user_credentials(alice.id), dict(before, **{key: "state"}))
+            for mode, new_choice in (("classic", "progress"), ("new", "state")):
+                self.svc.set_user_credential(alice.id, "UI_MODE", mode)
+                page = html.fromstring(self.client.get('/account/integrations').data)
+                form = page.xpath('//form[.//select[@name="BOOKORBIT_RESET_MODE"]]')[0]
+                form.fields[key] = new_choice
+                from werkzeug.datastructures import MultiDict
+                response = self.client.post('/account/integrations', data=MultiDict(form.form_values()))
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(selected(), [new_choice])
+                for existing_key, value in before.items():
+                    if existing_key != "UI_MODE":
+                        self.assertEqual(self.svc.get_user_credential(alice.id, existing_key), value)
+            # Older or hidden forms that omit this field cannot erase it.
+            self.client.post('/account/integrations', data={"BOOKORBIT_USER": "alice-new"})
+            self.assertEqual(self.svc.get_user_credential(alice.id, key), "state")
+            self.assertEqual(self.svc.get_user_credential(alice.id, "BOOKORBIT_API_KEY"), "alice-token")
+            self.client.post('/logout')
+            self.client.post('/login', data={'username': bob.username, 'password': 'pw'})
+            self.assertEqual(selected(), ["progress"])
+            self.client.post('/account/integrations', data={key: "invalid"})
+            self.assertEqual(selected(), ["progress"])
+            self.assertEqual(self.svc.get_user_credential(alice.id, key), "state")
+            self.client.post('/logout')
+            self._login()
+            self.assertNotIn(b'name="BOOKORBIT_RESET_MODE"', self.client.get(self._ipath(bob.id)).data)
+            self.assertEqual(self.client.post(self._ipath(bob.id), data={key: "state"}).status_code, 400)
+            self.assertEqual(self.svc.get_user_credential(bob.id, key), "progress")
+
+    def test_bookorbit_reset_route_rechecks_preference_and_reports_failure(self):
+        from src.sync_manager import SyncManager
+        from src.sync_clients.sync_client_interface import SyncResult
+
+        alice = self.svc.create_user("alice-reset", "pw", role="user")
+        bob = self.svc.create_user("bob-reset", "pw", role="user")
+        self.svc.save_book(Book(abs_id="shared-reset", abs_title="Shared", ebook_filename="s.epub",
+                                ebook_source="BookOrbit", status="active", user_id=alice.id))
+        self.svc.link_user_book(bob.id, "shared-reset")
+        clients = {}
+        for reader, entry in ((alice, 123), (bob, 456)):
+            client = MagicMock()
+            client.is_configured.return_value = True
+            client.get_supported_sync_types.return_value = {"audiobook", "ebook"}
+            client.supports_book.return_value = True
+            client.resolve_bookorbit_book_id.return_value = entry
+            client.update_progress.return_value = SyncResult(success=True, location=0.0)
+            client.client.reset_reading_state.return_value = False
+            clients[reader.id] = client
+        self.mock_container.mock_user_client_registry.get_clients.side_effect = (
+            lambda uid: SimpleNamespace(sync_clients={"BookOrbit": clients[uid]}))
+        manager = SyncManager(
+            abs_client=MagicMock(), booklore_client=MagicMock(), transcriber=MagicMock(),
+            ebook_parser=MagicMock(), database_service=self.svc, sync_clients={},
+            data_dir=Path(self.tmp), books_dir=Path(self.tmp) / "books")
+        self.mock_container.mock_sync_manager.clear_progress.side_effect = manager.clear_progress
+        self.mock_container.mock_sync_manager.bookorbit_reset_applies.side_effect = manager.bookorbit_reset_applies
+        self.client.post('/login', data={'username': alice.username, 'password': 'pw'})
+        preview = '/api/books/shared-reset/reset-preview'
+        reset = '/clear-progress/shared-reset'
+        key = "BOOKORBIT_RESET_MODE"
+        alice_client, bob_client = clients[alice.id], clients[bob.id]
+        response = self.client.get(preview)
+        self.assertEqual(response.get_json(), {"mode": "progress", "bookorbit_linked": True})
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
+        alice_client.update_progress.assert_not_called()
+
+        # A changed setting or a forged confirmation cannot cause any writes.
+        self.svc.set_user_credential(alice.id, key, "state")
+        self.assertEqual(self.client.post(reset, data={"confirmed_bookorbit_mode": "progress"}).status_code, 302)
+        self.assertEqual(self.client.post(reset).status_code, 302)
+        self.svc.set_user_credential(alice.id, key, "progress")
+        self.assertEqual(self.client.post(reset, data={"confirmed_bookorbit_mode": "state"}).status_code, 302)
+        alice_client.update_progress.assert_not_called()
+        alice_client.client.reset_reading_state.assert_not_called()
+
+        self.svc.set_user_credential(alice.id, key, "state")
+        self.assertEqual(self.client.get(preview).get_json(), {"mode": "state", "bookorbit_linked": True})
+        self.assertEqual(self.client.post(reset, data={"confirmed_bookorbit_mode": "state"}).status_code, 302)
+        alice_client.update_progress.assert_called_once()
+        alice_client.client.reset_reading_state.assert_called_once_with("123")
+        with self.client.session_transaction() as sess:
+            self.assertTrue(any("reading history may remain" in message
+                                for _, message in sess.get("_flashes", [])))
+        self.client.post('/logout')
+        self.client.post('/login', data={'username': bob.username, 'password': 'pw'})
+        self.assertEqual(self.client.get(preview).get_json(), {"mode": "progress", "bookorbit_linked": True})
+        # An arbitrary reset-mode request field is not an override.
+        self.assertEqual(self.client.post(reset, data={"BOOKORBIT_RESET_MODE": "state",
+                                                     "confirmed_bookorbit_mode": "progress"}).status_code, 302)
+        bob_client.update_progress.assert_called_once()
+        bob_client.client.reset_reading_state.assert_not_called()
+
+        # A linked but disabled BookOrbit must be reported, not silently
+        # treated as a successful native reset.
+        self.svc.set_user_credential(bob.id, key, "state")
+        self.svc.set_user_bookorbit_link(bob.id, "shared-reset", ebook_id="456")
+        bob_client.is_configured.return_value = False
+        other_client = MagicMock()
+        other_client.is_configured.return_value = True
+        other_client.get_supported_sync_types.return_value = {"audiobook", "ebook"}
+        other_client.supports_book.return_value = True
+        other_client.update_progress.return_value = SyncResult(success=True, location=0.0)
+        self.mock_container.mock_user_client_registry.get_clients.side_effect = (
+            lambda uid: SimpleNamespace(sync_clients={
+                "BookOrbit": clients[uid], "KoSync": other_client}))
+        self.assertEqual(self.client.post(reset, data={"confirmed_bookorbit_mode": "state"}).status_code, 302)
+        bob_client.update_progress.assert_called_once()
+        bob_client.client.reset_reading_state.assert_not_called()
+        other_client.update_progress.assert_called_once()
+        with self.client.session_transaction() as sess:
+            self.assertTrue(any("BookOrbit was skipped" in message
+                                for _, message in sess.get("_flashes", [])))
+
+    def _assert_shared_bookorbit_reset_is_reader_scoped(self, audio: bool) -> None:
+        from src.sync_manager import SyncManager
+        from src.sync_clients.bookorbit_audio_sync_client import BookOrbitAudioSyncClient
+        from src.sync_clients.bookorbit_sync_client import BookOrbitSyncClient
+        from src.sync_clients.sync_client_interface import SyncResult
+
+        owner = self.svc.create_user("linked-reader", "pw", role="user")
+        reader = self.svc.create_user("unlinked-reader", "pw", role="user")
+        book_id = "shared-bookorbit"
+        entry_id = "123"
+        if audio:
+            fields = dict(audio_source="BookOrbit", audio_source_id=entry_id,
+                          sync_mode="audiobook_only")
+            link = {"audio_id": entry_id}
+            resolver = self.svc.resolve_bookorbit_audio_id
+            client_type = BookOrbitAudioSyncClient
+            client_name = "BookOrbitAudio"
+        else:
+            fields = dict(ebook_source="BookOrbit", ebook_source_id=entry_id,
+                          ebook_filename="shared.epub", sync_mode="ebook_only")
+            link = {"ebook_id": entry_id}
+            resolver = self.svc.resolve_bookorbit_ebook_id
+            client_type = BookOrbitSyncClient
+            client_name = "BookOrbit"
+        self.svc.save_book(Book(abs_id=book_id, abs_title="Shared", user_id=owner.id, **fields))
+        self.svc.link_user_book(reader.id, book_id)
+        self.svc.set_user_bookorbit_link(owner.id, book_id, **link)
+        book = self.svc.get_book(book_id)
+        self.assertEqual(resolver(owner.id, book), entry_id)
+        self.assertIsNone(resolver(reader.id, book))
+
+        bundles = {}
+        for user in (owner, reader):
+            api = MagicMock()
+            api.is_configured.return_value = user.id == reader.id
+            bookorbit = client_type(api, MagicMock(), database_service=self.svc, user_id=user.id)
+            kosync = MagicMock()
+            kosync.is_configured.return_value = True
+            kosync.supports_book.return_value = True
+            kosync.get_supported_sync_types.return_value = {"audiobook", "ebook"}
+            kosync.update_progress.return_value = SyncResult(success=True, location=0.0)
+            bundles[user.id] = {client_name: bookorbit, "KoSync": kosync}
+        self.mock_container.mock_user_client_registry.get_clients.side_effect = (
+            lambda uid: SimpleNamespace(sync_clients=bundles[uid]))
+        manager = SyncManager(
+            abs_client=MagicMock(), booklore_client=MagicMock(), transcriber=MagicMock(),
+            ebook_parser=MagicMock(), database_service=self.svc, sync_clients={},
+            data_dir=Path(self.tmp), books_dir=Path(self.tmp) / "books")
+        self.mock_container.mock_sync_manager.clear_progress.side_effect = manager.clear_progress
+        key = "BOOKORBIT_RESET_MODE"
+        reset = f"/clear-progress/{book_id}"
+        self.client.post('/login', data={'username': reader.username, 'password': 'pw'})
+        reader_client = bundles[reader.id][client_name]
+        self.assertFalse(reader_client.supports_book(book))
+        for saved, confirmed in (("state", "progress"), ("progress", "state"),
+                                 ("state", "state"), ("progress", "progress")):
+            with self.subTest(saved=saved, confirmed=confirmed):
+                self.svc.set_user_credential(reader.id, key, saved)
+                kosync = bundles[reader.id]["KoSync"]
+                kosync.update_progress.reset_mock()
+                with self.client.session_transaction() as sess:
+                    sess.pop("_flashes", None)
+                self.assertEqual(self.client.post(
+                    reset, data={"confirmed_bookorbit_mode": confirmed}).status_code, 302)
+                with self.client.session_transaction() as sess:
+                    self.assertFalse(sess.get("_flashes"), sess.get("_flashes"))
+                kosync.update_progress.assert_called_once()
+                self.assertEqual(kosync.update_progress.call_args.args[1].locator_result.percentage, 0.0)
+                reader_client.client.reset_reading_state.assert_not_called()
+                bundles[owner.id]["KoSync"].update_progress.assert_not_called()
+                bundles[owner.id][client_name].client.reset_reading_state.assert_not_called()
+
+        # The actual linked reader still receives the skipped-state warning,
+        # and their KoSync reset succeeds, with BookOrbit disabled.
+        self.client.post('/logout')
+        self.client.post('/login', data={'username': owner.username, 'password': 'pw'})
+        self.svc.set_user_credential(owner.id, key, "state")
+        owner_client = bundles[owner.id][client_name]
+        self.assertTrue(owner_client.supports_book(book))
+        self.assertFalse(owner_client.is_configured())
+        owner_kosync = bundles[owner.id]["KoSync"]
+        with self.client.session_transaction() as sess:
+            sess.pop("_flashes", None)
+        self.assertEqual(self.client.post(
+            reset, data={"confirmed_bookorbit_mode": "progress"}).status_code, 302)
+        owner_kosync.update_progress.assert_not_called()
+        with self.client.session_transaction() as sess:
+            self.assertTrue(any("reset preference changed" in message
+                                for _, message in sess.pop("_flashes", [])))
+        self.assertEqual(self.client.post(
+            reset, data={"confirmed_bookorbit_mode": "state"}).status_code, 302)
+        owner_kosync.update_progress.assert_called_once()
+        owner_client.client.reset_reading_state.assert_not_called()
+        with self.client.session_transaction() as sess:
+            self.assertTrue(any("BookOrbit was skipped" in message
+                                for _, message in sess.get("_flashes", [])))
+
+    def test_shared_bookorbit_ebook_reset_is_reader_scoped(self):
+        self._assert_shared_bookorbit_reset_is_reader_scoped(audio=False)
+
+    def test_shared_bookorbit_audiobook_reset_is_reader_scoped(self):
+        self._assert_shared_bookorbit_reset_is_reader_scoped(audio=True)
+
+    def test_bookorbit_clear_state_refuses_global_client_fallback(self):
+        admin = self.svc.get_user_by_username('admin')
+        self.svc.save_book(Book(abs_id='admin-reset', abs_title='Admin Book',
+                                ebook_source='BookOrbit', status='active', user_id=admin.id))
+        self.svc.set_user_credential(admin.id, 'BOOKORBIT_RESET_MODE', 'state')
+        self._login()
+        self.mock_container.mock_user_client_registry.get_clients.side_effect = RuntimeError('unavailable')
+        from src.sync_manager import SyncManager
+        from src.sync_clients.sync_client_interface import SyncResult
+        client = MagicMock()
+        client.is_configured.return_value = True
+        client.get_supported_sync_types.return_value = {"audiobook", "ebook"}
+        client.supports_book.return_value = True
+        client.update_progress.return_value = SyncResult(success=True, location=0.0)
+        self.mock_container.sync_clients = MagicMock(return_value={"BookOrbit": client})
+        manager = SyncManager(
+            abs_client=MagicMock(), booklore_client=MagicMock(), transcriber=MagicMock(),
+            ebook_parser=MagicMock(), database_service=self.svc, sync_clients={},
+            data_dir=Path(self.tmp), books_dir=Path(self.tmp) / "books")
+        self.mock_container.mock_sync_manager.clear_progress.side_effect = manager.clear_progress
+        with patch.object(self.svc, 'delete_states_for_book') as delete:
+            response = self.client.post('/clear-progress/admin-reset',
+                                        data={'confirmed_bookorbit_mode': 'state'})
+            self.assertEqual(response.status_code, 302)
+            delete.assert_not_called()
+        client.update_progress.assert_not_called()
+        client.client.reset_reading_state.assert_not_called()
+        with self.client.session_transaction() as sess:
+            self.assertTrue(any('No reset was performed' in message
+                                for _, message in sess.get('_flashes', [])))
+
+        # The same fallback must not block an unrelated Kavita reset.
+        self.svc.save_book(Book(abs_id='kavita-reset', abs_title='Kavita Book',
+                                ebook_source='Kavita', sync_mode='ebook_only',
+                                status='active', user_id=admin.id))
+        client.supports_book.return_value = False
+        kavita = MagicMock()
+        kavita.is_configured.return_value = True
+        kavita.get_supported_sync_types.return_value = {"ebook"}
+        kavita.supports_book.return_value = True
+        kavita.update_progress.return_value = SyncResult(success=True, location=0.0)
+        self.mock_container.sync_clients.return_value = {"BookOrbit": client, "Kavita": kavita}
+        response = self.client.post('/clear-progress/kavita-reset',
+                                    data={'confirmed_bookorbit_mode': 'state'})
+        self.assertEqual(response.status_code, 302)
+        kavita.update_progress.assert_called_once()
+        client.client.reset_reading_state.assert_not_called()
+
     def test_library_filter_form_rejects_invalid_ids_without_saving_any_field(self):
         alice = self.svc.create_user("alice-library-filter", "pw", role="user")
         self.svc.set_user_credential(alice.id, "BOOKORBIT_LIBRARY_ID", "3")
@@ -1475,6 +1763,63 @@ class TestMultiUserAuth(unittest.TestCase):
         self._login()
         self.assertEqual(self.client.get('/settings', follow_redirects=False).status_code, 200)
 
+    def test_mapping_maintenance_is_admin_only_and_claim_is_personal(self):
+        from src.db.models import BookAlignment
+        admin = self.svc.get_user_by_username("admin")
+        reader = self.svc.create_user("reader", "pw", role="user")
+        other = self.svc.create_user("other", "pw", role="user")
+        self.svc.save_book(Book(abs_id="shared-maintenance", abs_title="Other Reader Book",
+                                ebook_filename="book.epub", ebook_source="Grimmory", user_id=reader.id))
+        self.svc.save_state(State("shared-maintenance", "kosync", percentage=0.731234, user_id=reader.id))
+        with self.svc.get_session() as db:
+            db.add(BookAlignment("shared-maintenance", '[{"char": 3, "time": 5}]'))
+        self.client.post("/login", data={"username": "reader", "password": "pw"})
+        self.assertEqual(self.client.get("/admin/mappings").status_code, 403)
+        for action in ("claim", "check", "delete"):
+            self.assertEqual(self.client.post("/admin/mappings/shared-maintenance", data={"action": action}).status_code, 403)
+        self.client.post("/logout")
+        self.client.post("/login", data={"username": "other", "password": "pw"})
+        self.assertEqual(self.client.get("/book/shared-maintenance/relink-ebook").status_code, 403)
+        self.client.post("/logout")
+        self._login()
+        page = self.client.get("/admin/mappings")
+        self.assertEqual(page.status_code, 200)
+        self.assertIn(b"Other Reader Book", page.data)
+        self.assertIn(b"Re-link Ebook", page.data)
+        self.assertNotIn(b"0.731234", page.data)
+        self.assertNotIn(b"Other Reader Book", self.client.get("/admin/mappings?filter=orphans").data)
+        self.assertEqual(self.client.post("/admin/mappings/shared-maintenance", data={"action": "claim"}).status_code, 302)
+        self.assertEqual(set(self.svc.get_book_user_ids("shared-maintenance")), {admin.id, reader.id})
+        self.assertNotIn(other.id, self.svc.get_book_user_ids("shared-maintenance"))
+        self.assertTrue(self.svc.has_alignment("shared-maintenance"))
+        self.assertAlmostEqual(self.svc.get_state("shared-maintenance", "kosync", user_id=reader.id).percentage, .731234)
+
+    def test_mapping_maintenance_orphans_and_explicit_catalog_delete(self):
+        from src.web.mapping_maintenance import mapping_revision
+        self.mock_container.mock_sync_manager.epub_cache_dir = Path(self.tmp)
+        self.mock_container.epub_cache_dir = lambda: Path(self.tmp)
+        admin = self.svc.get_user_by_username("admin")
+        reader = self.svc.create_user("reader", "pw", role="user")
+        self.svc.save_book(Book(abs_id="shared-catalog", abs_title="Shared Catalog",
+                                ebook_filename="book.epub", user_id=reader.id))
+        self.svc.link_user_book(admin.id, "shared-catalog")
+        self.svc.save_book(Book(abs_id="orphan-catalog", abs_title="Unclaimed Catalog", user_id=reader.id))
+        self.svc.unlink_user_book(reader.id, "orphan-catalog")
+        self._login()
+        page = self.client.get("/admin/mappings?filter=orphans")
+        self.assertIn(b"Unclaimed Catalog", page.data)
+        self.assertNotIn(b"Shared Catalog", page.data)
+        revision = mapping_revision(self.svc.get_book("shared-catalog"), [admin.id, reader.id])
+        self.assertEqual(self.client.post("/admin/mappings/shared-catalog", data={"action": "delete"}).status_code, 409)
+        self.assertIsNotNone(self.svc.get_book("shared-catalog"))
+        self.client.post("/delete/shared-catalog")
+        self.assertEqual(self.svc.get_book_user_ids("shared-catalog"), [reader.id])
+        self.assertEqual(self.client.post("/admin/mappings/shared-catalog", data={"action": "delete", "confirm": "delete", "revision": revision}).status_code, 409)
+        revision = mapping_revision(self.svc.get_book("shared-catalog"), [reader.id])
+        self.assertEqual(self.client.post("/admin/mappings/shared-catalog", data={"action": "delete", "confirm": "delete", "revision": revision}).status_code, 302)
+        self.assertIsNone(self.svc.get_book("shared-catalog"))
+        self.assertEqual(self.svc.get_book_user_ids("shared-catalog"), [])
+
     def test_admin_reset_password(self):
         self.mock_container.user_client_registry = MagicMock(return_value=MagicMock())
         u = self.svc.create_user("reg2", "old", role="user")
@@ -1532,6 +1877,7 @@ class TestMultiUserAuth(unittest.TestCase):
 
         self.assertEqual(self.client.post('/delete/admin-book', follow_redirects=False).status_code, 403)
         self.assertEqual(self.client.post('/clear-progress/admin-book', follow_redirects=False).status_code, 403)
+        self.assertEqual(self.client.get('/api/books/admin-book/reset-preview').status_code, 403)
         self.assertEqual(self.client.post('/api/mark-complete/admin-book', json={}).status_code, 403)
         # The admin's book is untouched.
         self.assertIsNotNone(self.svc.get_book("admin-book"))

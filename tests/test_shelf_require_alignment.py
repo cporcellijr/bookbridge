@@ -28,6 +28,8 @@ def _grimmory_client():
     client.remove_from_shelf.return_value = True
     client.remove_book_id_from_shelf.return_value = True
     client.move_between_shelves.return_value = True
+    client.shelf_assignment_evidence.return_value = None
+    client.shelf_assignment_matches.return_value = True
     return client
 
 
@@ -63,10 +65,16 @@ class Shelving:
     def acting_as(self, user_id):
         self.monkeypatch.setattr(web_server, "get_current_user_id", lambda: user_id)
         self.monkeypatch.setattr(web_server, "uc", lambda: self.bundles[user_id])
+        self.monkeypatch.setattr("src.utils.user_context.get_current_user_credentials",
+                                 lambda: self.bundles[user_id].credentials)
 
     def owner(self, active=True):
         self.monkeypatch.setenv("BOOKLORE_SHELF_OWNER", "service-account")
-        return self.user("service-account", active=active)
+        uid, client = self.user("service-account", active=active)
+        client.shelf_assignment_evidence.return_value = {
+            "created_by_bridge": True, "account_key": "owner-account", "shelf_id": "123",
+        }
+        return uid, client
 
     def book(self, abs_id="a1", source="BookLore", source_id="45", sync_mode="audiobook",
              align_method=None, user_id=None, status="active"):
@@ -149,22 +157,23 @@ class TestPendingShelfAdds:
             assert reopened.get_shelf_assignments("a1") == [{
                 "abs_id": "a1", "reader_id": READER,
                 "target_user_id": 12, "shelf_name": "Shared", "source_id": "grimmory-45",
+                "created_by_bridge": False,
             }]
         finally:
             reopened.db_manager.close()
 
 
 class TestMatchTimeShelving:
-    def test_aligned_only_defers_the_add_and_still_clears_up_next(self, required):
+    def test_aligned_only_defers_the_add_and_preserves_up_next(self, required):
         book = required.book()
-        reader, client = required.user("reader")
+        reader, client = required.user("reader", shelf_name="ABS Synced")
         required.acting_as(reader)
 
         web_server._shelve_matched_ebook("a1.epub", "BookLore", "45", book=book)
 
         client.add_to_shelf.assert_not_called()
         client.add_book_id_to_shelf.assert_not_called()
-        client.remove_from_shelf.assert_called_once_with("a1.epub", "Up Next")
+        client.remove_from_shelf.assert_not_called()
         assert required.db.get_pending_shelf_adds() == [("a1", reader)]
 
     def test_off_shelves_at_match_time(self, shelving):
@@ -172,7 +181,7 @@ class TestMatchTimeShelving:
 
         web_server._shelve_matched_ebook("a1.epub", "BookLore", "45", book=book)
 
-        shelving.global_client.add_to_shelf.assert_called_once_with("a1.epub", "ABS Synced")
+        shelving.global_client.add_book_id_to_shelf.assert_called_once_with("45", "ABS Synced")
         assert shelving.db.get_pending_shelf_adds() == []
 
     @pytest.mark.parametrize("source, source_id, sync_mode", [
@@ -186,7 +195,10 @@ class TestMatchTimeShelving:
 
         web_server._shelve_matched_ebook("a1.epub", source, source_id, book=book)
 
-        required.global_client.add_to_shelf.assert_called_once_with("a1.epub", "ABS Synced")
+        if source_id:
+            required.global_client.add_book_id_to_shelf.assert_called_once_with(source_id, "ABS Synced")
+        else:
+            required.global_client.add_to_shelf.assert_called_once_with("a1.epub", "ABS Synced")
         assert required.db.get_pending_shelf_adds() == []
 
     def test_every_match_path_hands_its_book_to_the_decision(self):
@@ -213,7 +225,7 @@ class TestOtherShelvingPathsDefer:
             book_mapping_service=mapping,
         )
 
-    def test_shelf_watch_auto_match_only_leaves_up_next(self, required):
+    def test_shelf_watch_auto_match_defers_and_preserves_up_next(self, required):
         watcher = self._watcher(required, required.book())
         client = _grimmory_client()
 
@@ -223,7 +235,7 @@ class TestOtherShelvingPathsDefer:
         )
 
         client.move_between_shelves.assert_not_called()
-        client.remove_from_shelf.assert_called_once_with("a1.epub", "Up Next")
+        client.remove_from_shelf.assert_not_called()
         assert required.db.get_pending_shelf_adds() == [("a1", READER)]
 
     def test_shelf_watch_ebook_only_still_moves(self, required):
@@ -234,7 +246,8 @@ class TestOtherShelvingPathsDefer:
             {"title": "Title"}, "a1.epub", "45", "Up Next", "ABS Synced", active_client=client,
         )
 
-        client.move_between_shelves.assert_called_once_with("a1.epub", "Up Next", "ABS Synced")
+        client.add_book_id_to_shelf.assert_called_once_with("45", "ABS Synced")
+        client.remove_book_id_from_shelf.assert_called_once_with("45", "Up Next")
         assert required.db.get_pending_shelf_adds() == []
 
     def test_shelf_watch_moves_when_off(self, shelving):
@@ -246,18 +259,19 @@ class TestOtherShelvingPathsDefer:
             "Up Next", "ABS Synced", active_client=client,
         )
 
-        client.move_between_shelves.assert_called_once_with("a1.epub", "Up Next", "ABS Synced")
+        client.add_book_id_to_shelf.assert_called_once_with("45", "ABS Synced")
+        client.remove_book_id_from_shelf.assert_called_once_with("45", "Up Next")
 
-    def test_shelf_watch_approval_only_leaves_up_next(self, required, monkeypatch):
+    def test_shelf_watch_approval_defers_and_preserves_up_next(self, required, monkeypatch):
         book = required.book()
         reader, client = required.user("reader")
         required.acting_as(reader)
         monkeypatch.setattr("src.web.shelf_watch_service._shelf_watch_clients_for", lambda meta: (client, "Up Next", "ABS Synced"))
 
-        assert web_server._complete_shelf_watch_approval({"grimmory_id": "45", "grimmory_filename": "a1.epub"}, book=book)
+        assert not web_server._complete_shelf_watch_approval({"grimmory_id": "45", "grimmory_filename": "a1.epub"}, book=book)
 
         client.move_between_shelves.assert_not_called()
-        client.remove_book_id_from_shelf.assert_called_once_with("45", "Up Next")
+        client.remove_book_id_from_shelf.assert_not_called()
         client.add_book_id_to_shelf.assert_not_called()
         assert required.db.get_pending_shelf_adds() == [("a1", reader)]
 
@@ -281,6 +295,7 @@ class TestOtherShelvingPathsDefer:
 
     def test_auto_forge_defers_for_the_books_owner(self, required):
         reader, client = required.user("reader")
+        client._creds = {"BOOKLORE_SHELF_NAME": "Reading"}
         book = required.book(user_id=reader)
 
         self._forge(required, client)._shelve_forged_ebook(book, "a1.epub")
@@ -290,11 +305,12 @@ class TestOtherShelvingPathsDefer:
 
     def test_auto_forge_shelves_when_off(self, shelving):
         reader, client = shelving.user("reader")
+        client._creds = {"BOOKLORE_SHELF_NAME": "Reading"}
         book = shelving.book(user_id=reader)
 
         self._forge(shelving, client)._shelve_forged_ebook(book, "a1.epub")
 
-        client.add_to_shelf.assert_called_once_with("a1.epub")
+        client.add_book_id_to_shelf.assert_called_once_with("45", "Reading")
 
     def _auto_match(self, shelving, book, reader):
         shelving.acting_as(reader)
@@ -308,7 +324,7 @@ class TestOtherShelvingPathsDefer:
         return web_server._auto_match_suggestions({"suggestions": [suggestion], "stats": {}}, user_id=reader)
 
     def test_suggestions_auto_match_defers_for_the_scanning_reader(self, required):
-        reader, client = required.user("reader")
+        reader, client = required.user("reader", shelf_name="ABS Synced")
 
         results = self._auto_match(required, required.book(), reader)
 
@@ -321,8 +337,7 @@ class TestOtherShelvingPathsDefer:
 
         self._auto_match(shelving, shelving.book(), reader)
 
-        client.add_to_shelf.assert_called_once()
-        assert client.add_to_shelf.call_args.args[0] == "a1.epub"
+        client.add_book_id_to_shelf.assert_called_once_with("45", "Kobo")
         assert shelving.db.get_pending_shelf_adds() == []
 
 
@@ -385,6 +400,30 @@ class TestReconcile:
         required.global_client.add_book_id_to_shelf.assert_called_once_with("22", "ABS Synced")
         assert required.db.get_pending_shelf_adds() == [("a2", None)]
 
+    @pytest.mark.parametrize("condition", ["success", "failed_add", "changed_origin", "same_target"])
+    def test_deferred_watch_move_removes_only_verified_origin_after_add(self, required, condition):
+        book = required.book(align_method="lexical")
+        reader, client = required.user("reader", shelf_name="Reading")
+        required.acting_as(reader)
+        origin = {"account_key": "reader-account", "shelf_id": "9", "shelf_name": "Up Next"}
+        destination = {"account_key": "reader-account", "shelf_id": "10", "shelf_name": "Reading"}
+        client.shelf_target_identity.side_effect = lambda shelf: origin if shelf == "Up Next" else destination
+        web_server._shelve_matched_ebook("a1.epub", "BookLore", "45", book=book)
+        client.remove_book_id_from_shelf.assert_not_called()
+        assert required.db.get_pending_shelf_origin("a1", reader)["shelf_id"] == "9"
+        if condition == "failed_add":
+            client.add_book_id_to_shelf.return_value = False
+        elif condition == "changed_origin":
+            client.shelf_assignment_matches.return_value = False
+        elif condition == "same_target":
+            destination["shelf_id"] = "9"
+        assert web_server._reconcile_aligned_shelf() == (0 if condition == "failed_add" else 1)
+        if condition == "success":
+            client.remove_book_id_from_shelf.assert_called_once_with("45", "Up Next", expected_shelf_id="9")
+        else:
+            client.remove_book_id_from_shelf.assert_not_called()
+        assert bool(required.db.get_pending_shelf_origin("a1", reader)) == (condition == "failed_add")
+
     @pytest.mark.parametrize("off", ["false", "off"])
     def test_turning_the_option_off_shelves_what_was_waiting(self, required, monkeypatch, off):
         required.book()
@@ -403,10 +442,11 @@ class TestReconcile:
         required.db.add_pending_shelf_add("a1", named)
         required.db.add_pending_shelf_add("a1", unnamed)
 
-        assert web_server._reconcile_aligned_shelf() == 2
+        assert web_server._reconcile_aligned_shelf() == 1
 
         named_client.add_book_id_to_shelf.assert_called_once_with("45", "Reading")
-        unnamed_client.add_book_id_to_shelf.assert_called_once_with("45", "Kobo")
+        unnamed_client.add_book_id_to_shelf.assert_not_called()
+        assert required.db.get_pending_shelf_adds() == [("a1", unnamed)]
         required.global_client.add_book_id_to_shelf.assert_not_called()
 
     def test_named_owner_adds_every_readers_book_to_the_global_shelf(self, required):
@@ -523,7 +563,7 @@ class TestDeletedMatchLeavesTheShelf:
         required.acting_as(reader)
         required.cleanup(book, tmp_path)
 
-        owner_client.remove_book_id_from_shelf.assert_called_once_with("45", "ABS Synced")
+        owner_client.remove_book_id_from_shelf.assert_called_once_with("45", "ABS Synced", expected_shelf_id="123")
         reader_client.remove_book_id_from_shelf.assert_not_called()
         reader_client.remove_from_shelf.assert_not_called()
         assert required.db.get_shelf_assignments("a1") == []
@@ -543,6 +583,7 @@ class TestDeletedMatchLeavesTheShelf:
         assert required.db.get_shelf_assignments("a1") == [{
             "abs_id": "a1", "reader_id": leaver,
             "target_user_id": owner, "shelf_name": "ABS Synced", "source_id": "45",
+            "created_by_bridge": True, "account_key": "owner-account", "shelf_id": "123",
         }]
         monkeypatch = required.monkeypatch
         monkeypatch.setenv("BOOKLORE_SHELF_REQUIRE_ALIGNMENT", "false")
@@ -552,7 +593,7 @@ class TestDeletedMatchLeavesTheShelf:
 
         web_server._delete_or_unlink_book(SimpleNamespace(id=keeper), "a1", book)
 
-        owner_client.remove_book_id_from_shelf.assert_called_once_with("45", "ABS Synced")
+        owner_client.remove_book_id_from_shelf.assert_called_once_with("45", "ABS Synced", expected_shelf_id="123")
         assert required.db.get_shelf_assignments("a1") == []
 
     def test_failed_recorded_target_removal_keeps_assignment(self, required, tmp_path):
@@ -565,13 +606,28 @@ class TestDeletedMatchLeavesTheShelf:
 
         required.cleanup(book, tmp_path)
 
-        owner_client.remove_book_id_from_shelf.assert_called_once_with("45", "ABS Synced")
+        owner_client.remove_book_id_from_shelf.assert_called_once_with("45", "ABS Synced", expected_shelf_id="123")
         assert required.db.get_shelf_assignments("a1") == [{
             "abs_id": "a1", "reader_id": reader,
             "target_user_id": owner, "shelf_name": "ABS Synced", "source_id": "45",
+            "created_by_bridge": True, "account_key": "owner-account", "shelf_id": "123",
         }]
 
-    def test_reader_removes_by_id_from_their_own_shelf(self, required, tmp_path):
+    @pytest.mark.parametrize("historical", [True, False])
+    def test_recorded_unknown_membership_or_changed_account_is_preserved(self, required, tmp_path, historical):
+        book = required.book(align_method="lexical")
+        reader, client = required.user("reader", shelf_name="Reading")
+        required.acting_as(reader)
+        evidence = None if historical else {
+            "created_by_bridge": True, "account_key": "old-account", "shelf_id": "123",
+        }
+        required.db.record_shelf_assignment("a1", reader, reader, "Kobo", "45", evidence=evidence)
+        client.shelf_assignment_matches.return_value = False
+        required.cleanup(book, tmp_path)
+        client.remove_book_id_from_shelf.assert_not_called()
+        client.remove_from_shelf.assert_not_called()
+
+    def test_unrecorded_reader_membership_is_removed_from_explicit_shelf(self, required, tmp_path):
         book = required.book()
         reader, client = required.user("reader", shelf_name="Reading")
         required.acting_as(reader)
@@ -584,7 +640,7 @@ class TestDeletedMatchLeavesTheShelf:
         required.global_client.remove_book_id_from_shelf.assert_not_called()
         assert required.db.get_pending_shelf_adds() == []
 
-    def test_owner_removes_by_id_from_the_shared_shelf(self, required, tmp_path):
+    def test_unrecorded_shared_owner_membership_is_preserved_and_reader_cleaned(self, required, tmp_path):
         book = required.book()
         reader, reader_client = required.user("reader", shelf_name="Reading")
         _, owner_client = required.owner()
@@ -592,11 +648,11 @@ class TestDeletedMatchLeavesTheShelf:
 
         required.cleanup(book, tmp_path)
 
-        owner_client.remove_book_id_from_shelf.assert_called_once_with("45", "ABS Synced")
-        reader_client.remove_book_id_from_shelf.assert_not_called()
+        owner_client.remove_book_id_from_shelf.assert_not_called()
+        reader_client.remove_book_id_from_shelf.assert_called_once_with("45", "Reading")
         reader_client.remove_from_shelf.assert_not_called()
 
-    def test_a_book_shelved_at_match_time_leaves_the_deleters_shelf(self, required, tmp_path):
+    def test_legacy_book_does_not_leave_the_deleters_shelf(self, required, tmp_path):
         book = required.book(sync_mode="ebook_only")
         reader, reader_client = required.user("reader")
         _, owner_client = required.owner()
@@ -604,16 +660,17 @@ class TestDeletedMatchLeavesTheShelf:
 
         required.cleanup(book, tmp_path)
 
-        reader_client.remove_from_shelf.assert_called_once_with("a1.epub", "ABS Synced")
+        reader_client.remove_from_shelf.assert_not_called()
         owner_client.remove_book_id_from_shelf.assert_not_called()
 
-    def test_off_removes_from_the_deleters_shelf_and_forgets_the_pending_add(self, shelving, tmp_path):
+    def test_off_cleans_explicit_global_shelf_and_forgets_the_pending_add(self, shelving, tmp_path):
         book = shelving.book()
         shelving.db.add_pending_shelf_add("a1", None)
 
         shelving.cleanup(book, tmp_path)
 
-        shelving.global_client.remove_from_shelf.assert_called_once_with("a1.epub", "ABS Synced")
+        shelving.global_client.remove_book_id_from_shelf.assert_called_once_with("45", "ABS Synced")
+        shelving.global_client.remove_from_shelf.assert_not_called()
         assert shelving.db.get_pending_shelf_adds() == []
 
     def test_dropping_a_shared_claim_forgets_only_that_readers_pending_add(self, required):
@@ -670,3 +727,90 @@ class TestRemoveBookIdFromShelf:
         missing._make_request.assert_not_called()
         assert not self._client(18, MagicMock(status_code=403)).remove_book_id_from_shelf("45", "ABS Synced")
         assert not self._client(18, MagicMock(status_code=200)).remove_book_id_from_shelf("", "ABS Synced")
+
+
+@pytest.mark.parametrize("recorded,current,ownership,expected", [
+    ("Reading", "Reading", None, True),
+    ("Kobo", "Synced with Audiobooks", None, False),
+    ("Reading", "", None, False),
+    ("Reading", "Reading", False, False),
+])
+def test_historical_assignment_only_cleans_current_explicit_shelf(shelving, tmp_path, recorded, current, ownership, expected):
+    book = shelving.book()
+    reader, client = shelving.user("reader", shelf_name=current)
+    shelving.acting_as(reader)
+    assignment = {"abs_id": "a1", "reader_id": reader, "target_user_id": reader,
+                  "shelf_name": recorded, "source_id": "45"}
+    if ownership is not None:
+        assignment["created_by_bridge"] = ownership
+    shelving.db.set_json_setting("BOOKLORE_SHELF_ASSIGNMENTS", [assignment])
+    shelving.cleanup(book, tmp_path)
+    if expected:
+        client.remove_book_id_from_shelf.assert_called_once_with("45", current)
+    else:
+        client.remove_book_id_from_shelf.assert_not_called()
+    client.remove_from_shelf.assert_not_called()
+
+
+def test_first_add_to_new_shelf_records_identity_and_cleans_on_delete(shelving, tmp_path):
+    from src.services.aligned_shelf import add_grimmory_shelf_assignment
+    book = shelving.book()
+    reader, client = shelving.user("reader", shelf_name="Reading")
+    shelving.acting_as(reader)
+    client.shelf_assignment_evidence.return_value = {"shelf_absent": True, "account_key": "reader-account"}
+    client.shelf_target_identity.return_value = {"account_key": "reader-account", "shelf_id": "81", "shelf_name": "Reading"}
+    assert add_grimmory_shelf_assignment(shelving.db, client, book, "45", "Reading", reader, reader)
+    assert shelving.db.get_shelf_assignments("a1")[0]["created_by_bridge"] is True
+    assert shelving.db.get_shelf_assignments("a1")[0]["shelf_id"] == "81"
+    shelving.cleanup(book, tmp_path)
+    client.remove_book_id_from_shelf.assert_called_once_with("45", "Reading", expected_shelf_id="81")
+
+
+def test_shared_shelf_helper_reads_current_settings_and_all_four_callers_use_it(monkeypatch):
+    from src.services.aligned_shelf import shared_grimmory_shelf_configured
+    monkeypatch.setenv("BOOKLORE_SHELF_OWNER", " ")
+    monkeypatch.setenv("BOOKLORE_SHELF_NAME", "Reading")
+    assert not shared_grimmory_shelf_configured()
+    monkeypatch.setenv("BOOKLORE_SHELF_OWNER", "owner")
+    assert shared_grimmory_shelf_configured()
+    monkeypatch.setenv("BOOKLORE_SHELF_NAME", " ")
+    assert not shared_grimmory_shelf_configured()
+    root = Path(__file__).parent.parent
+    for path in ("src/services/forge_service.py", "src/services/shelf_watch_service.py",
+                 "src/web/matched_ebook_delivery.py", "src/web/shelf_watch_service.py"):
+        tree = ast.parse((root / path).read_text(encoding="utf-8"))
+        assert any(isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                   and node.func.id == "shared_grimmory_shelf_configured" for node in ast.walk(tree)), path
+
+
+@pytest.mark.parametrize("source", ["ABS", "BookFusion", "CWA", "Local File"])
+def test_unrecorded_non_grimmory_mapping_never_removes_grimmory_membership(shelving, tmp_path, source):
+    book = shelving.book(source=source)
+    reader, client = shelving.user("reader", shelf_name="Reading")
+    shelving.acting_as(reader)
+    shelving.cleanup(book, tmp_path)
+    client.remove_book_id_from_shelf.assert_not_called()
+    client.remove_from_shelf.assert_not_called()
+
+
+def test_unrecorded_grimmory_mapping_without_id_cleans_explicit_shelf_by_filename(shelving, tmp_path):
+    book = shelving.book(source_id=None)
+    reader, client = shelving.user("reader", shelf_name="Reading")
+    shelving.acting_as(reader)
+    shelving.cleanup(book, tmp_path)
+    client.remove_from_shelf.assert_called_once_with("a1.epub", "Reading")
+    client.remove_book_id_from_shelf.assert_not_called()
+
+
+def test_historical_grimmory_assignment_preserves_shared_source(shelving, tmp_path):
+    book = shelving.book()
+    # A separate mapping still claims this exact Grimmory source.
+    shelving.book(abs_id="a2", source_id="45")
+    reader, client = shelving.user("reader", shelf_name="Reading")
+    shelving.acting_as(reader)
+    shelving.db.set_json_setting("BOOKLORE_SHELF_ASSIGNMENTS", [
+        {"abs_id": "a1", "reader_id": reader, "target_user_id": reader,
+         "shelf_name": "Reading", "source_id": "45"},
+    ])
+    shelving.cleanup(book, tmp_path)
+    client.remove_book_id_from_shelf.assert_not_called()

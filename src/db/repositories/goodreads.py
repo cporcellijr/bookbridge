@@ -18,6 +18,7 @@ class GoodreadsMixin:
     def save_goodreads_details(self, details: GoodreadsDetails) -> GoodreadsDetails:
         """Save or update a Goodreads link and its cached metadata."""
         with self.get_session() as session:
+            self._clear_tracker_match_miss_in_session(session, "goodreads", details.abs_id)
             existing = session.query(GoodreadsDetails).filter_by(abs_id=details.abs_id).first()
             if existing:
                 for key in (

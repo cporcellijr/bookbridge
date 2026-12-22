@@ -474,18 +474,21 @@ class AdvancedQueriesMixin:
         """
         if not filename or not calibre_book_id:
             return
+        from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+
         calibre_book_id = str(calibre_book_id)
+        now = time.time()
+        table = CalibreLibraryFile.__table__
+        # One statement: a read-then-insert raced another thread recording the same name.
+        stmt = sqlite_insert(table).values(
+            filename=filename, calibre_book_id=calibre_book_id, updated_at=now,
+        ).on_conflict_do_update(
+            index_elements=[table.c.filename],
+            set_={"calibre_book_id": None, "updated_at": now},
+            where=table.c.calibre_book_id.is_not(None) & (table.c.calibre_book_id != calibre_book_id),
+        )
         with self.get_session() as session:
-            row = session.query(CalibreLibraryFile).filter(
-                CalibreLibraryFile.filename == filename
-            ).first()
-            if row is None:
-                session.add(CalibreLibraryFile(
-                    filename=filename, calibre_book_id=calibre_book_id, updated_at=time.time()
-                ))
-            elif row.calibre_book_id is not None and row.calibre_book_id != calibre_book_id:
-                row.calibre_book_id = None
-                row.updated_at = time.time()
+            session.execute(stmt)
 
     def get_book_by_ebook_source(self, ebook_source: str, ebook_source_id: str) -> Optional['Book']:
         """Find a book by its ebook source + source id (e.g. BookLore/<grimmory_id>)."""

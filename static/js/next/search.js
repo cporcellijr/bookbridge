@@ -13,6 +13,7 @@
     const labels = catalog.labels;
     let books = [];
     let settings = [];
+    let integrationSettings = [];
     let loading = false;
     let loaded = false;
     let active = -1;
@@ -54,19 +55,23 @@
         if (!text || text.length > 140) {
             text = field.getAttribute('aria-label') || field.getAttribute('placeholder') || field.name;
         }
-        const section = field.closest('.settings-section');
-        const sectionTitle = section && section.querySelector('.section-header h3');
+        const section = field.closest('.settings-section, .group');
+        const sectionTitle = section && section.querySelector('.section-header h3, .group-head h2');
         const sectionText = sectionTitle ? sectionTitle.textContent.replace(/\s+/g, ' ').trim() : '';
         if (sectionText && sectionText !== text && text.length < 100) text = sectionText + ' · ' + text;
         return text;
     }
 
-    function indexSettings(html) {
+    function indexSettings(html, personal = false) {
         // Parse the actual rendered Settings form, not a duplicated registry. This
         // includes translated labels and newly added fields automatically.
         const doc = new DOMParser().parseFromString(html, 'text/html');
         const indexed = new Set();
-        return Array.from(doc.querySelectorAll('#settingsForm [name]')).filter(function (field) {
+        const form = doc.getElementById(personal ? 'integrations-form' : 'settingsForm');
+        if (!form) return [];
+        const pageTitle = personal ? doc.querySelector('.integrations-wrap h1')?.textContent.trim() : '';
+        return Array.from(form.querySelectorAll('[name]')).filter(function (field) {
+            if (personal && (field.disabled || field.closest('.group--off, [data-context-unavailable]'))) return false;
             if (!['INPUT', 'SELECT', 'TEXTAREA'].includes(field.tagName)) return false;
             if (/^(hidden|button|submit|reset)$/i.test(field.type || '')) return false;
             if (!/^[A-Z][A-Z0-9_]*$/.test(field.name) || indexed.has(field.name)) return false;
@@ -75,9 +80,9 @@
         }).map(function (field) {
             return {
                 type: 'setting',
-                title: labelForField(doc, field),
+                title: (pageTitle ? pageTitle + ' · ' : '') + labelForField(doc, field),
                 detail: field.name,
-                url: '/settings#' + encodeURIComponent(field.name)
+                url: (personal ? '/account/integrations#' : '/settings#') + encodeURIComponent(field.name)
             };
         });
     }
@@ -93,6 +98,11 @@
                     books = (data.books || []).filter(function (book) { return book.abs_id && book.title; });
                 })
         ];
+        // The personal form is authenticated and contains only this reader's
+        // allowed integration settings. Never index server-disabled groups.
+        sources.push(fetch('/account/integrations', { credentials: 'same-origin', cache: 'no-store' })
+            .then(function (response) { if (!response.ok) throw new Error('integrations unavailable'); return response.text(); })
+            .then(function (html) { integrationSettings = indexSettings(html, true); }));
         // GET /settings is protected by the server's existing admin-only guard.
         // Readers are not even offered this request or any settings index.
         if (catalog.maySearchSettings) {
@@ -137,7 +147,7 @@
                 detail: book.author || '', absId: book.abs_id, action: 'sync'
             };
         }) : [];
-        return pages.concat(actions, ownBooks, settings, syncItems)
+        return pages.concat(actions, ownBooks, settings, integrationSettings, syncItems)
             .map(function (item, order) { return { item: item, order: order, rank: score(item, query) }; })
             .filter(function (candidate) { return candidate.rank >= 0; })
             .sort(function (a, b) { return b.rank - a.rank || a.order - b.order; })
@@ -217,6 +227,14 @@
             return;
         }
         close();
+        if (item.type === 'setting') {
+            const destination = new URL(item.url, location.href);
+            if (destination.pathname === location.pathname) {
+                const focus = destination.pathname === '/settings'
+                    ? window.bbFocusSetting : window.bbFocusIntegration;
+                if (focus?.(decodeURIComponent(destination.hash.slice(1)))) return;
+            }
+        }
         location.assign(item.url);
     }
 

@@ -1288,3 +1288,17 @@ def test_missing_current_file_id_keeps_its_original_log_text(client, caplog):
             patch.object(client, '_make_request', return_value=None), caplog.at_level("ERROR"):
         assert client.update_audiobook_progress(272, 120.0, 0.5) is False
     assert "BookOrbit audio: cannot update book 272 — no currentFileId" in caplog.text
+
+
+def test_reset_reading_state_posts_the_book_reset(client):
+    client._detail_cache[5180] = (time.time(), {"id": 5180})
+    with patch.object(client, '_make_request', return_value=_Resp({"readStatus": {"status": "unread"}})) as request:
+        assert client.reset_reading_state("5180") is True
+    request.assert_called_once_with("POST", "/api/v1/books/5180/reset-reading-state", {})
+    assert 5180 not in client._detail_cache
+
+
+def test_reset_reading_state_failure_returns_false(client, caplog):
+    with patch.object(client, '_make_request', return_value=_Resp(status_code=404)), caplog.at_level("WARNING"):
+        assert client.reset_reading_state(5180) is False
+    assert "could not reset reading state for book 5180: status=404" in caplog.text

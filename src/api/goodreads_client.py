@@ -445,12 +445,13 @@ class GoodreadsClient:
         if not query.strip():
             return []
         resp = self._request("/search?q=" + quote(query.strip()))
-        if resp is None or resp.status_code != 200:
+        if (resp is None or resp.status_code != 200 or self._is_sign_in(resp)
+                or resp.headers.get("x-amzn-waf-action")):
             return None
         redirected_id = self._book_id(getattr(resp, "url", "")) or self._book_id(resp.headers.get("Location"))
         if redirected_id:
             book = self._parse_book(redirected_id, resp.text) or self.get_book(redirected_id)
-            return [book] if book else []
+            return [book] if book else None
         soup = BeautifulSoup(resp.text, "html.parser")
         results = []
         seen = set()

@@ -36,8 +36,9 @@ Grimmory can hold both the audiobook and the ebook. BookBridge syncs your listen
     - **Copy audiobook bookmarks into my ebooks as highlights** (My Integrations): bookmarks you make while
       listening in Grimmory become highlights on the matching sentence. See
       [Page bookmarks and audiobook bookmarks](../using/koreader-devices.md#page-bookmarks-and-audiobook-bookmarks).
-    - **Shelf name** (My Integrations): matched books go on this Grimmory shelf. **Library ID** keeps matches to one
-      library.
+    - **Shelf name** (My Integrations): matched books go on this explicit Grimmory shelf. Leave it blank to disable
+      matched-book shelving. Existing saved names are retained. **Library ID** keeps matches to one library.
+      BookBridge preserves shelf memberships when it cannot establish it added them to the same account and shelf.
     - **Highlight sync** (My Integrations) relays highlights and notes from Grimmory's web reader.
     - **Add matched books to the shelf only once they are aligned** (Settings) holds a new audiobook and ebook pair
       back until its alignment is done. **Shelf Owner** is for a shelf that one Grimmory account owns.

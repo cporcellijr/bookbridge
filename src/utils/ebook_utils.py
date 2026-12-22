@@ -118,6 +118,14 @@ def is_in_hidden_folder(path, root) -> bool:
 _GENERATED_CACHE_FILENAME_RE = re.compile(r"^.+_(?:direct|cwa|abs_search)\.[A-Za-z0-9]+$")
 
 
+def is_regular_file(path: Path) -> bool:
+    """Whether path is a regular file (False on stat errors): unpacked EPUB folders are named *.epub too."""
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
 def is_managed_cache_filename(filename: str) -> bool:
     """True when ``filename`` is one the bridge generates into the epub cache.
 
@@ -203,6 +211,7 @@ class EbookParser:
 
         cache_size = int(os.getenv("EBOOK_CACHE_SIZE", 3))
         self.cache = LRUCache(capacity=cache_size)
+        self._text_lengths: dict[str, int] = {}
         self._media_overlay_ids_cache = LRUCache(capacity=cache_size)
         self.fuzzy_threshold = int(os.getenv("FUZZY_MATCH_THRESHOLD", 80))
         self.hash_method = os.getenv("KOSYNC_HASH_METHOD", "content").lower()
@@ -338,7 +347,7 @@ class EbookParser:
         for d in self.search_dirs():
             try:
                 if d.exists():
-                    result = next(d.glob(f"**/{safe_name}"))
+                    result = next(p for p in d.glob(f"**/{safe_name}") if is_regular_file(p))
                     self._remember_resolved_path(filename, result)
                     self._note_calibre_book(filename, result)
                     return result
@@ -353,7 +362,7 @@ class EbookParser:
                 if not d.exists():
                     continue
                 for f in d.rglob("*"):
-                    if f.name == filename:
+                    if f.name == filename and is_regular_file(f):
                         self._remember_resolved_path(filename, f)
                         self._note_calibre_book(filename, f)
                         return f
@@ -863,6 +872,25 @@ class EbookParser:
         """
         nodes = content_string_nodes(soup)
         return joined_text(nodes, runs_from_nodes(nodes))
+
+    def get_text_length(self, filepath) -> int:
+        """Length of ``extract_text_and_map``'s text, remembered per file version.
+
+        The parsed-text LRU holds only a few books, so callers that need just the
+        length would otherwise re-parse every mapped book on every sync cycle.
+        """
+        filepath = Path(filepath)
+        key = self._file_cache_key(filepath) if filepath.exists() else None
+        if key is not None and key in self._text_lengths:
+            return self._text_lengths[key]
+        full_text, _ = self.extract_text_and_map(filepath)
+        length = len(full_text or "")
+        if key is not None and length:
+            # shortcut: wholesale clear at the cap, upgrade to an LRU if libraries outgrow it.
+            if len(self._text_lengths) >= 8192:
+                self._text_lengths.clear()
+            self._text_lengths[key] = length
+        return length
 
     def extract_text_and_map(self, filepath, progress_callback=None):
         """
@@ -2616,7 +2644,7 @@ class EbookParser:
             logger.error(f"❌ Error resolving XPath '{xpath_str}': {e}", exc_info=True)
             return None
 
-    def resolve_xpath_to_index(self, filename, xpath_str) -> Optional[int]:
+    def resolve_xpath_to_index(self, filename, xpath_str, *, raise_on_error=False) -> Optional[int]:
         """
         Resolve KOReader XPath to canonical global character offset.
         Reuses the same hybrid XPath logic as resolve_xpath().
@@ -2641,6 +2669,8 @@ class EbookParser:
 
             book_path = self.resolve_book_path(filename)
             full_text, spine_map = self.extract_text_and_map(book_path)
+            if raise_on_error and not full_text:
+                raise ValueError("Unable to extract EPUB text")
             if match.group(1) is None:
                 if len(spine_map) != 1:
                     return None
@@ -2651,6 +2681,12 @@ class EbookParser:
                 relative_path = xpath_str.split(f"DocFragment[{spine_index}]")[-1]
 
             clean_xpath, target_text_index, target_offset = self._split_xpath_text_node_offset(relative_path)
+
+            # A locator naming only the DocFragment (Kavita's default ``DocFragment[1].0``) is that chapter's start.
+            if not clean_xpath and not target_offset:
+                for item in spine_map:
+                    if item['spine_index'] == spine_index:
+                        return item['start']
 
             if clean_xpath.startswith('/'):
                 clean_xpath = '.' + clean_xpath
@@ -2847,6 +2883,8 @@ class EbookParser:
 
         except Exception as e:
             logger.error(f"Error resolving XPath->index '{xpath_str}': {e}", exc_info=True)
+            if raise_on_error:
+                raise
             return None
 
     def _parse_cfi_components(self, cfi):
@@ -3444,6 +3482,9 @@ def resolve_ebook_identifiers(
     try:
         from src.utils.provider_ebook_files import mapped_ebook_selection
         selection = mapped_ebook_selection(book) if source in {"bookorbit", "booklore", "grimmory"} else {}
+        if source == "bookorbit":
+            # A read-along primary can exceed the in-memory cap; the local read above already ran (#11376).
+            selection["quiet_oversize"] = True
         content = client.download_book(source_id, **selection)
     except Exception as exc:
         logger.warning("Library download for ebook metadata failed (%s/%s): %s", source, source_id, exc, exc_info=True)

@@ -52,7 +52,9 @@ class TestServiceTaxonomyParity(unittest.TestCase):
         # Audiobook bookmarks writes to whichever audio service a book uses, so it is
         # a non-service card too, pinned second.
         self.assertEqual(labels[1], "Audiobook bookmarks")
-        self.assertEqual(labels[2:], CANONICAL_SERVICES)
+        # Audiobook discovery (auto-link) is likewise not tied to one service, pinned third.
+        self.assertEqual(labels[2], "Audiobook discovery")
+        self.assertEqual(labels[3:], CANONICAL_SERVICES)
 
     def test_admin_integrations_panel_matches_canonical_order(self):
         source = "".join((TEMPLATES / n).read_text(encoding="utf-8") for n in ("settings.html", "next/_settings_styles.html", "next/_settings_form.html"))

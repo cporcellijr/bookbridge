@@ -106,29 +106,48 @@ def test_list_books_on_shelf_request_failure_returns_empty(client):
     assert books == []
 
 
-def test_add_to_shelf_uses_default_when_setting_is_blank(client):
-    with patch.dict(os.environ, {"BOOKLORE_SHELF_NAME": ""}, clear=False), \
-         patch.object(client, 'find_book_by_filename', return_value={'id': 'b1'}), \
-         patch.object(client, '_get_or_create_shelf_id', return_value='shelf-1') as resolve_shelf, \
-         patch.object(client, '_make_request', return_value=_Resp({}, status_code=204)):
-        ok = client.add_to_shelf('book.epub')
+@pytest.mark.parametrize("method,args", [
+    ("add_to_shelf", ("book.epub",)),
+    ("remove_from_shelf", ("book.epub",)),
+    ("add_book_id_to_shelf", (628,)),
+    ("remove_book_id_from_shelf", (628,)),
+])
+@pytest.mark.parametrize("shelf", [None, "", "   "])
+def test_blank_shelf_does_not_contact_grimmory(client, method, args, shelf):
+    with patch.dict(os.environ, {"BOOKLORE_SHELF_NAME": ""}),          patch.object(client, "_make_request") as request,          patch.object(client, "find_book_by_filename") as find:
+        assert getattr(client, method)(*args, shelf) is False
+    request.assert_not_called()
+    find.assert_not_called()
 
-    assert ok is True
-    resolve_shelf.assert_called_once_with('Kobo')
+
+def test_secondary_admin_blank_never_removes_from_kobo(client, caplog):
+    client._creds = {"__allow_global_fallback__": False, "BOOKLORE_SHELF_NAME": ""}
+    with patch.dict(os.environ, {"BOOKLORE_SHELF_NAME": "Kobo"}),          patch.object(client, "_make_request") as request:
+        assert client.remove_book_id_from_shelf(628) is False
+    request.assert_not_called()
+    assert "Removed Grimmory book 628 from shelf: Kobo" not in caplog.text
 
 
-def test_remove_from_shelf_uses_default_when_setting_is_blank(client):
-    with patch.dict(os.environ, {"BOOKLORE_SHELF_NAME": ""}, clear=False), \
-         patch.object(client, 'find_book_by_filename', return_value={'id': 'b1'}), \
-         patch.object(client, '_make_request') as mock_req, \
-         patch.object(client, '_parse_json_response', return_value=[
-             {'id': 'shelf-1', 'name': 'Kobo'},
-         ]):
-        mock_req.side_effect = [_Resp([]), _Resp({}, status_code=204)]
-        ok = client.remove_from_shelf('book.epub')
+def test_explicit_kobo_removal_remains_available(client, caplog):
+    import logging
+    with patch.object(client, "_get_shelf_id", return_value=1),          patch.object(client, "_make_request", return_value=_Resp({}, 204)) as request,          caplog.at_level(logging.INFO):
+        assert client.remove_book_id_from_shelf(628, "Kobo")
+    request.assert_called_once_with("POST", "/api/v1/books/shelves", {
+        "bookIds": [628], "shelvesToAssign": [], "shelvesToUnassign": [1],
+    })
+    assert "Removed Grimmory book 628 from shelf: Kobo" in caplog.text
 
-    assert ok is True
-    assert mock_req.call_args_list[1].args[2]['shelvesToUnassign'] == ['shelf-1']
+
+@pytest.mark.parametrize("payload,expected", [
+    ([], True), ([{"id": 628}], False), ({"content": []}, False),
+    ([{"name": "unknown"}], False),
+])
+def test_assignment_evidence_requires_complete_absence(client, payload, expected):
+    with patch.object(client, "shelf_account_key", return_value="account"),             patch.object(client, "_make_request", side_effect=[
+                _Resp([{"id": 17, "name": "Reading"}]), _Resp(payload)
+            ]):
+        evidence = client.shelf_assignment_evidence(628, "Reading")
+    assert bool(evidence) == expected
 
 
 # --------------------------------------------------------------------------
@@ -217,3 +236,26 @@ def test_get_or_create_shelf_id_resolves_after_icon_retry(client):
     with patch.object(client, '_get_shelf_id', return_value=None), \
          patch.object(client, '_make_request', side_effect=responses):
         assert client._get_or_create_shelf_id('Kobo') == 13
+
+
+@pytest.mark.parametrize("fallback,expected", [(True, "Synced"), (False, "")])
+def test_blank_saved_shelf_inherits_only_for_primary_admin(client, fallback, expected):
+    from src.utils.user_config import resolve_setting
+    client._creds = {"__allow_global_fallback__": fallback, "BOOKLORE_SHELF_NAME": ""}
+    with patch.dict(os.environ, {"BOOKLORE_SHELF_NAME": "Synced"}),             patch.object(client, "_get_or_create_shelf_id", return_value=17) as get_shelf,             patch.object(client, "_make_request", return_value=_Resp({}, 204)):
+        assert resolve_setting(client._creds, "BOOKLORE_SHELF_NAME", "") == expected
+        assert client.add_book_id_to_shelf(628) is fallback
+        if fallback:
+            get_shelf.assert_called_once_with("Synced")
+        else:
+            get_shelf.assert_not_called()
+
+
+@pytest.mark.parametrize("response,known", [
+    (_Resp([]), True), (_Resp([{"id": 1, "name": "Other"}]), True),
+    (_Resp(None, 500), False), (_Resp(None), False), (_Resp([{"name": "Other"}]), False),
+])
+def test_new_shelf_evidence_distinguishes_absent_from_unknown(client, response, known):
+    with patch.object(client, "shelf_account_key", return_value="account"),             patch.object(client, "_make_request", return_value=response):
+        evidence = client.shelf_assignment_evidence(628, "Reading")
+    assert evidence == ({"shelf_absent": True, "account_key": "account"} if known else None)

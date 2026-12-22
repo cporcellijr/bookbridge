@@ -34,6 +34,8 @@ BookBridge reads and writes your listening position in Audiobookshelf, and hears
 
 Then **Save integrations**.
 
+Each reader can opt into [automatic audiobook linking](../user-guide.md#audiobooks-you-start-listening-to) from **My Integrations → Audiobook discovery**. Audiobookshelf's instant progress sync works with the reader's own token, even if the administrator has no token.
+
 ??? info "Other options"
     - **Copy audiobook bookmarks into my ebooks as highlights** (My Integrations): bookmarks you make while
       listening in Audiobookshelf become highlights on the matching sentence. See

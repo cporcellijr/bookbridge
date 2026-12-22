@@ -9,6 +9,8 @@ from src.api.goodreads_client import GoodreadsClient
 from src.db.models import Book, GoodreadsDetails, State
 from src.services.llm_matching import craft_search_terms, judge_best_candidate, tracker_match_enabled
 from src.sync_clients.sync_client_interface import ServiceState, SyncClient, SyncResult, UpdateProgressRequest
+from src.utils.tracker_match_misses import (fingerprint, lookup_failed as request_failed, miss_active,
+                                           record_miss, track_lookup_failures)
 from src.utils.ebook_utils import resolve_ebook_identifiers
 from src.utils.string_utils import author_match_floor, calculate_similarity, clean_book_title, same_volume
 
@@ -36,7 +38,7 @@ class GoodreadsSyncClient(SyncClient):
         self.booklore_client = booklore_client
         self.bookorbit_client = bookorbit_client
         self.kavita_client = kavita_client
-        self._match_misses: dict[str, float] = {}
+        self._match_misses: dict[str, tuple[str, float]] = {}
         self._match_misses_lock = threading.Lock()
 
     def is_configured(self) -> bool:
@@ -108,42 +110,48 @@ class GoodreadsSyncClient(SyncClient):
                 return item
         return None
 
-    def _match_miss_active(self, abs_id: str) -> bool:
+    def _match_miss_active(self, book: Book) -> bool:
         with self._match_misses_lock:
-            retry_after = self._match_misses.get(abs_id)
-            if retry_after is None:
+            miss = self._match_misses.get(book.abs_id)
+            if miss is None:
                 return False
-            if time.monotonic() >= retry_after:
-                del self._match_misses[abs_id]
+            identity, retry_after = miss
+            if identity != fingerprint(book) or time.monotonic() >= retry_after:
+                del self._match_misses[book.abs_id]
                 return False
             return True
 
-    def _record_match_miss(self, abs_id: str, label: str, lookup_failed: bool = False) -> None:
+    def _record_match_miss(self, book: Book, label: str, lookup_failed: bool = False) -> None:
+        lookup_failed = lookup_failed or request_failed()
         delay = _LOOKUP_FAILURE_RETRY_SECONDS if lookup_failed else _MATCH_MISS_RETRY_SECONDS
         with self._match_misses_lock:
-            self._match_misses[abs_id] = time.monotonic() + delay
+            self._match_misses[book.abs_id] = (fingerprint(book), time.monotonic() + delay)
         if lookup_failed:
             logger.info("Goodreads: lookup failed while matching '%s'; next automatch attempt in %d min",
                         label, delay // 60)
         else:
+            record_miss(self.database_service, "goodreads", book)
             logger.info("Goodreads: no match for '%s'; next automatch attempt in %dh", label, delay // 3600)
 
     def _clear_match_miss(self, abs_id: str) -> None:
         with self._match_misses_lock:
             self._match_misses.pop(abs_id, None)
 
+    @track_lookup_failures
     def _automatch(self, book: Book) -> GoodreadsDetails | None:
         if not self.database_service or not self.is_configured():
             return None
         existing = self.database_service.get_goodreads_details(book.abs_id)
         if existing:
             return existing
-        if self._match_miss_active(book.abs_id):
+        if miss_active(self.database_service, "goodreads", book):
+            return None
+        if self._match_miss_active(book):
             logger.debug("Goodreads: automatch for '%s' skipped after a recent miss", book.abs_id)
             return None
         title, author, isbn, asin = self._match_metadata(book)
         if not title:
-            self._record_match_miss(book.abs_id, book.abs_title or book.abs_id)
+            self._record_match_miss(book, book.abs_title or book.abs_id)
             return None
         match = None
         matched_by = None
@@ -151,6 +159,7 @@ class GoodreadsSyncClient(SyncClient):
         grimmory_id = self._grimmory_goodreads_id(book)
         if grimmory_id:
             match = self.goodreads_client.get_book(grimmory_id)
+            lookup_failed |= match is None
             if match:
                 matched_by = "grimmory_id"
         use_llm = (tracker_match_enabled() and self.ollama_client is not None
@@ -181,13 +190,13 @@ class GoodreadsSyncClient(SyncClient):
                 match = candidates[index]
                 matched_by = "title_author_llm"
         if not match or not match.get("book_id"):
-            self._record_match_miss(book.abs_id, title, lookup_failed)
+            self._record_match_miss(book, title, lookup_failed)
             return None
         book_id = str(match["book_id"])
         title_match = matched_by in ("title_author", "title_author_llm")
         full = self.goodreads_client.get_book(book_id)
         if full is None and title_match:  # can't vet the edition yet; never save it unvetted
-            self._record_match_miss(book.abs_id, title, lookup_failed=True)
+            self._record_match_miss(book, title, lookup_failed=True)
             return None
         full = full or match
         # A title search can land on an edition Goodreads refuses to shelve (HTTP 500, #645).
@@ -196,7 +205,7 @@ class GoodreadsSyncClient(SyncClient):
                 and (full.get("pages") or 0) < _MIN_EDITION_PAGES):
             best = self.goodreads_client.get_book(best_id)
             if best is None:
-                self._record_match_miss(book.abs_id, title, lookup_failed=True)
+                self._record_match_miss(book, title, lookup_failed=True)
                 return None
             if (best.get("pages") or 0) >= _MIN_EDITION_PAGES:
                 logger.info("Goodreads: '%s' matched edition %s has %s pages; using the work's main edition %s",

@@ -20,6 +20,8 @@ BookOrbit can hold both the audiobook and the ebook. BookBridge syncs your liste
 3. **Save Settings**, then add and save your login in step 2. **Test** checks the connection once that login is saved.
 </div>
 
+**Use BookOrbit as an audiobook source** is on by default. Turn it off if Audiobookshelf handles your audiobooks and you use BookOrbit for ebooks. This disables BookOrbit audio discovery, new audio matches, listening watch, audio bookmark sync and audio progress sync, including the audio side of existing matches. BookOrbit ebook sync still works.
+
 ## 2. Add your login (each reader)
 
 **Account → My Integrations → BookOrbit**
@@ -37,6 +39,10 @@ Then **Save integrations**.
 
 **Web-reader highlights and KOReader reading statistics** need your BookOrbit **KOReader sync username** and **password** further down: the separate KOReader sync login from BookOrbit's own settings, not your web account. Keep your BookOrbit **Username** filled in when using an API key. **KOReader sync owner**, or the sync username when owner is blank, must match that BookOrbit username. See [BookOrbit reading statistics](../bookorbit-session-deduplication.md).
 
+## Resetting a book
+
+Under **My Integrations → BookOrbit → Advanced**, each reader can choose **Clear progress (default)** or **Clear state**. Clear progress sends zero progress for the ebook and returns audio to the start, without requesting deletion of BookOrbit reading history. Clear state also invokes BookOrbit's native reset, returning the entry to unread and clearing its positions, reading sessions, page statistics and reading history. BookOrbit determines the effects of ordinary position updates. The confirmation explains the saved choice; if it changes, review the confirmation again. Successful position resets are retained if a full reset fails.
+
 ??? info "Other options"
     - **Copy audiobook bookmarks into my ebooks as highlights** (My Integrations): bookmarks you make while
       listening in BookOrbit become highlights on the matching sentence. See
@@ -53,6 +59,8 @@ Then **Save integrations**.
       [Configuration](../configuration.md#shelfmark).
     - **Auto-match books you start reading in BookOrbit** (Settings): once you pass 1% of an unmatched ebook,
       BookBridge looks for its audiobook and suggests the match.
+    - **Auto-link audiobooks I start listening to** (My Integrations → Audiobook discovery) finds books you start
+      listening to. See [automatic audiobook linking](../user-guide.md#audiobooks-you-start-listening-to).
     - **When BookOrbit syncs read-along books itself** (Settings): only matters when one BookOrbit entry holds both
       the audio and the text. **Let BookOrbit handle it** is the default.
     - **Read-Along Audio Bitrate** (Settings): the audio quality of

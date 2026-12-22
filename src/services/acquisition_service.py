@@ -15,6 +15,7 @@ from src.api.bookorbit_client import BookOrbitClient
 from src.services.acquisition_library_catalog import (
     lookup_bookorbit_book, search_reader_library, without_generated_readalongs,
 )
+from src.services.book_mapping_service import BOOKORBIT_AUDIO_OFF_MESSAGE, new_bookorbit_audio_blocked
 from src.services.suggestions_service import SuggestionsService
 from src.utils.config_loader import env_truthy
 from src.utils.series_metadata import extract_series_from_library_detail
@@ -1953,6 +1954,8 @@ class AcquisitionService:
             return None, _AUDIO_PAIRED
         if ebook_book and ebook_book.audio_source_id:
             return None, "That ebook is already paired with another audiobook."
+        if new_bookorbit_audio_blocked(audio_source, audio_book):
+            return None, BOOKORBIT_AUDIO_OFF_MESSAGE
         info = client.get_audiobook_info(audio_id) if audio_source == "BookOrbit" and client is not None else None
         saved = self.book_mapping_service.create_audio_mapping_from_match(
             audio_source=audio_source, audio_source_id=str(audio_id), audio_title=title,

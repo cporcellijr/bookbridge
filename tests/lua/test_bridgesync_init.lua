@@ -454,15 +454,17 @@ assert(type(sqlite_values.settings_version) == "number"
 bridge.server_url = "http://192.168.88.200:5758"
 local network_ok, network_err = bridge:_preflightNetwork()
 assert(network_ok, tostring(network_err))
-assert(#dns_lookups == 0,
-    "a literal IPv4 server must bypass DNS resolution")
-
-bridge.server_url = "http://bridge.example:5758"
+-- #521: "DNS lookup failed for http://device.tailscaleID.ts.net:8080" although KOReader's
+-- own progress sync reached the same address. The stubbed resolver always fails.
+bridge.server_url = "http://device.tailscaleID.ts.net:8080"
 network_ok, network_err = bridge:_preflightNetwork()
-assert(not network_ok and network_err == "DNS lookup failed for bridge.example",
-    "hostnames must retain the DNS preflight")
-assert(#dns_lookups == 1 and dns_lookups[1] == "bridge.example",
-    "the DNS preflight must receive only the hostname")
+assert(network_ok, tostring(network_err))
+assert(#dns_lookups == 0, "the preflight must leave name resolution to the request")
+
+local reachable_url = bridge.server_url
+bridge.server_url = ""
+assert(not bridge:_preflightNetwork(), "a missing server URL must still stop the request")
+bridge.server_url = reachable_url
 
 local handle = assert(io.open(bridge.log_path, "r"),
     "BridgeSync startup did not create bridge_sync.log")

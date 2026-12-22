@@ -346,6 +346,39 @@ class TestSeriesGrouping(unittest.TestCase):
         self.assertTrue(dom_id.startswith("series-"))
         self.assertNotIn("!", dom_id)
 
+    def test_dom_id_unique_for_non_ascii_and_colliding_slugs(self):
+        flat = [
+            _make_mapping(abs_id="jp1a", series_name="シリーズ甲", series_sequence=1.0),
+            _make_mapping(abs_id="jp1b", series_name="シリーズ甲", series_sequence=2.0),
+            _make_mapping(abs_id="jp2a", series_name="シリーズ乙", series_sequence=1.0),
+            _make_mapping(abs_id="jp2b", series_name="シリーズ乙", series_sequence=2.0),
+            _make_mapping(abs_id="mix1a", series_name="シリーズ甲 2", series_sequence=1.0),
+            _make_mapping(abs_id="mix1b", series_name="シリーズ甲 2", series_sequence=2.0),
+            _make_mapping(abs_id="mix2a", series_name="シリーズ乙 2", series_sequence=1.0),
+            _make_mapping(abs_id="mix2b", series_name="シリーズ乙 2", series_sequence=2.0),
+            _make_mapping(abs_id="p1a", series_name="C++", series_sequence=1.0),
+            _make_mapping(abs_id="p1b", series_name="C++", series_sequence=2.0),
+            _make_mapping(abs_id="p2a", series_name="C#", series_sequence=1.0),
+            _make_mapping(abs_id="p2b", series_name="C#", series_sequence=2.0),
+        ]
+        result = self.group(flat)
+        dom_ids = [group["dom_id"] for group in result]
+        self.assertEqual(len(dom_ids), 6)
+        self.assertEqual(len(set(dom_ids)), 6)
+        for dom_id in dom_ids:
+            self.assertRegex(dom_id, r"^series-[a-z0-9-]+$")
+            self.assertNotEqual(dom_id, "series-")
+        # Deterministic across calls (localStorage expansion keys stay stable).
+        self.assertEqual(dom_ids, [group["dom_id"] for group in self.group(flat)])
+
+    def test_hashed_dom_ids_cannot_collide_with_plain_slugs(self):
+        from src.web.dashboard_metadata import _series_dom_id
+        hashed = _series_dom_id("c++")
+        tail = hashed.rsplit("-", 1)[1]
+        self.assertNotEqual(hashed, _series_dom_id(f"c {tail}"))
+        self.assertEqual(_series_dom_id("the expanse"), "series-the-expanse")
+        self.assertRegex(_series_dom_id("シリーズ甲"), r"^series--[0-9a-f]{10}$")
+
     def test_mixed_series_and_flat_preserved(self):
         flat = [
             _make_mapping(abs_id="solo", series_name=None, display_title="Lone Wolf"),

@@ -52,3 +52,14 @@
     @media (min-width: 761px) {
         .view .integrations-wrap .nav { display: none; }
     }
+
+/* Personal service placement hides panels without removing successful controls. */
+.integrations-wrap [data-integration-panel][hidden] { display: none; }
+.integrations-wrap #add-integration { scroll-margin-top: 20px; }
+.integrations-wrap .integration-cancel { margin-bottom: 12px; min-height: 44px; }
+#integrations-navigation .settings-tab[hidden] { display: none; }
+#integrations-navigation .settings-tab { flex-wrap: wrap; }
+@media (max-width: 760px) {
+    .integrations-wrap #integrations-mobile-slot { margin-bottom: 16px; }
+    #integrations-form .group-head { flex-wrap: wrap; }
+}

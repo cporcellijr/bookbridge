@@ -10,10 +10,12 @@ The pages under **Using BookBridge** walk through the screens you use every day:
 The **Account** page is where you manage your own login and reader-specific setup.
 
 - **My Integrations** lets you save your own service usernames, passwords, tokens, API keys, and per-user sync toggles. The cards here use the same names and order as **Settings → Services**, so it is always clear which side holds what: Settings has the server connection, your Account has your login.
+- In the New UI, your integration menu shows only your saved, enabled connections. Open **Add integration** to set up an allowed service or re-enable one you disabled; **Cancel setup** restores that group’s saved form values. A partially saved connection is marked **Incomplete setup**. **Show all integrations** reveals the allowed menu links, contextual controls and advanced settings until you reload. Options that do not apply to your own books or connections (for example audiobook bookmarks when you only read ebooks) stay out of the way unless you have chosen a non-default value. Use Find a setting or Ctrl K to reach permitted fields by name; search and bookmarks temporarily reveal them without changing saved values. On phones, use the Integrations menu button. Server-disabled services are unavailable, except that a connected Kindle can still be disconnected. Classic My Integrations and the admin reader editor retain their original layout.
 - **Display** holds your interface, theme and library look. See [Display](using/display.md).
+- **Language** lets you choose the interface language, including Japanese, for your account.
 - **Reading preferences**, at the top of My Integrations, are how you want your own books handled. Each starts at **Server default**, which follows Settings; choose On or Off to decide for yourself. See [KOReader devices](using/koreader-devices.md#choose-what-your-devices-share).
 - **Connect a KOReader device** gives the address to enter in KOReader and the Bridge Sync plugin download. See [KOReader devices](using/koreader-devices.md#connect-a-device).
-- Your own switch for a service applies only while that service is switched on in **Settings**. If it is switched off there, your switch is greyed out with the reason — and your saved settings come back untouched if it is switched on again.
+- Your own switch for a service applies only while that service is switched on in **Settings**. If it is switched off there, the New UI lists the service as not available on this server (Classic greys out the switch). Your saved settings come back untouched if it is switched on again.
 - Admins can still manage the same fields for any reader from **Settings → Users → (user) → Integrations**.
 - Shared engine settings, such as service URLs, poll intervals, and daemon behavior, still live in **Settings**.
 - BookFusion can be linked from **My Integrations** with the device-link button; a separate Calibre API key enables uploading local EPUBs to BookFusion.
@@ -361,6 +363,12 @@ audiobook:
 
 A suggestion you dismiss is not offered again. Nothing is moved between collections.
 
+### Audiobooks you start listening to
+
+Turn on **Auto-link audiobooks I start listening to** under **Account → My Integrations → Audiobook discovery** (off by default). BookBridge watches your Audiobookshelf and BookOrbit listening activity for unmapped audiobooks with progress past 1% and below 70%. Newly linked audiobooks are matched to your configured Hardcover, StoryGraph, Goodreads and Fable trackers.
+
+For BookOrbit, a unique eligible exact ebook match is paired automatically. Other ebook candidates go to **Matches to review** for approval. When there are no ebook candidates, the book is added as audio-only. Audiobookshelf candidates requiring an ebook match go to review. BookBridge waits if a BookOrbit ebook search is incomplete. If you remove an auto-linked audiobook, it stays removed until you listen at least another 1%.
+
 ### Aligned Storyteller books
 
 With **Automatically link aligned Storyteller books** on (your Storyteller integration
@@ -427,12 +435,13 @@ library you can select several books and remove them together.
 separate action that keeps the current position and rebuilds only its audio-to-ebook
 map.
 
+Clearing a book sets its position to 0% everywhere it syncs. For BookOrbit, your choice under **My Integrations → BookOrbit → Advanced** controls the reset. **Clear progress** (default) returns the book to the start without requesting history deletion. **Clear state** also requests BookOrbit's native reset to unread, clearing reading sessions, page statistics and history. The confirmation shows which choice will be used. See [Resetting a book](apps/bookorbit.md#resetting-a-book).
+
 If **Rebuild missing sync data when you reset a book** is enabled, the bridge can also rebuild missing alignment data when needed.
 
 ### Library maintenance
 
-**Settings → Maintenance** holds a few whole-library actions. All of them
-are safe to run again, and each one reports what it changed when it finishes.
+**Settings → Maintenance** holds whole-library actions and reports their outcomes.
 
 - **Backfill Series Metadata** looks up every book with no series recorded and groups it
   with the rest of its series. Books that already have a series are left alone.
@@ -447,6 +456,7 @@ are safe to run again, and each one reports what it changed when it finishes.
   its own only when the BookOrbit copy has the same running time; duplicates and anything
   ambiguous are listed for you to choose from, books BookOrbit does not have stay on
   Audiobookshelf, and **Undo** sends everything back.
+- **Manage catalog mappings** is available to administrators. It lists the shared catalog, claimants, source availability and mapping status without exposing readers' progress. Filter for unclaimed or confirmed-missing entries, explicitly check their remote sources, claim a mapping for yourself, or confirm a catalog-wide deletion. Deleting a mapping from your own Library removes only your claim if other readers retain it.
 
 ### Logs
 

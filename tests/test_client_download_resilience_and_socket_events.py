@@ -258,6 +258,23 @@ class TestABSSocketListenerUserUpdated(unittest.TestCase):
         handlers["user_updated"]({"id": "user-1", "mediaProgress": [dict(progress, progress=0.3, currentTime=300.0)]})
         self.assertIn("book-1", listener._pending)
 
+    def test_abs_2x_first_change_after_connect_fires_from_api_me_baseline(self):
+        """#703: the first audio change after an ABS 2.39 connect must sync instantly."""
+        listener, mock_db, _, handlers = self._make_listener()
+        active_book = MagicMock(abs_id="book-1", abs_title="Active", status="active", user_id=None)
+        mock_db.get_book.side_effect = lambda item_id: active_book if item_id == "book-1" else None
+        progress = {"libraryItemId": "book-1", "progress": 0.2, "currentTime": 200.0, "isFinished": False}
+        me = MagicMock(status_code=200)
+        me.json.return_value = {"id": "user-1", "username": "alice", "token": "tok", "mediaProgress": [progress]}
+        with patch("src.services.abs_socket_listener.requests.get", return_value=me):
+            listener._acquire_socket_token()
+        with self.assertLogs("src.services.abs_socket_listener", level="INFO") as logs:
+            handlers["init"]({"userId": "user-1", "username": "alice", "usersOnline": []})
+        self.assertIn("Authenticated as 'alice'", "\n".join(logs.output))
+        self.assertEqual(len(listener._pending), 0)
+        handlers["user_updated"]({"id": "user-1", "mediaProgress": [dict(progress, progress=0.3, currentTime=300.0)]})
+        self.assertIn("book-1", listener._pending)
+
     def test_progress_event_updates_snapshot_preventing_duplicate_user_updated_fire(self):
         listener, mock_db, _, handlers = self._make_listener()
         active_book = MagicMock(abs_id="book-1", abs_title="Active", status="active", user_id=None)

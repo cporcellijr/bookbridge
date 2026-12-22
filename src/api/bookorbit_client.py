@@ -888,12 +888,33 @@ class BookOrbitClient:
         if fuzzy and not strict:
             hits = self._with_catalog_hits(hits, search_term, "ebook", limit, ids)
         for hit in hits:
+            if strict and (not isinstance(hit, dict) or not isinstance(hit.get("formats"), list)):
+                raise RuntimeError("BookOrbit ebook search returned an invalid hit")
             if not isinstance(hit, dict) or not self._hit_is_ebook(hit):
                 continue
-            if ids and hit.get("libraryId") is not None and not self._discovery_library_allows(hit, ids):
+            if strict and include_files and not any(
+                str(fmt).lower() in {"epub", "kepub", "cbz"} for fmt in hit["formats"]
+            ):
                 continue
+            if ids and hit.get("libraryId") is not None:
+                library = str(hit["libraryId"])
+                if strict and not (library.isascii() and library.isdecimal() and library.lstrip("0")):
+                    raise RuntimeError("BookOrbit ebook search library could not be verified")
+                if not self._discovery_library_allows(hit, ids):
+                    continue
+            detail = None
+            if strict:
+                if not hit.get("id"):
+                    raise RuntimeError("BookOrbit ebook search result has no ID")
+                detail = self.get_book_detail(hit.get("id"), strict=True)
+                if not detail or (detail.get("id") is not None and str(detail["id"]) != str(hit.get("id"))):
+                    raise RuntimeError("BookOrbit ebook search result could not be verified")
+                if ids and hit.get("libraryId") is None:
+                    library = str(detail.get("libraryId") or "")
+                    if not (library.isascii() and library.isdecimal() and library.lstrip("0")):
+                        raise RuntimeError("BookOrbit ebook search library could not be verified")
             if ids and hit.get("libraryId") is None and not self._discovery_library_allows(
-                    hit, ids, self.get_book_detail(hit.get("id"))):
+                    hit, ids, detail if strict else self.get_book_detail(hit.get("id"))):
                 continue
             enriched = self._enrich_ebook(
                 hit.get("id"),
@@ -907,7 +928,10 @@ class BookOrbitClient:
             if enriched:
                 if include_files:
                     from src.utils.provider_ebook_files import ebook_files
-                    for file in ebook_files(self.get_book_detail(hit.get("id")), "BookOrbit"):
+                    files = ebook_files(detail if strict else self.get_book_detail(hit.get("id")), "BookOrbit")
+                    if strict and not files:
+                        raise RuntimeError("BookOrbit ebook search files could not be verified")
+                    for file in files:
                         out.append(dict(enriched, fileName=file["filename"],
                                         sourceFileId=file["id"], ebookFileId=file["id"], primaryEbook=file["primary"]))
                 else:
@@ -1263,6 +1287,27 @@ class BookOrbitClient:
             logger.warning(
                 "BookOrbit: could not set read-along sync mode for book %s: status=%s",
                 book_id, status,
+            )
+            return False
+        with self._cache_lock:
+            self._detail_cache.pop(self._normalize_book_id(book_id), None)
+        return True
+
+    def reset_reading_state(self, book_id) -> bool:
+        """Reset one entry to never-opened for this account, as BookOrbit's "Reset book" does.
+
+        BookOrbit deletes the account's progress, audio position, sessions, page stats
+        and reading history for the entry and sets its status back to unread.
+        """
+        safe_book_id = self._safe_path_segment(book_id)
+        if not safe_book_id:
+            return False
+        # Fastify refuses an empty body sent as JSON, so send an empty object.
+        resp = self._make_request("POST", f"/api/v1/books/{safe_book_id}/reset-reading-state", {})
+        if not resp or resp.status_code not in (200, 201, 204):
+            status = resp.status_code if resp else "no response"
+            logger.warning(
+                "BookOrbit: could not reset reading state for book %s: status=%s", book_id, status,
             )
             return False
         with self._cache_lock:
@@ -2674,8 +2719,12 @@ class BookOrbitClient:
     # Ebook download (for KOSync hash computation in BookMappingService)
     # ------------------------------------------------------------------
 
-    def download_book(self, book_id, ebook_filename=None, ebook_file_id=None) -> Optional[bytes]:
-        """Download the primary ebook file's bytes, or None."""
+    def download_book(self, book_id, ebook_filename=None, ebook_file_id=None, *,
+                      quiet_oversize: bool = False) -> Optional[bytes]:
+        """Download the primary ebook file's bytes, or None.
+
+        quiet_oversize: the caller copes with a file over the in-memory cap, so log that at INFO.
+        """
         if ebook_filename:
             from src.utils.provider_ebook_files import select_ebook_file
             file = select_ebook_file(self.get_book_detail(book_id, force=True, fresh_only=True), "BookOrbit", ebook_filename, ebook_file_id)
@@ -2702,7 +2751,7 @@ class BookOrbitClient:
             if raw_len is not None:
                 try:
                     if int(raw_len) > self.MAX_EBOOK_MEMORY_BYTES:
-                        logger.error(
+                        (logger.info if quiet_oversize else logger.error)(
                             "BookOrbit: ebook file %s exceeds in-memory limit (%s > %d bytes); use download_ebook_to_path",
                             file_id, raw_len, self.MAX_EBOOK_MEMORY_BYTES,
                         )
@@ -2717,7 +2766,7 @@ class BookOrbitClient:
                         continue
                     total += len(chunk)
                     if total > self.MAX_EBOOK_MEMORY_BYTES:
-                        logger.error(
+                        (logger.info if quiet_oversize else logger.error)(
                             "BookOrbit: ebook file %s exceeded in-memory limit (%d bytes) during stream",
                             file_id, self.MAX_EBOOK_MEMORY_BYTES,
                         )
@@ -2726,7 +2775,7 @@ class BookOrbitClient:
                 return b"".join(chunks)
             content = resp.content
             if len(content) > self.MAX_EBOOK_MEMORY_BYTES:
-                logger.error(
+                (logger.info if quiet_oversize else logger.error)(
                     "BookOrbit: ebook file %s exceeds in-memory limit (%d > %d bytes)",
                     file_id, len(content), self.MAX_EBOOK_MEMORY_BYTES,
                 )

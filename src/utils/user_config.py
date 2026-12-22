@@ -14,10 +14,37 @@ os.environ when absent from the user's dict.
 
 import logging
 import os
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from src.db.database_service import DatabaseService
 
 logger = logging.getLogger(__name__)
 
 _ALLOW_GLOBAL_FALLBACK_KEY = "__allow_global_fallback__"
+
+# Reader-only preference: deliberately outside the global setting registry,
+# inherited preferences, bootstrap and administrator provisioning fields.
+BOOKORBIT_RESET_MODE = "BOOKORBIT_RESET_MODE"
+BOOKORBIT_CLEAR_PROGRESS = "progress"
+BOOKORBIT_CLEAR_STATE = "state"
+
+
+def normalize_bookorbit_reset_mode(value: object) -> str:
+    """Only an explicit saved state choice authorizes a full reset."""
+    return BOOKORBIT_CLEAR_STATE if value == BOOKORBIT_CLEAR_STATE else BOOKORBIT_CLEAR_PROGRESS
+
+
+def bookorbit_reset_mode(database_service: "DatabaseService", user_id: int | None) -> str:
+    """Read the acting reader's own choice, never an environment/default value."""
+    if user_id is not None:
+        try:
+            return normalize_bookorbit_reset_mode(
+                database_service.get_user_credential(user_id, BOOKORBIT_RESET_MODE)
+            )
+        except Exception:
+            logger.warning("Could not read BookOrbit reset preference; clearing progress only", exc_info=True)
+    return BOOKORBIT_CLEAR_PROGRESS
 
 # Per-user credentials written only by a connect flow. Never global settings, never
 # pre-filled from them, and never resolved from os.environ, not even for the admin.
@@ -27,6 +54,7 @@ CONNECT_MANAGED_KEYS = frozenset({"KINDLE_ADP_TOKEN", "KINDLE_DEVICE_KEY", "KIND
 # Server URLs, library IDs, and engine/catalog settings stay global.
 PER_USER_CREDENTIAL_KEYS = frozenset({
     "UI_MODE",
+    "AUDIO_AUTOLINK_ENABLED",
     # Audiobookshelf (server URL stays global; enable flag + API token + library
     # + collection are per-user). ABS_ENABLED is deliberately NOT in
     # ENGINE_MIRROR_KEYS: the primary admin switching their own ABS off must not
@@ -149,6 +177,9 @@ PER_USER_FIELD_GROUPS = [
     (N_("Audiobook bookmarks"), [
         ("EBOOK_HIGHLIGHT_TO_AUDIO_BOOKMARK", N_("Turn my ebook highlights into audiobook bookmarks"), "bool"),
         ("KOREADER_NATIVE_BOOKMARK_SYNC", N_("Sync my KOReader page bookmarks (dog-ears) between my devices"), "bool"),
+    ]),
+    (N_("Audiobook discovery"), [
+        ("AUDIO_AUTOLINK_ENABLED", N_("Auto-link audiobooks I start listening to"), "bool"),
     ]),
     (N_("Audiobookshelf"), [
         ("ABS_ENABLED", N_("Enabled"), "bool"),

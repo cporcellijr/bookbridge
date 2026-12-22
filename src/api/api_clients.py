@@ -644,6 +644,12 @@ class ABSClient:
                     data = r.json()
                     if strict and not isinstance(data, dict):
                         raise RuntimeError("ABS ebook search returned an invalid response")
+                    if strict:
+                        result_keys = {"book", "libraryItem", "results", "podcast"}
+                        if not result_keys.intersection(data) or any(
+                            not isinstance(data[key], list) for key in result_keys.intersection(data)
+                        ):
+                            raise RuntimeError("ABS ebook search returned an invalid response")
                     # ABS returns different keys: book, podcast, libraryItem, etc.
                     # For books: data.get('book', [])
                     # For audiobooks in mixed mode: data might have 'libraryItem' or similar
@@ -656,6 +662,12 @@ class ABSClient:
                     if items:
                         logger.debug(f"   ABS Search: Found {len(items)} hits in library '{lib_name}'")
                         for item in items:
+                            if strict and (
+                                not isinstance(item, dict)
+                                or not isinstance(item.get("libraryItem", item), dict)
+                                or not item.get("libraryItem", item).get("id")
+                            ):
+                                raise RuntimeError("ABS ebook search returned an invalid item")
                             # Handle different response structures
                             if isinstance(item, dict):
                                 lib_item = item.get('libraryItem', item)

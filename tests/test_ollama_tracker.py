@@ -1,3 +1,4 @@
+import logging
 import os
 import unittest
 from types import SimpleNamespace
@@ -351,10 +352,43 @@ class TestResolveEbookIdentifiers(unittest.TestCase):
         bo.download_book.return_value = b"epub-bytes"
         book = SimpleNamespace(ebook_filename="x.epub", ebook_source="BookOrbit", ebook_source_id="42")
         meta = resolve_ebook_identifiers(parser, book, bookorbit_client=bo)
-        bo.download_book.assert_called_once_with("42")
+        bo.download_book.assert_called_once_with("42", quiet_oversize=True)
         parser.get_book_metadata_from_bytes.assert_called_once()
         self.assertEqual(meta["isbn"], "999")
         self.assertEqual(meta["asin"], "B0")
+
+    def test_a_read_along_primary_over_the_memory_cap_is_not_an_error(self):
+        """Fleet #11376: 'BookOrbit: ebook file 23035 exceeds in-memory limit (386710787 > 104857600 bytes);
+        use download_ebook_to_path' at ERROR from the tracker metadata lookup, which copes without it."""
+        from src.api.bookorbit_client import BookOrbitClient
+        local = {"title": "T", "author": "A", "isbn": "", "asin": ""}
+        parser = self._parser(local=dict(local))
+        bo = BookOrbitClient.__new__(BookOrbitClient)
+        bo.is_configured = lambda: True
+        bo._resolve_primary_file_id = lambda _book_id, _kind: 23035
+        requested = []
+
+        def fake_request(method, path, **kwargs):
+            requested.append(path)
+            return SimpleNamespace(status_code=200, content=b"", headers={"Content-Length": "386710787"},
+                                   close=lambda: None)
+        bo._make_request = fake_request
+        book = SimpleNamespace(ebook_filename="Book.epub", ebook_source="BookOrbit", ebook_source_id="42")
+        with self.assertNoLogs("src.api.bookorbit_client", level=logging.ERROR):
+            meta = resolve_ebook_identifiers(parser, book, bookorbit_client=bo)
+        self.assertEqual(requested, ["/api/v1/books/files/23035/download"])
+        self.assertEqual(meta, local)
+
+    def test_grimmory_download_is_called_as_before(self):
+        parser = self._parser(from_bytes={"title": "T", "author": "A", "isbn": "555", "asin": ""})
+        grimmory = MagicMock()
+        grimmory.is_configured.return_value = True
+        grimmory.download_book.return_value = b"epub-bytes"
+        book = SimpleNamespace(ebook_filename="x.epub", original_ebook_filename="old.epub",
+                               ebook_source="Booklore", ebook_source_id="9")
+        meta = resolve_ebook_identifiers(parser, book, booklore_client=grimmory)
+        grimmory.download_book.assert_called_once_with("9")
+        self.assertEqual(meta["isbn"], "555")
 
     def test_no_source_client_returns_local(self):
         parser = self._parser()

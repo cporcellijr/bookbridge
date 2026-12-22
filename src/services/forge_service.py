@@ -10,7 +10,8 @@ from pathlib import Path
 from urllib.parse import urljoin
 import requests
 
-from src.services.aligned_shelf import defer_shelf_add
+from src.services.aligned_shelf import defer_shelf_add, add_grimmory_shelf_assignment, shared_grimmory_shelf_configured
+from src.utils.user_config import resolve_setting
 from src.services.alignment_service import ingest_storyteller_transcripts
 from src.services.transcription_preflight import record_preflight
 from src.utils.cache_paths import safe_library_path
@@ -256,9 +257,19 @@ class ForgeService:
                         shelf_filename,
                     )
         elif self.booklore_client and self.booklore_client.is_configured():
-            if defer_shelf_add(self.database_service, book, getattr(book, 'user_id', None)):
+            client = self.booklore_client
+            shelf = (resolve_setting(client._creds, "BOOKLORE_SHELF_NAME", "") or "").strip()
+            uid = getattr(book, 'user_id', None)
+            shared = shared_grimmory_shelf_configured()
+            if (shelf or shared) and defer_shelf_add(self.database_service, book, uid):
                 return
-            added = self.booklore_client.add_to_shelf(shelf_filename)
+            if not shelf:
+                return
+            source_id = getattr(book, "ebook_source_id", None)
+            if source_id:
+                added = add_grimmory_shelf_assignment(self.database_service, client, book, source_id, shelf, uid, uid)
+            else:
+                added = client.add_to_shelf(shelf_filename, shelf)
             if added is False:
                 logger.warning(
                     "Auto-Forge: failed to add '%s' to the Grimmory shelf",

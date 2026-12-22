@@ -2,6 +2,13 @@
 
 from typing import Any
 
+from src.web.service_visibility import all_services_visible, server_service_visibility
+from src.web.setting_context import setting_context
+
+
+# Connection-test IDs differ from three existing Settings tab IDs.
+_SERVICE_TABS = {"abs": "audiobookshelf", "kosync": "koreader", "booklore": "grimmory"}
+
 
 _WEB_MODULE = None
 
@@ -124,6 +131,7 @@ def settings():
             'BOOKLORE_SHELF_WATCH_ENABLED',
             'BOOKLORE_SHELF_REQUIRE_ALIGNMENT',
             'BOOKORBIT_ENABLED',
+            'BOOKORBIT_AUDIO_ENABLED',
             'BOOKORBIT_READING_SESSIONS',
             'BOOKORBIT_SHELF_WATCH_ENABLED',
             'BOOKORBIT_SHELF_WATCH_READALONG',
@@ -303,7 +311,30 @@ def settings():
     except Exception:
         primary_admin_id = None
 
-    response = web.make_response(web.render_template(web.ui_template('settings.html'),
+    template = web.ui_template('settings.html')
+    context = {}
+    if template == 'next/settings.html':
+        context['setting_context'] = {}
+        try:
+            rows = server_service_visibility(web.database_service)
+        except Exception:
+            # Settings is where an admin repairs things, so it must still open.
+            web.logger.warning("⚠️ Could not work out which services are in use; showing every service", exc_info=True)
+            rows = all_services_visible()
+        else:
+            try:
+                context['setting_context'] = setting_context(
+                    web.os.environ, rows, web.database_service.has_audio_books(),
+                    validation_error=bool(is_error or user_error))
+            except Exception:
+                web.logger.warning("Could not determine setting context; showing all settings",
+                                   exc_info=True)
+        context['service_visibility'] = {
+            _SERVICE_TABS.get(row['key'], row['key']): row
+            for row in rows
+            if row['key'] != 'shelfmark'
+        }
+    response = web.make_response(web.render_template(template,
                          message=message,
                          is_error=is_error,
                          users=users,
@@ -316,6 +347,7 @@ def settings():
                          merged_values=web.merged_setting_values(web.os.environ),
                          merged_mixed=web.merged_mixed_settings(web.os.environ),
                          setting_defaults={**{k: web.DEFAULT_CONFIG.get(k, '') for k in sorted(web.KNOWN_SETTING_KEYS)},
-                                           **web.merged_setting_values(web.DEFAULT_CONFIG)}))
+                                           **web.merged_setting_values(web.DEFAULT_CONFIG)},
+                         **context))
     response.headers['Cache-Control'] = 'no-store, max-age=0'
     return response

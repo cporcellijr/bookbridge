@@ -301,6 +301,9 @@
                         placeholder="{% if allow_master_fallback and master.get(key) %}{{ _('inherits master: %(value)s', value=master.get(key)) }}{% else %}{{ _('not set') }}{% endif %}">
                     {% endif %}
                     {% endfor %}
+                    {% if group == 'BookOrbit' %}
+                    {% include "next/_bookorbit_reset_preference.html" %}
+                    {% endif %}
                 </div>
             </div>
             {% endfor %}

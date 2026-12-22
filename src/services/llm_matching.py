@@ -10,6 +10,7 @@ import re
 from typing import Any, List, Optional, Tuple
 
 from src.api.llm_settings import llm_setting_truthy
+from src.utils.tracker_match_misses import mark_lookup_failed
 
 logger = logging.getLogger(__name__)
 
@@ -124,6 +125,7 @@ def judge_best_candidate(
     )
     result = ollama_client.judge(prompt, schema=JUDGE_SCHEMA)
     if not isinstance(result, dict):
+        mark_lookup_failed()
         return None
 
     choice = result.get("choice")

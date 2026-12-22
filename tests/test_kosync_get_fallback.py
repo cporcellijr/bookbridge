@@ -14,6 +14,8 @@ import time
 import hashlib
 import zipfile
 import unittest
+import tempfile
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 # Set test environment BEFORE importing web_server
@@ -326,6 +328,60 @@ class TestKosyncGetEqualPercentageFallback(unittest.TestCase):
                 self.assertAlmostEqual(float(data["percentage"]), 0.24)
                 parser.resolve_xpath_to_index.assert_not_called()
 
+    def test_same_hash_identical_xpath_resolves_once_per_file_version(self):
+        """Identical valid locators resolve once, then reuse the comparison."""
+        self._check_identical_xpath(500, 0.23)
+
+    def test_same_hash_identical_invalid_xpath_keeps_percentage_fallback(self):
+        self._check_identical_xpath(None, 0.24)
+
+    def _check_identical_xpath(self, index, expected_pct):
+        from src.api import kosync_server
+
+        xpath = "/body/DocFragment[9]/body/p[75]/span/text().274"
+        _, primary_doc = self._setup_book_with_states(
+            kosync_state_pct=0.23, kosync_xpath=xpath, sibling_exists=False,
+        )
+        primary_doc.percentage = 0.24
+        primary_doc.progress = xpath
+        primary_doc.filename = "test.epub"
+        self._db().save_kosync_document(primary_doc)
+
+        parser = MagicMock()
+        parser.resolve_xpath_to_index.return_value = index
+        container = MagicMock()
+        container.ebook_parser.return_value = parser
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "test.epub"
+            path.write_bytes(b"original")
+            parser.resolve_book_path.return_value = path
+            with patch.object(kosync_server, "_container", container):
+                for _ in range(3):
+                    response = self.client.get("/syncs/progress/" + ("a" * 32), headers=self.auth_headers)
+                    self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+                    data = response.get_json()
+                    self.assertEqual(data["progress"], xpath)
+                    self.assertAlmostEqual(float(data["percentage"]), expected_pct)
+                parser.resolve_xpath_to_index.assert_called_once_with("test.epub", xpath)
+
+                if index is not None:
+                    # A global sync cycle may run well after the ordinary ten-minute cache TTL.
+                    with kosync_server._XPATH_INDEX_CACHE_LOCK:
+                        for key, (dev, synced, stamp) in kosync_server._XPATH_INDEX_CACHE.items():
+                            kosync_server._XPATH_INDEX_CACHE[key] = (
+                                dev, synced, stamp - kosync_server._XPATH_INDEX_CACHE_TTL_SECONDS - 1,
+                            )
+                    response = self.client.get("/syncs/progress/" + ("a" * 32), headers=self.auth_headers)
+                    self.assertAlmostEqual(float(response.get_json()["percentage"]), expected_pct)
+                    parser.resolve_xpath_to_index.assert_called_once_with("test.epub", xpath)
+
+                # A replacement at the same filename must invalidate the previous answer.
+                path.write_bytes(b"replacement has a different size")
+                parser.resolve_xpath_to_index.return_value = None if index is not None else 500
+                response = self.client.get("/syncs/progress/" + ("a" * 32), headers=self.auth_headers)
+                self.assertAlmostEqual(float(response.get_json()["percentage"]), 0.24 if index is not None else 0.23)
+                self.assertEqual(parser.resolve_xpath_to_index.call_count, 2)
+
     def test_same_hash_unresolved_xpath_keeps_percentage_fallback(self):
         """Unresolvable XPaths preserve the existing percentage comparison."""
         from src.api import kosync_server
@@ -564,10 +620,12 @@ class TestKosyncGetEqualPercentageFallback(unittest.TestCase):
         xpath = "/body/DocFragment[5]/body/p[36].0"
         self._setup_cross_hash_device(xpath, xpath, 0.1030, 0.1278)
 
-        data, _ = self._get_with_resolved_indexes("a" * 32, {xpath: 500})
+        with patch.object(kosync_server, "canonical_file_key", return_value="test-version"):
+            data, parser = self._get_with_resolved_indexes("a" * 32, {xpath: 500})
 
         self.assertEqual(data["progress"], xpath)
         self.assertAlmostEqual(float(data["percentage"]), 0.1030)
+        parser.resolve_xpath_to_index.assert_called_once_with("test.epub", xpath)
 
     def test_cross_hash_device_ahead_in_text_still_wins(self):
         """Furthest-wins still applies when the device is genuinely later in the text."""
