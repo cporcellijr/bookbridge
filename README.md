@@ -76,11 +76,11 @@ Each reader signs in with their own service accounts and their own progress, and
 
 #### Sync
 
-- Syncs progress across Audiobookshelf, KOReader, stock Kindle (books sent with Send to Kindle), BookFusion, Storyteller, Grimmory, BookOrbit, Kavita, Calibre-Web Automated (Kobo sync) and reading trackers.
+- Syncs progress across Audiobookshelf, KOReader, BookFusion, Storyteller, Grimmory, BookOrbit, Kavita, Calibre-Web Automated (Kobo sync) and reading trackers.
 - Use Audiobookshelf, Grimmory or BookOrbit as the audio side; Audiobookshelf ebooks, BookFusion, Grimmory, BookOrbit, Kavita, Calibre-Web Automated or local files as the text side.
 - Instant sync from Audiobookshelf playback and KOReader pushes, per-app polling, and a scheduled sweep as a safety net.
 - Anti-regression guardrails, a deadband for tiny back-and-forth, and rewinds that stick once you continue from the new spot.
-- Highlight and note relay to Grimmory, BookOrbit, BookFusion, Readest, Hardcover and the stock Kindle.
+- Highlight and note relay to Grimmory, BookOrbit, BookFusion, Readest and Hardcover.
 - KOReader collections from Calibre, Grimmory or Hardcover reach books on the device that Bridge Sync did not deliver, such as books Calibre sent over Wi-Fi.
 
 #### Alignment
@@ -105,6 +105,7 @@ Each reader signs in with their own service accounts and their own progress, and
 
 - Discover finds audiobook and ebook pairs, including books in the same folder, and queues them in bulk; scheduled scans keep it current.
 - Watched collections in Grimmory, BookOrbit and Kavita link anything you drop into them.
+- Optional automatic audiobook linking follows books you start listening to in BookOrbit or Audiobookshelf and finds their tracker matches.
 - A Job Queue shows waiting, running and finished work, and lets you reorder what is staged.
 - Optional AI assist (Ollama, OpenAI or an OpenAI-compatible server) for match suggestions, alignment rescue and Story so far, off by default.
 
@@ -165,7 +166,7 @@ Shown with a demo library of public-domain classics.
 | :--- | :--- |
 | **Audiobookshelf** | Audiobooks, plus its built-in ebook reader |
 | **KOReader** | Ebooks on Kobo, PocketBook, Android or a jailbroken Kindle; highlights, notes and reading status with the Bridge Sync plugin |
-| **Kindle** | Stock Kindle e-readers and Kindle apps: position and highlights for books sent with Send to Kindle (amazon.com accounts), and sending books to the Kindle |
+| **Kindle** | Stock Kindle integration disabled since 7.17.1. [Details](https://cporcellijr.github.io/bookbridge/apps/kindle/) |
 | **Calibre-Web Automated** | Ebook source, and progress for stock Kobo readers through Kobo sync |
 | **BookOrbit** | Audiobooks and ebooks, reading sessions, highlights, read-along EPUBs |
 | **Grimmory** | Audiobooks and ebooks, reading sessions, highlights, shelves as KOReader collections |

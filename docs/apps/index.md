@@ -34,7 +34,7 @@ Pick an app:
 | [Storyteller](storyteller.md) | Read-along position and transcripts |
 | **Readers** | |
 | [KOReader](koreader.md) | Position on every device; highlights, notes and status with the Bridge Sync plugin |
-| [Kindle](kindle.md) | Position and highlights for books sent with Send to Kindle; sends books to the Kindle |
+| [Kindle](kindle.md) | Stock Kindle integration disabled since 7.17.1 |
 | [Kavita](kavita.md) | Ebook position, and EPUBs to link |
 | [Calibre-Web Automated](calibre-web-automated.md) | Ebooks to link, and Kobo position through CWA's Kobo sync |
 | [BookFusion](bookfusion.md) | Ebook position and highlights; uploads books |

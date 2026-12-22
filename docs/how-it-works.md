@@ -44,7 +44,7 @@ See [Supported apps](supported-apps.md) for what BookBridge syncs with each app:
 - **Split-port security** so the KOSync endpoint can be exposed separately from the dashboard.
 - **Smart conflict handling** with anti-regression guardrails, a deadband for tiny cross-format bounce-backs, and deliberate rewinds that stick once you continue from the new position.
 - **Highlight and note sync** for KOReader devices using the current Bridge Sync plugin, with optional Grimmory, BookOrbit, BookFusion, Readest, and Hardcover relay.
-- **Stock Kindle sync** (optional, per reader) for books sent with Send to Kindle, on Kindle e-readers and Kindle apps: reading position both ways, optional highlight and note sync, and sending books from your library to the Kindle. amazon.com accounts only. See [Kindle](apps/kindle.md).
+- **Stock Kindle sync** was disabled in 7.17.1, including sending books and connecting new devices. See [Kindle](apps/kindle.md).
 - **Book upload to Readest** (optional, per reader) that copies matched books, or just the
   ones you are currently reading, into your Readest cloud library and files them into a group.
 - **Rich locators** using timestamps, href/fragment data, XPath, and EPUB CFI where available.

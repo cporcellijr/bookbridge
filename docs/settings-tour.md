@@ -83,6 +83,8 @@ One-off actions you run by hand. Nothing here is a setting, and nothing needs sa
 
 Clear stale Discover suggestions, re-import Storyteller transcripts, move matched audiobooks from Audiobookshelf to BookOrbit without losing progress, fill in series details, and review cached files that may no longer be needed.
 
+**Manage catalog mappings** lets administrators check shared mappings and their claimants, verify source availability, claim an existing mapping, and remove a catalog entry with confirmation. See [Library maintenance](user-guide.md#library-maintenance).
+
 ## Users and Logs
 
 **Users** adds and removes reader accounts, sets who is an admin, and lets an admin fill in a reader's integrations for them. **Logs** is the live log viewer, the first place to look when something doesn't sync; see [Troubleshooting](troubleshooting.md).

@@ -62,6 +62,8 @@ pick are sent to the AI. See [Configuration](../configuration.md#ai-llm-provider
 | **Create read-along EPUB** | Builds an EPUB with highlighted narration for BookOrbit. See [Read-along EPUBs](../user-guide.md#read-along-epubs-for-bookorbit). |
 | **Delete Mapping** | Stops syncing the book. Your files stay where they are. |
 
+For a legacy Grimmory ebook whose saved source ID is missing after a rename, use **Re-link Ebook** when offered on the book page. Pick the remote edition and BookBridge verifies compatibility with the original EPUB before repairing the link. Your alignment and progress stay with the existing mapping.
+
 ??? info "Going back on purpose"
     **Honor a Deliberate Rewind** (on by default, **Settings → Reading & Sync**) lets you go back in a book.
     After you go back, keep reading or listening from the new spot, so BookBridge can tell your rewind

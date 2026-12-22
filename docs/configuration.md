@@ -243,7 +243,7 @@ BookFusion is a supported ebook progress and highlight source. BookBridge can al
 
 ### Kindle
 
-Stock Kindle e-readers and Kindle apps sync reading position, and optionally highlights and notes, for books you sent with Send to Kindle. Each reader connects their own Amazon account (amazon.com only) under **Account → My Integrations → Kindle**; the connection details are written by that sign-in and are not settings you edit. See [Kindle](apps/kindle.md).
+Stock Kindle sync, sending books and connecting devices have been disabled since 7.17.1. BookBridge retains saved Kindle connections so readers can disconnect them from **Account → My Integrations → Kindle**. The settings below describe the former integration and do not activate it. See [Kindle](apps/kindle.md).
 
 | Setting | Env Var | Default | Notes |
 | --- | --- | --- | --- |
@@ -763,6 +763,7 @@ Enabled under **Settings → Library & Matching**. The Discover page (Pairs and 
 | Setting | Env Var | Default | Notes |
 | --- | --- | --- | --- |
 | Enable Suggestions | `SUGGESTIONS_ENABLED` | `false` | Enables Discover's suggestions and background suggestion discovery. |
+| Auto-link audiobooks I start listening to | `AUDIO_AUTOLINK_ENABLED` | `false` | Per-reader, under My Integrations → Audiobook discovery. Links newly started Audiobookshelf and BookOrbit audiobooks; a unique exact BookOrbit ebook match is paired automatically. See [automatic audiobook linking](user-guide.md#audiobooks-you-start-listening-to). |
 | Auto-match suggestions at or above a score | `SUGGESTIONS_AUTO_MATCH_ENABLED` | `false` | Links a book automatically when a scan finds a candidate at or above the threshold; lower-scoring suggestions stay on the page for review. |
 | Auto-Match Threshold (%) | `SUGGESTIONS_AUTO_MATCH_THRESHOLD` | `100` | 100 links only exact matches (an identifier agreement, or an identical title and author). Below 95 the top candidate is often a different book. |
 | Also generate a read-along EPUB for books auto-matched to a BookOrbit audiobook | `SUGGESTIONS_AUTO_MATCH_READALONG` | `false` | Requests a [read-along EPUB](user-guide.md#read-along-epubs-for-bookorbit) for each auto-match to a BookOrbit audiobook, generated once alignment finishes. |
@@ -798,7 +799,7 @@ audio ↔ text alignment; it runs locally by default and needs no external servi
 | Whisper Language | `WHISPER_LANGUAGE` | empty | Local Whisper only. Blank uses the ebook's language, or detects each chunk's language when the ebook names none; a code such as `ru` or `en` fixes it for every book. Applies to new transcriptions; saved transcripts are reused. |
 | Skip music and silence | `WHISPER_VAD_FILTER` | `false` | Local Whisper only. Uses voice activity detection to reduce transcription over music and silence while preserving audio timestamps. Check quiet narration before enabling broadly. Applies to new transcriptions. |
 | Whisper Device | `WHISPER_DEVICE` | `auto` | `auto`, `cpu`, or `cuda`. |
-| Whisper Compute Type | `WHISPER_COMPUTE_TYPE` | `auto` | Precision mode for local Whisper. |
+| Whisper Compute Type | `WHISPER_COMPUTE_TYPE` | `auto` | Precision mode for local Whisper. Auto uses float32 on NVIDIA GPUs that lack efficient float16 support. |
 | Whisper.cpp URL | `WHISPER_CPP_URL` | empty | Full endpoint URL, including the path — e.g. `http://HOST:8080/v1/audio/transcriptions`. |
 | Whisper.cpp Timeout | `WHISPER_CPP_TIMEOUT` | `600` | Seconds to wait for a single transcription request. Raise it for slow servers or long uploads. |
 | Split Uploads | `WHISPER_CPP_CHUNK_MINUTES` | `0` | Split each upload into sub-requests of this many minutes and offset the returned timestamps. `0` disables. |
@@ -1135,8 +1136,8 @@ settings read only at startup, which restart the app when saved in Settings.
 | [`READEST_EMAIL`](#readest) | empty | each reader |  |
 | [`READEST_PASSWORD`](#readest) | empty | each reader |  |
 | [`READEST_SUPABASE_URL`](#readest) | `https://readest.supabase.co` | server |  |
-| [`READEST_API_URL`](#readest) | `https://web.readest.com/api` | server |  |
 | [`READEST_SUPABASE_ANON_KEY`](#readest) | empty | server |  |
+| [`READEST_API_URL`](#readest) | `https://web.readest.com/api` | server |  |
 | [`READEST_UPLOAD_ON_MATCH`](#readest) | `false` | each reader |  |
 | [`READEST_GROUP_NAME`](#readest) | `BookBridge` | each reader |  |
 | [`READEST_UPLOAD_READING`](#readest) | `false` | each reader |  |
@@ -1268,6 +1269,7 @@ settings read only at startup, which restart the app when saved in Settings.
 | [`REPROCESS_ON_CLEAR_IF_NO_ALIGNMENT`](#advanced-toggles) | `true` | server |  |
 | [`FUZZY_MATCH_THRESHOLD`](#sync-tuning) | `80` | server | yes |
 | [`SUGGESTIONS_ENABLED`](#suggestions) | `false` | server |  |
+| [`AUDIO_AUTOLINK_ENABLED`](#suggestions) | `false` | each reader |  |
 | [`SUGGESTIONS_AUTO_MATCH_ENABLED`](#suggestions) | `false` | server |  |
 | [`SUGGESTIONS_AUTO_MATCH_THRESHOLD`](#suggestions) | `100` | server |  |
 | [`SUGGESTIONS_AUTO_MATCH_READALONG`](#suggestions) | `false` | server |  |

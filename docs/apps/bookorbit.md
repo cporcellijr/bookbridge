@@ -20,6 +20,8 @@ BookOrbit can hold both the audiobook and the ebook. BookBridge syncs your liste
 3. **Save Settings**, then add and save your login in step 2. **Test** checks the connection once that login is saved.
 </div>
 
+**Use BookOrbit as an audiobook source** is on by default. Turn it off if Audiobookshelf handles your audiobooks and you use BookOrbit for ebooks. This disables BookOrbit audio discovery, new audio matches, listening watch, audio bookmark sync and audio progress sync, including the audio side of existing matches. BookOrbit ebook sync still works.
+
 ## 2. Add your login (each reader)
 
 **Account → My Integrations → BookOrbit**
@@ -57,6 +59,8 @@ Under **My Integrations → BookOrbit → Advanced**, each reader can choose **C
       [Configuration](../configuration.md#shelfmark).
     - **Auto-match books you start reading in BookOrbit** (Settings): once you pass 1% of an unmatched ebook,
       BookBridge looks for its audiobook and suggests the match.
+    - **Auto-link audiobooks I start listening to** (My Integrations → Audiobook discovery) finds books you start
+      listening to. See [automatic audiobook linking](../user-guide.md#audiobooks-you-start-listening-to).
     - **When BookOrbit syncs read-along books itself** (Settings): only matters when one BookOrbit entry holds both
       the audio and the text. **Let BookOrbit handle it** is the default.
     - **Read-Along Audio Bitrate** (Settings): the audio quality of
