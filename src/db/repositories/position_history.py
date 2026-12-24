@@ -52,14 +52,18 @@ class PositionHistoryMixin:
             latest = self._position_history_query(session, uid, abs_id).first()
             if latest is None and baseline:
                 at = min(float(baseline.get("recorded_at") or now), now - 1)
-                latest = PositionHistory(
+                before = PositionHistory(
                     user_id=uid, abs_id=abs_id, kind="sync", leader_client=baseline["leader_client"],
                     started_at=at, recorded_at=at, percentage=float(baseline["percentage"]),
                     audio_ts=baseline.get("audio_ts"),
                     positions_json=json.dumps(baseline.get("positions") or {}),
                 )
-                session.add(latest)
-                session.flush()
+                # A book's first report is already in the State the baseline was read from. That is
+                # this place, with less detail, not one before it.
+                if _movement(before, percentage, audio_ts, duration) != 0.0:
+                    session.add(before)
+                    session.flush()
+                    latest = before
             if kind == "sync" and latest is not None:
                 moved = _movement(latest, percentage, audio_ts, duration)
                 if moved == 0.0:

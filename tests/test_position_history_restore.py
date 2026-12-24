@@ -147,6 +147,9 @@ class RestorePositionTest(unittest.TestCase):
                 session.query(model).delete()
         kosync_server._book_positions_sent.clear()
         observation_trail.clear()
+        writes = patch.dict('src.services.write_tracker._recent_writes', clear=True)
+        writes.start()
+        self.addCleanup(writes.stop)
         self.db.save_book(Book(abs_id=BOOK, abs_title='Test Book', ebook_filename='book.epub', kosync_doc_id=DOC,
                                status='active', duration=DURATION, transcript_file='DB_MANAGED'))
         self.db.link_user_book(self.user.id, BOOK)
@@ -241,6 +244,18 @@ class RestorePositionTest(unittest.TestCase):
         self.assertAlmostEqual(before.percentage, .40, delta=.01)
         self.restore(before)
         self.assert_everywhere(.40)
+
+    def test_the_first_report_of_a_book_is_recorded_in_full(self):
+        # KoSync's State already holds the report, so it is no earlier place.
+        self.koreader(.41)
+        self.sync()
+        (entry,) = self.history()
+        self.assertAlmostEqual(entry.audio_ts / DURATION, .41, delta=.01)
+        self.koreader(.62)
+        self.sync()
+        del self.bundle.sync_clients['KoSync']
+        self.assertEqual(self.restore(entry)['moved'], ['ABS'])
+        self.assertAlmostEqual(self.abs.time / DURATION, .41, delta=.01)
 
     def test_a_sync_without_movement_adds_nothing(self):
         self.read_to_41_then_jump_to_62()
