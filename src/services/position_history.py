@@ -287,19 +287,23 @@ def restore(manager, abs_id: str, entry_id: int, user_id: Optional[int], clients
     )
     # A retry of an older failed write would put the position it was carrying back.
     manager._write_retry_state().pop((sync_manager.get_current_user_id(), abs_id), None)
-    if latest == "complete" and entry.percentage < manager._completion_threshold():
-        _unmark_complete(manager, abs_id, user_id)
+    finished = entry.percentage >= manager._completion_threshold()
+    if latest == "complete" and not finished:
+        _set_koreader_status(manager, abs_id, user_id, "reading")
+    elif latest == "clear" and entry.percentage > 0:
+        _set_koreader_status(manager, abs_id, user_id, "complete" if finished else "reading")
     logger.info("↩️ Restored '%s': moved %s; not moved %s", title, moved, failed or "none")
     return {"percentage": entry.percentage, "audio_ts": entry.audio_ts, "moved": moved, "failed": failed}
 
 
-def _unmark_complete(manager, abs_id: str, user_id: Optional[int]) -> None:
-    """Undo Mark Complete's 'finished' status on the reader's devices."""
+def _set_koreader_status(manager, abs_id: str, user_id: Optional[int], status: str) -> None:
+    """Undo the status Mark Complete ('complete') or Clear position ('unread') gave the reader's devices."""
     from src.utils.user_config import user_preference_enabled
 
     db = manager.database_service
     try:
         if user_preference_enabled("KOREADER_STATUS_SYNC_ENABLED", "true", db):
-            db.record_koreader_status_for_book(abs_id, status="reading", device_key="bridge", user_id=user_id)
+            db.record_koreader_status_for_book(abs_id, status=status, device_key="bridge", user_id=user_id)
     except Exception as exc:
-        logger.warning("Could not mark '%s' as reading for KOReader: %s", sanitize_log_data(abs_id), exc, exc_info=True)
+        logger.warning("Could not mark '%s' as %s for KOReader: %s", sanitize_log_data(abs_id), status, exc,
+                       exc_info=True)

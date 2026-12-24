@@ -127,6 +127,8 @@ class RestorePositionTest(unittest.TestCase):
             web_server.app, _ = web_server.create_app()
         cls.web, cls.db, cls.manager = web_server, web_server.database_service, web_server.manager
         _write_epub(Path(TEST_DIR) / 'book.epub')
+        # Later modules in this process may still search this folder as BOOKS_DIR.
+        cls.addClassCleanup((Path(TEST_DIR) / 'book.epub').unlink)
         cls.parser = web_server.container.ebook_parser()
         cls.kosync = _Server(web_server.app)
         if cls.db.count_users() == 0:
@@ -199,6 +201,9 @@ class RestorePositionTest(unittest.TestCase):
 
     def restore(self, entry):
         return self.manager.restore_position(BOOK, entry.id, user_id=self.user.id, bundle=self.bundle)
+
+    def koreader_status(self):
+        return {row['md5']: row['status'] for row in self.db.resolve_koreader_book_status(self.user.id)}.get(DOC)
 
     def read_to_41_then_jump_to_62(self):
         self.abs.seek(.40 * DURATION)
@@ -388,8 +393,19 @@ class RestorePositionTest(unittest.TestCase):
         self.assertEqual(self.koreader_opens()['percentage'], 0)
         cleared, before = self.history()[:2]
         self.assertEqual(cleared.kind, 'clear')
+        self.assertEqual(self.koreader_status(), 'unread')
         self.restore(before)
         self.assert_everywhere(.62)
+        self.assertEqual(self.koreader_status(), 'reading')
+
+    def test_clearing_a_finished_book_can_be_undone(self):
+        self.read_to_41_then_jump_to_62()
+        self.abs.seek(DURATION)
+        self.sync()
+        self.manager.clear_progress(BOOK, user_id=self.user.id, sync_clients=self.bundle.sync_clients)
+        self.restore(self.history()[1])
+        self.assertTrue(self.abs.finished)
+        self.assertEqual(self.koreader_status(), 'complete')
 
     def test_trackers_wait_until_the_reader_reads_on(self):
         from unittest.mock import Mock

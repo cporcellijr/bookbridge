@@ -41,7 +41,7 @@ new entry, and the earlier one can be restored again.
 
 | File | Responsibility |
 |---|---|
-| `src/db/models.py` | `PositionHistory` table, created at startup by `create_all` |
+| `src/db/models.py` | `PositionHistory` table; `alembic/versions/p34a20261223_position_history.py` creates it |
 | `src/db/repositories/position_history.py` | record + merge + limit, read, restore holds |
 | `src/services/position_history.py` | build an entry from a cycle; restore an entry |
 | `src/sync_manager.py` | record after each synced book, `restore_position`, honour restore holds |
@@ -49,8 +49,8 @@ new entry, and the earlier one can be restored again.
 | `src/web/routes/book.py`, `book_actions.py`, `src/web/book_access.py` | page data, `POST /api/book/<id>/restore-position`, Mark Complete entry, unlink cleanup |
 | `templates/next/_book_detail.html`, `static/js/next/book.js`, `static/css/next.css` | History section |
 
-There is no Alembic revision on purpose: a database stamped with a revision that an official image
-does not have stops that image from starting. `create_all` adds the table, and other versions ignore it.
+The migration skips a table that already exists: the first version of this feature had none, and
+`create_all` made the table at startup.
 
 ## Review focus
 

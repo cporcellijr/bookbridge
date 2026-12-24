@@ -1,7 +1,6 @@
 """Position history: what is kept, who sees it, and the book page's History section."""
 import json
 import re
-import sqlite3
 import tempfile
 import unittest
 from html import unescape
@@ -97,21 +96,6 @@ class TestPositionHistoryStorage(unittest.TestCase):
         self.assertEqual(self.places('other', self.bob), [])
         self.db.delete_book('other')
         self.assertEqual(self.places('other'), [])
-
-    def test_an_older_database_gets_the_table_without_a_new_schema_revision(self):
-        # A revision an official image does not know would stop it from starting on this database.
-        def one(sql):
-            with sqlite3.connect(self.path) as connection:
-                return connection.execute(sql).fetchone()
-        revision = one("select version_num from alembic_version")
-        with sqlite3.connect(self.path) as connection:
-            connection.execute("drop table position_history")
-        self.db.db_manager.close()
-        self.db = DatabaseService(self.path)
-        self.at(1000, .40)
-        self.assertEqual(self.places(), [.40])
-        self.assertEqual(one("select version_num from alembic_version"), revision)
-        self.assertIsNotNone(one("select 1 from sqlite_master where name = 'ix_position_history_user_book'"))
 
 
 class TestHistorySection(unittest.TestCase):
