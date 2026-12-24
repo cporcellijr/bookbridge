@@ -653,6 +653,28 @@ class BookSyncMarker(Base):
     synced_at = Column(Float, nullable=False)
 
 
+class PositionHistory(Base):
+    """One place a reader's book has been, which they can go back to.
+
+    ``positions_json`` holds each app's own locator at that moment, keyed by State
+    client name. ``hold_json`` is set on restores only: the apps the restore could not
+    move, and what each KOReader device had last reported before it."""
+    __tablename__ = "position_history"
+    __table_args__ = (Index("ix_position_history_user_book", "user_id", "abs_id", "id"),)
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    abs_id = Column(String(255), ForeignKey("books.abs_id", ondelete="CASCADE"), nullable=False)
+    kind = Column(String(20), nullable=False)  # 'sync', 'restore', 'clear' or 'complete'
+    leader_client = Column(String(50), nullable=True)  # State client name; NULL when the reader acted here
+    started_at = Column(Float, nullable=False)  # when the entry opened; later small moves are merged into it
+    recorded_at = Column(Float, nullable=False)
+    percentage = Column(Float, nullable=False)
+    audio_ts = Column(Float, nullable=True)
+    positions_json = Column(Text, nullable=False, default="{}")
+    hold_json = Column(Text, nullable=True)
+
+
 class CalibreLibraryFile(Base):
     """The Calibre book an EPUB file name was found as in a Calibre library.
 

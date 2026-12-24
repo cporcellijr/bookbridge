@@ -9976,3 +9976,74 @@ msgstr "キューに追加"
 msgid "Review queue"
 msgstr "キューを確認"
 
+#: templates/next/_book_detail.html
+msgid "Go back to {place} ({when})? This moves your place in every linked app."
+msgstr "{place}（{when}）に戻りますか？ 連携しているすべてのアプリの位置が移動します。"
+
+#: templates/next/_book_detail.html
+msgid "First stop playback and close the book on your devices, or they can move it again."
+msgstr "先に再生を止め、各デバイスで本を閉じてください。開いたままだと位置がまた動くことがあります。"
+
+#: templates/next/_book_detail.html
+msgid "Restoring…"
+msgstr "復元中…"
+
+#: templates/next/_book_detail.html
+msgid "Restored to {place}. Moved: {apps}."
+msgstr "{place} に復元しました。移動したアプリ: {apps}。"
+
+#: templates/next/_book_detail.html
+msgid "Could not move: {apps}."
+msgstr "移動できなかったアプリ: {apps}。"
+
+#: templates/next/_book_detail.html
+msgid "Could not restore this position."
+msgstr "この位置を復元できませんでした。"
+
+#: templates/next/_book_detail.html
+msgid "History"
+msgstr "履歴"
+
+#: templates/next/_book_detail.html
+msgid "Restored by you"
+msgstr "自分で復元"
+
+#: templates/next/_book_detail.html
+msgid "Position cleared"
+msgstr "位置をクリア"
+
+#: templates/next/_book_detail.html
+msgid "Marked complete"
+msgstr "読了にしました"
+
+#: templates/next/_book_detail.html
+msgid "Current"
+msgstr "現在"
+
+#: templates/next/_book_detail.html
+msgid "Show older"
+msgstr "以前の履歴を表示"
+
+#: templates/next/_book_detail.html
+msgid "No history yet. Your places appear here as this book syncs, and you can go back to any of them."
+msgstr "履歴はまだありません。この本が同期されるたびに位置がここに記録され、どの位置にも戻れます。"
+
+#: src/web/routes/book_actions.py
+msgid "Not found"
+msgstr "見つかりません"
+
+#: src/web/routes/book_actions.py
+msgid "That position is no longer in the history."
+msgstr "その位置はもう履歴にありません。"
+
+#: src/web/routes/book_actions.py
+msgid "A sync is running. Try again in a minute."
+msgstr "同期中です。1分ほどしてからもう一度お試しください。"
+
+#: src/web/routes/book_actions.py
+msgid "None of your apps could be moved to this position."
+msgstr "この位置に移動できたアプリはありませんでした。"
+
+#: src/web/routes/book_actions.py
+msgid "Could not restore this position. Check the logs."
+msgstr "この位置を復元できませんでした。ログを確認してください。"

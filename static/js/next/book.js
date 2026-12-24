@@ -173,6 +173,78 @@
             }
         });
     });
+    // History: local times, the older entries, and going back to one of them.
+    function initHistory(section) {
+        const text = section.dataset;
+        const result = section.querySelector('[data-history-result]');
+        const lang = document.documentElement.lang || undefined;
+        const noteKey = 'bb-history-result:' + text.restoreUrl;
+        const labels = JSON.parse(text.labels || '{}');
+        const names = function (apps) {
+            return apps.map(function (app) { return labels[app.toLowerCase()] || app; }).join(', ');
+        };
+        const show = function (message) {
+            result.textContent = message;
+            result.hidden = false;
+        };
+        const midnight = function (date) { return new Date(date.getFullYear(), date.getMonth(), date.getDate()); };
+        section.querySelectorAll('[data-history-time]').forEach(function (node) {
+            const date = new Date(Number(node.dataset.historyTime) * 1000);
+            const days = Math.round((midnight(date) - midnight(new Date())) / 86400000);
+            const time = date.toLocaleTimeString(lang, {hour: 'numeric', minute: '2-digit'});
+            let day = date.toLocaleDateString(lang, {month: 'short', day: 'numeric',
+                year: date.getFullYear() === new Date().getFullYear() ? undefined : 'numeric'});
+            if (days === 0 || days === -1) {
+                day = new Intl.RelativeTimeFormat(lang, {numeric: 'auto'}).format(days, 'day');
+                day = day.charAt(0).toLocaleUpperCase(lang) + day.slice(1);
+            }
+            node.dateTime = date.toISOString();
+            node.title = date.toLocaleString(lang);
+            node.textContent = day + ' ' + time;
+        });
+        const more = section.querySelector('[data-history-more]');
+        more?.addEventListener('click', function () {
+            const older = section.querySelectorAll('[data-history-entry][hidden]');
+            older.forEach(function (row) { row.hidden = false; });
+            more.remove();
+            older[0]?.querySelector('button')?.focus();
+        });
+        // The page reloads after a restore, so what happened is carried over to it.
+        try {
+            const note = sessionStorage.getItem(noteKey);
+            sessionStorage.removeItem(noteKey);
+            if (note) {
+                show(note);
+                section.scrollIntoView();
+            }
+        } catch (error) { /* storage unavailable: the new entry in the list still shows it */ }
+        section.addEventListener('click', async function (event) {
+            const button = event.target.closest('[data-history-restore]');
+            if (!button) return;
+            const row = button.closest('[data-history-entry]');
+            const place = row.querySelector('[data-history-place]').textContent;
+            const when = row.querySelector('[data-history-time]').textContent;
+            if (!confirm(window.bbFormat(text.confirm, {place: place, when: when}) + '\n\n' + text.advice)) return;
+            const buttons = section.querySelectorAll('[data-history-restore]');
+            buttons.forEach(function (other) { other.disabled = true; });
+            show(text.working);
+            try {
+                const response = await fetch(text.restoreUrl, {method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({entry: Number(row.dataset.historyEntry)})});
+                const data = await response.json().catch(function () { return {}; });
+                if (!response.ok || !data.success) throw new Error(data.error || text.error);
+                let note = window.bbFormat(text.done, {place: place, apps: names(data.moved)});
+                if (data.failed.length) note += ' ' + window.bbFormat(text.partial, {apps: names(data.failed)});
+                try { sessionStorage.setItem(noteKey, note); } catch (error) { /* shown by the list instead */ }
+                location.reload();
+            } catch (error) {
+                show(error.message || text.error);
+                buttons.forEach(function (other) { other.disabled = false; });
+            }
+        });
+    }
+    document.querySelectorAll('[data-history]').forEach(initHistory);
     // P3 can use ordinary book links: failure keeps their full-page destination.
     // The frame loads the fragment by URL (not srcdoc) so the shared actions' location.reload() refetches fresh state.
     window.openBookDrawer = function (url, trigger) {

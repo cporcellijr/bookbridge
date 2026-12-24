@@ -93,8 +93,19 @@
 {{ app('fable', _('Fable'), mapping.fable_url, true, 'linkFable', mapping.fable_book_id) }}
 {{ app('bookfusion', _('BookFusion'), 'https://www.bookfusion.com', true, 'linkBookFusion', mapping.bookfusion_linked) }}
 </section>
-<section class="book-section"><h2>{{ _('Recent syncs') }}</h2><p>{{ _('Synced %(when)s', when=mapping.last_sync) }}</p>
-<ul>{% for state in recent_syncs %}<li>{{ app_labels.get(state.client_name,state.client_name) }} · {{ '%.1f'|format((state.percentage or 0)*100) }}% · {{ state.last_updated|format_time_ago if state.last_updated else _('Unknown') }}</li>{% else %}<li>{{ _('No saved sync positions yet.') }}</li>{% endfor %}</ul>
+<section class="book-section book-history" id="history" data-history data-restore-url="/api/book/{{ mapping.abs_id|urlencode }}/restore-position" data-labels="{{ app_labels|tojson|forceescape }}" data-confirm="{{ _('Go back to {place} ({when})? This moves your place in every linked app.') }}" data-advice="{{ _('First stop playback and close the book on your devices, or they can move it again.') }}" data-working="{{ _('Restoring…') }}" data-done="{{ _('Restored to {place}. Moved: {apps}.') }}" data-partial="{{ _('Could not move: {apps}.') }}" data-error="{{ _('Could not restore this position.') }}">
+<h2>{{ _('History') }}</h2><p>{{ _('Synced %(when)s', when=mapping.last_sync) }}</p>
+<p class="book-history-result" data-history-result role="status" hidden></p>
+{% if position_history %}<ol class="book-history-list">{% for entry in position_history %}
+{% set place %}{{ '%.1f'|format(entry.percentage * 100) }}%{% if entry.audio_ts is not none and mapping.sync_mode != 'ebook_only' %} · {{ '%d:%02d:%02d'|format(entry.audio_ts|int // 3600, (entry.audio_ts|int % 3600) // 60, entry.audio_ts|int % 60) }}{% endif %}{% endset %}
+<li data-history-entry="{{ entry.id }}"{% if loop.index > 8 %} hidden{% endif %}>
+<time data-history-time="{{ entry.recorded_at }}">{{ entry.recorded_at|format_time_ago }}</time>
+<span class="book-history-app">{% if entry.kind == 'restore' %}{{ _('Restored by you') }}{% elif entry.kind == 'clear' %}{{ _('Position cleared') }}{% elif entry.kind == 'complete' %}{{ _('Marked complete') }}{% else %}{{ app_labels.get(entry.leader_client, entry.leader_client) }}{% endif %}</span>
+<span class="book-history-place" data-history-place>{{ place|trim }}</span>
+<span class="book-history-action">{% if loop.first %}<em>{{ _('Current') }}</em>{% endif %}{% if not loop.first or mapping.is_out_of_sync %}<button type="button" data-history-restore>{{ _('Restore') }}</button>{% endif %}</span>
+</li>{% endfor %}</ol>
+{% if position_history|length > 8 %}<button type="button" class="book-history-more" data-history-more>{{ _('Show older') }}</button>{% endif %}
+{% else %}<p>{{ _('No history yet. Your places appear here as this book syncs, and you can go back to any of them.') }}</p>{% endif %}
 {% if mapping.reading_stats %}<p>{{ _('Listening') }}: {{ mapping.reading_stats.listen_seconds|format_duration }} · {{ _('Reading') }}: {{ mapping.reading_stats.read_seconds|format_duration }} · {{ ngettext('%(num)s session', '%(num)s sessions', mapping.reading_stats.session_count, num=mapping.reading_stats.session_count) }} · {{ _('Average session') }}: {{ mapping.reading_stats.avg_session_seconds|format_duration }}</p>{% endif %}</section>
 {% if highlights %}<section class="book-section book-highlights" id="highlights"><h2>{{ _('Highlights') }}</h2>
 <p class="book-highlights-meta">{{ ngettext('%(num)s highlight', '%(num)s highlights', highlight_count, num=highlight_count) }} · <a href="/api/book/{{ mapping.abs_id|urlencode }}/highlights.md" download>{{ _('Download as Markdown') }}</a></p>

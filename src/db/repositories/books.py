@@ -22,6 +22,7 @@ from ..models import (
     UserBook,
     TranscriptionPreflight,
     BookSyncMarker,
+    PositionHistory,
     UserBookFusionLink,
     UserBookOrbitLink,
     UserKindleLink,
@@ -1081,6 +1082,9 @@ class BooksMixin:
         ).delete(synchronize_session=False)
         session.query(BookSyncMarker).filter(
             BookSyncMarker.abs_id == abs_id
+        ).delete(synchronize_session=False)
+        session.query(PositionHistory).filter(
+            PositionHistory.abs_id == abs_id
         ).delete(synchronize_session=False)
         # No ORM relationship cascades this one: deleted books left their
         # backup maps behind (283 MB of orphans on one install).

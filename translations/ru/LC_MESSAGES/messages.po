@@ -9911,6 +9911,78 @@ msgstr "Добавить в очередь задач"
 msgid "Review queue"
 msgstr "Проверить очередь задач"
 
+#: templates/next/_book_detail.html
+msgid "Go back to {place} ({when})? This moves your place in every linked app."
+msgstr "Вернуться к {place} ({when})? Ваша позиция изменится во всех связанных приложениях."
+
+#: templates/next/_book_detail.html
+msgid "First stop playback and close the book on your devices, or they can move it again."
+msgstr "Сначала остановите воспроизведение и закройте книгу на своих устройствах, иначе они могут снова сдвинуть позицию."
+
+#: templates/next/_book_detail.html
+msgid "Restoring…"
+msgstr "Восстановление…"
+
+#: templates/next/_book_detail.html
+msgid "Restored to {place}. Moved: {apps}."
+msgstr "Восстановлено: {place}. Перемещены: {apps}."
+
+#: templates/next/_book_detail.html
+msgid "Could not move: {apps}."
+msgstr "Не удалось переместить: {apps}."
+
+#: templates/next/_book_detail.html
+msgid "Could not restore this position."
+msgstr "Не удалось восстановить эту позицию."
+
+#: templates/next/_book_detail.html
+msgid "History"
+msgstr "История"
+
+#: templates/next/_book_detail.html
+msgid "Restored by you"
+msgstr "Восстановлено вами"
+
+#: templates/next/_book_detail.html
+msgid "Position cleared"
+msgstr "Позиция сброшена"
+
+#: templates/next/_book_detail.html
+msgid "Marked complete"
+msgstr "Отмечено как прочитанное"
+
+#: templates/next/_book_detail.html
+msgid "Current"
+msgstr "Текущая"
+
+#: templates/next/_book_detail.html
+msgid "Show older"
+msgstr "Показать более ранние"
+
+#: templates/next/_book_detail.html
+msgid "No history yet. Your places appear here as this book syncs, and you can go back to any of them."
+msgstr "Истории пока нет. Позиции появятся здесь по мере синхронизации книги, и вы сможете вернуться к любой из них."
+
+#: src/web/routes/book_actions.py
+msgid "Not found"
+msgstr "Не найдено"
+
+#: src/web/routes/book_actions.py
+msgid "That position is no longer in the history."
+msgstr "Этой позиции больше нет в истории."
+
+#: src/web/routes/book_actions.py
+msgid "A sync is running. Try again in a minute."
+msgstr "Идёт синхронизация. Повторите через минуту."
+
+#: src/web/routes/book_actions.py
+msgid "None of your apps could be moved to this position."
+msgstr "Ни одно из ваших приложений не удалось переместить на эту позицию."
+
+#: src/web/routes/book_actions.py
+msgid "Could not restore this position. Check the logs."
+msgstr "Не удалось восстановить эту позицию. Проверьте журналы."
+
 #~ msgid "Show each series on my Library as the book I'm on"
 #~ msgstr "Показывать каждую серию в библиотеке той книгой, которую я сейчас читаю"
 

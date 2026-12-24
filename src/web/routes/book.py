@@ -92,7 +92,7 @@ def book_page(abs_id: str) -> object:
         synopsis=web.database_service.get_user_book_synopsis_cache(user_id, abs_id)[1],
         book_states={state.client_name: state for state in states},
         kosync_devices=web.database_service.get_user_kosync_progress_for_book(abs_id, user_id=user_id),
-        recent_syncs=sorted(states, key=lambda state: state.last_updated or 0, reverse=True),
+        position_history=web.database_service.get_position_history(abs_id, user_id=user_id),
         show_diagnostics_modal=False,
         story_recap_switch=recap_enabled() and has_recap_text(book),
         story_recap=recap_enabled() and has_recap_text(book) and recap_on_for_book(book),

@@ -81,6 +81,7 @@ from src.services.alignment_service import AlignmentService, ContentMatchRejecte
 from src.services.audio_source_adapters import ABSAudioSourceAdapter, BookLoreAudioSourceAdapter, BookOrbitAudioSourceAdapter
 from src.services.library_service import EbookInputError, LibraryService
 from src.services.map_quality import find_slips
+from src.services import position_history
 from src.services.transcription_preflight import record_preflight
 from src.services.readalong_delivery import is_generated_readalong_epub
 from src.services.migration_service import MigrationService
@@ -106,6 +107,8 @@ if not hasattr(root_logger, '_configured') or not root_logger._configured:
 logger = logging.getLogger(__name__)
 
 _STATE_FETCH_SLOW_SECONDS = 15.0
+# How long a restore waits for a running sync before asking the reader to try again.
+_RESTORE_LOCK_SECONDS = 15
 
 # Clients that must not receive completion propagation writes.
 # StoryGraph, Hardcover, Goodreads and Fable are write-only trackers driven by the
@@ -4991,6 +4994,9 @@ class SyncManager:
 
             if posted_pct is not None and abs(current_pct - posted_pct) <= EPS:
                 return  # Already in sync with the tracker.
+            if (posted_pct is not None and current_pct < posted_pct
+                    and self.database_service.get_latest_position_kind(abs_id) == 'restore'):
+                return  # Going back in the history is not reading; follow once the reader reads on.
 
             settled = cooldown_mins <= 0 or (now - changed_at) >= cooldown_mins * 60
             if not (is_completion or settled):
@@ -6306,6 +6312,9 @@ class SyncManager:
                 logger.warning("Cycle snapshot read failed, reading per book instead: %s", e, exc_info=True)
                 states_by_book = alignment_snapshot = None
 
+        # Apps a reader's restore could not move, by book.
+        restore_holds = self._load_restore_holds()
+
         for book in active_books:
             book_t0 = time.monotonic()
             abs_id = book.abs_id
@@ -6375,6 +6384,11 @@ class SyncManager:
                         f"⚠️ '{abs_id}' '{title_snip}' BookOrbit read-along check failed: {e}",
                         exc_info=True,
                     )
+
+                # An app a restore could not move must not lead from its old place.
+                held_clients = self._hold_unrestored_clients(abs_id, config, restore_holds.get(abs_id))
+                if not config:
+                    continue
 
                 # A follower_only state (a service with no record of this book) carries a
                 # placeholder position: it receives writes but takes no part in change
@@ -6965,7 +6979,9 @@ class SyncManager:
                             # write and the reader is left split: ebook moved back,
                             # audio still ahead, and the next cycle drags them
                             # forward again (issue #215 / #391).
-                            allow_rewind=bool(leader_state.current.get("_approved_rewind")),
+                            # An app a restore could not move is still ahead of it, and the
+                            # reader asked for that app to go back too.
+                            allow_rewind=bool(leader_state.current.get("_approved_rewind")) or client_name in held_clients,
                             fill_if_absent=is_follower,
                         )
                         result = client.update_progress(book, request)
@@ -7126,6 +7142,21 @@ class SyncManager:
                         self.database_service.save_state(client_state_model)
 
                 logger.info(f"💾 '{abs_id}' '{title_snip}' States saved to database")
+
+                applied = {name: result for name, result in results.items() if self._sync_result_was_applied(result)}
+                for client_name in held_clients & applied.keys():
+                    self.database_service.release_restore_hold(abs_id, client_name.lower())
+                try:
+                    position_history.record_sync(
+                        self.database_service, book, leader, leader_state, applied, prev_states_by_client,
+                        leader_state.current.get('ts') if leader == primary_audio_client else leader_normalized_ts,
+                        current_time,
+                    )
+                except Exception as exc:
+                    get_persistent_condition_logger().warn(
+                        logger, f"position-history:{get_current_user_id()}:{book.abs_id}",
+                        "Position history was not recorded for '%s': %s", book.abs_id, exc, exc_info=True,
+                    )
 
                 # One movement feeds local/Grimmory history independently of progress writes.
                 if leader_pct != leader_state.previous_pct:
@@ -7559,6 +7590,66 @@ class SyncManager:
                     sides['BookOrbitAudio'] = str(companion_id)
         return sides
 
+    def _load_restore_holds(self) -> dict:
+        try:
+            holds = self.database_service.get_restore_holds()
+        except Exception as e:
+            logger.warning("Could not read restore holds: %s", e, exc_info=True)
+            return {}
+        return holds if isinstance(holds, dict) else {}
+
+    def _hold_unrestored_clients(self, abs_id: str, config: dict, hold: dict | None) -> set[str]:
+        """Take the apps still at the place a restore left behind out of ``config``.
+
+        Without this, an app that was unreachable during the restore would pull every
+        other one forward again. One that has moved since is reading, and leads as usual.
+        """
+        held = set()
+        for client_name in list(config) if hold else []:
+            position = hold.get(client_name.lower())
+            if position is None:
+                continue
+            if position_history.still_at(position, config[client_name].current):
+                del config[client_name]
+                held.add(client_name)
+                logger.info(f"↩️ '{abs_id}' '{client_name}' is still where it was before the restore; not following it")
+            else:
+                self.database_service.release_restore_hold(abs_id, client_name.lower())
+        return held
+
+    def restore_position(self, abs_id: str, entry_id: int, user_id: int | None = None, bundle=None) -> dict:
+        """Move a book's linked apps back to one of the reader's history entries.
+
+        ``bundle`` is the reader's own client bundle; without it the global clients are
+        used. Raises position_history.RestoreError when nothing could be restored.
+        """
+        clients = bundle.sync_clients if bundle is not None else self.sync_clients
+        tokens = []
+        if bundle is not None:
+            configured = {name: client for name, client in clients.items() if client.is_configured()}
+            tokens = [
+                (_sync_clients_override, _sync_clients_override.set(configured)),
+                (_client_bundle_override, _client_bundle_override.set(bundle)),
+                (_library_service_override, _library_service_override.set(getattr(bundle, "library_service", None))),
+            ]
+        user_token = set_current_user_id(user_id) if user_id is not None else None
+        creds_token = set_current_user_credentials(bundle.credentials) if bundle is not None else None
+        try:
+            if not self._sync_lock.acquire(timeout=_RESTORE_LOCK_SECONDS):
+                raise position_history.RestoreError("busy")
+            try:
+                return position_history.restore(self, abs_id, entry_id, user_id, clients)
+            finally:
+                self._sync_lock.release()
+                self._dispatch_pending_syncs()
+        finally:
+            for variable, token in tokens:
+                variable.reset(token)
+            if user_token is not None:
+                reset_current_user_id(user_token)
+            if creds_token is not None:
+                reset_current_user_credentials(creds_token)
+
     @staticmethod
     def _reset_applicable_clients(book: Book, clients: dict) -> dict:
         """The clients a reset of ``book`` writes to: configured, right sync type, book supported."""
@@ -7634,6 +7725,12 @@ class SyncManager:
                     # Never apply a reader's destructive preference to global clients.
                     if mode == BOOKORBIT_CLEAR_STATE and (sync_clients is None or not personal_clients_available):
                         return {'personal_clients_unavailable': True}
+
+                # Keep the place being cleared, so the reader can go back to it.
+                try:
+                    position_history.record_reader_action(self.database_service, book, "clear", 0.0, user_id)
+                except Exception as e:
+                    logger.warning("Position history was not recorded for '%s': %s", sanitize_log_data(abs_id), e, exc_info=True)
 
                 # Clear states for this book (scoped to the user when given)
                 cleared_count = self.database_service.delete_states_for_book(abs_id, user_id=user_id)

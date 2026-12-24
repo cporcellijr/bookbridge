@@ -57,6 +57,7 @@ from .repositories.audio_bookmarks import AudioBookmarksMixin
 from .repositories.audio_autolink import AudioAutolinkMixin
 from .repositories.advanced_queries import AdvancedQueriesMixin
 from .repositories.acquisition import AcquisitionMixin
+from .repositories.position_history import PositionHistoryMixin
 from .repositories.state import StateMixin
 from .repositories.books import BooksMixin
 from .repositories.bookorbit_stats import BookOrbitStatsMixin
@@ -86,6 +87,7 @@ class DatabaseService(
     AudioAutolinkMixin,
     AdvancedQueriesMixin,
     AcquisitionMixin,
+    PositionHistoryMixin,
     StateMixin,
     BooksMixin,
     BookOrbitStatsMixin,
@@ -653,6 +655,7 @@ class DatabaseService(
                     BookAlignmentBackup,
                     BookOrbitSessionEvent,
                     BookSyncMarker,
+                    PositionHistory,
                     ReadingSessionBuffer,
                     TranscriptionPreflight,
                     UserBookFusionLink,
@@ -682,6 +685,7 @@ class DatabaseService(
 
                 session.query(Job).filter(Job.abs_id == old_abs_id).update({Job.abs_id: new_abs_id}, synchronize_session=False)
                 session.query(ReadingSession).filter(ReadingSession.abs_id == old_abs_id).update({ReadingSession.abs_id: new_abs_id}, synchronize_session=False)
+                session.query(PositionHistory).filter(PositionHistory.abs_id == old_abs_id).update({PositionHistory.abs_id: new_abs_id}, synchronize_session=False)
 
                 # Closed ReadingSessionBuffer rows have no uniqueness constraint; open rows
                 # share partial unique index uq_reading_session_buffer_open on (user_id, abs_id, session_type).

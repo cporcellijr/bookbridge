@@ -6,6 +6,10 @@ All notable changes to BookBridge will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Go back to an earlier position.** In the New UI, a book's page now has a History section in place of Recent syncs: every place the book has been, when, and which app moved it there. Press Restore to move all your linked reading and listening apps back to one of them. BookBridge lists any app it could not move, checks that Audiobookshelf really moved, and ignores a KOReader device that only repeats its old position afterwards. Clear position, Mark Complete and a restore itself are in the list too, so each can be undone. Trackers are not rewound; they follow again once you read on. History starts with this version and keeps the newest 200 entries per book for each reader. Stop playback and close the book on your devices before restoring.
+
 ### Fixed
 
 - **Audiobookshelf podcasts no longer count as audiobook listening.** Podcast shows appeared as books on the Stats page, and their time was added to your hours, heatmap, streaks and yearly recap. Only audiobooks count now, including for past listening. (#715)

@@ -1,0 +1,160 @@
+import json
+import time
+from typing import List, Optional
+
+from ..models import KosyncDeviceReport, KosyncDocument, PositionHistory
+
+# Newest entries kept per reader and book.
+POSITION_HISTORY_LIMIT = 200
+# Small forward moves by one app join its entry for this long after it opened.
+_MERGE_SECONDS = 600
+# A bigger move, or any move back, opens its own entry so the place before it is kept.
+_JUMP_FRACTION = 0.02
+# Rounding between a write and its read-back, not movement.
+_SAME_PCT = 0.0005
+_SAME_AUDIO_SECONDS = 2.0
+
+
+def _movement(entry: PositionHistory, percentage: float, audio_ts: Optional[float],
+              duration: Optional[float]) -> float:
+    """Signed fraction of the book moved since ``entry``; 0.0 when it is the same place."""
+    if entry.audio_ts is not None and audio_ts is not None and duration:
+        seconds = float(audio_ts) - entry.audio_ts
+        return 0.0 if abs(seconds) < _SAME_AUDIO_SECONDS else seconds / float(duration)
+    delta = float(percentage) - entry.percentage
+    return 0.0 if abs(delta) < _SAME_PCT else delta
+
+
+class PositionHistoryMixin:
+    """Database operations for the places a reader's book has been."""
+
+    @staticmethod
+    def _position_history_query(session, user_id: int, abs_id: str):
+        return session.query(PositionHistory).filter(
+            PositionHistory.user_id == user_id, PositionHistory.abs_id == abs_id,
+        ).order_by(PositionHistory.recorded_at.desc(), PositionHistory.id.desc())
+
+    def record_position(self, abs_id: str, *, kind: str, leader_client: Optional[str], percentage: float,
+                        audio_ts: Optional[float] = None, positions: Optional[dict] = None,
+                        duration: Optional[float] = None, baseline: Optional[dict] = None,
+                        hold: Optional[dict] = None, recorded_at: Optional[float] = None,
+                        user_id: Optional[int] = None) -> None:
+        """Add where the book is now to its history, or merge it into the newest entry.
+
+        ``baseline`` (leader_client, percentage, audio_ts, positions, recorded_at) is where
+        the book was before; it is added first when the book has no history yet.
+        """
+        uid = self._resolve_uid(user_id)
+        if uid is None or percentage is None:
+            return
+        now = time.time() if recorded_at is None else float(recorded_at)
+        with self.get_session() as session:
+            latest = self._position_history_query(session, uid, abs_id).first()
+            if latest is None and baseline:
+                at = min(float(baseline.get("recorded_at") or now), now - 1)
+                latest = PositionHistory(
+                    user_id=uid, abs_id=abs_id, kind="sync", leader_client=baseline["leader_client"],
+                    started_at=at, recorded_at=at, percentage=float(baseline["percentage"]),
+                    audio_ts=baseline.get("audio_ts"),
+                    positions_json=json.dumps(baseline.get("positions") or {}),
+                )
+                session.add(latest)
+                session.flush()
+            if kind == "sync" and latest is not None:
+                moved = _movement(latest, percentage, audio_ts, duration)
+                if moved == 0.0:
+                    return
+                if (latest.kind == "sync" and latest.leader_client == leader_client
+                        and 0 < moved <= _JUMP_FRACTION and now - latest.started_at <= _MERGE_SECONDS):
+                    latest.recorded_at = now
+                    latest.percentage = float(percentage)
+                    latest.audio_ts = audio_ts
+                    latest.positions_json = json.dumps(positions or {})
+                    return
+            if kind != "sync":
+                # The reader chose this place, so what an earlier restore was waiting for is void.
+                session.query(PositionHistory).filter(
+                    PositionHistory.user_id == uid, PositionHistory.abs_id == abs_id,
+                    PositionHistory.hold_json.isnot(None),
+                ).update({PositionHistory.hold_json: None}, synchronize_session=False)
+            session.add(PositionHistory(
+                user_id=uid, abs_id=abs_id, kind=kind, leader_client=leader_client,
+                started_at=now, recorded_at=now, percentage=float(percentage), audio_ts=audio_ts,
+                positions_json=json.dumps(positions or {}), hold_json=json.dumps(hold) if hold else None,
+            ))
+            session.flush()
+            stale = [row.id for row in self._position_history_query(session, uid, abs_id).with_entities(
+                PositionHistory.id).offset(POSITION_HISTORY_LIMIT)]
+            if stale:
+                session.query(PositionHistory).filter(PositionHistory.id.in_(stale)).delete(
+                    synchronize_session=False)
+
+    def get_position_history(self, abs_id: str, user_id: int = None) -> List[PositionHistory]:
+        """One reader's history of a book, newest first."""
+        uid = self._resolve_uid(user_id)
+        with self.get_session() as session:
+            rows = self._position_history_query(session, uid, abs_id).limit(POSITION_HISTORY_LIMIT).all()
+            for row in rows:
+                session.expunge(row)
+            return rows
+
+    def get_position_history_entry(self, entry_id: int, abs_id: str, user_id: int = None) -> Optional[PositionHistory]:
+        """One entry, only when it belongs to this reader and this book."""
+        uid = self._resolve_uid(user_id)
+        with self.get_session() as session:
+            row = self._position_history_query(session, uid, abs_id).filter(PositionHistory.id == entry_id).first()
+            if row:
+                session.expunge(row)
+            return row
+
+    def get_latest_position_kind(self, abs_id: str, user_id: int = None) -> Optional[str]:
+        """The kind of a book's newest history entry, or None without history."""
+        uid = self._resolve_uid(user_id)
+        with self.get_session() as session:
+            row = self._position_history_query(session, uid, abs_id).with_entities(PositionHistory.kind).first()
+            return row[0] if row else None
+
+    def get_restore_holds(self, user_id: int = None) -> dict:
+        """{abs_id: {State client name: position}} of the apps a restore could not move."""
+        uid = self._resolve_uid(user_id)
+        with self.get_session() as session:
+            rows = session.query(PositionHistory.abs_id, PositionHistory.hold_json).filter(
+                PositionHistory.user_id == uid, PositionHistory.hold_json.isnot(None)).all()
+        holds = {abs_id: json.loads(raw).get("clients") or {} for abs_id, raw in rows}
+        return {abs_id: clients for abs_id, clients in holds.items() if clients}
+
+    def release_restore_hold(self, abs_id: str, client_name: str, user_id: int = None) -> None:
+        """Stop waiting for one app: it moved, or it took the position after all."""
+        uid = self._resolve_uid(user_id)
+        with self.get_session() as session:
+            row = self._position_history_query(session, uid, abs_id).filter(
+                PositionHistory.hold_json.isnot(None)).first()
+            if row is None:
+                return
+            hold = json.loads(row.hold_json)
+            if (hold.get("clients") or {}).pop(client_name, None) is not None:
+                row.hold_json = json.dumps(hold)
+
+    def get_kosync_reports_before_restore(self, abs_id: str, user_id: int = None) -> dict:
+        """{"hash|device_id": [progress, percentage]} as reported before the last restore."""
+        uid = self._resolve_uid(user_id)
+        with self.get_session() as session:
+            row = self._position_history_query(session, uid, abs_id).filter(
+                PositionHistory.hold_json.isnot(None)).first()
+            return (json.loads(row.hold_json).get("reports") or {}) if row else {}
+
+    def get_kosync_device_reports_for_book(self, abs_id: str, user_id: int = None) -> dict:
+        """{"hash|device_id": [progress, percentage]}: each device's last report on any of the book's hashes."""
+        uid = self._resolve_uid(user_id)
+        with self.get_session() as session:
+            rows = session.query(KosyncDeviceReport).join(
+                KosyncDocument, KosyncDocument.document_hash == KosyncDeviceReport.document_hash,
+            ).filter(KosyncDocument.linked_abs_id == abs_id, KosyncDeviceReport.user_id == uid).all()
+            return {f"{row.document_hash}|{row.device_id}": [row.progress, row.percentage] for row in rows}
+
+    def delete_position_history(self, abs_id: str, user_id: int) -> None:
+        """Forget one reader's history of a book."""
+        with self.get_session() as session:
+            session.query(PositionHistory).filter(
+                PositionHistory.user_id == user_id, PositionHistory.abs_id == abs_id,
+            ).delete(synchronize_session=False)

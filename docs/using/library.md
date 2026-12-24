@@ -46,6 +46,20 @@ audio files in the same order, then keeps your position in both. Each reader lin
 removes the link without touching the book or its alignment. On Discover, **Link to existing book** does the
 same for a suggested audiobook.
 
+**History** lists the places this book has been: when, which app moved it there, and how far in. Press **Restore**
+to move all your linked reading and listening apps back to one of them.
+
+- Stop playback and close the book on your devices first. An app that is still playing, or a reader where you turn a
+  page before it has picked up the restored position, counts as reading and moves the book again.
+- In KOReader, open the book and accept the jump, or use **Pull progress from other devices** if automatic progress
+  sync is off.
+- BookBridge names any app it could not move. That app is moved back the next time the book syncs from another one.
+- Trackers such as Hardcover and Goodreads keep what they have until you read on.
+- **Clear position**, **Mark Complete** and a restore are in the list too, so you can undo them the same way.
+
+The newest 200 entries per book are kept, separately for each reader. History starts when you update to the version
+that added it, and is deleted with the mapping.
+
 With **Story so far** on (**Settings → AI**), the book page also shows a recap of what you have read and a
 character list, up to your own furthest position. Each book page has its own **Story so far** switch; **Turn Story
 so far on for every book** (Settings → AI) decides whether books start on or off, so with it off only the books you

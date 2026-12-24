@@ -186,6 +186,15 @@ summary::-webkit-details-marker { display: none; }
 .book-highlight blockquote { margin: 0; padding: 2px 0 2px 14px; border-left: 3px solid var(--ribbon); font-family: var(--font-book); white-space: pre-line; }
 .book-highlight-note { margin: 8px 0 0 17px; white-space: pre-line; }
 .book-highlight figcaption { margin: 6px 0 0 17px; color: var(--text-3); font-size: .8rem; }
+.book-history-list { list-style: none; margin: 0; padding: 0; }
+.book-history-list li { display: grid; grid-template-columns: minmax(8.5em, 1fr) minmax(0, 1.2fr) minmax(0, 1fr) 11em; gap: 4px 12px; align-items: center; min-height: 52px; padding: 4px 0; border-bottom: 1px solid var(--line); }
+.book-history-list li[hidden] { display: none; }
+.book-history-list time { color: var(--text-2); }
+.book-history-place { font-variant-numeric: tabular-nums; }
+.book-history-action { display: flex; gap: 10px; align-items: center; justify-content: flex-end; }
+.book-history-action em { font-style: normal; color: var(--text-2); }
+.book-history-more { margin-top: 12px; }
+.book-history-result { padding: 10px 14px; border: 1px solid var(--line); border-radius: 10px; }
 .book-alert { margin-top: 14px; padding: 12px 14px; border: 1px solid var(--warn); border-radius: 10px; }
 .book-alert h3 { margin: 0 0 6px; font-size: .95rem; color: var(--warn); }
 .book-alert p { margin: 0; overflow-wrap: anywhere; }
@@ -244,6 +253,9 @@ summary::-webkit-details-marker { display: none; }
  .book-cover { width: 90px; height: 140px; }
  .typographic-cover { min-height: 140px; padding: 12px; font-size: .8rem; }
  .book-app-row { flex-wrap: wrap; }
+ .book-history-list li { grid-template-columns: minmax(0, 1fr) auto; }
+ .book-history-list time, .book-history-app, .book-history-place { grid-column: 1; }
+ .book-history-action { grid-column: 2; grid-row: 1 / span 3; }
  .book-app-main { flex-basis: 100%; grid-template-columns: 1fr auto; }
 }
 .book-drawer-host { inset: 0 0 0 auto; margin: 0; padding: 0; width: min(900px, 85vw); max-width: 100vw; height: 100dvh; max-height: 100dvh; border: 0; background: var(--bg); color: var(--text); }

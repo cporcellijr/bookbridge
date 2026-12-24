@@ -6,6 +6,7 @@ from flask import Response
 from flask_babel import gettext as _
 
 from src.utils.user_config import BOOKORBIT_CLEAR_PROGRESS, bookorbit_reset_mode
+from src.services.position_history import RestoreError, record_reader_action
 from src.services.grimmory_relink import (
     relink_candidates, repair_grimmory_mapping, unresolved_grimmory_mapping,
 )
@@ -37,6 +38,7 @@ def register(app: Any, web_module: Any) -> None:
         ('/api/remap-alignment/<abs_id>', 'remap_alignment', remap_alignment, ['POST']),
         ('/api/sync-now/<abs_id>', 'sync_now', sync_now, ['POST']),
         ('/api/mark-complete/<abs_id>', 'mark_complete', mark_complete, ['POST']),
+        ('/api/book/<abs_id>/restore-position', 'restore_position', restore_position, ['POST']),
         ('/update-hash/<abs_id>', 'update_hash', update_hash, ['POST']),
     )
     for rule, endpoint, view, methods in rules:
@@ -363,6 +365,34 @@ def sync_now(abs_id):
     return web.jsonify({"success": True})
 
 
+def restore_position(abs_id: str) -> object:
+    """Move this reader's linked apps back to one of their history entries for the book."""
+    web = _web_server()
+    user_id = web.get_current_user_id()
+    if user_id is None:
+        return web.jsonify({"error": _("Authentication required")}), 401
+    if web.database_service.get_book(abs_id) is None or not web.database_service.is_user_linked(user_id, abs_id):
+        return web.jsonify({"error": _("Not found")}), 404
+    payload = web.request.get_json(silent=True)
+    entry_id = payload.get("entry") if isinstance(payload, dict) else None
+    if not isinstance(entry_id, int) or isinstance(entry_id, bool):
+        return web.jsonify({"error": _("Not found")}), 400
+    try:
+        clients = web._scan_user_clients()
+        bundle = None if isinstance(clients, web._GlobalClients) else clients
+        result = web.manager.restore_position(abs_id, entry_id, user_id=user_id, bundle=bundle)
+    except RestoreError as exc:
+        status, message = {
+            "not_found": (404, _("That position is no longer in the history.")),
+            "busy": (409, _("A sync is running. Try again in a minute.")),
+        }.get(exc.code, (502, _("None of your apps could be moved to this position.")))
+        return web.jsonify({"error": message}), status
+    except Exception:
+        web.logger.exception("Restoring a position failed for '%s'", web.sanitize_log_data(abs_id))
+        return web.jsonify({"error": _("Could not restore this position. Check the logs.")}), 500
+    return web.jsonify({"success": True, **result})
+
+
 def mark_complete(abs_id):
     web = _web_server()
     book = web.database_service.get_book(abs_id)
@@ -380,6 +410,12 @@ def mark_complete(abs_id):
 
     locator = web.LocatorResult(percentage=1.0)
     update_req = web.UpdateProgressRequest(locator_result=locator, txt="Book finished", previous_location=None)
+
+    if not perform_delete:
+        try:
+            record_reader_action(web.database_service, book, "complete", 1.0, user.id if user else None)
+        except Exception as e:
+            web.logger.warning("Position history was not recorded for '%s': %s", web.sanitize_log_data(abs_id), e, exc_info=True)
 
     # Push through the acting user's own clients (not the global/admin bundle) so a
     # user's "finished" never lands on another account's trackers.
