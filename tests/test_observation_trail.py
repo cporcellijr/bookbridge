@@ -73,6 +73,70 @@ class TestRecordAndRead(unittest.TestCase):
         self.assertEqual(observation_trail.trail_ttl_seconds(), 90)
 
 
+class TestServiceWatermarks(unittest.TestCase):
+    def setUp(self):
+        observation_trail.clear()
+
+    def tearDown(self):
+        observation_trail.clear()
+
+    def test_watermark_survives_episode_clear_and_never_votes(self):
+        now = time.time()
+        note = observation_trail.note_service_timestamp
+        self.assertEqual(note("ABSEbook", "book", "item", now - 10), 1)
+        self.assertEqual(observation_trail.get_trail("ABSEbook", "book"), [])
+        observation_trail.record_observation("ABSEbook", "book", .5, source="poll")
+        observation_trail.clear("ABSEbook", "book")
+        self.assertIsNone(note("ABSEbook", "book", "item", None))
+        self.assertEqual(note("ABSEbook", "book", "item", now - 20), -1)
+        self.assertEqual(note("ABSEbook", "book", "item", now - 10), 0)
+        self.assertEqual(note("ABSEbook", "book", "item", now - 5), 1)
+        self.assertFalse(observation_trail.evaluate("ABSEbook", "book").corroborated)
+
+    def test_watermark_scope_includes_account_book_and_remote_item(self):
+        note = observation_trail.note_service_timestamp
+        now = time.time()
+        self.assertEqual(note("ABSEbook", "book", "a", now - 10, user_id=1), 1)
+        for client, book, item, uid in (
+            ("ABSEbook", "book", "b", 1),
+            ("ABSEbook", "book", "a", 2),
+            ("ABSEbook", "another-book", "a", 1),
+            ("ABS", "book", "a", 1),
+        ):
+            self.assertEqual(note(client, book, item, now - 20, user_id=uid), 1)
+        self.assertEqual(note("ABSEbook", "book", "a", now - 15, user_id=1), -1)
+
+    def test_invalid_or_future_time_cannot_poison_a_watermark(self):
+        note = observation_trail.note_service_timestamp
+        now = time.time()
+        for invalid in (None, True, 0, -1, float("nan"), float("inf"), now + 1e6):
+            self.assertIsNone(note("ABSEbook", "book", "item", invalid))
+        self.assertEqual(note("ABSEbook", "book", "item", now - 10), 1)
+
+    @patch.dict(os.environ, {"SYNC_OBSERVATION_TRAIL_SECONDS": "7200"})
+    def test_watermark_retention_covers_configured_observation_window(self):
+        note = observation_trail.note_service_timestamp
+        with patch("src.services.observation_trail.time.time", return_value=100000):
+            self.assertEqual(note("ABSEbook", "book", "item", 99999), 1)
+        with patch("src.services.observation_trail.time.time", return_value=105000):
+            self.assertEqual(note("ABSEbook", "book", "item", 99998), -1)
+
+
+    @patch.dict(os.environ, {"SYNC_OBSERVATION_TRAIL_SECONDS": "600"})
+    def test_watermark_gc_reclaims_old_items_without_evicting_recent_items(self):
+        note = observation_trail.note_service_timestamp
+        with patch("src.services.observation_trail.time.time", return_value=100000):
+            for i in range(20):
+                self.assertEqual(note("ABSEbook", "book", f"old-{i}", 99999), 1)
+        with patch("src.services.observation_trail.time.time", return_value=104000):
+            self.assertEqual(note("ABSEbook", "book", "recent", 103999), 1)
+            self.assertEqual(len(observation_trail._service_watermarks), 1)
+        with patch("src.services.observation_trail.time.time", return_value=104100):
+            self.assertEqual(note("ABSEbook", "book", "new", 104099), 1)
+            self.assertEqual(note("ABSEbook", "book", "recent", 103998), -1)
+            self.assertEqual(len(observation_trail._service_watermarks), 2)
+
+
 class TestCorroboration(unittest.TestCase):
     """The rule that separates a deliberate rewind from a stale report."""
 

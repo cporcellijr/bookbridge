@@ -26,6 +26,7 @@ Sources: 'put' (KoSync device PUT), 'poll' (ClientPoller fingerprint change),
 """
 
 import logging
+import math
 import os
 import threading
 import time
@@ -37,6 +38,12 @@ logger = logging.getLogger(__name__)
 # (client, abs_id, user) -> list of Observation, oldest first.
 _trails: dict[str, List["Observation"]] = {}
 _trails_lock = threading.Lock()
+
+# A fetched service timestamp is not evidence of reading, but it is a lower
+# bound on the freshness of subsequent snapshots. Keep it independently of
+# the advancing-position trail, keyed additionally by the actual remote item.
+_service_watermarks: dict[tuple[str, str], float] = {}
+_watermark_gc_at = 0.0
 
 # How long an observation stays usable as corroboration. Matched to the existing
 # KoSync recent-external-PUT horizon so the two agree about what "recent" means.
@@ -105,6 +112,42 @@ def _cleanup_stale_locked(now: float) -> None:
         del _trails[key]
 
 
+def note_service_timestamp(
+    client_name: str, abs_id: str, item_id: str, service_updated_at: Optional[float], user_id=None,
+) -> Optional[int]:
+    """Return 1 for newer, 0 for equal, -1 for older, None for an invalid remote clock.
+
+    Poll arrival time is only used for validation and retention, never as
+    a source timestamp. A read-back of our own write can advance this clock
+    without adding an observation to the trail.
+    """
+    global _watermark_gc_at
+    if not client_name or not abs_id or not item_id:
+        return None
+    now = time.time()
+    if (not isinstance(service_updated_at, (int, float))
+            or isinstance(service_updated_at, bool)
+            or not math.isfinite(service_updated_at)
+            or not 0 < service_updated_at <= now):
+        return None
+
+    key = (_key(client_name, abs_id, user_id), item_id)
+    with _trails_lock:
+        if now >= _watermark_gc_at:
+            # Never discard a watermark while an older report could still be
+            # inside the configured corroboration window. Amortize cleanup
+            # across the full-book polling loop.
+            cutoff = now - max(_MAX_RETENTION_SECONDS, trail_ttl_seconds())
+            for stale in [k for k, stamp in _service_watermarks.items() if stamp < cutoff]:
+                del _service_watermarks[stale]
+            _watermark_gc_at = now + 60
+        previous = _service_watermarks.get(key)
+        if previous is not None and service_updated_at <= previous:
+            return 0 if service_updated_at == previous else -1
+        _service_watermarks[key] = service_updated_at
+        return 1
+
+
 def record_observation(
     client_name: str,
     abs_id: str,
@@ -165,12 +208,15 @@ def get_trail(client_name: str, abs_id: str, user_id=None, ttl_seconds: Optional
 
 
 def clear(client_name: str = None, abs_id: str = None, user_id=None) -> None:
-    """Drop one trail, or all of them when called with no arguments (tests)."""
+    """Drop an episode without erasing its source clock; no arguments reset tests."""
+    global _watermark_gc_at
     with _trails_lock:
         if client_name and abs_id:
             _trails.pop(_key(client_name, abs_id, user_id), None)
         elif client_name is None and abs_id is None:
             _trails.clear()
+            _service_watermarks.clear()
+            _watermark_gc_at = 0.0
 
 
 @dataclass(frozen=True)

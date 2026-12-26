@@ -825,6 +825,48 @@ class SyncManager:
         )
         return True
 
+    def _note_abs_ebook_snapshot(self, book, config):
+        """Capture source clocks before an unchanged sync can skip arbitration."""
+        from src.services import observation_trail
+
+        client, abs_id = "ABSEbook", book.abs_id
+        if client not in self.sync_clients:
+            observation_trail.clear(client, abs_id)
+            return
+        state = config.get(client)
+        current = state.current if state is not None else {}
+        item_id = current.get("_abs_ebook_item_id")
+        order = observation_trail.note_service_timestamp(
+            client, abs_id, item_id, current.get("_abs_ebook_updated_at"),
+        )
+        audio_state = config.get("ABS") if self._get_primary_audio_client_name(book) == "ABS" else None
+        audio = audio_state.current if audio_state is not None else {}
+        audio_updated_at = audio.get("service_updated_at")
+        audio_order = observation_trail.note_service_timestamp("ABS", abs_id, abs_id, audio_updated_at)
+
+        trail = observation_trail.get_trail(client, abs_id)
+        if order is None or audio_order not in (0, 1) or any(
+            obs.provenance is None or obs.provenance.item_id != item_id
+            or obs.provenance.peer_updated_at != audio_updated_at
+            or obs.provenance.peer_position != audio.get("ts")
+            for obs in trail
+        ):
+            # Missing clocks, changed audio and remapping invalidate the episode,
+            # not earlier clock facts about any item already read for this book.
+            observation_trail.clear(client, abs_id)
+        elif trail and order == 1 and not self._has_significant_delta(client, config, book):
+            # A genuinely new, stationary report can short-circuit leader selection.
+            # Do not carry a prior rewind episode across it unless this is a known
+            # write-back; the latter is precisely what a rereader may read around.
+            if not self._peer_position_is_own_writeback(
+                abs_id, client, current.get("pct"), self.sync_delta_between_clients,
+                observed_marker=current.get("_position_marker"),
+            ):
+                observation_trail.clear(client, abs_id)
+
+        current["_abs_ebook_newer_timestamp"] = order == 1
+        current["_abs_ebook_current_audio_clock"] = audio_order in (0, 1)
+
     def _observe_abs_ebook_reread(self, abs_id, config, candidates, changed, positions, echoes, audio_client):
         """Keep corroboration within one ABS item pair, on the same service clock."""
         from src.services import observation_trail
@@ -847,7 +889,8 @@ class SyncManager:
         audio_updated_at = audio.get("service_updated_at")
         reader_ts, audio_ts = positions.get(client), positions.get("ABS")
         reader_updated_at = current.get("_abs_ebook_updated_at")
-        if not item_id or not audio_updated_at or reader_ts is None or audio_ts is None:
+        if (not item_id or not audio_updated_at or not current.get("_abs_ebook_current_audio_clock")
+                or reader_ts is None or audio_ts is None):
             clear()
             return
 
@@ -870,11 +913,9 @@ class SyncManager:
         if client in echoes:
             return
 
-        if (trail and reader_updated_at is not None
-                and reader_updated_at <= trail[-1].provenance.service_updated_at):
-            # Do not let replayed or conflicting timestamps reset the latest
-            # observed service-clock watermark; subsequent old reports must
-            # not be able to form a new advancing sequence.
+        if not current.get("_abs_ebook_newer_timestamp"):
+            # This snapshot was not newer than the independent per-item clock
+            # recorded during fetch, even if an old episode was since cleared.
             return
 
         locator_pct = current.get("_locator_pct")
@@ -6449,6 +6490,8 @@ class SyncManager:
                     book, prev_states_by_client, title_snip, book_bulk_states, active_clients,
                     executor=state_fetch_pool, failed_reads=failed_reads,
                 )
+
+                self._note_abs_ebook_snapshot(book, config)
 
                 # Filtered config now only contains non-None states
                 if not config:

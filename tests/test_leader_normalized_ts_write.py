@@ -862,6 +862,9 @@ def test_idle_retry_survives_a_tie_with_the_follower_that_took_the_write():
     "no_reader_time", "no_first_time", "no_audio_time", "no_times", "equal_time", "out_of_order_recent",
     "older_than_audio", "expired_remote_time", "future_time", "invalid_time", "remapped",
     "audio_updated", "same_location_newer_stamp", "freshness_disabled", "many_replays",
+    "aligned_then_old", "missing_then_old", "missing_then_fresh", "remap_aligned_away_back",
+    "remap_old_watermark", "new_item_fresh", "echo_clock_blocks_old", "audio_clock_replay",
+    "fresh_after_aligned", "unavailable_then_old", "unavailable_then_fresh",
 ])
 def test_abs_reader_can_reread_after_two_independent_positions(monkeypatch, scenario):
     """The actual cycle needs two independently timed moves in the same reader item."""
@@ -903,21 +906,29 @@ def test_abs_reader_can_reread_after_two_independent_positions(monkeypatch, scen
     audio_stamp = stamp - (7200000 if scenario == "expired_remote_time" else 10000)
     payloads = {book.abs_id: {"currentTime": 7550, "duration": 10000,
                               "lastUpdate": None if scenario in ("no_audio_time", "no_times") else audio_stamp}}
-    transport.get_progress_with_status.side_effect = lambda item: (dict(payloads[item]), 200)
+    transport.get_progress_with_status.side_effect = lambda item: (
+        (dict(payloads[item]), 200) if payloads.get(item) is not None else (None, 404)
+    )
     transport.get_progress.side_effect = lambda item, strict=False: dict(payloads[item])
 
+    server_clock = [stamp]
+
     def put_ebook(item, pct, locator):
-        payloads[item] = {"ebookProgress": pct, "ebookLocation": locator, "lastUpdate": stamp + 1500}
+        server_clock[0] += 100
+        payloads[item] = {"ebookProgress": pct, "ebookLocation": locator, "lastUpdate": server_clock[0]}
         return True
 
     def put_audio(item, ts, elapsed):
-        payloads[item].update(currentTime=ts, lastUpdate=stamp + 4000)
+        server_clock[0] += 100
+        payloads[item].update(currentTime=ts, lastUpdate=server_clock[0])
         return {"success": True}
 
     transport.update_ebook_progress.side_effect = put_ebook
     transport.update_progress.side_effect = put_audio
 
     def reading(pct, reported_at, locator_pct=None, missing=False):
+        if isinstance(reported_at, (int, float)):
+            server_clock[0] = max(server_clock[0], reported_at)
         if locator_pct is None:
             locator_pct = pct
         location = "" if missing else {
@@ -956,6 +967,66 @@ def test_abs_reader_can_reread_after_two_independent_positions(monkeypatch, scen
 
     observation_trail.clear("ABSEbook", book.abs_id)
     try:
+        # A watermark must survive an aligned no-delta cycle, a fetch that
+        # cannot furnish a timestamp, and an intervening different mapping.
+        if scenario in ("aligned_then_old", "fresh_after_aligned", "remap_old_watermark", "new_item_fresh"):
+            original_item = book.abs_ebook_item_id
+            reading(.755, stamp + 10000)
+            if scenario in ("remap_old_watermark", "new_item_fresh"):
+                book.abs_ebook_item_id = "other-reader-item"
+                reading(.755, stamp + 11000)
+                if scenario == "remap_old_watermark":
+                    book.abs_ebook_item_id = original_item
+            fresh = scenario in ("fresh_after_aligned", "new_item_fresh")
+            reading(.7156, stamp + (12000 if fresh else 1000))
+            assert payloads[book.abs_id]["currentTime"] == 7550
+            reading(.7197, stamp + (14000 if fresh else 2000))
+            assert payloads[book.abs_id]["currentTime"] == (7197 if fresh else 7550)
+            return
+        if scenario in ("missing_then_old", "missing_then_fresh", "unavailable_then_old", "unavailable_then_fresh"):
+            reading(.7146, stamp + 10000)
+            if scenario in ("unavailable_then_old", "unavailable_then_fresh"):
+                payloads[book.abs_ebook_item_id] = None
+                manager.sync_cycle(target_abs_id=book.abs_id)
+            else:
+                reading(.7136, None)
+            fresh = scenario in ("missing_then_fresh", "unavailable_then_fresh")
+            reading(.7156, stamp + (12000 if fresh else 1000))
+            assert payloads[book.abs_id]["currentTime"] == 7550
+            reading(.7197, stamp + (14000 if fresh else 2000))
+            assert payloads[book.abs_id]["currentTime"] == (7197 if fresh else 7550)
+            return
+        if scenario == "remap_aligned_away_back":
+            reading(.7156, stamp + 1000)
+            original_item = book.abs_ebook_item_id
+            book.abs_ebook_item_id = "other-reader-item"
+            reading(.755, stamp + 1500)  # No progress delta on the intervening edition.
+            book.abs_ebook_item_id = original_item
+            reading(.7197, stamp + 2000)
+            assert payloads[book.abs_id]["currentTime"] == 7550
+            return
+        if scenario == "echo_clock_blocks_old":
+            reading(.7156, stamp + 1000)
+            manager.sync_cycle(target_abs_id=book.abs_id)
+            reflected_stamp = payloads[book.abs_ebook_item_id]["lastUpdate"]
+            # A modified locator bearing the same service time as a confirmed
+            # write-back is not a new independent reader report.
+            reading(.7197, reflected_stamp)
+            assert payloads[book.abs_id]["currentTime"] == 7550
+            reading(.7207, stamp + 3000)
+            assert payloads[book.abs_id]["currentTime"] == 7207
+            return
+        if scenario == "audio_clock_replay":
+            reading(.755, stamp + 10000)
+            payloads[book.abs_id]["lastUpdate"] = stamp + 11000
+            manager.sync_cycle(target_abs_id=book.abs_id)
+            # An older audio snapshot returns with unchanged raw position.
+            payloads[book.abs_id]["lastUpdate"] = stamp - 10000
+            reading(.7156, stamp + 12000)
+            reading(.7197, stamp + 14000)
+            assert payloads[book.abs_id]["currentTime"] == 7550
+            return
+
         reading(.7156, first_stamp, missing=scenario == "no_locator")
         assert payloads[book.abs_id]["currentTime"] == 7550
         assert transport.update_ebook_progress.call_count == 1
