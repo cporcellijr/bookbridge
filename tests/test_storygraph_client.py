@@ -31,7 +31,9 @@ class TestStorygraphClient(unittest.TestCase):
 
     @patch("src.api.storygraph_client.requests.get")
     def test_check_connection_ok(self, mock_get):
-        mock_get.return_value = Mock(status_code=302, headers={"Location": "/books/book-1"})
+        mock_get.side_effect = [
+            Mock(status_code=302, headers={"Location": "/books/book-1"}), Mock(status_code=200, headers={}),
+        ]
         self.assertTrue(self.client.check_connection())
 
     @patch("src.api.storygraph_client.requests.get")

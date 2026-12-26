@@ -165,6 +165,11 @@ To find the books affected, look in **Logs** for the reason followed by the retr
 Match the book by hand with **Link to Hardcover** or **Link to StoryGraph** on its card.
 New progress posts after the usual cooldown once the book is matched.
 
+If StoryGraph itself turns BookBridge away, **Logs**, the link window and **Test connection** say
+`StoryGraph is blocking BookBridge` with the HTTP status. New cookies and new links won't help:
+check for a BookBridge update, or wait. Progress posts by itself once StoryGraph accepts requests
+again. Before the fix for #720, the link window said "Could not find book" instead.
+
 Automatic tracker matching also remembers a successful search with no confident match for seven days. Relinking the ebook or audiobook allows an immediate new search. Connection failures and rate limits are retried sooner.
 
 ### Highlights or notes are not syncing

@@ -36,11 +36,14 @@ class TestStorygraphCookieValues(unittest.TestCase):
         self.assertIn(f"_storygraph_session={self.ENCODED_SESSION}", cookie)
         self.assertIn("remember_user_token=eyJh%3D--63cd", cookie)
 
-    @patch("src.services.integration_connection_probes.requests.get")
+    @patch("src.api.storygraph_client.requests.get")
     def test_settings_test_sends_encoded_cookies(self, mock_get):
         from src.services.integration_connection_probes import _test_storygraph
 
-        mock_get.return_value = Mock(status_code=302, headers={"Location": "https://app.thestorygraph.com/"})
+        mock_get.side_effect = [
+            Mock(status_code=302, headers={"Location": "https://app.thestorygraph.com/"}),
+            Mock(status_code=200, headers={}),
+        ]
         result = _test_storygraph(True, self.DECODED_SESSION, "eyJh=--63cd")
 
         self.assertTrue(result["ok"])

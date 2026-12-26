@@ -8,6 +8,7 @@ from urllib.parse import quote, unquote, urlparse
 import requests
 from bs4 import BeautifulSoup
 
+from src.utils.logging_utils import get_persistent_condition_logger
 from src.utils.string_utils import author_match_floor, calculate_similarity, clean_book_title, same_volume
 from src.utils.user_config import resolve_setting
 from src.utils.tracker_match_misses import mark_lookup_failed
@@ -92,15 +93,24 @@ SHELVED_EDITION_MAX_PAGES = 5
 # Below this a page count is usually a placeholder or an audio CD's disc count (#645); progress
 # posted in pages would round to 0 or 100%.
 MIN_PAGE_COUNT = 50
+# Names BookBridge honestly: a browser's name here gets every request challenged by Cloudflare (#720).
+USER_AGENT = "ABS-KoSync-Bridge/StoryGraph"
+
+
+class StorygraphAuthError(Exception):
+    """StoryGraph answered, but the saved cookies do not sign the reader in."""
 
 
 class StorygraphClient:
     """StoryGraph client using unofficial web endpoints + session cookies."""
 
-    def __init__(self, credentials: dict = None):
+    def __init__(self, credentials: dict = None, *, enforce_global_gate: bool = True):
         # `credentials` (multi-user) overrides per-user StoryGraph cookies/token
         # and ENABLED; base URL stays global. None => global client.
         self._creds = credentials
+        self._enforce_global_gate = enforce_global_gate
+        # HTTP status of StoryGraph's latest answer when it refused to serve BookBridge, else None.
+        self._blocked_status: Optional[int] = None
         self.base_url = os.environ.get("STORYGRAPH_BASE_URL", "https://app.thestorygraph.com").rstrip("/")
         self.timeout = 12
         self.user_id = "storygraph_user"
@@ -121,7 +131,9 @@ class StorygraphClient:
         # Hardcover and StoryGraph are independent now — each is gated solely by its
         # own enable toggle (global, or per-user via the user's integrations), not by
         # a global either-or provider selector.
-        enabled_val = str(resolve_setting(self._creds, "STORYGRAPH_ENABLED", "")).strip().lower()
+        enabled_val = str(resolve_setting(
+            self._creds, "STORYGRAPH_ENABLED", "", enforce_global_gate=self._enforce_global_gate,
+        )).strip().lower()
         if enabled_val == "false":
             return False
         return bool(self._session_cookie() and self._remember_user_token())
@@ -156,10 +168,7 @@ class StorygraphClient:
     def _headers(self, *, accept: str = "text/html,application/xhtml+xml",
                  fresh_cookies: Optional[dict] = None) -> dict:
         return {
-            "User-Agent": (
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-            ),
+            "User-Agent": USER_AGENT,
             "Cookie": self._cookie_header(fresh_cookies),
             "Accept": accept,
             "Origin": self.base_url,
@@ -310,40 +319,71 @@ class StorygraphClient:
         if headers:
             req_headers.update(headers)
 
+        self._blocked_status = None
         try:
             if method.upper() == "POST":
-                return requests.post(
+                resp = requests.post(
                     url,
                     data=data or {},
                     headers=req_headers,
                     timeout=self.timeout,
                     allow_redirects=allow_redirects,
                 )
-            return requests.get(
-                url,
-                headers=req_headers,
-                timeout=self.timeout,
-                allow_redirects=allow_redirects,
-            )
+            else:
+                resp = requests.get(
+                    url,
+                    headers=req_headers,
+                    timeout=self.timeout,
+                    allow_redirects=allow_redirects,
+                )
         except Exception as exc:
             logger.warning("StoryGraph request failed for %s: %s", url, exc, exc_info=True)
             return None
+        self._note_block(resp)
+        return resp
+
+    def _note_block(self, resp) -> None:
+        """Remember whether StoryGraph refused this request, and log a block once until it lifts."""
+        condition = get_persistent_condition_logger()
+        if resp.status_code in (403, 429) or resp.headers.get("cf-mitigated") == "challenge":
+            self._blocked_status = resp.status_code
+            condition.warn(
+                logger, "storygraph_blocked",
+                "⚠️ StoryGraph is blocking BookBridge (HTTP %s): progress and linking wait until it stops",
+                resp.status_code,
+            )
+        else:
+            condition.resolve(logger, "storygraph_blocked", "✅ StoryGraph is accepting requests again")
+
+    def block_message(self) -> Optional[str]:
+        """What to tell the reader when StoryGraph refused the latest request; None when it did not."""
+        status = self._blocked_status
+        if not status:
+            return None
+        return f"StoryGraph is blocking BookBridge (HTTP {status}). New cookies won't help; try again later."
 
     def check_connection(self) -> bool:
         if not self.is_configured():
             raise Exception("StoryGraph is disabled or missing cookies")
 
-        resp = self._request("/users/sign_in", headers={"Accept": "text/html"}, allow_redirects=False)
-        if not resp:
-            raise Exception("StoryGraph request failed")
+        # The sign-in page sends a signed-in reader elsewhere. The search page is one that linking
+        # loads: StoryGraph can serve the first and still block the second.
+        for path, expected in (("/users/sign_in", (302, 303)), ("/browse?search_term=dune", (200,))):
+            resp = self._request(path, headers={"Accept": "text/html"}, allow_redirects=False)
+            if resp is None:
+                raise Exception("StoryGraph request failed")
+            blocked = self.block_message()
+            if blocked:
+                raise Exception(blocked)
+            if self._is_sign_in_redirect(resp):
+                raise StorygraphAuthError("StoryGraph authentication failed")
+            if resp.status_code not in expected:
+                if resp.status_code in (200, 401):
+                    raise StorygraphAuthError("StoryGraph authentication failed")
+                raise Exception(f"StoryGraph returned HTTP {resp.status_code}")
 
-        if resp.status_code in (302, 303) and not self._is_sign_in_redirect(resp):
-            logger.info("StoryGraph connection verified")
-            return True
-        if self._is_sign_in_redirect(resp) or resp.status_code in (200, 401, 403):
-            raise Exception("StoryGraph authentication failed")
-
-        raise Exception(f"StoryGraph returned HTTP {resp.status_code}")
+        logger.info("StoryGraph connection verified")
+        return True
 
     def search_books(self, title: str, author: str = "") -> list[dict]:
         query = f"{title} {author}".strip()

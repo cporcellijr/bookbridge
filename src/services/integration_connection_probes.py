@@ -528,34 +528,25 @@ def _test_shelfmark(user: str, pwd: str) -> dict:
 
 
 def _test_storygraph(enabled: bool, session_cookie: str, remember_user_token: str) -> dict:
-    from src.api.storygraph_client import normalize_cookie_value
+    """Test StoryGraph cookies with the client that syncs, so a pass means syncing can reach it too."""
+    from src.api.storygraph_client import StorygraphAuthError, StorygraphClient
 
     if not enabled:
         return {"ok": False, "message": "StoryGraph is disabled"}
-    # Test what the sync client will send: a URL-encoded paste is decoded there too.
-    session_cookie = normalize_cookie_value(session_cookie)
-    remember_user_token = normalize_cookie_value(remember_user_token)
-    if not session_cookie or not remember_user_token:
+    credentials = {
+        "STORYGRAPH_ENABLED": "true",
+        "STORYGRAPH_SESSION_COOKIE": session_cookie,
+        "STORYGRAPH_REMEMBER_USER_TOKEN": remember_user_token,
+        "__allow_global_fallback__": False,
+    }
+    client = StorygraphClient(credentials, enforce_global_gate=False)
+    if not client.is_configured():
         return {"ok": False, "message": "Missing StoryGraph session cookies"}
-
-    cookie = f"_storygraph_session={session_cookie}; remember_user_token={remember_user_token}"
-    r = requests.get(
-        "https://app.thestorygraph.com/users/sign_in",
-        headers={
-            "Cookie": cookie,
-            "User-Agent": "ABS-KoSync-Bridge/StoryGraph",
-        },
-        timeout=10,
-        allow_redirects=False,
-    )
-    location = (r.headers.get("Location") or r.headers.get("location") or "").lower()
-    if r.status_code in (302, 303) and "/users/sign_in" not in location:
-        return {"ok": True, "message": "StoryGraph session accepted"}
-    if r.status_code in (200, 401, 403):
+    try:
+        client.check_connection()
+    except StorygraphAuthError:
         return {"ok": False, "message": "Invalid StoryGraph session cookies"}
-    if r.status_code in (302, 303) and "/users/sign_in" in location:
-        return {"ok": False, "message": "Invalid StoryGraph session cookies"}
-    return {"ok": False, "message": f"StoryGraph returned {r.status_code}"}
+    return {"ok": True, "message": "StoryGraph session accepted"}
 
 
 def _test_fable(enabled: bool, email: str, password: str) -> dict:

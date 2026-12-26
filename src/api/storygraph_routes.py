@@ -202,12 +202,13 @@ def api_storygraph_resolve():
         match = storygraph_client.resolve_book(title=title, author=author, isbn=isbn)
 
     if not match:
+        blocked = storygraph_client.block_message()
         return jsonify(
             {
                 "found": False,
-                "message": "Could not find book. Please enter a StoryGraph URL, book ID, or search text.",
+                "message": blocked or "Could not find book. Please enter a StoryGraph URL, book ID, or search text.",
             }
-        ), 404
+        ), 502 if blocked else 404
 
     book_id = str(match.get("book_id") or "").strip()
     if not book_id:
@@ -228,7 +229,10 @@ def api_storygraph_resolve():
 
     edition_page = _fetch_edition_page(storygraph_client, book_id, 1)
     if edition_page is None:
-        return jsonify({"found": False, "message": "Failed to load StoryGraph editions"}), 502
+        return jsonify({
+            "found": False,
+            "message": storygraph_client.block_message() or "Failed to load StoryGraph editions",
+        }), 502
 
     linked = bool(existing_details and str(existing_details.storygraph_book_id) == book_id)
     return jsonify(
