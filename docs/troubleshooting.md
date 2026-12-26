@@ -62,6 +62,8 @@ are renamed, replaced or removed.
 - After going back, make some forward progress in the same app. One isolated backward
   report is intentionally held so a stale or echoed position cannot pull every reader
   backward.
+- BookBridge checks some apps, such as the Audiobookshelf ebook reader, only on its regular
+  sync. Keep the book open and read on until the second sync after you went back.
 - If you want the furthest position to win in every case, turn the setting off.
 
 ### Books are not showing up

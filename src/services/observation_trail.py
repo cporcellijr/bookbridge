@@ -22,7 +22,8 @@ It is a pure recorder: nothing here decides anything. `SyncManager` reads the tr
 to judge whether a backward mover is corroborated.
 
 Sources: 'put' (KoSync device PUT), 'poll' (ClientPoller fingerprint change),
-'socket' (ABS Socket.IO progress event).
+'socket' (ABS Socket.IO progress event), 'cycle' (a backward move only the sync
+cycle saw, for a client none of the others watches).
 """
 
 import logging
@@ -60,6 +61,8 @@ class Observation:
     source: str
     device: str = ""
     normalized_ts: Optional[float] = None
+    # Kept at least this long, for a recorder whose reports are further apart than the TTL.
+    keep_seconds: float = 0
 
 
 def trail_ttl_seconds() -> int:
@@ -103,6 +106,7 @@ def record_observation(
     user_id=None,
     device: str = "",
     normalized_ts: Optional[float] = None,
+    keep_seconds: float = 0,
 ) -> None:
     """Append one externally originated observation.
 
@@ -118,6 +122,7 @@ def record_observation(
         source=source,
         device=device or "",
         normalized_ts=normalized_ts,
+        keep_seconds=keep_seconds,
     )
     with _trails_lock:
         _cleanup_stale_locked(now)
@@ -146,10 +151,10 @@ def get_trail(client_name: str, abs_id: str, user_id=None, ttl_seconds: Optional
     ttl = trail_ttl_seconds() if ttl_seconds is None else ttl_seconds
     if ttl <= 0:
         return []
-    cutoff = time.time() - ttl
+    now = time.time()
     with _trails_lock:
         entries = list(_trails.get(_key(client_name, abs_id, user_id), ()))
-    return [entry for entry in entries if entry.timestamp >= cutoff]
+    return [entry for entry in entries if entry.timestamp >= now - max(ttl, entry.keep_seconds)]
 
 
 def clear(client_name: str = None, abs_id: str = None, user_id=None) -> None:

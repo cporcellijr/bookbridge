@@ -134,6 +134,16 @@ def fresh_llm_model_quirks():
 
 
 @pytest.fixture(autouse=True)
+def fresh_observation_trail():
+    """Tests reuse book ids, so none may inherit another's recorded rewind."""
+    from src.services import observation_trail
+
+    observation_trail.clear()
+    yield
+    observation_trail.clear()
+
+
+@pytest.fixture(autouse=True)
 def fresh_grimmory_logins():
     """Tests reuse Grimmory credentials, so none may inherit another's shared access token."""
     from src.api.booklore_client import forget_grimmory_logins
