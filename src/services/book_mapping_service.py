@@ -16,6 +16,7 @@ from typing import Any, Optional
 
 from src.db.models import Book
 from src.utils.audio_duration import mapping_audio_duration
+from src.utils.cache_paths import safe_cache_path
 from src.utils.config_loader import env_truthy
 from src.utils.ebook_utils import is_comic_ebook_filename
 from src.utils.ebook_sources import is_grimmory_source
@@ -64,6 +65,8 @@ class BookMappingService:
         if source_name == 'CWA':
             # No unscoped CWA client is injected here; never hash CWA ids through Grimmory.
             return None
+        if source_name == 'ABS':
+            return self.abs_client
         return self.booklore_client
 
     def _resolve_library_client_for_user(self, source_name: Optional[str],
@@ -82,6 +85,8 @@ class BookMappingService:
                 return getattr(bundle, 'kavita_client', None)
             if source_name == 'CWA':
                 return getattr(bundle, 'cwa_client', None)
+            if source_name == 'ABS':
+                return getattr(bundle, 'abs_client', None)
             return getattr(bundle, 'booklore_client', None)
         except Exception as exc:
             logger.warning("Shelf-watch: could not resolve %s client for user %s: %s", source_name, user_id, exc, exc_info=True)
@@ -111,6 +116,8 @@ class BookMappingService:
                 return hash_selected_ebook(client, self.ebook_parser, source_ebook_id, ebook_filename, ebook_source_file_id)
             elif source_name == 'CWA':
                 content = self._download_cwa_book(client, source_ebook_id)
+            elif source_name == 'ABS':
+                return self._hash_abs_ebook(client, source_ebook_id, ebook_filename)
             elif source_name == 'BookOrbit' and ebook_filename:
                 # The entry's primary file may be a generated read-along, not the saved filename.
                 content = client.download_book(source_ebook_id, ebook_filename=ebook_filename, quiet_oversize=True)
@@ -141,6 +148,27 @@ class BookMappingService:
             if not client.download_ebook(target['download_url'], str(path)):
                 return None
             return path.read_bytes()
+
+    def _hash_abs_ebook(self, client: Any, item_id: str, ebook_filename: str) -> Optional[str]:
+        """Hash an ABS item's ebook from the EPUB cache, downloading it there first if needed.
+
+        The copy stays cached because alignment reads an audiobook mapping's ABS ebook only from there.
+        """
+        ext = Path(ebook_filename).suffix.lower().lstrip('.')
+        files = [f for f in client.get_ebook_files(item_id) if f.get('ext') == ext]
+        if len(files) != 1:
+            get_persistent_condition_logger().warn(
+                logger, f"shelf-watch-abs-ebook-choice:{item_id}",
+                "Shelf-watch: ABS item %s has %d .%s files, expected one; not choosing for the reader",
+                item_id, len(files), ext, level=logging.INFO,
+            )
+            return None
+        target = safe_cache_path(self.ebook_parser.epub_cache_dir, ebook_filename)
+        if target is None:
+            return None
+        if not target.is_file() and not client.download_file(files[0]['stream_url'], target):
+            return None
+        return self.ebook_parser.get_kosync_id(target)
 
     def _resolve_series_metadata(self, book_like, user_id: Optional[int] = None) -> tuple:
         """Resolve (series_name, series_sequence) for a new mapping from its source library.

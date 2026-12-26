@@ -289,6 +289,7 @@ def _auto_match_suggestions(results: object, user_id: int | None) -> object:
     cache_by_abs = results.get('cache_by_abs') or {}
     remaining = []
     matched = 0
+    unlinked = 0
 
     for suggestion in suggestions:
         matches = suggestion.get('matches') or []
@@ -390,6 +391,7 @@ def _auto_match_suggestions(results: object, user_id: int | None) -> object:
             remaining.append(suggestion)
             continue
         if not saved:
+            unlinked += 1
             remaining.append(suggestion)
             continue
         matched += 1
@@ -416,6 +418,8 @@ def _auto_match_suggestions(results: object, user_id: int | None) -> object:
                 exc_info=True,
             )
 
+    if unlinked:
+        web.logger.info(f"Auto-match could not link {unlinked} eligible pair(s); left for review")
     if matched:
         results['suggestions'] = remaining
         results['cache_by_abs'] = cache_by_abs

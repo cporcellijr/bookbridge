@@ -13,6 +13,7 @@ All notable changes to BookBridge will be documented in this file.
 ### Fixed
 
 - **Audiobookshelf podcasts no longer count as audiobook listening.** Podcast shows appeared as books on the Stats page, and their time was added to your hours, heatmap, streaks and yearly recap. Only audiobooks count now, including for past listening. (#715)
+- **Auto-match links ebooks hosted in Audiobookshelf.** Suggestions scored these pairs but never linked them unless you did it by hand. They now link on the next scan, and a scan logs how many matching pairs it could not link. If an Audiobookshelf item holds more than one EPUB, the pair stays in Suggestions for you to choose. Pairing requested books with an Audiobookshelf ebook is fixed too. (#718)
 
 ## [7.18.0] - 2026-12-22
 

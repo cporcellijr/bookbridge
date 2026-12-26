@@ -433,11 +433,14 @@ class TestAutoMatchSuggestions(unittest.TestCase):
             suggestion = _make_suggestion(matches=[_make_match(100.0)])
             results = {"suggestions": [suggestion], "stats": {}}
 
-            out = _auto_match_suggestions(results, user_id=1)
+            with self.assertLogs("src.web_server", level="INFO") as logs:
+                out = _auto_match_suggestions(results, user_id=1)
 
             self.assertEqual(len(out["suggestions"]), 1)
             self.assertEqual(out["suggestions"][0], suggestion)
             self.assertNotIn("auto_matched", out.get("stats", {}))
+            # #718: without this line a scan that links nothing looks like auto-match is off.
+            self.assertIn("Auto-match could not link 1 eligible pair(s); left for review", logs.output[-1])
         finally:
             self._restore_env("SUGGESTIONS_AUTO_MATCH_ENABLED", old)
 
