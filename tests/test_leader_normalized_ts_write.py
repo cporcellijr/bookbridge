@@ -855,3 +855,103 @@ def test_idle_retry_survives_a_tie_with_the_follower_that_took_the_write():
     manager._sync_cycle_internal()
 
     assert bl.update_progress.call_count == 1
+
+
+@pytest.mark.parametrize("scenario", [
+    "reread", "other_source", "no_locator", "unchanged_locator", "late_echo", "expired", "disabled",
+])
+def test_abs_reader_can_reread_after_two_independent_positions(monkeypatch, scenario):
+    """A rereading ABS ebook must not be pulled up to stationary audio every cycle."""
+    import time
+
+    from src.db.models import State
+    from src.services import observation_trail
+    from src.sync_clients.abs_ebook_sync_client import ABSEbookSyncClient
+
+    monkeypatch.setenv("SYNC_ABS_EBOOK", "true")
+    monkeypatch.setenv("SYNC_TRUST_CORROBORATED_REWIND", "false" if scenario == "disabled" else "true")
+    manager = _base_manager()
+    book = Book(abs_id=f"audio-719-{scenario}", abs_ebook_item_id="reader-719", abs_title="Reread",
+                status="active", duration=10000, ebook_filename="reread.epub",
+                audio_source="ABS", transcript_file="DB_MANAGED", sync_mode="audiobook")
+    _wire_database(manager, book)
+    saved = {client: State(abs_id=book.abs_id, client_name=client, percentage=.755,
+                           timestamp=7550 if client == "abs" else None, last_updated=1)
+             for client in ("abs", "absebook")}
+    manager.database_service.get_states_for_book.side_effect = lambda _: list(saved.values())
+    manager.database_service.save_state.side_effect = lambda state: saved.update({state.client_name: state})
+    manager.ebook_parser.extract_text_and_map.return_value = (
+        "a" * 10000, [{"href": "one.xhtml", "start": 0, "end": 10000}])
+    manager.alignment_service = MagicMock()
+    manager.alignment_service.get_time_for_text.side_effect = lambda *_, char_offset_hint: char_offset_hint
+    manager._resolve_alignment_locator_from_abs_timestamp = lambda book, ts, *a, **kw: (
+        LocatorResult(percentage=ts / 10000, match_index=int(ts),
+                      cfi=f"epubcfi(/6/2!/4/2:{int(ts)})"), "anchor")
+    manager.ebook_parser.resolve_cfi_to_index.side_effect = lambda _, cfi: int(cfi.split(":")[-1][:-1])
+    transport = MagicMock()
+    audio = ABSSyncClient(transport, MagicMock(), manager.ebook_parser,
+                          alignment_service=manager.alignment_service)
+    reader = ABSEbookSyncClient(transport, manager.ebook_parser)
+    manager.sync_clients = {"ABS": audio, "ABSEbook": reader}
+    payloads = {book.abs_id: {"currentTime": 7550, "duration": 10000}}
+    transport.get_progress_with_status.side_effect = lambda item: (dict(payloads[item]), 200)
+    transport.get_progress.side_effect = lambda item, strict=False: dict(payloads[item])
+
+    def put_ebook(item, pct, locator):
+        payloads[item] = {"ebookProgress": pct, "ebookLocation": locator}
+        return True
+
+    def put_audio(item, ts, elapsed):
+        payloads[item]["currentTime"] = ts
+        return {"success": True}
+
+    transport.update_ebook_progress.side_effect = put_ebook
+    transport.update_progress.side_effect = put_audio
+
+    def reading(pct, locator_pct=None, missing=False):
+        if locator_pct is None:
+            locator_pct = pct
+        location = "" if missing else {
+            "href": "one.xhtml", "locations": {"progression": locator_pct, "totalProgression": pct}}
+        put_ebook(book.abs_ebook_item_id, pct, location)
+        manager.sync_cycle(target_abs_id=book.abs_id)
+
+    now = [time.time()]
+    if scenario == "late_echo":
+        # The book-to-audio map need not round-trip: the bridge's own write
+        # can land materially behind the leader on the next read.
+        manager._resolve_alignment_locator_from_abs_timestamp = lambda *a, **kw: (
+            LocatorResult(percentage=.7197, match_index=7197, cfi="epubcfi(/6/2!/4/2:7197)"), "anchor")
+
+    observation_trail.clear("ABSEbook", book.abs_id)
+    try:
+        reading(.7156, missing=scenario == "no_locator")
+        assert payloads[book.abs_id]["currentTime"] == 7550
+        assert transport.update_ebook_progress.call_count == 1
+        manager.sync_cycle(target_abs_id=book.abs_id)  # Bridge's own write isn't new evidence.
+        if scenario == "other_source":
+            payloads[book.abs_id]["currentTime"] = 7800  # Genuine listening on the other item.
+            manager.sync_cycle(target_abs_id=book.abs_id)
+        elif scenario == "expired":
+            monkeypatch.setattr(observation_trail, "time", SimpleNamespace(time=lambda: now[0]))
+            now[0] += observation_trail.trail_ttl_seconds() + 1
+        elif scenario == "late_echo":
+            # A stale DB snapshot makes the reflected position look changed
+            # even though its origin is an actual ebook write from the bridge.
+            saved["absebook"].percentage = .755
+            manager.sync_cycle(target_abs_id=book.abs_id)
+            assert [round(o.pct, 4) for o in observation_trail.get_trail("ABSEbook", book.abs_id)] == [.7156]
+        elif scenario == "reread":
+            reading(.7156)  # Reopening the identical page still isn't corroboration.
+            assert payloads[book.abs_id]["currentTime"] == 7550
+
+        reading(.7197, .7156 if scenario == "unchanged_locator" else .7197)
+        if scenario == "reread":
+            assert payloads[book.abs_id]["currentTime"] == pytest.approx(7197, abs=1)
+            assert payloads[book.abs_ebook_item_id]["ebookProgress"] == .7197
+            reading(.7207)
+            assert payloads[book.abs_ebook_item_id]["ebookProgress"] == .7207
+        else:
+            assert payloads[book.abs_id]["currentTime"] == (7800 if scenario == "other_source" else 7550)
+    finally:
+        observation_trail.clear("ABSEbook", book.abs_id)

@@ -825,6 +825,34 @@ class SyncManager:
         )
         return True
 
+    def _observe_abs_ebook_reread(self, abs_id, current, changed, positions, audio_client):
+        """Track ABS ebook rereads after freshness and own-write echoes have been filtered."""
+        from src.services import observation_trail
+
+        if changed.keys() - {"ABSEbook"}:
+            # Another source actually moved; do not carry evidence across that decision.
+            observation_trail.clear("ABSEbook", abs_id)
+            return
+        if "ABSEbook" not in changed:
+            return
+
+        locator_pct = current.get("_locator_pct")
+        pct = current["pct"]
+        reader_ts, audio_ts = positions.get("ABSEbook"), positions.get(audio_client)
+        if (current.get("_normalization_source") not in _HIGH_CONFIDENCE_NORMALIZATION_SOURCES
+                or locator_pct is None or abs(pct - locator_pct) > 0.01
+                or self._locator_collapsed_to_start(LocatorResult(percentage=locator_pct), pct)
+                or reader_ts is None or audio_ts is None
+                or reader_ts >= audio_ts - MATERIAL_ROLLBACK_SECONDS):
+            observation_trail.clear("ABSEbook", abs_id)
+            return
+
+        # A poll is not an event: repeatedly seeing the same resolved location
+        # must neither corroborate it nor keep its evidence alive indefinitely.
+        trail = observation_trail.get_trail("ABSEbook", abs_id)
+        if not trail or trail[-1].pct is None or abs(locator_pct - trail[-1].pct) > 1e-9:
+            observation_trail.record_observation("ABSEbook", abs_id, locator_pct, source="poll")
+
     def _rewind_trust(self, abs_id: str, config: dict, client_name: str, echo_clients=None,
                       primary_audio_client: str | None = None):
         """Judge whether `client_name`'s backward move is a deliberate rewind.
@@ -5197,6 +5225,12 @@ class SyncManager:
                         f"not user movement"
                     )
                     clients_with_delta.pop(client_name, None)
+
+            if "ABSEbook" in vals and primary_audio_client in vals:
+                self._observe_abs_ebook_reread(
+                    abs_id, config["ABSEbook"].current, clients_with_delta,
+                    normalized_positions or {}, primary_audio_client,
+                )
 
             # Guard 4 - cross-format scale artifact: an audio timeline and a book-level
             # text percentage express the SAME physical position in different
