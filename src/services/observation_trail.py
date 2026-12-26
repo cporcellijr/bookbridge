@@ -63,6 +63,8 @@ class Observation:
     normalized_ts: Optional[float] = None
     # Kept at least this long, for a recorder whose reports are further apart than the TTL.
     keep_seconds: float = 0
+    # Where the furthest other client stood on the audio timeline, when the recorder knows.
+    peer_ts: Optional[float] = None
 
 
 def trail_ttl_seconds() -> int:
@@ -107,6 +109,7 @@ def record_observation(
     device: str = "",
     normalized_ts: Optional[float] = None,
     keep_seconds: float = 0,
+    peer_ts: Optional[float] = None,
 ) -> None:
     """Append one externally originated observation.
 
@@ -123,6 +126,7 @@ def record_observation(
         device=device or "",
         normalized_ts=normalized_ts,
         keep_seconds=keep_seconds,
+        peer_ts=peer_ts,
     )
     with _trails_lock:
         _cleanup_stale_locked(now)

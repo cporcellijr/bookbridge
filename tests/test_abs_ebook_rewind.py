@@ -39,6 +39,7 @@ class _FakeABS:
     def __init__(self):
         self.audio_ts = AUDIO_TS
         self.ebook = (0.7558686654518605, "epubcfi(/6/122!/4/220/1:204)")
+        self.audio_saved_at = self.ebook_saved_at = time.time() - 60
 
     def is_configured(self):
         return True
@@ -48,19 +49,25 @@ class _FakeABS:
 
     def get_progress(self, item_id, **_kwargs):
         if item_id == EPUB_ITEM:
-            return {"ebookProgress": self.ebook[0], "ebookLocation": self.ebook[1]}
-        return {"currentTime": self.audio_ts, "duration": DURATION, "isFinished": False}
+            return {"ebookProgress": self.ebook[0], "ebookLocation": self.ebook[1],
+                    "lastUpdate": int(self.ebook_saved_at * 1000)}
+        return {"currentTime": self.audio_ts, "duration": DURATION, "isFinished": False,
+                "lastUpdate": int(self.audio_saved_at * 1000)}
+
+    def listen_to(self, ts):
+        self.audio_ts, self.audio_saved_at = ts, time.time()
 
     def update_progress(self, _item_id, ts, _listened, **_kwargs):
-        self.audio_ts = ts
+        self.listen_to(ts)
         return {"success": True}
 
     def update_ebook_progress(self, _item_id, pct, location):
-        self.ebook = (pct, location)
+        self.ebook, self.ebook_saved_at = (pct, location), time.time()
         return True
 
-    def turn_page(self, pct, scale_gap=0.009):
+    def turn_page(self, pct, scale_gap=0.009, read_at=None):
         """AudioBooth saves its place: its own percentage plus a Readium locator."""
+        self.ebook_saved_at = read_at or time.time()
         self.ebook = (pct, json.dumps({
             "href": "text.xhtml", "locations": {"progression": pct - scale_gap, "totalProgression": pct},
         }))
@@ -137,6 +144,31 @@ def test_an_app_that_only_repeats_its_old_place_never_moves_the_audiobook(cycle)
         assert abs_api.ebook[0] == pytest.approx(0.7558686654518605)
 
 
+def test_offline_reading_handed_in_late_never_moves_the_audiobook(cycle):
+    """Audiobookshelf keeps the date an app sends, so old reading arrives after newer listening."""
+    manager, abs_api = cycle
+    for minutes_ago, pct in ((120, 0.7156), (110, 0.7197), (100, 0.7207)):
+        abs_api.turn_page(pct, read_at=time.time() - minutes_ago * 60)
+        manager.sync_cycle()
+        assert abs_api.audio_ts == AUDIO_TS
+
+
+def test_listening_on_in_between_starts_the_proof_again(cycle):
+    manager, abs_api = cycle
+    abs_api.turn_page(0.7156)
+    manager.sync_cycle()
+    abs_api.listen_to(AUDIO_TS + 600)
+    manager.sync_cycle()
+
+    abs_api.turn_page(0.7197)
+    manager.sync_cycle()
+    assert abs_api.audio_ts == AUDIO_TS + 600, "one report since the listening proves nothing"
+
+    abs_api.turn_page(0.7207)
+    manager.sync_cycle()
+    assert abs_api.ebook[0] == 0.7207, "reading on after the listening does"
+
+
 def test_a_rewind_is_still_recognised_when_syncs_are_15_minutes_apart(cycle, monkeypatch):
     """Two cycles are the least evidence there is, so the first report must outlive the gap."""
     manager, abs_api = cycle
@@ -162,6 +194,6 @@ def test_the_cycle_only_speaks_for_clients_nothing_else_watches(client, earlier,
     if earlier:
         observation_trail.record_observation(client, ABS_ID, 0.31, source=earlier)
 
-    _base_manager()._record_cycle_rewind(ABS_ID, client, 0.3101)
+    _base_manager()._record_cycle_rewind(ABS_ID, client, 0.3101, AUDIO_TS)
 
     assert [entry.source for entry in observation_trail.get_trail(client, ABS_ID)] == recorded

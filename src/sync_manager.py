@@ -828,21 +828,25 @@ class SyncManager:
         )
         return True
 
-    def _record_cycle_rewind(self, abs_id: str, client_name: str, pct: float | None) -> None:
+    def _record_cycle_rewind(self, abs_id: str, client_name: str, pct: float | None, peer_ts: float) -> None:
         """Record a backward move that only this sync cycle saw.
 
         Nothing else reports the ABS ebook reader, or a client polled only by the global
         cycle, so its trail stayed empty and reading on could never prove the rewind (#719).
-        KoSync is left out: it proves a rewind per device, from its own PUTs.
+        KoSync is left out: it proves a rewind per device, from its own PUTs. `peer_ts` is where
+        the furthest other client stands: if it moved since the last report, the reader went on
+        there, and that report no longer counts towards this rewind (#721).
         """
         from src.services import observation_trail
 
         trail = observation_trail.get_trail(client_name, abs_id)
         if client_name == "KoSync" or (trail and trail[-1].source != "cycle"):
             return
+        if trail and abs(peer_ts - trail[-1].peer_ts) > MATERIAL_ROLLBACK_SECONDS:
+            observation_trail.clear(client_name, abs_id)
         observation_trail.record_observation(
             client_name, abs_id, pct, source="cycle",
-            keep_seconds=self._own_writeback_window_seconds(),
+            keep_seconds=self._own_writeback_window_seconds(), peer_ts=peer_ts,
         )
 
     def _rewind_trust(self, abs_id: str, config: dict, client_name: str, echo_clients=None,
@@ -5348,7 +5352,7 @@ class SyncManager:
                     material_rollback = changed_ts < (max_other_ts - MATERIAL_ROLLBACK_SECONDS)
                     mismatch_not_ahead = has_locator_mismatch and changed_ts <= (max_other_ts + NORMALIZED_LEAD_EPSILON_SECONDS)
                     if material_rollback:
-                        self._record_cycle_rewind(abs_id, changed_client, changed_raw_pct)
+                        self._record_cycle_rewind(abs_id, changed_client, changed_raw_pct, max_other_ts)
                     if material_rollback or mismatch_not_ahead:
                         # A deliberate rewind is indistinguishable from a stale read in
                         # a single sample, so this guard demotes both and furthest-wins
