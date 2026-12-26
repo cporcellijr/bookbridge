@@ -825,33 +825,84 @@ class SyncManager:
         )
         return True
 
-    def _observe_abs_ebook_reread(self, abs_id, current, changed, positions, audio_client):
-        """Track ABS ebook rereads after freshness and own-write echoes have been filtered."""
+    def _observe_abs_ebook_reread(self, abs_id, config, candidates, changed, positions, echoes, audio_client):
+        """Keep corroboration within one ABS item pair, on the same service clock."""
         from src.services import observation_trail
 
-        if changed.keys() - {"ABSEbook"}:
-            # Another source actually moved; do not carry evidence across that decision.
-            observation_trail.clear("ABSEbook", abs_id)
+        client = "ABSEbook"
+        current = config[client].current
+        current.pop("_abs_ebook_reread_observed", None)
+
+        def clear():
+            observation_trail.clear(client, abs_id)
+
+        # The reported case uses two separate items in one ABS instance. We
+        # cannot establish chronology against a service with a different clock.
+        if audio_client != "ABS" or set(candidates) != {"ABS", client} or changed.keys() - {client}:
+            clear()
             return
-        if "ABSEbook" not in changed:
+
+        audio = config["ABS"].current
+        item_id = current.get("_abs_ebook_item_id")
+        audio_updated_at = audio.get("service_updated_at")
+        reader_ts, audio_ts = positions.get(client), positions.get("ABS")
+        reader_updated_at = current.get("_abs_ebook_updated_at")
+        if not item_id or not audio_updated_at or reader_ts is None or audio_ts is None:
+            clear()
+            return
+
+        now = time.time()
+        cutoff = now - observation_trail.trail_ttl_seconds()
+        trail = observation_trail.get_trail(client, abs_id)
+        if any(
+            obs.provenance is None
+            or obs.provenance.item_id != item_id
+            or obs.provenance.peer_updated_at != audio_updated_at
+            or obs.provenance.peer_position != audio_ts
+            or obs.provenance.service_updated_at < cutoff
+            for obs in trail
+        ):
+            clear()
+            trail = []
+
+        # A write-back may be seen between two independent reader updates. It
+        # must neither count towards nor refresh that sequence.
+        if client in echoes:
+            return
+
+        if (trail and reader_updated_at is not None
+                and reader_updated_at <= trail[-1].provenance.service_updated_at):
+            # Do not let replayed or conflicting timestamps reset the latest
+            # observed service-clock watermark; subsequent old reports must
+            # not be able to form a new advancing sequence.
             return
 
         locator_pct = current.get("_locator_pct")
         pct = current["pct"]
-        reader_ts, audio_ts = positions.get("ABSEbook"), positions.get(audio_client)
         if (current.get("_normalization_source") not in _HIGH_CONFIDENCE_NORMALIZATION_SOURCES
                 or locator_pct is None or abs(pct - locator_pct) > 0.01
                 or self._locator_collapsed_to_start(LocatorResult(percentage=locator_pct), pct)
-                or reader_ts is None or audio_ts is None
+                or reader_updated_at is None or not cutoff <= reader_updated_at <= now
+                or reader_updated_at <= audio_updated_at
                 or reader_ts >= audio_ts - MATERIAL_ROLLBACK_SECONDS):
-            observation_trail.clear("ABSEbook", abs_id)
+            clear()
             return
 
-        # A poll is not an event: repeatedly seeing the same resolved location
-        # must neither corroborate it nor keep its evidence alive indefinitely.
-        trail = observation_trail.get_trail("ABSEbook", abs_id)
-        if not trail or trail[-1].pct is None or abs(locator_pct - trail[-1].pct) > 1e-9:
-            observation_trail.record_observation("ABSEbook", abs_id, locator_pct, source="poll")
+        if trail:
+            if abs(locator_pct - trail[-1].pct) <= 1e-9:
+                # A newer stamp without page movement is not corroboration.
+                # Start a new anchor, so a later out-of-order sample cannot
+                # borrow earlier evidence.
+                clear()
+
+        if client in changed:
+            provenance = observation_trail.ReadProvenance(
+                item_id, reader_updated_at, audio_updated_at, audio_ts,
+            )
+            observation_trail.record_observation(
+                client, abs_id, locator_pct, source="poll", provenance=provenance,
+            )
+            current["_abs_ebook_reread_observed"] = True
 
     def _rewind_trust(self, abs_id: str, config: dict, client_name: str, echo_clients=None,
                       primary_audio_client: str | None = None):
@@ -902,13 +953,17 @@ class SyncManager:
                 collapsed = False
 
         is_echo = bool(echo_clients) and client_name in echo_clients
+        chronological = client_name != "ABSEbook" or bool(current.get("_abs_ebook_reread_observed"))
         trusted = bool(
             corroboration.corroborated and high_confidence and not collapsed and not is_echo
+            and chronological
         )
         detail = (
             f"{corroboration.describe()}; source={source} high_conf={high_confidence} "
             f"collapsed={collapsed} echo={is_echo}"
         )
+        if client_name == "ABSEbook":
+            detail += f" chronological_observation={chronological}"
         return trusted, detail
 
     def _shadow_evaluate_rewind(
@@ -5226,10 +5281,10 @@ class SyncManager:
                     )
                     clients_with_delta.pop(client_name, None)
 
-            if "ABSEbook" in vals and primary_audio_client in vals:
+            if "ABSEbook" in config:
                 self._observe_abs_ebook_reread(
-                    abs_id, config["ABSEbook"].current, clients_with_delta,
-                    normalized_positions or {}, primary_audio_client,
+                    abs_id, config, vals, clients_with_delta, normalized_positions or {},
+                    echo_clients, primary_audio_client,
                 )
 
             # Guard 4 - cross-format scale artifact: an audio timeline and a book-level

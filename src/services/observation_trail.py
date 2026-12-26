@@ -53,6 +53,15 @@ _MAX_RETENTION_SECONDS = 3600
 
 
 @dataclass(frozen=True)
+class ReadProvenance:
+    """Remote item and service-clock evidence, distinct from the poll's arrival."""
+    item_id: str
+    service_updated_at: float
+    peer_updated_at: float
+    peer_position: float
+
+
+@dataclass(frozen=True)
 class Observation:
     """One externally originated position report."""
     timestamp: float
@@ -60,6 +69,7 @@ class Observation:
     source: str
     device: str = ""
     normalized_ts: Optional[float] = None
+    provenance: Optional[ReadProvenance] = None
 
 
 def trail_ttl_seconds() -> int:
@@ -103,6 +113,7 @@ def record_observation(
     user_id=None,
     device: str = "",
     normalized_ts: Optional[float] = None,
+    provenance: Optional[ReadProvenance] = None,
 ) -> None:
     """Append one externally originated observation.
 
@@ -118,6 +129,7 @@ def record_observation(
         source=source,
         device=device or "",
         normalized_ts=normalized_ts,
+        provenance=provenance,
     )
     with _trails_lock:
         _cleanup_stale_locked(now)

@@ -8,6 +8,7 @@ from src.sync_clients.sync_client_interface import SyncClient, SyncResult, Updat
 from src.utils.ebook_utils import EbookParser, build_readium_locator, parse_readium_locator
 from src.utils.config_loader import env_truthy
 from src.utils.logging_utils import sanitize_log_data
+from src.utils.progress_metadata import parse_service_timestamp
 
 logger = logging.getLogger(__name__)
 
@@ -133,8 +134,17 @@ class ABSEbookSyncClient(SyncClient):
 
         delta = abs(abs_pct - prev_abs_pct)
 
+        current = self._build_position_state(abs_pct, abs_cfi)
+        current["_abs_ebook_item_id"] = target_id
+        if response is not None and response.get("ebookProgress") is not None:
+            updated_at = parse_service_timestamp(response.get("lastUpdate"))
+            if updated_at is not None:
+                # Used only by ABS reread corroboration; do not change general
+                # ebook-only leader selection or persisted metadata here.
+                current["_abs_ebook_updated_at"] = updated_at
+
         return ServiceState(
-            current=self._build_position_state(abs_pct, abs_cfi),
+            current=current,
             previous_pct=prev_abs_pct,
             delta=delta,
             threshold=self.delta_abs_thresh,

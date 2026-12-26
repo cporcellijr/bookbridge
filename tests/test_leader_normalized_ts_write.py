@@ -859,9 +859,12 @@ def test_idle_retry_survives_a_tie_with_the_follower_that_took_the_write():
 
 @pytest.mark.parametrize("scenario", [
     "reread", "other_source", "no_locator", "unchanged_locator", "late_echo", "expired", "disabled",
+    "no_reader_time", "no_first_time", "no_audio_time", "no_times", "equal_time", "out_of_order_recent",
+    "older_than_audio", "expired_remote_time", "future_time", "invalid_time", "remapped",
+    "audio_updated", "same_location_newer_stamp", "freshness_disabled", "many_replays",
 ])
 def test_abs_reader_can_reread_after_two_independent_positions(monkeypatch, scenario):
-    """A rereading ABS ebook must not be pulled up to stationary audio every cycle."""
+    """The actual cycle needs two independently timed moves in the same reader item."""
     import time
 
     from src.db.models import State
@@ -870,6 +873,9 @@ def test_abs_reader_can_reread_after_two_independent_positions(monkeypatch, scen
 
     monkeypatch.setenv("SYNC_ABS_EBOOK", "true")
     monkeypatch.setenv("SYNC_TRUST_CORROBORATED_REWIND", "false" if scenario == "disabled" else "true")
+    monkeypatch.setenv("SYNC_FRESHNESS_GUARDS", "false" if scenario == "freshness_disabled" else "true")
+    monkeypatch.setenv("SYNC_OBSERVATION_TRAIL_SECONDS", "600")
+    monkeypatch.setenv("SYNC_REWIND_CORROBORATION_COUNT", "2")
     manager = _base_manager()
     book = Book(abs_id=f"audio-719-{scenario}", abs_ebook_item_id="reader-719", abs_title="Reread",
                 status="active", duration=10000, ebook_filename="reread.epub",
@@ -893,28 +899,53 @@ def test_abs_reader_can_reread_after_two_independent_positions(monkeypatch, scen
                           alignment_service=manager.alignment_service)
     reader = ABSEbookSyncClient(transport, manager.ebook_parser)
     manager.sync_clients = {"ABS": audio, "ABSEbook": reader}
-    payloads = {book.abs_id: {"currentTime": 7550, "duration": 10000}}
+    stamp = int(time.time() * 1000) - 60000
+    audio_stamp = stamp - (7200000 if scenario == "expired_remote_time" else 10000)
+    payloads = {book.abs_id: {"currentTime": 7550, "duration": 10000,
+                              "lastUpdate": None if scenario in ("no_audio_time", "no_times") else audio_stamp}}
     transport.get_progress_with_status.side_effect = lambda item: (dict(payloads[item]), 200)
     transport.get_progress.side_effect = lambda item, strict=False: dict(payloads[item])
 
     def put_ebook(item, pct, locator):
-        payloads[item] = {"ebookProgress": pct, "ebookLocation": locator}
+        payloads[item] = {"ebookProgress": pct, "ebookLocation": locator, "lastUpdate": stamp + 1500}
         return True
 
     def put_audio(item, ts, elapsed):
-        payloads[item]["currentTime"] = ts
+        payloads[item].update(currentTime=ts, lastUpdate=stamp + 4000)
         return {"success": True}
 
     transport.update_ebook_progress.side_effect = put_ebook
     transport.update_progress.side_effect = put_audio
 
-    def reading(pct, locator_pct=None, missing=False):
+    def reading(pct, reported_at, locator_pct=None, missing=False):
         if locator_pct is None:
             locator_pct = pct
         location = "" if missing else {
             "href": "one.xhtml", "locations": {"progression": locator_pct, "totalProgression": pct}}
-        put_ebook(book.abs_ebook_item_id, pct, location)
+        payloads[book.abs_ebook_item_id] = {
+            "ebookProgress": pct, "ebookLocation": location, "lastUpdate": reported_at,
+        }
         manager.sync_cycle(target_abs_id=book.abs_id)
+
+    first_stamp, second_stamp = stamp + 1000, stamp + 2000
+    if scenario == "no_times":
+        first_stamp = second_stamp = None
+    elif scenario == "no_reader_time":
+        second_stamp = None
+    elif scenario == "no_first_time":
+        first_stamp = None
+    elif scenario == "equal_time":
+        second_stamp = first_stamp
+    elif scenario in ("out_of_order_recent", "many_replays"):
+        first_stamp, second_stamp = second_stamp, first_stamp
+    elif scenario == "older_than_audio":
+        first_stamp, second_stamp = stamp - 30000, stamp - 20000
+    elif scenario == "expired_remote_time":
+        first_stamp, second_stamp = stamp - 3600000, stamp - 1800000
+    elif scenario == "future_time":
+        first_stamp, second_stamp = stamp + 120000, stamp + 130000
+    elif scenario == "invalid_time":
+        second_stamp = "not a timestamp"
 
     now = [time.time()]
     if scenario == "late_echo":
@@ -925,13 +956,24 @@ def test_abs_reader_can_reread_after_two_independent_positions(monkeypatch, scen
 
     observation_trail.clear("ABSEbook", book.abs_id)
     try:
-        reading(.7156, missing=scenario == "no_locator")
+        reading(.7156, first_stamp, missing=scenario == "no_locator")
         assert payloads[book.abs_id]["currentTime"] == 7550
         assert transport.update_ebook_progress.call_count == 1
         manager.sync_cycle(target_abs_id=book.abs_id)  # Bridge's own write isn't new evidence.
         if scenario == "other_source":
-            payloads[book.abs_id]["currentTime"] = 7800  # Genuine listening on the other item.
+            # Genuine listening on the other item.
+            payloads[book.abs_id].update(currentTime=7800, lastUpdate=stamp + 1500)
             manager.sync_cycle(target_abs_id=book.abs_id)
+        elif scenario == "audio_updated":
+            # Position didn't move enough to count, but the audio clock changed.
+            payloads[book.abs_id]["lastUpdate"] = stamp + 500
+        elif scenario == "remapped":
+            book.abs_ebook_item_id = "reader-719-remapped"
+        elif scenario == "same_location_newer_stamp":
+            reading(.7156, stamp + 3000)
+        elif scenario == "many_replays":
+            reading(.7105, stamp + 500)
+            assert payloads[book.abs_id]["currentTime"] == 7550
         elif scenario == "expired":
             monkeypatch.setattr(observation_trail, "time", SimpleNamespace(time=lambda: now[0]))
             now[0] += observation_trail.trail_ttl_seconds() + 1
@@ -942,14 +984,14 @@ def test_abs_reader_can_reread_after_two_independent_positions(monkeypatch, scen
             manager.sync_cycle(target_abs_id=book.abs_id)
             assert [round(o.pct, 4) for o in observation_trail.get_trail("ABSEbook", book.abs_id)] == [.7156]
         elif scenario == "reread":
-            reading(.7156)  # Reopening the identical page still isn't corroboration.
+            reading(.7156, first_stamp)  # Reopening the identical page isn't corroboration.
             assert payloads[book.abs_id]["currentTime"] == 7550
 
-        reading(.7197, .7156 if scenario == "unchanged_locator" else .7197)
+        reading(.7197, second_stamp, .7156 if scenario == "unchanged_locator" else .7197)
         if scenario == "reread":
             assert payloads[book.abs_id]["currentTime"] == pytest.approx(7197, abs=1)
             assert payloads[book.abs_ebook_item_id]["ebookProgress"] == .7197
-            reading(.7207)
+            reading(.7207, stamp + 5000)
             assert payloads[book.abs_ebook_item_id]["ebookProgress"] == .7207
         else:
             assert payloads[book.abs_id]["currentTime"] == (7800 if scenario == "other_source" else 7550)
