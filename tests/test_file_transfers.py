@@ -8,6 +8,7 @@ transfer leaves both the previous file and the directory listing untouched.
 import os
 import sys
 import zipfile
+from unittest.mock import patch
 
 import pytest
 
@@ -80,6 +81,18 @@ def test_complete_body_is_published(tmp_path):
     ) is True
     assert target.read_bytes() == b"full audio!!"
     assert _staging_leftovers(tmp_path) == []
+
+
+@pytest.mark.parametrize("refused", [None, PermissionError(1, "Operation not permitted")])
+def test_published_files_are_readable_by_other_services(tmp_path, refused):
+    """A temporary file's 0600 mode survived the rename, so an ebook staged for Storyteller
+    was readable only by the bridge's own user."""
+    source = tmp_path / "source.epub"
+    source.write_bytes(b"book")
+    with patch("src.utils.file_transfers.os.chmod", side_effect=refused) as chmod:
+        assert stream_response_to_path(_Response([b"book"]), tmp_path / "streamed.epub") is True
+        assert copy_file_to_path(source, tmp_path / "copied.epub") is True
+    assert [call.args[1] for call in chmod.call_args_list] == [0o644, 0o644]
 
 
 def test_missing_parent_directory_is_created(tmp_path):
