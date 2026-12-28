@@ -856,12 +856,12 @@ class KOReaderDeviceSyncService:
             return False
 
         try:
-            ebook_files = self.abs_client.get_ebook_files(item_id) or []
+            # Another format must never be saved under the mapped file's name.
+            target_ext = Path(source_filename).suffix.lower().lstrip(".") or "epub"
+            ebook_files = self.abs_client.get_ebook_files(item_id, ext=target_ext)
             if not ebook_files:
                 return False
-            target_ext = Path(source_filename).suffix.lower().lstrip(".")
-            target = next((item for item in ebook_files if str(item.get("ext", "")).lower() == target_ext), ebook_files[0])
-            return bool(self.abs_client.download_file(target["stream_url"], str(cache_path)))
+            return bool(self.abs_client.download_file(ebook_files[0]["stream_url"], str(cache_path)))
         except Exception as e:
             logger.warning(
                 "KOReader device-sync ABS download failed for '%s': %s",

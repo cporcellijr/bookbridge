@@ -343,6 +343,20 @@ class TestBookOrbitApiOnlyAcquisition(unittest.TestCase):
         scan.assert_called_once()
         self.assertEqual(result, manager.epub_cache_dir / ebook_filename)
 
+    def test_a_folder_vanishing_after_the_match_keeps_the_local_book(self):
+        """The match was thrown away with the error, so an older cached edition was used."""
+        manager = self._setup_manager_for_resolution(_build_manager(self.tmp_path))
+        local = self.tmp_path / "books" / "Edition.epub"
+        manager.epub_cache_dir.mkdir(parents=True, exist_ok=True)
+        (manager.epub_cache_dir / "Edition.epub").write_bytes(b"stale edition")
+
+        def scan(_self, _pattern):
+            yield local
+            raise FileNotFoundError(2, "No such file or directory", "gone")
+
+        with patch("pathlib.Path.glob", scan):
+            self.assertEqual(manager._resolve_local_epub_uncached("Edition.epub"), local)
+
     def test_filename_fallback_skips_the_mapped_id_that_just_failed(self):
         """Fleet 9725: a BookOrbit entry with no ebook file was downloaded twice per
         cycle, by mapped id and again via the filename search that found the same id:

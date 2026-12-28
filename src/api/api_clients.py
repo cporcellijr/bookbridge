@@ -503,10 +503,11 @@ class ABSClient:
             logger.error(f"❌ Error getting audio files: {e}", exc_info=True)
             return []
 
-    def get_ebook_files(self, item_id, *, strict: bool = False):
-        """Get an item's EPUB files (from libraryFiles).
+    def get_ebook_files(self, item_id, *, strict: bool = False, ext: str = "epub") -> list[dict]:
+        """Get an item's ebook files of one format (from libraryFiles).
 
-        ABS also holds PDF, MOBI and AZW3 books, but no caller can align, sync or forge one.
+        ABS also holds PDF, MOBI and AZW3 books, but BookBridge can only align, sync or forge EPUBs.
+        Only a caller fetching the file of an existing mapping asks for that mapping's format.
         """
         # ABS can never serve a key BookBridge minted for a book with no ABS item.
         if is_synthetic_book_key(item_id):
@@ -532,9 +533,8 @@ class ABSClient:
                 ebook_files = []
                 
                 for f in library_files:
-                    ext = f.get('metadata', {}).get('ext') or f.get('ext') or ""
-                    ext = ext.lower().replace('.', '')
-                    if ext == 'epub':
+                    file_ext = f.get('metadata', {}).get('ext') or f.get('ext') or ""
+                    if file_ext.lower().replace('.', '') == ext:
                          stream_url = f"{self.base_url}/api/items/{item_id}/file/{f['ino']}?token={self.token}"
                          ebook_files.append({
                              "stream_url": stream_url,

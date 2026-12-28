@@ -2670,18 +2670,19 @@ class SyncManager:
         if is_plain_basename(ebook_filename):
             escaped_filename = glob.escape(ebook_filename)
             try:
-                filesystem_matches = list(books_search_dir.glob(f"**/{escaped_filename}"))
+                # Stops at the first match, so a folder vanishing later in the scan cannot lose it.
+                filesystem_match = next(books_search_dir.glob(f"**/{escaped_filename}"), None)
             except OSError as e:
                 # A folder renamed or removed mid-scan must not end this book's sync.
                 logger.warning("Could not finish searching the books folder for '%s': %s",
                                sanitize_log_data(ebook_filename), e, exc_info=True)
-                filesystem_matches = []
+                filesystem_match = None
         else:
             # The parser already looked a folder name up inside the roots; a glob would follow its "..".
-            filesystem_matches = []
-        if filesystem_matches:
-            logger.info(f"🔍 Found EPUB on filesystem: {filesystem_matches[0]}")
-            return filesystem_matches[0]
+            filesystem_match = None
+        if filesystem_match:
+            logger.info(f"🔍 Found EPUB on filesystem: {filesystem_match}")
+            return filesystem_match
         
         # Check persistent EPUB cache
         self.epub_cache_dir.mkdir(parents=True, exist_ok=True)

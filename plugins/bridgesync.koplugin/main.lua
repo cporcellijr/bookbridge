@@ -846,6 +846,10 @@ function BridgeSync:_runInSubprocess(task, opts)
                 if ok and decoded then
                     ret_values = decoded
                 else
+                    -- Suspend can stop the child halfway through writing its result.
+                    if not live_subprocess_pids[pid] then
+                        return false, SUBPROCESS_ABANDONED
+                    end
                     live_subprocess_pids[pid] = nil
                     return false, decoded or "malformed subprocess result"
                 end

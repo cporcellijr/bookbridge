@@ -61,6 +61,7 @@ _manifest_refused_lock = threading.Lock()
 # (server, user, key) -> monotonic time before which a refused KOReader login is not sent again.
 # BookOrbit locks a login out for a minute after 5 failures (3.14).
 _koreader_refused_until: dict[tuple, float] = {}
+_koreader_refused_lock = threading.Lock()
 _KOREADER_REFUSED_RETRY_SECONDS = 900
 _KOREADER_LOCKED_RETRY_SECONDS = 60
 # Login is throttled to 5/min; the JWT lives 15 min. Cache it for 14 min so a
@@ -3021,7 +3022,11 @@ class BookOrbitClient:
             )
             if resp.status_code in (401, 429):
                 wait = _KOREADER_REFUSED_RETRY_SECONDS if resp.status_code == 401 else _KOREADER_LOCKED_RETRY_SECONDS
-                _koreader_refused_until[(self._get_base_url(), kosync_user, kosync_key)] = time.monotonic() + wait
+                login = (self._get_base_url(), kosync_user, kosync_key)
+                with _koreader_refused_lock:
+                    # The annotation and page syncs overlap: a late 429 must not shorten a 401's wait.
+                    _koreader_refused_until[login] = max(
+                        _koreader_refused_until.get(login, 0.0), time.monotonic() + wait)
             return None
         return self._parse_json(resp) or {}
 

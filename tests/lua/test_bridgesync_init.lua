@@ -767,10 +767,11 @@ do
     local real_log_err, real_coordinator = bridge.logErr, bridge.sync_coordinator
     bridge.sync_coordinator = nil
     local errors = {}
-    local function interrupted(call)
+    local function interrupted(call, partial_output)
         local co = coroutine.create(call)
         assert(coroutine.resume(co))
         assert(coroutine.status(co) == "suspended", "the call must be waiting on its child")
+        child_output = partial_output
         bridge:_abandonRunningWork("suspend")
         local resumed, result, reason = coroutine.resume(co, true)
         assert(resumed and coroutine.status(co) == "dead", tostring(result))
@@ -793,6 +794,28 @@ do
     assert(interrupted(function() return bridge:syncReadingStats(true) end) == false)
     assert(#errors == 0, "a sync stopped by suspend must not log an error: " .. tostring(errors[1]))
     assert(bridge.sync_in_progress == false, "a sync stopped by suspend must not stay marked running")
+
+    -- The same, with the child stopped halfway through writing its result.
+    local buffer = require("string.buffer")
+    local real_decode = buffer.decode
+    buffer.decode = function() error("truncated buffer") end
+    assert(interrupted(function() return bridge:syncReadingStats(true) end, "half a res") == false)
+    assert(#errors == 0, "a half-written result after suspend must not log an error: " .. tostring(errors[1]))
+    -- A child that wrote garbage on its own is still a failure.
+    local broken_ok, broken_reason = drive(function()
+        local run = FFIUtilStub.runInSubProcess
+        FFIUtilStub.runInSubProcess = function(...)
+            local pid, fd = run(...)
+            child_output = "garbage"
+            return pid, fd
+        end
+        local garbage_ok, garbage_reason = bridge:_runInSubprocess(function() return "unreachable" end)
+        FFIUtilStub.runInSubProcess = run
+        return garbage_ok, garbage_reason
+    end)
+    assert(broken_ok == false and tostring(broken_reason):find("truncated buffer", 1, true),
+        "a malformed result without suspend must still be reported")
+    buffer.decode, child_output = real_decode, nil
     bridge._preflightNetwork, bridge.server_url, bridge.username, bridge.key,
         bridge.sync_in_progress, bridge._snapshotStatsSyncState, bridge._managedPathsSnapshot =
         table.unpack(saved, 1, 7)

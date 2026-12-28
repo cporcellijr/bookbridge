@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import ANY, MagicMock, patch
 
+from src.api.api_clients import ABSClient
 from src.api.bookorbit_client import BookOrbitClient
 from src.db.database_service import DatabaseService
 from src.db.models import Book, KosyncDocument
@@ -498,6 +499,26 @@ class TestKOReaderDeviceSyncService(unittest.TestCase):
         self.service.kavita_client.download_book.assert_called_once_with("73")
         self.service.kavita_client.find_book_by_filename.assert_not_called()
 
+    def test_abs_download_never_saves_another_format_under_the_mapped_name(self):
+        """A mapping made while PDFs were offered got the item's EPUB as ``item-9_abs.pdf``."""
+        response = MagicMock(status_code=200)
+        with patch.dict(os.environ, {"ABS_SERVER": "http://abs.example", "ABS_KEY": "token"}):
+            abs_client = ABSClient()
+            abs_client.session = MagicMock()
+            abs_client.session.get.return_value = response
+            abs_client.download_file = MagicMock(return_value=True)
+            self.service.abs_client = abs_client
+            book = Book(abs_id="item-9", ebook_filename="item-9_abs.pdf")
+            for extensions, file_id in (((".epub", ".PDF"), "1"), ((".epub",), None)):
+                abs_client.download_file.reset_mock()
+                response.json.return_value = {"libraryFiles": [
+                    {"ino": str(n), "metadata": {"ext": ext}} for n, ext in enumerate(extensions)]}
+                downloaded = self.service._download_from_abs(book, "item-9_abs.pdf", self.cache_dir / "item-9_abs.pdf")
+                self.assertEqual(downloaded, file_id is not None, extensions)
+                self.assertEqual(
+                    [call.args[0] for call in abs_client.download_file.call_args_list],
+                    [f"http://abs.example/api/items/item-9/file/{file_id}?token=token"] if file_id else [])
+
     def test_manifest_downloads_natural_filename_from_abs_id(self):
         """ABS uploads need not use the legacy ``{item_id}_abs.epub`` filename."""
         self.service.bookorbit_client.is_configured.return_value = False
@@ -533,7 +554,7 @@ class TestKOReaderDeviceSyncService(unittest.TestCase):
             manifest = self.service.build_manifest()
 
         self.assertEqual(len(manifest["books"]), 1)
-        self.service.abs_client.get_ebook_files.assert_called_once_with("abs-item-42")
+        self.service.abs_client.get_ebook_files.assert_called_once_with("abs-item-42", ext="epub")
         self.assertEqual(
             (
                 self.cache_dir

@@ -246,7 +246,8 @@ def get_kosync_id_for_ebook(ebook_filename, booklore_id=None, original_filename=
              abs_client = clients.abs_client
              if abs_client and abs_client.is_configured():
                  web.logger.info(f"📥 Attempting on-demand ABS download for '{abs_id}'")
-                 ebook_files = abs_client.get_ebook_files(abs_id)
+                 # The mapped file's own format: hashing another one would match no device.
+                 ebook_files = abs_client.get_ebook_files(abs_id, ext=ebook_filename.rsplit(".", 1)[-1].lower())
                  if ebook_files:
                      target = ebook_files[0]
                      if not epub_cache.exists(): epub_cache.mkdir(parents=True, exist_ok=True)

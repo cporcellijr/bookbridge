@@ -464,6 +464,30 @@ def test_refused_sync_login_waits_instead_of_being_sent_every_cycle(setup, monke
     assert client.session.post.call_count == 3
 
 
+def test_a_late_lockout_answer_does_not_shorten_the_wait_of_a_refused_login(monkeypatch):
+    """The annotation and page syncs share a login and overlap: the second one's 429 replaced
+    the 15 minutes set by the first one's 401 with 60 seconds."""
+    client = BookOrbitClient()
+    client._get_base_url = lambda: 'https://bookorbit.test'
+    now = [1000.0]
+    monkeypatch.setattr('src.api.bookorbit_client.time.monotonic', lambda: now[0])
+    answers = [429, 401]
+
+    def post(*_args, **_kwargs):
+        status = answers.pop(0)
+        if answers:  # the other sync sends and is refused while this request is still waiting
+            client._koreader_plugin_request('reader', 'key', '/other', {})
+        return SimpleNamespace(status_code=status, text='refused')
+
+    client.session.post = post
+    client._koreader_plugin_request('reader', 'key', '/first', {})
+    assert answers == []
+    now[0] += 61
+    assert client.koreader_login_refused('reader', 'key')
+    now[0] += 840
+    assert not client.koreader_login_refused('reader', 'key')
+
+
 def test_native_request_book_limit_is_preserved(setup):
     db, _, client, _ = setup
     rows = [dict(page(), md5=f'{i:032x}', start_time=2000 + i) for i in range(51)]
