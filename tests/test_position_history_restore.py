@@ -121,7 +121,10 @@ class RestorePositionTest(unittest.TestCase):
         # manager another module left in it, along with its DATA_DIR and database loader.
         create_container().reset_singletons()
         cls.addClassCleanup(create_container().reset_singletons)
-        os.environ.update(DATA_DIR=TEST_DIR, BOOKS_DIR=TEST_DIR, KOSYNC_USER='testuser', KOSYNC_KEY='testpass')
+        # TEST_DIR is DATA_DIR from import on, so an earlier module may have left a database there
+        # whose credentials were encrypted with a key this process no longer holds.
+        data_dir = process_test_dir('test_position_history_db')
+        os.environ.update(DATA_DIR=data_dir, BOOKS_DIR=TEST_DIR, KOSYNC_USER='testuser', KOSYNC_KEY='testpass')
         with patch('src.db.migration_utils.initialize_database',
                    lambda data_dir: DatabaseService(str(Path(data_dir) / 'database.db'))):
             web_server.app, _ = web_server.create_app()
