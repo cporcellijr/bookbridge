@@ -72,6 +72,8 @@ class BookOrbitPageStatService:
             logger, condition_key,
             'BookOrbit page relay credentials recovered for user %s', self.user_id,
         )
+        if self.client.koreader_login_refused(username, key):
+            return
         # A native request has one device identity and at most 50 books / 500 events.
         devices = {}
         for event_id, payload in pending:

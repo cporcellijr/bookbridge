@@ -439,6 +439,31 @@ def test_events_of_a_book_bookorbit_does_not_have_are_retried_hourly_not_every_c
     assert statuses(db) == ['delivered']
 
 
+@pytest.mark.parametrize(('status', 'wait'), [(401, 900), (429, 60)])
+def test_refused_sync_login_waits_instead_of_being_sent_every_cycle(setup, monkeypatch, status, wait):
+    """Fleet 11927: "BookOrbit koreader request ... returned 401" every minute from the page relay,
+    then 429, because BookOrbit locks a login out after five failures in a minute."""
+    db, _, client, _ = setup
+    del client._koreader_plugin_request
+    client.session.post = Mock(return_value=SimpleNamespace(status_code=status, text='refused'))
+    now = [1000.0]
+    monkeypatch.setattr('src.api.bookorbit_client.time.monotonic', lambda: now[0])
+    service = enqueue(db, client)
+
+    for _ in range(3):
+        service.flush()
+    assert client.session.post.call_count == 1
+    assert statuses(db) == ['pending']
+
+    now[0] += wait
+    service.flush()
+    assert client.session.post.call_count == 2
+
+    client._creds['BOOKORBIT_KOSYNC_KEY'] = 'corrected'
+    service.flush()
+    assert client.session.post.call_count == 3
+
+
 def test_native_request_book_limit_is_preserved(setup):
     db, _, client, _ = setup
     rows = [dict(page(), md5=f'{i:032x}', start_time=2000 + i) for i in range(51)]

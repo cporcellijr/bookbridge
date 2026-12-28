@@ -499,6 +499,23 @@ class TestAnnotationSyncService(unittest.TestCase):
         db.mark_spoke_annotations_uploaded.assert_called_once()
         client.koreader_exchange_annotations_ack.assert_called_once()
 
+    def test_refused_login_stops_the_pass_but_a_failed_chunk_does_not(self):
+        """Fleet 11939: every chunk of a reader's books was sent to a login BookOrbit had just
+        refused, until it answered 429."""
+        from src.api.bookorbit_client import BookOrbitClient
+
+        db = MagicMock()
+        db.get_annotation_spoke_state.return_value = {"keys": [], "changes": [], "pending_delete_acks": []}
+        service = self._service_with_db(db)
+        service._candidate_hashes = lambda user_id: {f"{n:032x}": None for n in range(45)}
+        service._readalong_probes = lambda user_id, client: {}
+        for status, requests_sent in ((401, 1), (400, 3)):
+            client = BookOrbitClient()
+            client._get_base_url = lambda: "https://bookorbit.test"
+            client.session.post = MagicMock(return_value=SimpleNamespace(status_code=status, text="refused"))
+            service.sync_user(1, client, f"reader-{status}", "key")
+            self.assertEqual(client.session.post.call_count, requests_sent, status)
+
     def test_audio_bookmark_tombstone_marks_known_sidecar_and_hides_private_marker(self):
         db = MagicMock()
         change = dict(_entry(), _id=5, _audio_bookmark=True)

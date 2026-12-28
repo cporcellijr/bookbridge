@@ -58,6 +58,11 @@ _MANIFEST_PAGE_SIZE = 200
 _MANIFEST_MAX_PAGES = 10000
 _manifest_refused_logins: set[tuple] = set()
 _manifest_refused_lock = threading.Lock()
+# (server, user, key) -> monotonic time before which a refused KOReader login is not sent again.
+# BookOrbit locks a login out for a minute after 5 failures (3.14).
+_koreader_refused_until: dict[tuple, float] = {}
+_KOREADER_REFUSED_RETRY_SECONDS = 900
+_KOREADER_LOCKED_RETRY_SECONDS = 60
 # Login is throttled to 5/min; the JWT lives 15 min. Cache it for 14 min so a
 # normal poll cadence never re-logs-in, and refresh just ahead of expiry.
 _TOKEN_MAX_AGE = 840
@@ -2954,11 +2959,19 @@ class BookOrbitClient:
         # BookOrbit's KOReader plugin protocol requires MD5(password) auth keys.
         return hashlib.md5(value.encode("utf-8")).hexdigest()  # nosec B324
 
+    def koreader_login_refused(self, kosync_user: str, kosync_key: str) -> bool:
+        """True while a KOReader login BookOrbit refused is waiting for its next try.
+
+        A changed username, password or server is a new login, so it is tried at once.
+        """
+        login = (self._get_base_url(), kosync_user, kosync_key)
+        return time.monotonic() < _koreader_refused_until.get(login, 0.0)
+
     def _koreader_plugin_request(self, kosync_user: str, kosync_key: str,
                                  path: str, payload: dict,
                                  fallback_payload: Optional[dict] = None) -> Optional[dict]:
         """POST to a BookOrbit /koreader/plugin endpoint with x-auth headers."""
-        if not kosync_user or not kosync_key:
+        if not kosync_user or not kosync_key or self.koreader_login_refused(kosync_user, kosync_key):
             return None
         url = f"{self._get_base_url()}{path}"
         headers = {
@@ -2991,6 +3004,9 @@ class BookOrbitClient:
                 "BookOrbit koreader request %s returned %s: %s",
                 path, resp.status_code, response_text[:200],
             )
+            if resp.status_code in (401, 429):
+                wait = _KOREADER_REFUSED_RETRY_SECONDS if resp.status_code == 401 else _KOREADER_LOCKED_RETRY_SECONDS
+                _koreader_refused_until[(self._get_base_url(), kosync_user, kosync_key)] = time.monotonic() + wait
             return None
         return self._parse_json(resp) or {}
 

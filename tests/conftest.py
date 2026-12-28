@@ -188,6 +188,14 @@ def fresh_observation_trail():
 
 
 @pytest.fixture(autouse=True)
+def fresh_koreader_refusals(monkeypatch):
+    """Tests reuse BookOrbit sync logins, so none may inherit another's refusal."""
+    from src.api import bookorbit_client
+
+    monkeypatch.setattr(bookorbit_client, "_koreader_refused_until", {})
+
+
+@pytest.fixture(autouse=True)
 def fresh_grimmory_logins():
     """Tests reuse Grimmory credentials, so none may inherit another's shared access token."""
     from src.api.booklore_client import forget_grimmory_logins

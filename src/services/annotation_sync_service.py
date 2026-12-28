@@ -506,6 +506,8 @@ class AnnotationSyncService:
         for start in range(0, len(md5s), _MAX_BOOKS_PER_CALL):
             chunk = md5s[start:start + _MAX_BOOKS_PER_CALL]
             self._exchange_chunk(user_id, client, kosync_user, kosync_key, chunk, candidates, readalongs)
+            if client.koreader_login_refused(kosync_user, kosync_key):
+                return
 
     def _exchange_chunk(self, user_id, client, kosync_user, kosync_key, md5s: list[str],
                         expected_book_ids: dict | None = None, readalongs: dict | None = None) -> None:
