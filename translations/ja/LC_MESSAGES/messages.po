@@ -3240,6 +3240,10 @@ msgstr "進捗同期なしでHardcover上で記録する"
 msgid "Failed to link book"
 msgstr "書籍の紐付けに失敗しました"
 
+#: templates/index.html templates/next/_book_scripts.html
+msgid "Your reading history could not be moved off the old book, so the link was not changed. Try again, or remove the old book there yourself and link again."
+msgstr "古い本から読書履歴を移せなかったため、リンクは変更されていません。もう一度試すか、そのサービスで古い本を自分で削除してからリンクし直してください。"
+
 #: templates/index.html:3715 templates/next/_book_scripts.html:88
 #: templates/next/_stats_scripts.html:29
 msgid "{hours}h"

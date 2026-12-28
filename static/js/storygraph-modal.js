@@ -49,6 +49,7 @@ function showStorygraphState(state) {
     });
     const btn = document.getElementById('sg-link-btn');
     if (btn) btn.disabled = (state !== 'found' || !storygraphModalState.selectionReady);
+    announceTrackerState('sg', state);
 }
 
 async function resolveStorygraphBook(params) {
@@ -177,19 +178,21 @@ function renderStorygraphEditions() {
                 var edIsAudio = (ed.is_audio === true) ||
                     (ed.is_audio === undefined && ed.format && ed.format.toLowerCase().indexOf('audio') !== -1);
 
-                var div = document.createElement('div');
+                var div = document.createElement('button');
+                div.type = 'button';
                 div.className = 'hc-edition-option' + (isSelected ? ' selected' : '');
+                div.ariaPressed = String(isSelected);
                 div.dataset.editionId = edId;
                 div.dataset.pages = ed.pages || '';
                 div.dataset.audioSeconds = ed.audio_seconds || '';
                 div.dataset.isAudio = edIsAudio ? '1' : '0';
                 div.onclick = function() { selectSgEdition(div); };
 
-                var iconDiv = document.createElement('div');
+                var iconDiv = document.createElement('span');
                 iconDiv.className = 'hc-edition-icon';
                 iconDiv.textContent = getSgFormatIcon(ed.format, edIsAudio);
 
-                var mainDiv = document.createElement('div');
+                var mainDiv = document.createElement('span');
                 mainDiv.className = 'hc-edition-main';
 
                 var formatSpan = document.createElement('span');
@@ -206,7 +209,7 @@ function renderStorygraphEditions() {
                     formatSpan.appendChild(linkedBadge);
                 }
 
-                var detailsDiv = document.createElement('div');
+                var detailsDiv = document.createElement('span');
                 detailsDiv.className = 'hc-edition-details';
 
                 var detailParts = [];
@@ -237,23 +240,25 @@ function renderStorygraphEditions() {
         }
 
         // "No specific edition" option
-        var noneDiv = document.createElement('div');
+        var noneDiv = document.createElement('button');
+        noneDiv.type = 'button';
         noneDiv.className = 'hc-edition-option hc-edition-none' + (state.selectionReady && state.selectedEditionId === null ? ' selected' : '');
+        noneDiv.ariaPressed = String(state.selectionReady && state.selectedEditionId === null);
         noneDiv.dataset.editionId = '';
         noneDiv.onclick = function() { selectSgEdition(noneDiv); };
 
-        var noneIcon = document.createElement('div');
+        var noneIcon = document.createElement('span');
         noneIcon.className = 'hc-edition-icon';
         noneIcon.textContent = '—';
 
-        var noneMain = document.createElement('div');
+        var noneMain = document.createElement('span');
         noneMain.className = 'hc-edition-main';
 
         var noneFormat = document.createElement('span');
         noneFormat.className = 'hc-edition-format';
         noneFormat.textContent = bbT('No specific edition');
 
-        var noneDetails = document.createElement('div');
+        var noneDetails = document.createElement('span');
         noneDetails.className = 'hc-edition-details';
         noneDetails.textContent = bbT('Track on StoryGraph without progress sync');
 
@@ -316,8 +321,10 @@ function selectSgEdition(div) {
     if (storygraphModalState.linking) return;
     document.querySelectorAll('#sg-editions .hc-edition-option').forEach(function(el) {
         el.classList.remove('selected');
+        el.ariaPressed = 'false';
     });
     div.classList.add('selected');
+    div.ariaPressed = 'true';
     storygraphModalState.selectedEditionId = div.dataset.editionId || null;
     storygraphModalState.explicitChoice = true;
     storygraphModalState.selectionReady = true;
@@ -367,7 +374,7 @@ async function linkSelectedStorygraphBook() {
 
         if (!resp.ok) {
             const payload = await resp.json().catch(function() { return {}; });
-            throw new Error(payload.error || bbT('Link failed'));
+            throw new Error(trackerLinkError(payload) || bbT('Link failed'));
         }
 
         if (generation !== state.generation) return;

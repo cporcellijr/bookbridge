@@ -211,7 +211,7 @@ const requests = [];
 const page = vm.createContext({
     document: { getElementById: el, createElement: element, createElementNS: () => ({ setAttribute() {}, appendChild() {} }),
         createTextNode: text => ({ textContent: text }),
-        querySelectorAll: selector => selector.startsWith('#') ? el(selector.slice(1).split(' ')[0]).children : [] },
+        querySelectorAll: selector => el(selector.startsWith('#') ? selector.slice(1).split(' ')[0] : 'hc-editions').children },
     bbT: key => key, bbPlural: key => key,
     fetch: url => new Promise(resolve => requests.push({ url, resolve })),
 });
@@ -296,6 +296,46 @@ await search;
 assert.equal(el('{p}-filter').value, '');
 assert.equal(el('{p}-filter').style.display, 'none');
 assert.deepEqual(visible(), ['a', 'b', '']);
+""")
+
+    def test_editions_can_be_chosen_from_the_keyboard_and_changes_are_announced(self):
+        self.each_window("""
+const rows = () => el('{p}-editions').children;
+open();
+assert.equal(el('{p}-status').textContent, 'Loading...');
+reply(requests[0], { found: true, book_id: 1, title: 'Novel', linked_edition_id: null, editions: [{ id: 'a' }, { id: 'b' }] });
+await new Promise(setImmediate);
+assert.equal(el('{p}-status').textContent, 'Novel');
+assert.deepEqual(rows().map(row => [row.type, row.ariaPressed]), [['button', 'true'], ['button', 'false'], ['button', 'false']]);
+rows()[1].onclick();
+assert.equal(rows()[1].ariaPressed, 'true');
+assert.deepEqual([rows()[0].ariaPressed, rows()[2].ariaPressed], ['false', 'false']);
+el('{p}-input').value = 'other';
+let search = page.search{Name}Books();
+reply(requests[1], { found: false, results: [{ book_id: 9 }, { book_id: 3 }] });
+await search;
+assert.equal(el('{p}-status').textContent, 'Choose a book');
+search = page.search{Name}Books();
+reply(requests[2], { found: false, message: 'Nothing there' });
+await search;
+assert.equal(el('{p}-status').textContent, 'Nothing there');
+""")
+
+    def test_linking_is_sent_once_and_says_why_it_failed(self):
+        self.each_window("""
+open();
+reply(requests[0], { found: true, book_id: 1, title: 'Novel', linked_edition_id: null, editions: [{ id: 'a' }] });
+await new Promise(setImmediate);
+const button = el('{p}-link-btn');
+const link = '{p}' === 'hc' ? page.linkSelectedEdition : page.linkSelectedStorygraphBook;
+const linking = link();
+assert.deepEqual([button.disabled, button.textContent], [true, 'Linking...']);
+reply(requests[1], { error: 'The old book stays', not_moved: true }, false);
+await linking;
+assert.deepEqual(shown(), ['error']);
+assert.match(el('{p}-error-msg').textContent, /^Your reading history could not be moved/);
+assert.equal(el('{p}-status').textContent, el('{p}-error-msg').textContent);
+assert.equal(button.textContent, 'Link Book');
 """)
 
 

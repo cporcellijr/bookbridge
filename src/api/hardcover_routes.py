@@ -1,12 +1,19 @@
 # Hardcover Routes - Flask Blueprint for Hardcover API endpoints
 import logging
+import re
 
 from flask import Blueprint, jsonify, request, redirect, url_for, flash, g
 
+from src.api.hardcover_client import shelf_lock
 from src.utils.ebook_utils import resolve_ebook_identifiers
 from src.utils.user_config import global_fallback_allowed
 
 logger = logging.getLogger(__name__)
+
+MOVE_FAILED = (
+    "Your reading history could not be moved off the old book, so the link was not changed. "
+    "Try again, or remove the old book there yourself and link again."
+)
 
 # Create Blueprint for Hardcover endpoints
 hardcover_bp = Blueprint("hardcover", __name__)
@@ -120,23 +127,40 @@ def _search_results(hardcover_client, text: str) -> list[dict]:
     return [listed] + [book for book in results if book["book_id"] != book_id]
 
 
-def _replace_wrong_book(database_service, hardcover_client, abs_id: str, old_details, book_id, edition_id) -> None:
-    """When a link now names another book, move the reader's shelf entry to it and drop the wrong one."""
+def _replace_wrong_book(database_service, hardcover_client, abs_id: str, old_details, book_id, edition_id) -> bool:
+    """When a link will name another book, move the reader's shelf entry to it and drop the wrong one.
+
+    False means the wrong book is still there; the link should then stay as it is, so a new try can finish this.
+    """
     old_id = old_details.hardcover_book_id if old_details else None
     user_id = getattr(getattr(g, "current_user", None), "id", None)
-    if not old_id or str(old_id) == str(book_id):
-        return
+    if not old_id or str(old_id) == str(book_id) or not hardcover_client.is_configured():
+        return True
     if not database_service.is_readers_only_link("hardcover", old_id, abs_id, user_id):
         logger.info("Hardcover: keeping book %s on the shelf; it isn't only linked to this reader's %s", old_id, abs_id)
-        return
+        return True
     try:
         if hardcover_client.replace_user_book(old_id, book_id, edition_id):
             logger.info("Hardcover: link corrected, book %s replaced by %s", old_id, book_id)
-        else:
-            logger.warning("⚠️ Hardcover: could not replace book %s by %s; the old one stays on the shelf",
-                           old_id, book_id)
+            return True
+        logger.warning("⚠️ Hardcover: could not replace book %s by %s; the link stays as it is", old_id, book_id)
     except Exception as e:
         logger.warning(f"⚠️ Failed to replace Hardcover book {old_id}: {e}", exc_info=True)
+    return False
+
+
+def _save_link(database_service, hardcover_client, details, old_details) -> None:
+    """Save a link; one to another book forgets the position posted to the old one, so the next sync posts it again."""
+    database_service.save_hardcover_details(details)
+    if old_details and str(old_details.hardcover_book_id) != str(details.hardcover_book_id):
+        database_service.delete_state(details.abs_id, "hardcover")
+    # Preserve the reader's existing shelf status.
+    try:
+        hardcover_client.get_or_add_user_book(
+            int(details.hardcover_book_id), int(details.hardcover_edition_id) if details.hardcover_edition_id else None
+        )
+    except Exception as e:
+        logger.warning(f"⚠️ Failed to set Hardcover status: {e}", exc_info=True)
 
 
 @hardcover_bp.route("/api/hardcover/resolve", methods=["GET"])
@@ -266,6 +290,7 @@ def api_hardcover_resolve():
 
 
 @hardcover_bp.route("/link-hardcover/<abs_id>", methods=["POST"])
+@shelf_lock()
 def link_hardcover(abs_id):
     """
     Link a book to Hardcover with a specific edition.
@@ -291,8 +316,9 @@ def link_hardcover(abs_id):
         title = data.get("title")
         slug = data.get("slug")
 
-        if not book_id:
+        if not re.fullmatch(r"\s*\d+\s*", str(book_id or "")):
             return jsonify({"error": "Missing book_id"}), 400
+        book_id = int(book_id)
 
         try:
             # Use pages if available, otherwise use -1 for audiobooks (indicates no page count)
@@ -310,19 +336,11 @@ def link_hardcover(abs_id):
                 matched_by="manual",
             )
 
+            hardcover_client = _hardcover_client(container)
             old_details = database_service.get_hardcover_details(abs_id)
-            database_service.save_hardcover_details(hardcover_details)
-
-            # Preserve the reader's existing shelf status.
-            try:
-                hardcover_client = _hardcover_client(container)
-                _replace_wrong_book(database_service, hardcover_client, abs_id, old_details, book_id, edition_id)
-                hardcover_client.get_or_add_user_book(
-                    int(book_id), int(edition_id) if edition_id else None
-                )
-            except Exception as e:
-                logger.warning(f"⚠️ Failed to set Hardcover status: {e}", exc_info=True)
-
+            if not _replace_wrong_book(database_service, hardcover_client, abs_id, old_details, book_id, edition_id):
+                return jsonify({"error": MOVE_FAILED, "not_moved": True}), 502
+            _save_link(database_service, hardcover_client, hardcover_details, old_details)
             return jsonify({"success": True, "title": title})
         except Exception as e:
             logger.error(f"❌ Failed to save hardcover details: {e}", exc_info=True)
@@ -351,18 +369,11 @@ def link_hardcover(abs_id):
         )
 
         old_details = database_service.get_hardcover_details(abs_id)
-        database_service.save_hardcover_details(hardcover_details)
-
-        # Preserve the reader's existing shelf status.
-        try:
-            _replace_wrong_book(database_service, hardcover_client, abs_id, old_details,
-                                book_data["book_id"], book_data.get("edition_id"))
-            hardcover_client.get_or_add_user_book(
-                book_data["book_id"], book_data.get("edition_id")
-            )
-        except Exception as e:
-            logger.warning(f"⚠️ Failed to set Hardcover status: {e}", exc_info=True)
-
+        if not _replace_wrong_book(database_service, hardcover_client, abs_id, old_details,
+                                   book_data["book_id"], book_data.get("edition_id")):
+            flash(MOVE_FAILED, "error")
+            return redirect(url_for("index"))
+        _save_link(database_service, hardcover_client, hardcover_details, old_details)
         flash(f"Linked Hardcover: {book_data.get('title')}", "success")
     except Exception as e:
         logger.error(f"❌ Failed to save hardcover details: {e}", exc_info=True)

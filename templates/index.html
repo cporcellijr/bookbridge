@@ -1702,7 +1702,21 @@
             font-weight: 600;
         }
 
+        .hc-status {
+            position: absolute;
+            width: 1px;
+            height: 1px;
+            overflow: hidden;
+            clip-path: inset(50%);
+            white-space: nowrap;
+        }
+
         .hc-edition-option {
+            width: 100%;
+            padding: 0;
+            font: inherit;
+            color: inherit;
+            text-align: left;
             display: flex;
             align-items: stretch;
             border: 1px solid rgba(255, 255, 255, 0.08);
@@ -1827,14 +1841,6 @@
 
         .hc-filter {
             margin-bottom: 0.75rem;
-        }
-
-        .hc-result {
-            width: 100%;
-            padding: 0;
-            font: inherit;
-            color: inherit;
-            text-align: left;
         }
 
         .hc-result .hc-edition-main {
@@ -3717,6 +3723,7 @@
                     <input type="text" id="hc-input" placeholder="{{ _('Title, author, URL or ID') }}" aria-label="{{ _('Title, author, URL or ID') }}">
                     <button type="submit">{{ _('Search') }}</button>
                 </form>
+                <div id="hc-status" class="hc-status" role="status"></div>
                 <div class="hc-modal-body">
                     <div id="hc-loading" class="hc-loading" style="display:none;">
                         <div class="hc-loading-spinner"></div>
@@ -3761,6 +3768,8 @@
             'No specific edition': _('No specific edition'),
             'Track on Hardcover without progress sync': _('Track on Hardcover without progress sync'),
             'Failed to link book': _('Failed to link book'),
+            'Your reading history could not be moved off the old book, so the link was not changed. Try again, or remove the old book there yourself and link again.': _('Your reading history could not be moved off the old book, so the link was not changed. Try again, or remove the old book there yourself and link again.'),
+            'Choose a book': _('Choose a book'),
             '{hours}h': _('{hours}h'),
             '{minutes}m': _('{minutes}m'),
             'Open current StoryGraph link': _('Open current StoryGraph link'),
@@ -3819,6 +3828,7 @@
                     <input type="text" id="sg-input" placeholder="{{ _('Title, author, URL or ID') }}" aria-label="{{ _('Title, author, URL or ID') }}">
                     <button type="submit">{{ _('Search') }}</button>
                 </form>
+                <div id="sg-status" class="hc-status" role="status"></div>
                 <div class="hc-modal-body">
                     <div id="sg-loading" class="hc-loading" style="display:none;">
                         <div class="hc-loading-spinner"></div>

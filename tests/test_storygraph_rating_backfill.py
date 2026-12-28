@@ -17,7 +17,6 @@ def _make_details(abs_id, book_id, updated_at=None, rating=None, review_count=No
 def _build_backfill(all_details, get_rating_side_effect):
     db = MagicMock()
     db.get_all_storygraph_details.return_value = all_details
-    db.save_storygraph_details.side_effect = lambda d: d
 
     sg = MagicMock()
     sg.is_configured.return_value = True
@@ -48,13 +47,9 @@ def test_backfill_updates_rows_missing_updated_at():
     fetched_ids = [c.args[0] for c in sg.get_book_rating.call_args_list]
     assert fetched_ids == ["sg-1", "sg-3"]
 
-    saved = [c.args[0] for c in db.save_storygraph_details.call_args_list]
-    saved_ids = [d.abs_id for d in saved]
-    assert saved_ids == ["abs-1", "abs-3"]
-    assert saved[0].storygraph_rating == 3.5
-    assert saved[0].storygraph_review_count == 100
-    assert saved[0].storygraph_rating_updated_at is not None
-    assert saved[1].storygraph_rating == 4.1
+    saved = [c.args for c in db.save_storygraph_rating.call_args_list]
+    assert [args[:4] for args in saved] == [("abs-1", "sg-1", 3.5, 100), ("abs-3", "sg-3", 4.1, 200)]
+    assert all(args[4] for args in saved)
 
 
 def test_backfill_skips_when_storygraph_not_configured():
@@ -65,7 +60,7 @@ def test_backfill_skips_when_storygraph_not_configured():
     backfill.run()
 
     sg.get_book_rating.assert_not_called()
-    db.save_storygraph_details.assert_not_called()
+    db.save_storygraph_rating.assert_not_called()
 
 
 def test_backfill_does_not_save_when_rating_unavailable():
@@ -75,7 +70,7 @@ def test_backfill_does_not_save_when_rating_unavailable():
     backfill.run()
 
     sg.get_book_rating.assert_called_once_with("sg-1")
-    db.save_storygraph_details.assert_not_called()
+    db.save_storygraph_rating.assert_not_called()
 
 
 def test_backfill_continues_after_fetch_error():
@@ -92,7 +87,7 @@ def test_backfill_continues_after_fetch_error():
     backfill, db, sg = _build_backfill(details, rating_for)
     backfill.run()
 
-    saved_ids = [c.args[0].abs_id for c in db.save_storygraph_details.call_args_list]
+    saved_ids = [c.args[0] for c in db.save_storygraph_rating.call_args_list]
     assert saved_ids == ["abs-2"]
 
 

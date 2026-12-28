@@ -250,6 +250,7 @@ class TestLinkHardcoverEndpoint(unittest.TestCase):
         os.environ['BOOKS_DIR'] = self.temp_dir
 
         self.mock_container = MockContainer()
+        self.mock_container.mock_database_service.get_hardcover_details.return_value = None
 
         import src.db.migration_utils
         self.original_init_db = src.db.migration_utils.initialize_database

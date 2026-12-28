@@ -37,6 +37,7 @@ function showHcState(state) {
         document.getElementById('hc-' + s).style.display = (s === state) ? 'block' : 'none';
     });
     document.getElementById('hc-link-btn').disabled = (state !== 'found');
+    announceTrackerState('hc', state);
 }
 
 async function resolveHardcoverBook(params) {
@@ -128,20 +129,22 @@ function displayBookWithEditions(data) {
             var isSelected = (edId === preSelectId);
             var isLinked = (edId === linkedId);
 
-            var div = document.createElement('div');
+            var div = document.createElement('button');
+            div.type = 'button';
             div.className = 'hc-edition-option' + (isSelected ? ' selected' : '');
+            div.ariaPressed = String(isSelected);
             div.dataset.editionId = ed.id;
             div.dataset.pages = ed.pages || '';
             div.dataset.audioSeconds = ed.audio_seconds || '';
             div.onclick = function() { selectEdition(div); };
 
             // Icon section
-            var iconDiv = document.createElement('div');
+            var iconDiv = document.createElement('span');
             iconDiv.className = 'hc-edition-icon';
             iconDiv.textContent = getFormatIcon(ed.format);
 
             // Main content section
-            var mainDiv = document.createElement('div');
+            var mainDiv = document.createElement('span');
             mainDiv.className = 'hc-edition-main';
 
             var formatSpan = document.createElement('span');
@@ -156,7 +159,7 @@ function displayBookWithEditions(data) {
                 formatSpan.appendChild(linkedBadge);
             }
 
-            var detailsDiv = document.createElement('div');
+            var detailsDiv = document.createElement('span');
             detailsDiv.className = 'hc-edition-details';
 
             [ed.title && ed.format, ed.language, ed.publisher].filter(Boolean).forEach(function(value) {
@@ -205,25 +208,27 @@ function displayBookWithEditions(data) {
     }
 
     // "No specific edition" option — always appended at the end
-    var noneDiv = document.createElement('div');
+    var noneDiv = document.createElement('button');
+    noneDiv.type = 'button';
     noneDiv.className = 'hc-edition-option hc-edition-none' + (!hasEditions && !linkedId ? ' selected' : '');
+    noneDiv.ariaPressed = String(!hasEditions && !linkedId);
     noneDiv.dataset.editionId = '';
     noneDiv.dataset.pages = '';
     noneDiv.dataset.audioSeconds = '';
     noneDiv.onclick = function() { selectEdition(noneDiv); };
 
-    var noneIcon = document.createElement('div');
+    var noneIcon = document.createElement('span');
     noneIcon.className = 'hc-edition-icon';
     noneIcon.textContent = '\u2014';
 
-    var noneMain = document.createElement('div');
+    var noneMain = document.createElement('span');
     noneMain.className = 'hc-edition-main';
 
     var noneFormat = document.createElement('span');
     noneFormat.className = 'hc-edition-format';
     noneFormat.textContent = bbT('No specific edition');
 
-    var noneDetails = document.createElement('div');
+    var noneDetails = document.createElement('span');
     noneDetails.className = 'hc-edition-details';
     noneDetails.textContent = bbT('Track on Hardcover without progress sync');
 
@@ -242,8 +247,10 @@ function displayBookWithEditions(data) {
 function selectEdition(div) {
     document.querySelectorAll('.hc-edition-option').forEach(function(el) {
         el.classList.remove('selected');
+        el.ariaPressed = 'false';
     });
     div.classList.add('selected');
+    div.ariaPressed = 'true';
     hardcoverModalState.selectedEditionId = div.dataset.editionId || null;
     document.getElementById('hc-link-btn').disabled = false;
 }
@@ -252,6 +259,11 @@ async function linkSelectedEdition() {
     const data = hardcoverModalState.bookData;
     const editionId = hardcoverModalState.selectedEditionId;
     const edition = data.editions.find(function(e) { return e.id == editionId; });
+    const button = document.getElementById('hc-link-btn');
+    const generation = hardcoverModalState.generation;
+    let message = bbT('Failed to link book');
+    button.disabled = true;
+    button.textContent = bbT('Linking...');
 
     try {
         const resp = await fetch('/link-hardcover/' + hardcoverModalState.absId, {
@@ -270,12 +282,15 @@ async function linkSelectedEdition() {
         if (resp.ok) {
             closeHardcoverModal();
             location.reload();
-        } else {
-            document.getElementById('hc-error-msg').textContent = bbT('Failed to link book');
-            showHcState('error');
+            return;
         }
+        message = trackerLinkError(await resp.json()) || message;
     } catch (err) {
-        document.getElementById('hc-error-msg').textContent = bbT('Failed to link book');
-        showHcState('error');
+        // The default message covers a lost connection.
+    } finally {
+        button.textContent = bbT('Link Book');
     }
+    if (generation !== hardcoverModalState.generation) return;
+    document.getElementById('hc-error-msg').textContent = message;
+    showHcState('error');
 }

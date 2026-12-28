@@ -235,7 +235,8 @@ summary::-webkit-details-marker { display: none; }
 .hc-search { display: flex; gap: 8px; margin-top: 16px; }
 .hc-search input { flex: 1; min-width: 0; border-radius: 8px; }
 .hc-filter { box-sizing: border-box; width: 100%; margin-bottom: 10px; border-radius: 8px; }
-.hc-modal .hc-result { width: 100%; padding: 0; text-align: left; }
+.hc-status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.hc-modal .hc-edition-option { width: 100%; padding: 0; color: inherit; font: inherit; text-align: left; }
 .hc-result .hc-edition-main { flex-direction: column; align-items: flex-start; gap: 4px; min-width: 0; overflow-wrap: anywhere; }
 .hc-result .hc-edition-details { flex-wrap: wrap; gap: 4px 12px; }
 .hc-modal-header, .st-modal-header, .hc-modal-footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; }

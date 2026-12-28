@@ -3,7 +3,7 @@ import os
 import time
 from typing import Optional
 
-from src.api.storygraph_client import MIN_PAGE_COUNT, StorygraphClient
+from src.api.storygraph_client import MIN_PAGE_COUNT, StorygraphClient, shelf_lock
 from src.db.models import Book, State, StorygraphDetails
 from src.services.llm_matching import craft_search_terms, judge_best_candidate, tracker_match_enabled
 from src.sync_clients.sync_client_interface import SyncClient, SyncResult, UpdateProgressRequest, ServiceState
@@ -82,6 +82,7 @@ class StorygraphSyncClient(SyncClient):
 
         return title, author, isbn, asin
 
+    @shelf_lock()
     @track_lookup_failures
     def _automatch_storygraph(self, book: Book, set_initial_status: bool = True) -> None:
         """Automatically match an ABS book to StoryGraph during processing."""
@@ -272,6 +273,7 @@ class StorygraphSyncClient(SyncClient):
             matched_by,
         )
 
+    @shelf_lock()
     def update_progress(self, book: Book, request: UpdateProgressRequest) -> SyncResult:
         if not self.is_configured():
             return SyncResult(None, False)

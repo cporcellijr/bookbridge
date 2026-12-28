@@ -2,6 +2,22 @@
  * Search results and edition filter shared by the Hardcover (hc) and StoryGraph (sg) link windows.
  */
 
+/** Read a window's new state out to screen readers. */
+function announceTrackerState(prefix, state) {
+    const texts = {
+        loading: bbT('Loading...'),
+        results: bbT('Choose a book'),
+        found: document.getElementById(prefix + '-title').textContent,
+        error: document.getElementById(prefix + '-error-msg').textContent
+    };
+    document.getElementById(prefix + '-status').textContent = texts[state];
+}
+
+/** Why a link was refused; the one a reader can act on is shown in their language. */
+function trackerLinkError(payload) {
+    return payload.not_moved ? bbT('Your reading history could not be moved off the old book, so the link was not changed. Try again, or remove the old book there yourself and link again.') : payload.error;
+}
+
 function showTrackerResults(prefix, results, onPick) {
     const list = document.getElementById(prefix + '-results-list');
     list.replaceChildren();

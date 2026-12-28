@@ -3290,6 +3290,10 @@ msgstr "Отслеживать в Hardcover без синхронизации п
 msgid "Failed to link book"
 msgstr "Не удалось связать книгу"
 
+#: templates/index.html templates/next/_book_scripts.html
+msgid "Your reading history could not be moved off the old book, so the link was not changed. Try again, or remove the old book there yourself and link again."
+msgstr "Не удалось перенести историю чтения со старой книги, поэтому привязка не изменена. Повторите попытку или сами удалите там старую книгу и привяжите снова."
+
 #: templates/index.html:3715 templates/next/_book_scripts.html:88
 #: templates/next/_stats_scripts.html:29
 #, python-brace-format

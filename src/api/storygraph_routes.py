@@ -4,6 +4,8 @@ import time
 
 from flask import Blueprint, flash, g, jsonify, redirect, request, url_for
 
+from src.api.hardcover_routes import MOVE_FAILED
+from src.api.storygraph_client import shelf_lock
 from src.db.models import StorygraphDetails
 from src.utils.ebook_utils import resolve_ebook_identifiers
 from src.utils.user_config import global_fallback_allowed
@@ -230,11 +232,10 @@ def api_storygraph_resolve():
         rating_fields.get("storygraph_rating") is not None
         or rating_fields.get("storygraph_review_count") is not None
     ):
-        existing_details.storygraph_rating = rating_fields.get("storygraph_rating")
-        existing_details.storygraph_review_count = rating_fields.get("storygraph_review_count")
-        existing_details.storygraph_rating_updated_at = rating_fields.get("storygraph_rating_updated_at")
         try:
-            database_service.save_storygraph_details(existing_details)
+            database_service.save_storygraph_rating(
+                abs_id, book_id, rating_fields.get("storygraph_rating"),
+                rating_fields.get("storygraph_review_count"), rating_fields.get("storygraph_rating_updated_at"))
         except Exception as exc:
             logger.warning("Failed to save StoryGraph rating for %s: %s", abs_id, exc, exc_info=True)
 
@@ -300,26 +301,31 @@ def api_storygraph_editions():
 
 
 def _replace_wrong_book(database_service, storygraph_client, abs_id: str, old_details, book_id: str,
-                        edition_id: str = "") -> None:
-    """When a link now names another book, move the reader's status and history to it and drop the wrong one."""
+                        edition_id: str = "") -> bool:
+    """When a link will name another book, move the reader's status and history to it and drop the wrong one.
+
+    False means the wrong book is still there; the link should then stay as it is, so a new try can finish this.
+    """
     old_id = (old_details.storygraph_edition_id or old_details.storygraph_book_id) if old_details else None
     new_id = edition_id or book_id
     user_id = getattr(getattr(g, "current_user", None), "id", None)
     if not old_id or str(old_details.storygraph_book_id) == book_id or old_id == new_id:
-        return
+        return True
     if not database_service.is_readers_only_link("storygraph", old_id, abs_id, user_id):
         logger.info("StoryGraph: keeping %s on the lists; it isn't only linked to this reader's %s", old_id, abs_id)
-        return
+        return True
     try:
         if storygraph_client.replace_book(old_id, new_id):
             logger.info("StoryGraph: link corrected, %s replaced by %s", old_id, new_id)
-        else:
-            logger.warning("StoryGraph: could not replace %s by %s; the old book stays on the lists", old_id, new_id)
+            return True
+        logger.warning("StoryGraph: could not replace %s by %s; the link stays as it is", old_id, new_id)
     except Exception as exc:
         logger.warning("Failed to replace StoryGraph book %s: %s", old_id, exc, exc_info=True)
+    return False
 
 
 @storygraph_bp.route("/link-storygraph/<abs_id>", methods=["POST"])
+@shelf_lock()
 def link_storygraph(abs_id):
     database_service, container, error_response = _get_dependencies()
     if error_response:
@@ -386,9 +392,10 @@ def link_storygraph(abs_id):
             matched_by="manual",
         )
 
+        if not _replace_wrong_book(database_service, storygraph_client, abs_id, existing_details, book_id, edition_id):
+            return jsonify({"error": MOVE_FAILED, "not_moved": True}), 502
         try:
             database_service.save_storygraph_details(details)
-            _replace_wrong_book(database_service, storygraph_client, abs_id, existing_details, book_id, edition_id)
             try:
                 # To Read only for a book that isn't on your lists yet; a book you've read or are
                 # reading keeps its status.
@@ -422,8 +429,10 @@ def link_storygraph(abs_id):
 
     try:
         old_details = database_service.get_storygraph_details(abs_id)
+        if not _replace_wrong_book(database_service, storygraph_client, abs_id, old_details, str(resolved["book_id"])):
+            flash(MOVE_FAILED, "error")
+            return redirect(url_for("index"))
         database_service.save_storygraph_details(details)
-        _replace_wrong_book(database_service, storygraph_client, abs_id, old_details, str(resolved["book_id"]))
         try:
             storygraph_client.add_to_read_if_untracked(str(resolved["book_id"]))
         except Exception as exc:

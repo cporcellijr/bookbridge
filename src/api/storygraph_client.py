@@ -2,6 +2,9 @@ import calendar
 import logging
 import os
 import re
+import threading
+from collections import Counter
+from contextlib import contextmanager
 from datetime import date
 from typing import Optional
 from urllib.parse import quote, unquote, urlparse
@@ -98,6 +101,16 @@ UNDATED_READ = "No date"
 MIN_PAGE_COUNT = 50
 # Names BookBridge honestly: a browser's name here gets every request challenged by Cloudflare (#720).
 USER_AGENT = "ABS-KoSync-Bridge/StoryGraph"
+
+_SHELF_LOCK = threading.RLock()
+
+
+@contextmanager
+def shelf_lock():
+    """Keep link corrections and sync writes apart, so neither works from a link the other just changed."""
+    # shortcut: one lock for all readers; split it per reader if corrections start to hold up a sync.
+    with _SHELF_LOCK:
+        yield
 
 
 class StorygraphAuthError(Exception):
@@ -636,10 +649,12 @@ class StorygraphClient:
         """Correct a link: move status, progress and read dates to the right book, then remove the wrong one.
 
         StoryGraph's own switch only works between editions of one book. For two different books it answers
-        with success and moves nothing, so they are copied here. A right book that is already on your lists
-        keeps its own history. Returns False, with the wrong book left in place, when anything couldn't be
-        read or copied.
+        with success and moves nothing, so they are copied here. A right book with a status of its own keeps
+        it and gains the reads it lacks. The wrong book goes only after the right one was read back with
+        everything on it. After False nothing is lost, and a new try picks up where this one stopped.
         """
+        if from_book_id.casefold() == to_book_id.casefold():
+            return True
         from_ok, status = self.get_reading_status(from_book_id)
         if not from_ok or not status:
             return from_ok
@@ -648,10 +663,7 @@ class StorygraphClient:
             return False
         if same_book:
             return self.switch_edition(from_book_id, to_book_id)
-        to_ok, to_status = self.get_reading_status(to_book_id)
-        if not to_ok or not (to_status or self._copy_book(from_book_id, to_book_id, status)):
-            return False
-        return self.remove_book(from_book_id)
+        return self._move_book(from_book_id, to_book_id, status) and self.remove_book(from_book_id)
 
     def remove_book(self, book_id: str) -> bool:
         """Take a book off your lists, reads and tags included."""
@@ -667,65 +679,97 @@ class StorygraphClient:
         if not page or page.status_code != 200 or self._is_sign_in_redirect(page):
             return None
         soup = BeautifulSoup(page.text, "html.parser")
-        if not soup.select_one("form#new_read_instance"):
+        summary = soup.select_one("#reading-summary")
+        if not summary or not soup.select_one("form#new_read_instance"):
             return None
-        reads = []
-        for marker in soup.select('#reading-summary div[id^="edit_"]'):
-            dates = marker.parent.select_one(".font-semibold")
-            if not dates:
-                return None
-            reads.append({"id": marker["id"].removeprefix("edit_"), "dates": dates.get_text(" ", strip=True)})
-        return reads[::-1]
+        rows = [row.get_text(" ", strip=True) for row in summary.select(".font-semibold")]
+        ids = [marker["id"].removeprefix("edit_") for marker in summary.select('div[id^="edit_"]')]
+        remove_links = summary.select('a[href*="/remove-reread?"]')
+        # A page that lists reads in a form not known here must not pass for "never read".
+        if not len(rows) == len(ids) == len(remove_links) or not all(rows) or (
+                not rows and summary.select("a, span, div")):
+            logger.warning("StoryGraph: could not make out the reads of %s", book_id)
+            return None
+        return [{"id": read_id, "dates": dates} for read_id, dates in zip(ids, rows)][::-1]
 
     def _is_edition_of(self, book_id: str, other_id: str) -> Optional[bool]:
         """Whether two StoryGraph books are editions of the same book; None when that can't be read."""
-        for page in range(1, SHELVED_EDITION_MAX_PAGES + 1):
-            result = self.get_book_editions_page(book_id, page)
-            if result is None:
+        # An editions page lists the edition itself, then the book's most popular ones. So two editions of one
+        # book share entries on their first page, however many editions there are.
+        listings = []
+        for edition_id in (book_id, other_id):
+            page = self.get_book_editions_page(edition_id)
+            listings.append({edition["id"] for edition in page["editions"]} if page else set())
+            if edition_id not in listings[-1]:
                 return None
-            if any(edition["id"] == other_id for edition in result["editions"]):
-                return True
-            if not result["has_more"]:
-                break
-        return False
+        return not listings[0].isdisjoint(listings[1])
 
-    def _copy_book(self, from_book_id: str, to_book_id: str, status_id: int) -> bool:
-        """Give a book that isn't on your lists the status, progress and reads of another one."""
-        source = self.get_user_book(from_book_id)
-        reads = self.get_reads(from_book_id)
-        if not source or reads is None:
+    @staticmethod
+    def _missing_reads(reads: list[dict], present: list[dict]) -> list[str]:
+        """The dates of the reads that `present` lacks. A read without a date only adds to their number."""
+        dated, undated = [], []
+        for read in reads:
+            (undated if read["dates"] == UNDATED_READ else dated).append(read["dates"])
+        missing = list((Counter(dated) - Counter(read["dates"] for read in present)).elements())
+        return missing + undated[:max(0, len(reads) - len(present) - len(missing))]
+
+    def _move_book(self, from_book_id: str, to_book_id: str, status_id: int) -> bool:
+        """Put the status, progress and reads of one book on another too, and read them back to be sure."""
+        source, reads = self.get_user_book(from_book_id), self.get_reads(from_book_id)
+        target, own_reads = self.get_user_book(to_book_id), self.get_reads(to_book_id)
+        if not source or reads is None or not target or own_reads is None:
             return False
-        percent = source.get("last_reached_percent") if status_id in (2, 4, 5) else 0
-        if percent:
-            # Reporting progress marks a book as currently reading, so any other status is set after it.
-            self.update_status(to_book_id, 2)
-            self.update_progress(to_book_id, percent / 100)
-        if not (percent and status_id == 2) and not self.update_status(to_book_id, status_id):
+        own_status = target["status_id"]
+        # To Read until its reads are there, so an interrupted move is recognized and finished later.
+        unstarted = own_status in (None, 1)
+        if not own_status and not self.update_status(to_book_id, 1):
             return False
 
-        dated = [read["dates"] for read in reads if read["dates"] != UNDATED_READ]
-        for dates in dated:
+        missing = self._missing_reads(reads, own_reads)
+        if unstarted and status_id == 3 and UNDATED_READ in missing:
+            missing.remove(UNDATED_READ)  # marking the book as read adds this one
+        for dates in missing:
             fields = self._read_date_fields(dates)
             if not fields or not self._post_from_page(
                 f"/read_instances/new?book_id={to_book_id}", "/read_instances", {**fields, "book_id": to_book_id}
             ):
                 return False
-        copied = self.get_reads(to_book_id) or []
-        if dated and len(dated) == len(reads):
-            # Marking a book as read adds a read without a date.
-            for read in [read for read in copied if read["dates"] == UNDATED_READ]:
+
+        final_status = status_id if unstarted else own_status
+        # A right book marked as finished has no use for a position, one still being read keeps the further one.
+        percent = source["last_reached_percent"] if status_id in (2, 4, 5) and final_status in (2, status_id) else 0
+        report = percent and (unstarted or percent > target["last_reached_percent"])
+        if report:
+            # Reporting progress marks a book as currently reading, so any other status is set after it.
+            self.update_status(to_book_id, 2)
+            self.update_progress(to_book_id, percent / 100)
+        if final_status != (2 if report else own_status or 1):
+            self.update_status(to_book_id, final_status)
+
+        moved_reads = self.get_reads(to_book_id)
+        if moved_reads is None:
+            return False
+        if unstarted:
+            known = [read["dates"] for read in reads + own_reads].count(UNDATED_READ)
+            for read in [read for read in moved_reads if read["dates"] == UNDATED_READ][known:]:
                 self._post_from_page(
                     f"/read_instances/new?book_id={to_book_id}",
                     f"/remove-reread?book_id={to_book_id}&read_instance_id={read['id']}", {"_method": "delete"})
-            copied = self.get_reads(to_book_id) or []
-
-        return (sorted(read["dates"] for read in copied) == sorted(read["dates"] for read in reads)
-                and self.get_reading_status(to_book_id) == (True, status_id))
+            moved_reads = self.get_reads(to_book_id)
+        moved = self.get_user_book(to_book_id)
+        if moved_reads is None or not moved:
+            return False
+        # A page number stands for the percentage, so it comes back rounded to a page and to a whole percent.
+        pages = moved["book_num_of_pages"]
+        slack = 1 + (100 / pages if pages >= MIN_PAGE_COUNT else 0)
+        return (not self._missing_reads(reads, moved_reads)
+                and moved["status_id"] == final_status
+                and moved["last_reached_percent"] >= percent - slack)
 
     @staticmethod
     def _read_date_fields(dates: str) -> Optional[dict]:
         """The "add a read" form fields for a read's dates as StoryGraph shows them."""
-        start, _, end = dates.rpartition(" to ")
+        start, _, end = ("" if dates == UNDATED_READ else dates).rpartition(" to ")
         fields = {}
         for prefix, text in (("start_", start), ("", end)):
             match = re.fullmatch(r"(?:(?:(\d{1,2}) )?([A-Z][a-z]+) )?(\d{4})", text)
