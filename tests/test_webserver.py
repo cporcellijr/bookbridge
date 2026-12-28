@@ -2812,7 +2812,7 @@ class CleanFlaskIntegrationTest(unittest.TestCase):
         client.block_message.return_value = None
         self.mock_database_service.get_storygraph_details.return_value = None
 
-        response = self.client.get("/api/storygraph/resolve?abs_id=abs-storygraph-1&input=sg-1")
+        response = self.client.get("/api/storygraph/resolve?abs_id=abs-storygraph-1&book_id=sg-1")
 
         self.assertEqual(response.status_code, 502)
         self.assertEqual(response.get_json(), {
@@ -2828,7 +2828,7 @@ class CleanFlaskIntegrationTest(unittest.TestCase):
         client.get_book_editions_page.return_value = {"editions": [], "has_more": False}
         self.mock_database_service.get_storygraph_details.return_value = StorygraphDetails(
             abs_id="abs-storygraph-1", storygraph_book_id="original", storygraph_edition_id="saved")
-        response = self.client.get("/api/storygraph/resolve?abs_id=abs-storygraph-1&input=other")
+        response = self.client.get("/api/storygraph/resolve?abs_id=abs-storygraph-1&book_id=other")
         self.assertEqual(response.status_code, 200)
         self.assertIsNone(response.get_json()["linked_edition_id"])
         self.assertFalse(response.get_json()["has_more"])

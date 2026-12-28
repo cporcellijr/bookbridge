@@ -3240,6 +3240,10 @@ msgstr "進捗同期なしでHardcover上で記録する"
 msgid "Failed to link book"
 msgstr "書籍の紐付けに失敗しました"
 
+#: templates/index.html templates/next/_book_scripts.html
+msgid "Your reading history could not be moved off the old book, so the link was not changed. Try again, or remove the old book there yourself and link again."
+msgstr "古い本から読書履歴を移せなかったため、リンクは変更されていません。もう一度試すか、そのサービスで古い本を自分で削除してからリンクし直してください。"
+
 #: templates/index.html:3715 templates/next/_book_scripts.html:88
 #: templates/next/_stats_scripts.html:29
 msgid "{hours}h"
@@ -10047,3 +10051,15 @@ msgstr "この位置に移動できたアプリはありませんでした。"
 #: src/web/routes/book_actions.py
 msgid "Could not restore this position. Check the logs."
 msgstr "この位置を復元できませんでした。ログを確認してください。"
+
+#: templates/index.html templates/next/_book_scripts.html
+msgid "Title, author, URL or ID"
+msgstr "タイトル、著者、URL、またはID"
+
+#: templates/index.html templates/next/_book_scripts.html
+msgid "Choose a book"
+msgstr "書籍を選択"
+
+#: templates/index.html templates/next/_book_scripts.html
+msgid "Filter by format, language or publisher"
+msgstr "形式・言語・出版社で絞り込み"

@@ -4,7 +4,7 @@ import os
 import time
 from typing import Optional, Tuple, Dict, Any
 
-from src.api.hardcover_client import HardcoverClient, HardcoverRateLimitError
+from src.api.hardcover_client import HardcoverClient, HardcoverRateLimitError, shelf_lock
 from src.db.models import Book, State, HardcoverDetails
 from src.services.llm_matching import craft_search_terms, judge_best_candidate, tracker_match_enabled
 from src.sync_clients.sync_client_interface import SyncClient, SyncResult, UpdateProgressRequest, ServiceState
@@ -120,6 +120,7 @@ class HardcoverSyncClient(SyncClient):
 
         return title, author, isbn, asin
 
+    @shelf_lock()
     @track_lookup_failures
     def _automatch_hardcover(self, book, *, add_to_shelf=True):
         """
@@ -567,6 +568,7 @@ class HardcoverSyncClient(SyncClient):
             return float(state.percentage)
         return 1.0
 
+    @shelf_lock()
     def update_progress(self, book: Book, request: UpdateProgressRequest) -> SyncResult:
         """
         Update progress in Hardcover based on the incoming locator result.
