@@ -13,8 +13,9 @@ from tests.base_sync_test import BaseSyncCycleTestCase
 import tests.test_abs_stale_item_marks_error as stale_item
 from src.sync_clients.abs_sync_client import ABSSyncClient
 from src.sync_clients.booklore_sync_client import BookloreSyncClient
+from src.sync_clients.kosync_sync_client import KoSyncSyncClient
 from src.sync_clients.storyteller_sync_client import StorytellerSyncClient
-from src.sync_clients.sync_client_interface import SyncResult
+from src.sync_clients.sync_client_interface import LocatorResult, SyncResult, UpdateProgressRequest
 from src.sync_manager import _MAX_WRITE_RETRIES
 
 ABS_ID = 'test-abs-id-stale'
@@ -118,6 +119,27 @@ class TestFollowerWriteRetry(BaseSyncCycleTestCase):
             root.setLevel(level)
         self.assertIn("Follower write still failing after 5 retries; waiting for a new read event instead; "
                       "failing: ABS (HTTP_500)", stream.getvalue())
+
+    def test_exhausted_retries_name_a_failed_state_read(self):
+        """Fleet 11784/11779: "failing: BookOrbit" hid that its position could not be read."""
+        for state in self.test_states:
+            if state.client_name == 'booklore':
+                state.percentage = 0.10
+        manager, _ = self._build_manager(item_exists=True)
+        with patch.object(BookloreSyncClient, 'get_service_state', return_value=None):
+            self._cycle(manager, SyncResult(0.6, True))
+        self.assertEqual([entry["failed"] for entry in manager._write_retries.values()],
+                         ['BookLore (state_read_failed)'])
+
+    def test_kosync_write_without_a_position_says_why(self):
+        """Fleet 11779: "failing: BookLore, KoSync" although the XPath could not be resolved."""
+        parser = Mock()
+        parser.get_sentence_level_ko_xpath.return_value = None
+        book = Mock(kosync_doc_id='a' * 32, abs_title='T', ebook_filename='gone.epub',
+                    original_ebook_filename=None)
+        result = KoSyncSyncClient(Mock(), parser).update_progress(
+            book, UpdateProgressRequest(LocatorResult(percentage=0.5)))
+        self.assertEqual((result.success, result.error_code), (False, "unresolvable_xpath"))
 
     def test_retry_records_the_leader_whose_write_failed(self):
         manager, _ = self._build_manager(item_exists=True)

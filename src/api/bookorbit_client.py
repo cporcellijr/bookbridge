@@ -2138,6 +2138,23 @@ class BookOrbitClient:
         cfi = (text_block.get("cfi") if isinstance(text_block, dict) else None) or progress.get("cfi")
         return latest_ts, cfi
 
+    def _select_progress_file(self, book_id, filename: str, file_id=None) -> Optional[dict]:
+        """Return the entry's file a mapping points at, warning once when it is gone."""
+        from src.utils.provider_ebook_files import select_ebook_file
+        detail = self.get_book_detail(book_id, force=True, fresh_only=True)
+        selected = select_ebook_file(detail, "BookOrbit", filename, file_id)
+        key = f"bookorbit-mapped-file-gone:{book_id}:{file_id}:{filename}"
+        if selected:
+            get_persistent_condition_logger().resolve(
+                logger, key, "BookOrbit: the mapped ebook file '%s' is back in book %s", filename, book_id)
+        elif isinstance(detail, dict):  # no detail means the request failed, which is logged there
+            get_persistent_condition_logger().warn(
+                logger, key,
+                "⚠️ BookOrbit: the mapped ebook file '%s' (file %s) was removed or replaced in book %s; "
+                "its BookOrbit progress stops syncing until you match the book again",
+                filename, file_id, book_id)
+        return selected
+
     def get_ebook_progress_rich(self, book_id, ebook_filename=None, ebook_file_id=None) -> Optional[dict]:
         """Ebook progress plus BookOrbit's own metadata, or None on failure.
 
@@ -2157,8 +2174,7 @@ class BookOrbitClient:
         }
         selected_id = None
         if ebook_filename:
-            from src.utils.provider_ebook_files import select_ebook_file
-            selected = select_ebook_file(self.get_book_detail(book_id, force=True, fresh_only=True), "BookOrbit", ebook_filename, ebook_file_id)
+            selected = self._select_progress_file(book_id, ebook_filename, ebook_file_id)
             if not selected:
                 return None
             selected_id = selected["id"]
@@ -2240,8 +2256,7 @@ class BookOrbitClient:
         book_id = book_info.get("id")
         filename = book_info.get("bridgeEbookFilename")
         if filename:
-            from src.utils.provider_ebook_files import select_ebook_file
-            selected = select_ebook_file(self.get_book_detail(book_id, force=True, fresh_only=True), "BookOrbit", filename, book_info.get("bridgeEbookFileId"))
+            selected = self._select_progress_file(book_id, filename, book_info.get("bridgeEbookFileId"))
             if not selected:
                 return False
             file_id = selected["id"]

@@ -92,10 +92,15 @@ class BookOrbitSyncClient(SyncClient):
         # belongs to Grimmory/CWA/ABS/etc. just because BookOrbit also hosts the
         # same file (both libraries can point at the same /books disk).
         src = (getattr(book, "ebook_source", None) or "").strip().lower()
+        if src and src != "bookorbit":
+            return False
+        # A reader's reads and writes go through their own link only, so a shared
+        # filename without that link would fail every cycle.
+        if (self._database_service is not None and self._user_id is not None
+                and not self._database_service.resolve_bookorbit_ebook_id(self._user_id, book)):
+            return False
         if src:
-            if src == "bookorbit" and self._database_service is not None and self._user_id is not None:
-                return bool(self._database_service.resolve_bookorbit_ebook_id(self._user_id, book))
-            return src == "bookorbit"
+            return True
         epub = self._resolve_epub_filename(book)
         if not epub:
             return False

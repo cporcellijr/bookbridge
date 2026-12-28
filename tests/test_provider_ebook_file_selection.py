@@ -275,6 +275,28 @@ def test_orbit_missing_selection_never_falls_back_to_primary():
     request.assert_not_called()
 
 
+def test_orbit_replaced_mapped_file_says_so_once(caplog):
+    """Fleet 11784: "Follower write still failing after 5 retries; ... failing: BookOrbit" with no reason
+    anywhere, because a mapped file that was replaced in BookOrbit failed every read and write silently."""
+    from src.utils.logging_utils import get_persistent_condition_logger
+    get_persistent_condition_logger().reset()
+    client = BookOrbitClient()
+    info = {"id": 7, "bridgeEbookFilename": "readaloud.epub", "bridgeEbookFileId": "19"}
+    with patch.object(client, "get_book_detail", return_value=orbit_detail()), caplog.at_level("INFO"):
+        for _ in range(2):
+            assert client.get_ebook_progress_rich(7, ebook_filename="readaloud.epub", ebook_file_id="19") is None
+            assert not client.update_ebook_progress(info, 0.3)
+    assert [r.levelname for r in caplog.records if "was removed or replaced in book 7" in r.getMessage()] == ["WARNING"]
+    get_persistent_condition_logger().reset()
+
+
+def test_orbit_unreadable_book_is_not_reported_as_a_replaced_file(caplog):
+    client = BookOrbitClient()
+    with patch.object(client, "get_book_detail", return_value=None), caplog.at_level("INFO"):
+        assert client.get_ebook_progress_rich(7, ebook_filename="readaloud.epub", ebook_file_id="20") is None
+    assert "removed or replaced" not in caplog.text
+
+
 def test_orbit_reads_and_writes_only_selected_file_progress():
     client = BookOrbitClient()
     rows = [{"fileId": 10, "percentage": 80, "cfi": "wrong-dom"},

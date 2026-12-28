@@ -444,6 +444,27 @@ class TestBookOrbitSyncClientPerUser(unittest.TestCase):
         self.assertFalse(sync.supports_book(self.book))
         mock_client.get_book_by_id.assert_not_called()
 
+    def test_unsourced_book_joins_only_when_the_reader_has_a_link(self):
+        """Fleet 11784: a filename BookOrbit also hosts let the book in, but every read and
+        write then returned nothing because the reader's link names only the audiobook."""
+        from src.sync_clients.bookorbit_sync_client import BookOrbitSyncClient
+
+        book = self.db.save_book(Book(
+            abs_id="bookorbit:108", abs_title="Folder Ebook", audio_source="BookOrbit",
+            audio_source_id="108", ebook_filename="folder.epub", sync_mode="audiobook",
+        ))
+        self.db.link_user_book(self.user.id, book.abs_id)
+        self.db.set_user_bookorbit_link(self.user.id, book.abs_id, audio_id="108")
+        mock_client = MagicMock()
+        mock_client.find_book_by_filename.return_value = {"id": 55}
+        sync = BookOrbitSyncClient(mock_client, MagicMock(), database_service=self.db, user_id=self.user.id)
+
+        self.assertIsNone(sync._resolve_book_info(book))
+        self.assertFalse(sync.supports_book(book))
+
+        self.db.set_user_bookorbit_link(self.user.id, book.abs_id, ebook_id="55")
+        self.assertTrue(sync.supports_book(book))
+
     def test_works_without_database_service(self):
         """Sync client works without database_service (backward compat)."""
         from src.sync_clients.bookorbit_sync_client import BookOrbitSyncClient

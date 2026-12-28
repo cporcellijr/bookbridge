@@ -639,7 +639,8 @@ class KoSyncSyncClient(SyncClient):
             return SyncResult(
                 location=pct,
                 success=False,
-                updated_state={'pct': pct, 'xpath': None, 'skipped': True}
+                updated_state={'pct': pct, 'xpath': None, 'skipped': True},
+                error_code="unresolvable_xpath",
             )
 
         canonical_index = None

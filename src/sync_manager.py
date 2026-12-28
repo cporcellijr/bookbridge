@@ -6970,7 +6970,7 @@ class SyncManager:
                                 f"⚠️ '{abs_id}' '{title_snip}' Skipping '{client_name}' write — "
                                 f"state read failed this cycle (avoiding blind overwrite without CAS/completion guard)"
                             )
-                            results[client_name] = SyncResult(None, False)
+                            results[client_name] = SyncResult(None, False, error_code="state_read_failed")
                             continue
                         if is_follower:
                             # Its state is a placeholder, not a prior read to reuse.
