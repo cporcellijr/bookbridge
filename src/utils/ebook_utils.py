@@ -52,6 +52,7 @@ import epubcfi
 # so a linked .cbr would be sent to the EPUB parser and fail to sync.
 COMIC_EBOOK_EXTENSIONS = frozenset({'.cbz'})
 LINKABLE_EBOOK_EXTENSIONS = frozenset({'.epub', *COMIC_EBOOK_EXTENSIONS})
+_NON_EPUB_COVER_SUFFIXES = frozenset({'.pdf', *COMIC_EBOOK_EXTENSIONS})
 
 
 class _TolerantEpubReader(epub.EpubReader):
@@ -675,6 +676,9 @@ class EbookParser:
 
     def extract_cover(self, filepath: str | Path, output_path: str | Path) -> bool:
         """Extract only EPUB cover metadata and image, never embedded audio."""
+        # Mappings can also point at comics and PDFs, which are not broken EPUBs.
+        if Path(filepath).suffix.lower() in _NON_EPUB_COVER_SUFFIXES:
+            return False
         temporary_path = None
         try:
             filepath = Path(filepath)

@@ -209,6 +209,19 @@ def test_an_invalid_epub_is_a_warning_not_an_error(tmp_path, caplog, content):
     assert not target.exists()
 
 
+@pytest.mark.parametrize('name', ['comic.cbz', 'document.PDF'])
+def test_a_comic_or_pdf_is_not_reported_as_a_broken_epub(tmp_path, caplog, name):
+    """Fleet 10816: '⚠️ Error extracting cover from ...: not a valid EPUB archive (BadZipFile: no
+    META-INF/container.xml entry)' for healthy files that are not EPUBs at all."""
+    source, target = tmp_path / name, tmp_path / 'cover.jpg'
+    with zipfile.ZipFile(source, 'w') as archive:
+        archive.writestr('001.jpg', b'page')
+    with caplog.at_level('WARNING'):
+        assert not EbookParser(str(tmp_path)).extract_cover(source, target)
+    assert not caplog.records
+    assert not target.exists()
+
+
 def test_a_repaired_epub_warns_again_if_it_breaks_again(tmp_path, caplog):
     """The not-an-EPUB warning resets once the file reads cleanly, so a later break is not hidden at DEBUG."""
     source, target = tmp_path / 'book.epub', tmp_path / 'cover.jpg'

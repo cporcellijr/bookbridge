@@ -759,6 +759,48 @@ assert(dead_ok == false and dead_reason == "subprocess produced no result",
     "a subprocess that exits without a result must be reported as a failure")
 bridge._in_subprocess = nil
 
+-- Suspend kills the running child on purpose. That was logged as
+-- "Reading stats sync subprocess failed subprocess produced no result" (fleet 9909).
+do
+    local real_terminate = FFIUtilStub.terminateSubProcess
+    FFIUtilStub.terminateSubProcess = function() return true end
+    local real_log_err, real_coordinator = bridge.logErr, bridge.sync_coordinator
+    bridge.sync_coordinator = nil
+    local errors = {}
+    local function interrupted(call)
+        local co = coroutine.create(call)
+        assert(coroutine.resume(co))
+        assert(coroutine.status(co) == "suspended", "the call must be waiting on its child")
+        bridge:_abandonRunningWork("suspend")
+        local resumed, result, reason = coroutine.resume(co, true)
+        assert(resumed and coroutine.status(co) == "dead", tostring(result))
+        return result, reason
+    end
+    local ok, reason = interrupted(function()
+        return bridge:_runInSubprocess(function() return "unreachable" end)
+    end)
+    assert(ok == false and reason ~= "subprocess produced no result",
+        "a child stopped by suspend must be told apart from one that died")
+
+    bridge.logErr = function(_, ...) errors[#errors + 1] = table.concat({ ... }, " ") end
+    local saved = { bridge._preflightNetwork, bridge.server_url, bridge.username, bridge.key,
+        bridge.sync_in_progress, bridge._snapshotStatsSyncState, bridge._managedPathsSnapshot }
+    bridge._preflightNetwork = function() return true end
+    bridge.server_url, bridge.username, bridge.key = "http://bridge", "reader", "key"
+    bridge.sync_in_progress = false
+    bridge._snapshotStatsSyncState = function() return {} end
+    bridge._managedPathsSnapshot = function() return {} end
+    assert(interrupted(function() return bridge:syncReadingStats(true) end) == false)
+    assert(#errors == 0, "a sync stopped by suspend must not log an error: " .. tostring(errors[1]))
+    assert(bridge.sync_in_progress == false, "a sync stopped by suspend must not stay marked running")
+    bridge._preflightNetwork, bridge.server_url, bridge.username, bridge.key,
+        bridge.sync_in_progress, bridge._snapshotStatsSyncState, bridge._managedPathsSnapshot =
+        table.unpack(saved, 1, 7)
+    bridge.logErr, bridge.sync_coordinator = real_log_err, real_coordinator
+    FFIUtilStub.terminateSubProcess = real_terminate
+    bridge._in_subprocess = nil
+end
+
 -- Session rejection reasons. A session the bridge will never accept used to sit
 -- in the queue re-uploading on every wake: after a match was deleted the device
 -- logged "Session upload partially accepted: 0 accepted, 3 retained for retry"
