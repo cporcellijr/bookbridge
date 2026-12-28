@@ -3,13 +3,15 @@ import shutil
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
+from src.api.bookorbit_client import BookOrbitClient
 from src.db.database_service import DatabaseService
 from src.db.models import Book, KosyncDocument
 from src.services.koreader_device_sync_service import KOReaderDeviceSyncService
 
 
+from tests._streamed_downloads import streams
 from tests._tmpdirs import process_test_dir
 TEST_DIR = process_test_dir('test_koreader_device_sync_service')
 
@@ -404,7 +406,7 @@ class TestKOReaderDeviceSyncService(unittest.TestCase):
 
     def test_manifest_downloads_bookorbit_source_into_epub_cache(self):
         self.service.bookorbit_client.is_configured.return_value = True
-        self.service.bookorbit_client.download_book.return_value = b"bookorbit-epub"
+        self.service.bookorbit_client.download_ebook_to_path.side_effect = streams(b"bookorbit-epub")
 
         self.db.save_book(
             Book(
@@ -423,7 +425,36 @@ class TestKOReaderDeviceSyncService(unittest.TestCase):
         self.assertEqual(len(manifest["books"]), 1)
         self.assertEqual(manifest["books"][0]["content_hash"], "hash-Jackknife")
         self.assertEqual((self.cache_dir / "Jackknife.epub").read_bytes(), b"bookorbit-epub")
-        self.service.bookorbit_client.download_book.assert_called_once_with("42")
+        self.service.bookorbit_client.download_ebook_to_path.assert_called_once_with("42", output_path=ANY, ebook_filename=None)
+
+    def test_unpinned_bookorbit_book_over_the_in_memory_cap_reaches_the_reader(self):
+        """Fleet 11376: "BookOrbit: ebook file ... exceeds in-memory limit (... > 104857600 bytes);
+        use download_ebook_to_path" on every rebuild, so the book never reached KOReader."""
+        body = b"a book larger than the cap"
+        client = BookOrbitClient()
+        response = MagicMock(status_code=200, headers={"Content-Length": str(len(body))})
+        response.__enter__.return_value = response
+        response.iter_content.side_effect = lambda chunk_size: iter([body[:10], body[10:]])
+        detail = {"id": 42, "files": [
+            {"id": 9, "filename": "Read-along.epub", "format": "epub"},
+            {"id": 7, "filename": "Big.epub", "format": "epub", "role": "primary"},
+        ]}
+        self.service.bookorbit_client = client
+        self.db.save_book(Book(abs_id="abs-1", abs_title="Big", original_ebook_filename="Big.epub",
+                               kosync_doc_id="hash-Big", ebook_source="BookOrbit",
+                               ebook_source_id="42", status="active"))
+
+        with patch.object(client, "MAX_EBOOK_MEMORY_BYTES", 5), \
+                patch.object(client, "is_configured", return_value=True), \
+                patch.object(client, "get_book_detail", return_value=detail), \
+                patch.object(client, "_get_fresh_token", return_value="tok"), \
+                patch.object(client.session, "get", return_value=response) as get, \
+                self.assertNoLogs("src.api.bookorbit_client", level="ERROR"):
+            manifest = self.service.build_manifest()
+
+        self.assertEqual([book["content_hash"] for book in manifest["books"]], ["hash-Big"])
+        self.assertEqual((self.cache_dir / "Big.epub").read_bytes(), body)
+        self.assertTrue(get.call_args.args[0].endswith("/api/v1/books/files/7/download"))
 
     def test_bookorbit_changed_hash_not_prelinked_by_reconcile_or_manifest(self):
         self._write_book_file("drifted.epub")

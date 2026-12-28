@@ -162,11 +162,14 @@ class LibraryService:
                                             and cache_path.is_file() and self._is_epub_file(str(cache_path))):
                                         return str(cache_path)
                                     return None
+                                elif normalized_source == "BookOrbit":
+                                    downloaded = client.download_ebook_to_path(book.ebook_source_id, None, cache_path)
                                 else:
-                                    content = client.download_book(book.ebook_source_id)
-                                if content:
-                                    cache_path.parent.mkdir(parents=True, exist_ok=True)
-                                    cache_path.write_bytes(content)
+                                    downloaded = client.download_book(book.ebook_source_id)
+                                    if downloaded:
+                                        cache_path.parent.mkdir(parents=True, exist_ok=True)
+                                        cache_path.write_bytes(downloaded)
+                                if downloaded:
                                     if cache_path.stat().st_size > 1024:
                                         logger.info(f"   ✅ Priority 0 (Explicit mapping): Downloaded to {cache_path}")
                                         return str(cache_path)

@@ -2570,7 +2570,13 @@ class SyncManager:
             selection = mapped_ebook_selection(book)
             if selection and normalized_source in {"BookOrbit", "Booklore"}:
                 return cached_path if client.download_ebook_to_path(ebook_source_id, output_path=cached_path, **selection) else None
-            content = client.download_book(ebook_source_id)
+            if normalized_source == "BookOrbit":
+                content = None
+                if client.download_ebook_to_path(ebook_source_id, None, cached_path):
+                    logger.info(f"✅ Downloaded EPUB to cache: '{cached_path}'")
+                    return cached_path
+            else:
+                content = client.download_book(ebook_source_id)
         except Exception as e:
             logger.warning(
                 "⚠️ %s by-id download failed for '%s': %s",
@@ -2732,9 +2738,7 @@ class SyncManager:
                     logger.debug("BookOrbit filename match is the mapped id '%s' that already failed", mapped_bookorbit_id)
                 elif bo_book:
                     logger.info(f"⚡ Downloading EPUB from BookOrbit: {sanitize_log_data(ebook_filename)}")
-                    content = bookorbit_client.download_book(bo_book.get('id'))
-                    if content:
-                        self._write_bytes_atomic(cached_path, content)
+                    if bookorbit_client.download_ebook_to_path(bo_book.get('id'), None, cached_path):
                         logger.info(f"✅ Downloaded EPUB to cache: '{cached_path}'")
                         return cached_path
                     logger.error("❌ Failed to download EPUB content from BookOrbit")

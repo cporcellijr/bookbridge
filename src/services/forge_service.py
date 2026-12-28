@@ -622,6 +622,8 @@ class ForgeService:
         if file_id:
             filename = self._extract_original_filename(text_item, fallback_filename)
             return client.download_ebook_to_path(book_id, filename, output_path, ebook_file_id=file_id)
+        if client is self.bookorbit_client:
+            return client.download_ebook_to_path(book_id, None, output_path)
         content = client.download_book(book_id)
         if not content:
             return False

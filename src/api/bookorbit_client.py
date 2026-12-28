@@ -2791,8 +2791,17 @@ class BookOrbitClient:
             if callable(close_fn):
                 close_fn()
 
-    def download_ebook_to_path(self, book_id, ebook_filename, output_path, *, ebook_file_id=None) -> bool:
-        """Stream the exact selected publication, including large read-alongs."""
+    def download_ebook_to_path(self, book_id, ebook_filename: Optional[str], output_path, *, ebook_file_id=None) -> bool:
+        """Stream the exact selected publication, or the entry's primary ebook when no file is named.
+
+        A pinned file id without a filename still fails closed: it must not become the primary.
+        """
+        if ebook_filename is None and ebook_file_id is None:
+            file_id = self._resolve_primary_file_id(book_id, "ebook")
+            if file_id is None:
+                logger.warning("BookOrbit: no primary ebook file to download for book %s", book_id)
+                return False
+            return bool(self.download_file_to_path(file_id, output_path))
         from src.utils.provider_ebook_files import select_ebook_file
         selected = select_ebook_file(self.get_book_detail(book_id, force=True, fresh_only=True), "BookOrbit", ebook_filename, ebook_file_id)
         return bool(selected and self.download_file_to_path(selected["id"], output_path))

@@ -422,3 +422,15 @@ def test_grimmory_annotation_sync_downloads_the_pinned_file(tmp_path):
     client.download_book.return_value = b"alternate bytes"
     service._resolve_booklore_epub_path(client, candidate)
     client.download_book.assert_called_once_with("7", ebook_filename="readaloud.epub", ebook_file_id="20")
+
+
+@pytest.mark.parametrize("files,kwargs", [
+    ([{"id": 30, "filename": "original.m4b", "format": "m4b"}], {}),
+    (orbit_detail()["files"], {"ebook_file_id": "20"}),
+], ids=["entry has no ebook", "pinned id without a filename"])
+def test_unnamed_download_never_substitutes_a_file(files, kwargs, tmp_path):
+    client = BookOrbitClient()
+    with patch.object(client, "get_book_detail", return_value={"id": 7, "files": files}), \
+         patch.object(client, "download_file_to_path", return_value=True) as download:
+        assert client.download_ebook_to_path(7, None, tmp_path / "book.epub", **kwargs) is False
+    download.assert_not_called()

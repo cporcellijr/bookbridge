@@ -13,6 +13,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from src.services.forge_service import ForgeService
+from tests._streamed_downloads import streams
 
 
 class TestForgeService(unittest.TestCase):
@@ -739,7 +740,7 @@ class TestForgeService(unittest.TestCase):
         self.mock_booklore.download_book.assert_called_once_with("123")
 
     def test_auto_forge_accepts_bookorbit_text_source(self):
-        self.mock_bookorbit.download_book.return_value = b"source"
+        self.mock_bookorbit.download_ebook_to_path.side_effect = streams(b"source")
 
         self._run_auto_forge_pipeline(
             text_item={"source": "BookOrbit", "bookorbit_id": "42"},
@@ -747,7 +748,7 @@ class TestForgeService(unittest.TestCase):
             storyteller_alignment_ok=False,
         )
 
-        self.mock_bookorbit.download_book.assert_called_once_with("42")
+        self.mock_bookorbit.download_ebook_to_path.assert_called_once_with("42", None, ANY)
 
     def test_auto_forge_uses_storyteller_uuid_collection_path(self):
         """Auto-forge should add Storyteller books to collection by UUID when available."""
