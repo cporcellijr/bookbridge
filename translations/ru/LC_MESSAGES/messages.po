@@ -10383,3 +10383,14 @@ msgstr "Проверить очередь задач"
 #~ msgid "Adding %(added)s to your Library and %(sent)s to Processing in the background"
 #~ msgstr "Добавляем %(added)s в библиотеку, а %(sent)s — в обработку в фоне"
 
+#: templates/index.html templates/next/_book_scripts.html
+msgid "Title, author, URL or ID"
+msgstr "Название, автор, ссылка или ID"
+
+#: templates/index.html templates/next/_book_scripts.html
+msgid "Choose a book"
+msgstr "Выберите книгу"
+
+#: templates/index.html templates/next/_book_scripts.html
+msgid "Filter by format, language or publisher"
+msgstr "Фильтр по формату, языку или издательству"

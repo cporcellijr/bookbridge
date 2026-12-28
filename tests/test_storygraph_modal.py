@@ -12,7 +12,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 const element = () => ({
-    style: {}, dataset: {}, children: [], className: '',
+    style: {}, dataset: {}, children: [], className: '', value: '',
     replaceChildren() { this.children.length = 0; },
     appendChild(child) { this.children.push(child); },
     classList: { add() {}, remove() {} },
@@ -29,7 +29,8 @@ const picker = vm.createContext({
     bbT: (key, vals = {}) => key.replace(/\{(\w+)\}/g, (_, k) => vals[k] ?? '{' + k + '}'), bbPlural: (key, n) => key.replace('{count}', n),
     fetch: url => new Promise(resolve => requests.push({url, resolve})),
 });
-vm.runInContext(fs.readFileSync('static/js/storygraph-modal.js', 'utf8'), picker);
+for (const file of ['tracker-link', 'storygraph-modal'])
+    vm.runInContext(fs.readFileSync(`static/js/${file}.js`, 'utf8'), picker);
 const state = picker.storygraphModalState;
 const rows = () => getElementById('sg-editions').children;
 const link = getElementById('sg-link-btn');
@@ -96,9 +97,8 @@ reply({editions: [{id: 'old'}], has_more: false});
 await pending;
 assert.deepEqual(rows().map(row => row.dataset.editionId), ['first', '']);
 pending = picker.loadMoreStorygraphEditions();
-picker.showStorygraphManualInput();
 getElementById('sg-input').value = 'other';
-const lookup = picker.resolveStorygraphManualInput();
+const lookup = picker.searchStorygraphBooks();
 reply({editions: [{id: 'old'}], has_more: false});
 await pending;
 reply({...book(null, [{id: 'other'}]), book_id: 'other'});
@@ -145,10 +145,9 @@ assert.equal(link.disabled, false);
 
     def test_stale_resolve_after_manual_lookup(self):
         self.run_js("""
-const auto = picker.autoResolveStorygraphBook();
-picker.showStorygraphManualInput();
+const auto = picker.resolveStorygraphBook('');
 getElementById('sg-input').value = 'new';
-const manual = picker.resolveStorygraphManualInput();
+const manual = picker.searchStorygraphBooks();
 requests[1].resolve({ok: true, json: async () => book(null, [{id: 'new'}])});
 await manual;
 reply(book(null, [{id: 'old'}]));
@@ -162,15 +161,14 @@ const key = 'Failed to load StoryGraph editions';
 const originalTranslate = picker.bbT;
 picker.bbT = (text, vals) => text === key ? 'Localized edition error' : originalTranslate(text, vals);
 const error = {found: false, message: key};
-const auto = picker.autoResolveStorygraphBook();
+const auto = picker.resolveStorygraphBook('');
 reply(error, false);
 await auto;
 assert.equal(getElementById('sg-error-msg').textContent, 'Localized edition error');
 assert.equal(getElementById('sg-error').style.display, 'block');
 assert.equal(link.disabled, true);
-picker.showStorygraphManualInput();
 getElementById('sg-input').value = 'other';
-const manual = picker.resolveStorygraphManualInput();
+const manual = picker.searchStorygraphBooks();
 reply(error, false);
 await manual;
 assert.equal(getElementById('sg-error-msg').textContent, 'Localized edition error');

@@ -15,6 +15,7 @@ import os
 import logging
 import hashlib
 import math
+import re
 import threading
 import time
 from typing import Any, Optional, Dict, List
@@ -512,6 +513,36 @@ class HardcoverClient:
 
         return book_result["books"]
 
+    def search_books(self, text: str) -> List[Dict]:
+        """Books matching text a reader typed, best match first, in one request.
+
+        The text goes out as typed: the auto-match clean-up cuts "American Gods: My Ainsel #1"
+        down to "American Gods".
+        """
+        query = """
+        query ($query: String!) {
+            search(query: $query, per_page: 20, page: 1, query_type: "Book") {
+                results
+            }
+        }
+        """
+        result = self.query(query, {"query": text})
+        found = ((result or {}).get("search") or {}).get("results") or {}
+        books = []
+        for hit in found.get("hits") or []:
+            doc = hit.get("document") or {}
+            if not doc.get("id"):
+                continue
+            books.append({
+                "book_id": int(doc["id"]),
+                "title": doc.get("title"),
+                "author": (doc.get("author_names") or [""])[0],
+                "slug": doc.get("slug"),
+                "year": doc.get("release_year"),
+                "series": (doc.get("series_names") or [""])[0],
+            })
+        return books
+
     def list_candidates_by_title_author(self, title: str, author: str = None) -> List[Dict]:
         """Return search candidates normalized to {book_id, title, author, slug} for LLM judging."""
         candidates = self._search_candidate_books(title, author)
@@ -793,20 +824,18 @@ class HardcoverClient:
         if not input_str:
             return None
 
-        from urllib.parse import urlparse
-
         s = input_str.strip()
-        # If it's a URL, try to extract the last segment of the path
-        try:
-            parsed = urlparse(s)
-            if parsed.scheme and parsed.netloc and parsed.path:
-                path = parsed.path.rstrip("/")
-                if "/" in path:
-                    s = path.split("/")[-1]
-                else:
-                    s = path
-        except Exception:
-            pass
+        link = re.search(r"/books/([^/?#\s]+)", s)
+        if link:
+            s = link.group(1)
+            if s.isdigit():
+                # /books/1984 is a slug on Hardcover, but BookBridge's own links can carry an ID.
+                result = self.query(
+                    "query ($slug: String!) { books(where: { slug: { _eq: $slug }}, limit: 1) { id } }",
+                    {"slug": s},
+                )
+                if result and result.get("books"):
+                    s = str(result["books"][0]["id"])
 
         # If it looks numeric, treat as book ID
         book = None

@@ -22,8 +22,9 @@ function linkStorygraph(event) {
     storygraphModalState.absId = event.currentTarget.dataset.absId;
     storygraphModalState.bookData = null;
     storygraphModalState.selectedEditionId = null;
+    document.getElementById('sg-input').value = '';
     openStorygraphModal();
-    autoResolveStorygraphBook();
+    resolveStorygraphBook('');
 }
 
 function openStorygraphModal() {
@@ -42,7 +43,7 @@ function closeStorygraphModal() {
 }
 
 function showStorygraphState(state) {
-    ['loading', 'found', 'manual', 'error'].forEach(function(s) {
+    ['loading', 'found', 'results', 'error'].forEach(function(s) {
         const el = document.getElementById('sg-' + s);
         if (el) el.style.display = (s === state) ? 'block' : 'none';
     });
@@ -50,59 +51,37 @@ function showStorygraphState(state) {
     if (btn) btn.disabled = (state !== 'found' || !storygraphModalState.selectionReady);
 }
 
-async function autoResolveStorygraphBook() {
+async function resolveStorygraphBook(params) {
     const generation = ++storygraphModalState.generation;
+    let message = bbT('Search failed');
     storygraphModalState.bookData = null;
     showStorygraphState('loading');
     try {
-        const resp = await fetch('/api/storygraph/resolve?abs_id=' + encodeURIComponent(storygraphModalState.absId));
+        const resp = await fetch('/api/storygraph/resolve?abs_id=' + encodeURIComponent(storygraphModalState.absId) + params);
         const data = await resp.json();
         if (generation !== storygraphModalState.generation) return;
-        if (resp.ok && data && data.found) {
+        if (data.found) {
             displayStorygraphBook(data);
             return;
         }
-        if (!resp.ok) {
-            document.getElementById('sg-error-msg').textContent = (data && data.message) ? bbT(data.message) : bbT('Search failed');
-            showStorygraphState('error');
+        if (data.results) {
+            showTrackerResults('sg', data.results, function(book) {
+                resolveStorygraphBook('&book_id=' + encodeURIComponent(book.book_id));
+            });
+            showStorygraphState('results');
             return;
         }
-        showStorygraphState('manual');
+        message = data.message ? bbT(data.message) : bbT('Book not found');
     } catch (err) {
         if (generation !== storygraphModalState.generation) return;
-        showStorygraphState('manual');
     }
+    document.getElementById('sg-error-msg').textContent = message;
+    showStorygraphState('error');
 }
 
-function showStorygraphManualInput() {
-    storygraphModalState.generation++;
-    storygraphModalState.bookData = null;
-    showStorygraphState('manual');
-    document.getElementById('sg-input').value = '';
-    document.getElementById('sg-input').focus();
-}
-
-async function resolveStorygraphManualInput() {
-    const input = document.getElementById('sg-input').value.trim();
-    if (!input) return;
-    const generation = ++storygraphModalState.generation;
-    storygraphModalState.bookData = null;
-    showStorygraphState('loading');
-    try {
-        const resp = await fetch('/api/storygraph/resolve?abs_id=' + encodeURIComponent(storygraphModalState.absId) + '&input=' + encodeURIComponent(input));
-        const data = await resp.json();
-        if (generation !== storygraphModalState.generation) return;
-        if (resp.ok && data && data.found) {
-            displayStorygraphBook(data);
-            return;
-        }
-        document.getElementById('sg-error-msg').textContent = (data && data.message) ? bbT(data.message) : bbT('Book not found');
-        showStorygraphState('error');
-    } catch (err) {
-        if (generation !== storygraphModalState.generation) return;
-        document.getElementById('sg-error-msg').textContent = bbT('Search failed');
-        showStorygraphState('error');
-    }
+async function searchStorygraphBooks() {
+    const text = document.getElementById('sg-input').value.trim();
+    if (text) await resolveStorygraphBook('&input=' + encodeURIComponent(text));
 }
 
 function getSgFormatIcon(format, isAudio) {
@@ -156,6 +135,7 @@ function displayStorygraphBook(data) {
         link.textContent = data.linked ? bbT('Open current StoryGraph link') : bbT('Open in StoryGraph');
     }
 
+    resetTrackerFilter('sg', data.editions.length);
     renderStorygraphEditions();
     showStorygraphState('found');
 }
@@ -282,6 +262,7 @@ function renderStorygraphEditions() {
         noneDiv.appendChild(noneIcon);
         noneDiv.appendChild(noneMain);
         container.appendChild(noneDiv);
+        filterTrackerEditions('sg');
     }
 
     updateSgPageControls();

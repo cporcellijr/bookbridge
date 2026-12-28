@@ -29,7 +29,8 @@ const picker = vm.createContext({
   document: { getElementById, createElement: element, querySelectorAll: () => [] },
   bbT: key => key,
 });
-vm.runInContext(fs.readFileSync('static/js/hardcover-modal.js', 'utf8'), picker);
+for (const file of ['tracker-link', 'hardcover-modal'])
+  vm.runInContext(fs.readFileSync(`static/js/${file}.js`, 'utf8'), picker);
 
 const editions = [{id: 9, format: 'Hardcover'}, {id: 7, format: 'Paperback'}];
 const rows = () => getElementById('hc-editions').children;

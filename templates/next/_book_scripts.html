@@ -39,6 +39,10 @@
                         </svg>
                     </button>
                 </div>
+                <form class="hc-search" onsubmit="searchHardcoverBooks(); return false;">
+                    <input type="text" id="hc-input" placeholder="{{ _('Title, author, URL or ID') }}" aria-label="{{ _('Title, author, URL or ID') }}">
+                    <button type="submit">{{ _('Search') }}</button>
+                </form>
                 <div class="hc-modal-body">
                     <div id="hc-loading" class="hc-loading" style="display:none;">
                         <div class="hc-loading-spinner"></div>
@@ -50,17 +54,15 @@
                             <div class="hc-book-author" id="hc-author"></div>
                         </div>
                         <div class="hc-editions-label">{{ _('Select Edition') }}</div>
+                        <input type="text" id="hc-filter" class="hc-filter" oninput="filterTrackerEditions('hc')" placeholder="{{ _('Filter by format, language or publisher') }}" aria-label="{{ _('Filter by format, language or publisher') }}">
                         <div id="hc-editions"></div>
-                        <p class="hc-text-muted"><a href="#" onclick="showManualInput(); return false;">{{ _('Wrong book? Enter URL manually') }}</a></p>
                     </div>
-                    <div id="hc-manual" style="display:none;">
-                        <p>{{ _('Enter Hardcover URL or book ID:') }}</p>
-                        <input type="text" id="hc-input" placeholder="https://hardcover.app/books/...">
-                        <button onclick="resolveManualInput()">{{ _('Search') }}</button>
+                    <div id="hc-results" style="display:none;">
+                        <div class="hc-editions-label">{{ _('Choose a book') }}</div>
+                        <div id="hc-results-list"></div>
                     </div>
                     <div id="hc-error" style="display:none;">
                         <p id="hc-error-msg" class="hc-text-error"></p>
-                        <p class="hc-text-muted"><a href="#" onclick="showManualInput(); return false;">{{ _('Try entering URL manually') }}</a></p>
                     </div>
                 </div>
                 <div class="hc-modal-footer">
@@ -133,6 +135,7 @@
             window.BB_STRINGS['Could not change that Kindle book.'] = {{ _('Could not change that Kindle book.')|tojson }};
             window.BB_STRINGS['{count} pages'] = {% call(n) plural_forms() %}{{ ngettext('{count} page', '{count} pages', n) }}{% endcall %};
         </script>
+        <script src="/static/js/tracker-link.js"></script>
         <script src="/static/js/hardcover-modal.js"></script>
         <div id="storygraph-modal" class="hc-modal" style="display:none;">
             <div class="hc-modal-backdrop" onclick="closeStorygraphModal()"></div>
@@ -146,6 +149,10 @@
                         </svg>
                     </button>
                 </div>
+                <form class="hc-search" onsubmit="searchStorygraphBooks(); return false;">
+                    <input type="text" id="sg-input" placeholder="{{ _('Title, author, URL or ID') }}" aria-label="{{ _('Title, author, URL or ID') }}">
+                    <button type="submit">{{ _('Search') }}</button>
+                </form>
                 <div class="hc-modal-body">
                     <div id="sg-loading" class="hc-loading" style="display:none;">
                         <div class="hc-loading-spinner"></div>
@@ -156,7 +163,8 @@
                             <div class="hc-book-title" id="sg-title"></div>
                             <div class="hc-book-author" id="sg-author"></div>
                         </div>
-                        <div class="sg-editions-label" id="sg-editions-label">{{ _('Select Edition') }}</div>
+                        <div class="hc-editions-label" id="sg-editions-label">{{ _('Select Edition') }}</div>
+                        <input type="text" id="sg-filter" class="hc-filter" oninput="filterTrackerEditions('sg')" placeholder="{{ _('Filter by format, language or publisher') }}" aria-label="{{ _('Filter by format, language or publisher') }}">
                         <div id="sg-editions"></div>
                         <p id="sg-selection-hint" class="hc-text-muted" role="status"></p>
                         <button type="button" id="sg-load-more" class="hc-btn-cancel" onclick="loadMoreStorygraphEditions()" style="display:none;">{{ _('Load more') }}</button>
@@ -164,16 +172,13 @@
                         <p class="hc-text-muted">
                             <a id="sg-found-url" href="#" target="_blank" rel="noopener noreferrer">{{ _('Open in StoryGraph') }}</a>
                         </p>
-                        <p class="hc-text-muted"><a href="#" onclick="showStorygraphManualInput(); return false;">{{ _('Wrong book? Enter URL, ID, or search text manually') }}</a></p>
                     </div>
-                    <div id="sg-manual" style="display:none;">
-                        <p>{{ _('Enter StoryGraph URL, book ID, or search text:') }}</p>
-                        <input type="text" id="sg-input" placeholder="https://app.thestorygraph.com/books/...">
-                        <button onclick="resolveStorygraphManualInput()">{{ _('Resolve') }}</button>
+                    <div id="sg-results" style="display:none;">
+                        <div class="hc-editions-label">{{ _('Choose a book') }}</div>
+                        <div id="sg-results-list"></div>
                     </div>
                     <div id="sg-error" style="display:none;">
                         <p id="sg-error-msg" class="hc-text-error"></p>
-                        <p class="hc-text-muted"><a href="#" onclick="showStorygraphManualInput(); return false;">{{ _('Try entering a URL or search text manually') }}</a></p>
                     </div>
                 </div>
                 <div class="hc-modal-footer">

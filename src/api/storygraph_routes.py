@@ -162,6 +162,11 @@ def _storygraph_rating_fields(storygraph_client, book_id: str) -> dict:
     }
 
 
+def _is_book_reference(text: str) -> bool:
+    """Whether typed text is a StoryGraph link or book ID rather than words to search for."""
+    return "/books/" in text or bool(re.fullmatch(r"[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", text))
+
+
 @storygraph_bp.route("/api/storygraph/resolve", methods=["GET"])
 def api_storygraph_resolve():
     database_service, container, error_response = _get_dependencies()
@@ -170,6 +175,7 @@ def api_storygraph_resolve():
 
     abs_id = request.args.get("abs_id", "").strip()
     manual_input = request.args.get("input", "").strip()
+    picked_id = request.args.get("book_id", "").strip()
 
     if not abs_id:
         return jsonify({"found": False, "message": "Missing abs_id parameter"}), 400
@@ -184,12 +190,17 @@ def api_storygraph_resolve():
     match = None
     author = ""
 
-    if manual_input:
-        match = storygraph_client.resolve_book_from_input(manual_input)
+    if picked_id or _is_book_reference(manual_input):
+        match = storygraph_client.resolve_book_from_input(picked_id or manual_input)
+    elif manual_input:
+        results = storygraph_client.search_books(manual_input)
+        if len(results) > 1:
+            return jsonify({"found": False, "results": results})
+        match = results[0] if results else None
     elif existing_details and existing_details.storygraph_book_id:
         match = storygraph_client.resolve_book_from_input(existing_details.storygraph_book_id)
 
-    if not match:
+    if not match and not (picked_id or manual_input):
         book, meta = _get_abs_metadata(abs_id, database_service, container)
         if not book:
             return jsonify({"found": False, "message": "Book not found"}), 404
@@ -327,18 +338,20 @@ def link_storygraph(abs_id):
         if (pages is None or pages == 0) and audio_seconds:
             pages = -1
 
-        # Handle edition switch if needed
+        # Move the reader's status to the chosen edition, from another edition of the same book only:
+        # when a wrong link is corrected, the old book's history stays with the old book.
         existing_details = database_service.get_storygraph_details(abs_id)
-        if existing_details and edition_id and existing_details.storygraph_edition_id != edition_id:
+        if edition_id:
             try:
-                storygraph_client.switch_edition(existing_details.storygraph_edition_id or existing_details.storygraph_book_id, edition_id)
+                if not existing_details:
+                    switch_from = book_id
+                elif str(existing_details.storygraph_book_id) == book_id:
+                    switch_from = existing_details.storygraph_edition_id or book_id
+                else:
+                    switch_from = (storygraph_client.find_shelved_edition(book_id) or {}).get("id")
+                if switch_from and switch_from != edition_id:
+                    storygraph_client.switch_edition(switch_from, edition_id)
             except Exception as exc:
-                logger.warning("Failed to switch StoryGraph edition: %s", exc, exc_info=True)
-        elif not existing_details and edition_id and book_id != edition_id:
-             # If new link and edition is different from parent, try to switch
-             try:
-                storygraph_client.switch_edition(book_id, edition_id)
-             except Exception as exc:
                 logger.warning("Failed to switch StoryGraph edition: %s", exc, exc_info=True)
 
         _, meta = _get_abs_metadata(abs_id, database_service, container)

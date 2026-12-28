@@ -10047,3 +10047,15 @@ msgstr "この位置に移動できたアプリはありませんでした。"
 #: src/web/routes/book_actions.py
 msgid "Could not restore this position. Check the logs."
 msgstr "この位置を復元できませんでした。ログを確認してください。"
+
+#: templates/index.html templates/next/_book_scripts.html
+msgid "Title, author, URL or ID"
+msgstr "タイトル、著者、URL、またはID"
+
+#: templates/index.html templates/next/_book_scripts.html
+msgid "Choose a book"
+msgstr "書籍を選択"
+
+#: templates/index.html templates/next/_book_scripts.html
+msgid "Filter by format, language or publisher"
+msgstr "形式・言語・出版社で絞り込み"

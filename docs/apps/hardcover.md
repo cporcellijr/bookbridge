@@ -33,7 +33,9 @@ How soon progress is posted is under **Settings → Reading & Sync → Posting t
 
 Then **Save integrations**.
 
-**Choosing an edition.** On a book's page, linking Hardcover opens **Select Edition**. Each edition shows its title, language and publisher when Hardcover supplies them, and the most tracked editions come first. Your linked edition stays selected in that order. If it is unavailable, choose an edition before pressing **Link Book**.
+**Finding the book.** The search box at the top of the link window takes a title, an author, a Hardcover URL or a book ID. If several books fit, pick one from the list to see its editions.
+
+**Choosing an edition.** On a book's page, linking Hardcover opens **Select Edition**. Each edition shows its title, language and publisher when Hardcover supplies them, and the most tracked editions come first. Type in the filter to narrow a long list, for example `ebook english`. Your linked edition stays selected in that order. If it is unavailable, choose an edition before pressing **Link Book**.
 
 ??? info "Other options"
     - BookBridge uses the edition on your current Hardcover read or shelf to calculate pages or listening time. If Hardcover has no edition selected, BookBridge uses the edition linked on the book's page in BookBridge.

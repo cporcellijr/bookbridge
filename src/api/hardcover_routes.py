@@ -104,13 +104,30 @@ def _forbidden_book_response():
     return jsonify({"found": False, "error": "Forbidden: you have not claimed this book"}), 403
 
 
+def _search_results(hardcover_client, text: str) -> list[dict]:
+    """Books for typed text, best match first. A bare ID or slug comes before the title matches."""
+    results = hardcover_client.search_books(text)
+    exact = None if " " in text else hardcover_client.resolve_book_from_input(text)
+    if not exact:
+        return results
+    book_id = exact["book_id"]
+    listed = next((book for book in results if book["book_id"] == book_id), None) or {
+        "book_id": book_id,
+        "title": exact.get("title"),
+        "author": hardcover_client.get_book_author(book_id) or "",
+        "slug": exact.get("slug"),
+    }
+    return [listed] + [book for book in results if book["book_id"] != book_id]
+
+
 @hardcover_bp.route("/api/hardcover/resolve", methods=["GET"])
 def api_hardcover_resolve():
     """
     Resolve a Hardcover book and return all editions.
-    Auto-matches using book metadata if no input provided.
+    Auto-matches using book metadata if neither input nor book_id is provided.
+    Typed text that fits several books returns them as "results" to pick from.
 
-    GET /api/hardcover/resolve?abs_id={abs_id}&input={optional_url_or_id}
+    GET /api/hardcover/resolve?abs_id={abs_id}&input={optional_text_url_or_id}&book_id={optional_picked_id}
     """
     database_service, container, error_response = _get_dependencies()
     if error_response:
@@ -118,6 +135,7 @@ def api_hardcover_resolve():
 
     abs_id = request.args.get("abs_id", "").strip()
     manual_input = request.args.get("input", "").strip()
+    picked_id = request.args.get("book_id", "").strip()
 
     if not abs_id:
         return jsonify({"found": False, "message": "Missing abs_id parameter"}), 400
@@ -132,9 +150,13 @@ def api_hardcover_resolve():
     author = None
     existing_details = database_service.get_hardcover_details(abs_id)
 
-    if manual_input:
-        # Manual input provided - resolve directly
-        book_data = hardcover_client.resolve_book_from_input(manual_input)
+    if picked_id or "/books/" in manual_input:
+        book_data = hardcover_client.resolve_book_from_input(picked_id or manual_input)
+    elif manual_input:
+        results = _search_results(hardcover_client, manual_input)
+        if len(results) > 1:
+            return jsonify({"found": False, "results": results})
+        book_data = results[0] if results else None
     else:
         # Check if there's an existing Hardcover link for this ABS book
         if existing_details and existing_details.hardcover_book_id:
@@ -195,7 +217,7 @@ def api_hardcover_resolve():
         return jsonify(
             {
                 "found": False,
-                "message": "Could not find book. Please enter Hardcover URL or ID.",
+                "message": "Could not find book. Please enter a Hardcover URL, book ID, or search text.",
             }
         ), 404
 

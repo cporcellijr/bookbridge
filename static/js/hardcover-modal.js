@@ -8,7 +8,8 @@ var hardcoverModalState = {
     absId: null,
     bookData: null,
     selectedEditionId: null,
-    linkedEditionId: null
+    linkedEditionId: null,
+    generation: 0
 };
 
 function linkHardcover(event) {
@@ -16,8 +17,9 @@ function linkHardcover(event) {
     hardcoverModalState.absId = event.currentTarget.dataset.absId;
     hardcoverModalState.bookData = null;
     hardcoverModalState.selectedEditionId = null;
+    document.getElementById('hc-input').value = '';
     openHardcoverModal();
-    autoResolveBook();
+    resolveHardcoverBook('');
 }
 
 function openHardcoverModal() {
@@ -26,59 +28,47 @@ function openHardcoverModal() {
 }
 
 function closeHardcoverModal() {
+    hardcoverModalState.generation++;
     document.getElementById('hardcover-modal').style.display = 'none';
 }
 
 function showHcState(state) {
-    ['loading', 'found', 'manual', 'error'].forEach(function(s) {
+    ['loading', 'found', 'results', 'error'].forEach(function(s) {
         document.getElementById('hc-' + s).style.display = (s === state) ? 'block' : 'none';
     });
     document.getElementById('hc-link-btn').disabled = (state !== 'found');
 }
 
-async function autoResolveBook() {
+async function resolveHardcoverBook(params) {
+    const generation = ++hardcoverModalState.generation;
+    let message = bbT('Search failed');
     showHcState('loading');
     try {
-        const resp = await fetch('/api/hardcover/resolve?abs_id=' + hardcoverModalState.absId);
+        const resp = await fetch('/api/hardcover/resolve?abs_id=' + encodeURIComponent(hardcoverModalState.absId) + params);
         const data = await resp.json();
-        if (data && data.found) {
+        if (generation !== hardcoverModalState.generation) return;
+        if (data.found) {
             displayBookWithEditions(data);
             return;
         }
-        if (!resp.ok) {
-            document.getElementById('hc-error-msg').textContent = (data && data.message) || bbT('Search failed');
-            showHcState('error');
+        if (data.results) {
+            showTrackerResults('hc', data.results, function(book) {
+                resolveHardcoverBook('&book_id=' + encodeURIComponent(book.book_id));
+            });
+            showHcState('results');
             return;
         }
-        showHcState('manual');
+        message = data.message || bbT('Book not found');
     } catch (err) {
-        showHcState('manual');
+        if (generation !== hardcoverModalState.generation) return;
     }
+    document.getElementById('hc-error-msg').textContent = message;
+    showHcState('error');
 }
 
-function showManualInput() {
-    showHcState('manual');
-    document.getElementById('hc-input').value = '';
-    document.getElementById('hc-input').focus();
-}
-
-async function resolveManualInput() {
-    const input = document.getElementById('hc-input').value.trim();
-    if (!input) return;
-    showHcState('loading');
-    try {
-        const resp = await fetch('/api/hardcover/resolve?abs_id=' + hardcoverModalState.absId + '&input=' + encodeURIComponent(input));
-        const data = await resp.json();
-        if (data && data.found) {
-            displayBookWithEditions(data);
-            return;
-        }
-        document.getElementById('hc-error-msg').textContent = (data && data.message) || bbT('Book not found');
-        showHcState('error');
-    } catch (err) {
-        document.getElementById('hc-error-msg').textContent = bbT('Search failed');
-        showHcState('error');
-    }
+async function searchHardcoverBooks() {
+    const text = document.getElementById('hc-input').value.trim();
+    if (text) await resolveHardcoverBook('&input=' + encodeURIComponent(text));
 }
 
 function getFormatIcon(format) {
@@ -243,6 +233,7 @@ function displayBookWithEditions(data) {
     noneDiv.appendChild(noneMain);
     container.appendChild(noneDiv);
 
+    resetTrackerFilter('hc', hasEditions ? data.editions.length : 0);
     showHcState('found');
     document.getElementById('hc-link-btn').disabled =
         linkedId !== null && hardcoverModalState.selectedEditionId === null;
