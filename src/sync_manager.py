@@ -82,6 +82,7 @@ from src.services.audio_source_adapters import ABSAudioSourceAdapter, BookLoreAu
 from src.services.library_service import EbookInputError, LibraryService
 from src.services.map_quality import find_slips
 from src.services import position_history
+from src.services.bookorbit_shared_links import adopt_shared_bookorbit_links
 from src.services.transcription_preflight import record_preflight
 from src.services.readalong_delivery import is_generated_readalong_epub
 from src.services.migration_service import MigrationService
@@ -6281,6 +6282,13 @@ class SyncManager:
             active_books = self.database_service.get_books_by_status('active')
 
         active_books = self._filter_books_for_current_user(active_books, bulk_states_per_client)
+
+        orbit_client = getattr(self.sync_clients.get('BookOrbit'), 'client', None)
+        if orbit_client is not None and get_current_user_id() is not None:
+            try:
+                adopt_shared_bookorbit_links(self.database_service, orbit_client, get_current_user_id(), active_books)
+            except Exception:
+                logger.warning("BookOrbit shared-link check failed", exc_info=True)
 
         blocked_recovery_ids = set()
         for candidate in self._ebook_input_recovery_candidates():

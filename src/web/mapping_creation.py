@@ -30,7 +30,7 @@ def _set_bookorbit_link_for_current_user(book, audio_source) -> None:
                 user_id,
                 book.abs_id,
                 ebook_id=book.ebook_source_id if book.ebook_source == "BookOrbit" else None,
-                audio_id=book.audio_provider_book_id if audio_source == "BookOrbit" else None,
+                audio_id=(book.audio_provider_book_id or book.audio_source_id) if audio_source == "BookOrbit" else None,
                 title=book.abs_title,
             )
         except Exception as link_err:

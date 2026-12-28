@@ -561,6 +561,7 @@ def suggestions_redesign_ebook_only_create() -> Any:
         and not database.is_user_linked(user_id, existing.abs_id)
     ):
         database.link_user_book(user_id, existing.abs_id)
+        web._set_bookorbit_link_for_current_user(existing, existing.audio_source)
         return jsonify({"ok": True, "claimed": True, "ebook_key": ebook_key, "abs_id": existing.abs_id})
     if existing or database.get_book(target_id) or (document and document.linked_abs_id):
         return _api_error("already_mapped", 409)
@@ -585,4 +586,5 @@ def suggestions_redesign_ebook_only_create() -> Any:
     if message or not saved:
         return _api_error("mapping_failed", status or 409)
     web._claim_book_for_user_id(user_id, saved.abs_id)
+    web._set_bookorbit_link_for_current_user(saved, saved.audio_source)
     return jsonify({"ok": True, "ebook_key": ebook_key, "abs_id": saved.abs_id})
