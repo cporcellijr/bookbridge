@@ -54,12 +54,15 @@ class TrackerDetailsMixin:
             existing = session.query(HardcoverDetails).filter(HardcoverDetails.abs_id == details.abs_id).first()
 
             if existing:
+                # An empty field keeps its saved value only while the link still names the same book.
+                same_book = details.hardcover_book_id is None or (
+                    str(details.hardcover_book_id) == str(existing.hardcover_book_id))
                 # Update existing details
                 for attr in ['hardcover_book_id', 'hardcover_slug', 'hardcover_edition_id', 'hardcover_pages',
                            'hardcover_audio_seconds', 'isbn', 'asin', 'matched_by']:
                     if hasattr(details, attr):
                         new_value = getattr(details, attr)
-                        if new_value is None and getattr(existing, attr) is not None:
+                        if new_value is None and same_book and getattr(existing, attr) is not None:
                             continue
                         setattr(existing, attr, new_value)
                 session.flush()
@@ -91,6 +94,16 @@ class TrackerDetailsMixin:
                 session.expunge(detail)
             return details
 
+    def is_readers_only_link(self, tracker: str, tracker_book_id: str, abs_id: str, user_id: Optional[int]) -> bool:
+        """Whether abs_id is this reader's book and none of their other books is linked to tracker_book_id."""
+        if tracker == "hardcover":
+            links = {d.abs_id: d.hardcover_book_id for d in self.get_all_hardcover_details()}
+        else:
+            links = {d.abs_id: d.storygraph_edition_id or d.storygraph_book_id for d in self.get_all_storygraph_details()}
+        readers_books = self.get_linked_abs_ids(user_id)
+        return abs_id in readers_books and not any(
+            other != abs_id and str(links.get(other)) == str(tracker_book_id) for other in readers_books)
+
     def get_storygraph_details(self, abs_id: str) -> Optional[StorygraphDetails]:
         """Get StoryGraph details for a book."""
         with self.get_session() as session:
@@ -106,6 +119,9 @@ class TrackerDetailsMixin:
             existing = session.query(StorygraphDetails).filter(StorygraphDetails.abs_id == details.abs_id).first()
 
             if existing:
+                # An empty field keeps its saved value only while the link still names the same book.
+                same_book = details.storygraph_book_id is None or (
+                    str(details.storygraph_book_id) == str(existing.storygraph_book_id))
                 for attr in [
                     'storygraph_book_id',
                     'storygraph_url',
@@ -120,7 +136,7 @@ class TrackerDetailsMixin:
                 ]:
                     if hasattr(details, attr):
                         new_value = getattr(details, attr)
-                        if new_value is None and getattr(existing, attr) is not None:
+                        if new_value is None and same_book and getattr(existing, attr) is not None:
                             continue
                         setattr(existing, attr, new_value)
                 session.flush()

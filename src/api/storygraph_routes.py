@@ -299,6 +299,26 @@ def api_storygraph_editions():
     return jsonify(result)
 
 
+def _replace_wrong_book(database_service, storygraph_client, abs_id: str, old_details, book_id: str,
+                        edition_id: str = "") -> None:
+    """When a link now names another book, move the reader's status and history to it and drop the wrong one."""
+    old_id = (old_details.storygraph_edition_id or old_details.storygraph_book_id) if old_details else None
+    new_id = edition_id or book_id
+    user_id = getattr(getattr(g, "current_user", None), "id", None)
+    if not old_id or str(old_details.storygraph_book_id) == book_id or old_id == new_id:
+        return
+    if not database_service.is_readers_only_link("storygraph", old_id, abs_id, user_id):
+        logger.info("StoryGraph: keeping %s on the lists; it isn't only linked to this reader's %s", old_id, abs_id)
+        return
+    try:
+        if storygraph_client.replace_book(old_id, new_id):
+            logger.info("StoryGraph: link corrected, %s replaced by %s", old_id, new_id)
+        else:
+            logger.warning("StoryGraph: could not replace %s by %s; the old book stays on the lists", old_id, new_id)
+    except Exception as exc:
+        logger.warning("Failed to replace StoryGraph book %s: %s", old_id, exc, exc_info=True)
+
+
 @storygraph_bp.route("/link-storygraph/<abs_id>", methods=["POST"])
 def link_storygraph(abs_id):
     database_service, container, error_response = _get_dependencies()
@@ -340,7 +360,8 @@ def link_storygraph(abs_id):
 
         # Handle edition switch if needed
         existing_details = database_service.get_storygraph_details(abs_id)
-        if existing_details and edition_id and existing_details.storygraph_edition_id != edition_id:
+        if (existing_details and edition_id and str(existing_details.storygraph_book_id) == book_id
+                and existing_details.storygraph_edition_id != edition_id):
             try:
                 storygraph_client.switch_edition(existing_details.storygraph_edition_id or existing_details.storygraph_book_id, edition_id)
             except Exception as exc:
@@ -367,6 +388,7 @@ def link_storygraph(abs_id):
 
         try:
             database_service.save_storygraph_details(details)
+            _replace_wrong_book(database_service, storygraph_client, abs_id, existing_details, book_id, edition_id)
             try:
                 # To Read only for a book that isn't on your lists yet; a book you've read or are
                 # reading keeps its status.
@@ -399,7 +421,9 @@ def link_storygraph(abs_id):
     )
 
     try:
+        old_details = database_service.get_storygraph_details(abs_id)
         database_service.save_storygraph_details(details)
+        _replace_wrong_book(database_service, storygraph_client, abs_id, old_details, str(resolved["book_id"]))
         try:
             storygraph_client.add_to_read_if_untracked(str(resolved["book_id"]))
         except Exception as exc:

@@ -297,18 +297,17 @@ class StorygraphSyncClient(SyncClient):
             return SyncResult(None, False)
 
     def _resolve_book_id(self, book: Book) -> Optional[str]:
-        cached = self._book_id_cache.get(book.abs_id)
-        if cached:
-            return cached
-
+        # The saved link comes first: it changes when a reader corrects it.
         if self.database_service:
             details = self.database_service.get_storygraph_details(book.abs_id)
             if details:
                 book_id = details.storygraph_edition_id or details.storygraph_book_id
                 if book_id:
-                    book_id = str(book_id)
-                    self._book_id_cache[book.abs_id] = book_id
-                    return book_id
+                    return str(book_id)
+
+        cached = self._book_id_cache.get(book.abs_id)
+        if cached:
+            return cached
 
         if self.database_service and miss_active(self.database_service, "storygraph", book):
             return None

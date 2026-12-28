@@ -120,6 +120,25 @@ def _search_results(hardcover_client, text: str) -> list[dict]:
     return [listed] + [book for book in results if book["book_id"] != book_id]
 
 
+def _replace_wrong_book(database_service, hardcover_client, abs_id: str, old_details, book_id, edition_id) -> None:
+    """When a link now names another book, move the reader's shelf entry to it and drop the wrong one."""
+    old_id = old_details.hardcover_book_id if old_details else None
+    user_id = getattr(getattr(g, "current_user", None), "id", None)
+    if not old_id or str(old_id) == str(book_id):
+        return
+    if not database_service.is_readers_only_link("hardcover", old_id, abs_id, user_id):
+        logger.info("Hardcover: keeping book %s on the shelf; it isn't only linked to this reader's %s", old_id, abs_id)
+        return
+    try:
+        if hardcover_client.replace_user_book(old_id, book_id, edition_id):
+            logger.info("Hardcover: link corrected, book %s replaced by %s", old_id, book_id)
+        else:
+            logger.warning("⚠️ Hardcover: could not replace book %s by %s; the old one stays on the shelf",
+                           old_id, book_id)
+    except Exception as e:
+        logger.warning(f"⚠️ Failed to replace Hardcover book {old_id}: {e}", exc_info=True)
+
+
 @hardcover_bp.route("/api/hardcover/resolve", methods=["GET"])
 def api_hardcover_resolve():
     """
@@ -291,11 +310,14 @@ def link_hardcover(abs_id):
                 matched_by="manual",
             )
 
+            old_details = database_service.get_hardcover_details(abs_id)
             database_service.save_hardcover_details(hardcover_details)
 
             # Preserve the reader's existing shelf status.
             try:
-                _hardcover_client(container).get_or_add_user_book(
+                hardcover_client = _hardcover_client(container)
+                _replace_wrong_book(database_service, hardcover_client, abs_id, old_details, book_id, edition_id)
+                hardcover_client.get_or_add_user_book(
                     int(book_id), int(edition_id) if edition_id else None
                 )
             except Exception as e:
@@ -328,10 +350,13 @@ def link_hardcover(abs_id):
             matched_by="manual",
         )
 
+        old_details = database_service.get_hardcover_details(abs_id)
         database_service.save_hardcover_details(hardcover_details)
 
         # Preserve the reader's existing shelf status.
         try:
+            _replace_wrong_book(database_service, hardcover_client, abs_id, old_details,
+                                book_data["book_id"], book_data.get("edition_id"))
             hardcover_client.get_or_add_user_book(
                 book_data["book_id"], book_data.get("edition_id")
             )

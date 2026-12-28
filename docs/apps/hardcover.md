@@ -37,6 +37,8 @@ Then **Save integrations**.
 
 **Choosing an edition.** On a book's page, linking Hardcover opens **Select Edition**. Each edition shows its title, language and publisher when Hardcover supplies them, and the most tracked editions come first. Type in the filter to narrow a long list, for example `ebook english`. Your linked edition stays selected in that order. If it is unavailable, choose an edition before pressing **Link Book**.
 
+**Correcting a wrong link.** Link the book to the right one, and BookBridge moves your shelf entry there: status, read dates, rating, notes and review. It then removes the wrong book from your Hardcover shelf. If the right book is already on your shelf, its own entry stays as it is and only the wrong book is removed. The wrong book stays if another of your BookBridge books is linked to it, or if Hardcover did not accept the copy; the log says which. The reading position follows the next time you read.
+
 ??? info "Other options"
     - BookBridge uses the edition on your current Hardcover read or shelf to calculate pages or listening time. If Hardcover has no edition selected, BookBridge uses the edition linked on the book's page in BookBridge.
     - **Grimmory shelves to Hardcover lists** (My Integrations, with defaults on the Settings card) adds each matched

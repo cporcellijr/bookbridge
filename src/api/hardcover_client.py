@@ -12,6 +12,7 @@ Key features:
 """
 
 import os
+import json
 import logging
 import hashlib
 import math
@@ -20,6 +21,7 @@ import threading
 import time
 from typing import Any, Optional, Dict, List
 from datetime import date
+from itertools import zip_longest
 
 import requests
 
@@ -390,6 +392,80 @@ class HardcoverClient:
             if not user_book or not user_book.get("id"):
                 return None
         return user_book
+
+    def replace_user_book(self, from_book_id: Any, to_book_id: Any, to_edition_id: Any = None) -> bool:
+        """Correct a link: copy the shelf entry and its reads to the right book, then delete the wrong entry.
+
+        A right book that is already on the shelf keeps its own entry. Returns False, with the wrong entry left
+        in place, when anything couldn't be read or copied.
+        """
+        user_id = self.get_user_id()
+        if not user_id:
+            return False
+        result = self.query(
+            """
+            query GetBooksToSwap($book_ids: [Int!]!, $user_id: Int!) {
+                user_books(where: {book_id: {_in: $book_ids}, user_id: {_eq: $user_id}}) {
+                    id book_id status_id privacy_setting_id date_added rating private_notes
+                    has_review review_slate review_has_spoilers reviewed_at
+                    user_book_reads(order_by: {id: asc}) { started_at finished_at }
+                }
+            }
+            """,
+            {"book_ids": [int(from_book_id), int(to_book_id)], "user_id": int(user_id)},
+        )
+        if not result or not isinstance(result.get("user_books"), list):
+            return False
+        shelf = {row["book_id"]: row for row in result["user_books"]}
+        wrong = shelf.get(int(from_book_id))
+        if not wrong:
+            return True
+        if int(to_book_id) not in shelf and not self._copy_user_book(wrong, int(to_book_id), to_edition_id):
+            return False
+        deleted = self.query(
+            "mutation DeleteUserBook($id: Int!) { delete_user_book(id: $id) { id } }", {"id": wrong["id"]}
+        )
+        return bool(((deleted or {}).get("delete_user_book") or {}).get("id"))
+
+    def _copy_user_book(self, source: Dict, book_id: int, edition_id: Any = None) -> bool:
+        """Create a shelf entry for book_id with the status, dates, rating, notes and review of another entry."""
+        fields = ["status_id", "privacy_setting_id", "date_added", "rating", "private_notes"]
+        if source.get("has_review"):
+            fields += ["review_slate", "review_has_spoilers", "reviewed_at"]
+        entry = {field: source[field] for field in fields if source.get(field) is not None}
+        entry["book_id"] = book_id
+        if edition_id:
+            entry["edition_id"] = int(edition_id)
+        result = self.query(
+            """
+            mutation CopyUserBook($object: UserBookCreateInput!) {
+                insert_user_book(object: $object) { error user_book { id user_book_reads(order_by: {id: asc}) { id } } }
+            }
+            """,
+            {"object": entry},
+        )
+        created = (result or {}).get("insert_user_book") or {}
+        user_book = created.get("user_book")
+        if created.get("error") or not user_book:
+            logger.error("❌ Hardcover could not copy a shelf entry: %s", created.get("error"))
+            return False
+
+        # Hardcover starts a read dated today for most statuses: give it the real dates and add the others.
+        changes = []
+        for read, started in zip_longest(source.get("user_book_reads") or [], user_book.get("user_book_reads") or []):
+            if read is None:
+                changes.append(f"delete_user_book_read(id: {int(started['id'])}) {{ error }}")
+                continue
+            dates = ", ".join(f"{key}: {json.dumps(read.get(key))}" for key in ("started_at", "finished_at"))
+            if started:
+                changes.append(f"update_user_book_read(id: {int(started['id'])}, object: {{{dates}}}) {{ error }}")
+            else:
+                changes.append(
+                    f"insert_user_book_read(user_book_id: {int(user_book['id'])}, user_book_read: {{{dates}}}) {{ error }}")
+        if not changes:
+            return True
+        result = self.query("mutation CopyReads { " + " ".join(f"r{i}: {c}" for i, c in enumerate(changes)) + " }")
+        return bool(result) and all(answer and not answer.get("error") for answer in result.values())
 
     def _extract_authors_from_cached(self, cached_contributors) -> list[str]:
         """

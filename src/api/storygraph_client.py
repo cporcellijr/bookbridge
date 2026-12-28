@@ -1,3 +1,4 @@
+import calendar
 import logging
 import os
 import re
@@ -90,6 +91,8 @@ logger = logging.getLogger(__name__)
 
 # Editions pages searched for the one on your lists before automatch falls back to its own pick.
 SHELVED_EDITION_MAX_PAGES = 5
+# How StoryGraph shows a read without a date.
+UNDATED_READ = "No date"
 # Below this a page count is usually a placeholder or an audio CD's disc count (#645); progress
 # posted in pages would round to 0 or 100%.
 MIN_PAGE_COUNT = 50
@@ -628,6 +631,136 @@ class StorygraphClient:
         )
 
         return bool(resp and resp.status_code in (200, 204, 302, 303))
+
+    def replace_book(self, from_book_id: str, to_book_id: str) -> bool:
+        """Correct a link: move status, progress and read dates to the right book, then remove the wrong one.
+
+        StoryGraph's own switch only works between editions of one book. For two different books it answers
+        with success and moves nothing, so they are copied here. A right book that is already on your lists
+        keeps its own history. Returns False, with the wrong book left in place, when anything couldn't be
+        read or copied.
+        """
+        from_ok, status = self.get_reading_status(from_book_id)
+        if not from_ok or not status:
+            return from_ok
+        same_book = self._is_edition_of(from_book_id, to_book_id)
+        if same_book is None:
+            return False
+        if same_book:
+            return self.switch_edition(from_book_id, to_book_id)
+        to_ok, to_status = self.get_reading_status(to_book_id)
+        if not to_ok or not (to_status or self._copy_book(from_book_id, to_book_id, status)):
+            return False
+        return self.remove_book(from_book_id)
+
+    def remove_book(self, book_id: str) -> bool:
+        """Take a book off your lists, reads and tags included."""
+        return (self._post_from_page(f"/books/{book_id}", f"/remove-book/{book_id}?remove_tags=true")
+                and self.get_reading_status(book_id) == (True, None))
+
+    def get_reads(self, book_id: str) -> Optional[list[dict]]:
+        """Every read of a book as {"id", "dates"}, oldest first; None when they can't be read.
+
+        "dates" is StoryGraph's own text: "1 February 2020 to 10 February 2020", "9 March 2021" or "No date".
+        """
+        page = self._request(f"/read_instances/new?book_id={book_id}", allow_redirects=False)
+        if not page or page.status_code != 200 or self._is_sign_in_redirect(page):
+            return None
+        soup = BeautifulSoup(page.text, "html.parser")
+        if not soup.select_one("form#new_read_instance"):
+            return None
+        reads = []
+        for marker in soup.select('#reading-summary div[id^="edit_"]'):
+            dates = marker.parent.select_one(".font-semibold")
+            if not dates:
+                return None
+            reads.append({"id": marker["id"].removeprefix("edit_"), "dates": dates.get_text(" ", strip=True)})
+        return reads[::-1]
+
+    def _is_edition_of(self, book_id: str, other_id: str) -> Optional[bool]:
+        """Whether two StoryGraph books are editions of the same book; None when that can't be read."""
+        for page in range(1, SHELVED_EDITION_MAX_PAGES + 1):
+            result = self.get_book_editions_page(book_id, page)
+            if result is None:
+                return None
+            if any(edition["id"] == other_id for edition in result["editions"]):
+                return True
+            if not result["has_more"]:
+                break
+        return False
+
+    def _copy_book(self, from_book_id: str, to_book_id: str, status_id: int) -> bool:
+        """Give a book that isn't on your lists the status, progress and reads of another one."""
+        source = self.get_user_book(from_book_id)
+        reads = self.get_reads(from_book_id)
+        if not source or reads is None:
+            return False
+        percent = source.get("last_reached_percent") if status_id in (2, 4, 5) else 0
+        if percent:
+            # Reporting progress marks a book as currently reading, so any other status is set after it.
+            self.update_status(to_book_id, 2)
+            self.update_progress(to_book_id, percent / 100)
+        if not (percent and status_id == 2) and not self.update_status(to_book_id, status_id):
+            return False
+
+        dated = [read["dates"] for read in reads if read["dates"] != UNDATED_READ]
+        for dates in dated:
+            fields = self._read_date_fields(dates)
+            if not fields or not self._post_from_page(
+                f"/read_instances/new?book_id={to_book_id}", "/read_instances", {**fields, "book_id": to_book_id}
+            ):
+                return False
+        copied = self.get_reads(to_book_id) or []
+        if dated and len(dated) == len(reads):
+            # Marking a book as read adds a read without a date.
+            for read in [read for read in copied if read["dates"] == UNDATED_READ]:
+                self._post_from_page(
+                    f"/read_instances/new?book_id={to_book_id}",
+                    f"/remove-reread?book_id={to_book_id}&read_instance_id={read['id']}", {"_method": "delete"})
+            copied = self.get_reads(to_book_id) or []
+
+        return (sorted(read["dates"] for read in copied) == sorted(read["dates"] for read in reads)
+                and self.get_reading_status(to_book_id) == (True, status_id))
+
+    @staticmethod
+    def _read_date_fields(dates: str) -> Optional[dict]:
+        """The "add a read" form fields for a read's dates as StoryGraph shows them."""
+        start, _, end = dates.rpartition(" to ")
+        fields = {}
+        for prefix, text in (("start_", start), ("", end)):
+            match = re.fullmatch(r"(?:(?:(\d{1,2}) )?([A-Z][a-z]+) )?(\d{4})", text)
+            if text and (not match or (match[2] and match[2] not in calendar.month_name)):
+                return None
+            day, month, year = match.groups() if match else (None, None, None)
+            fields[f"new_read_instance[{prefix}day]"] = day or ""
+            fields[f"new_read_instance[{prefix}month]"] = str(list(calendar.month_name).index(month)) if month else ""
+            fields[f"new_read_instance[{prefix}year]"] = year or ""
+        return fields
+
+    def _post_from_page(self, page_path: str, path: str, fields: Optional[dict] = None) -> bool:
+        """Open a page for its form token, then post to `path` the way that page does."""
+        page = self._request(page_path, allow_redirects=False)
+        if not page or page.status_code != 200 or self._is_sign_in_redirect(page):
+            return False
+        csrf = self._extract_csrf(page.text)
+        if not csrf:
+            logger.warning("StoryGraph: could not extract CSRF token for %s", path.partition("?")[0])
+            return False
+        resp = self._request(
+            path,
+            method="POST",
+            data={"authenticity_token": csrf, **(fields or {})},
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Accept": "text/javascript, text/html",
+                "X-CSRF-Token": csrf,
+                "X-Requested-With": "XMLHttpRequest",
+                "Referer": f"{self.base_url}{page_path}",
+            },
+            allow_redirects=False,
+            fresh_cookies=self._rotated_cookies(page),
+        )
+        return bool(resp and resp.status_code in (200, 204, 302, 303) and not self._is_sign_in_redirect(resp))
 
     def _extract_book_id_from_input(self, input_str: str) -> str:
         value = (input_str or "").strip()

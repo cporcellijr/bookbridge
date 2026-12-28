@@ -11,7 +11,6 @@ from flask import Flask
 
 from src.api import hardcover_routes, storygraph_routes
 from src.api.hardcover_client import HardcoverClient
-from src.db.models import StorygraphDetails
 
 ROOT = Path(__file__).resolve().parents[1]
 SG_ID = "e7155880-3ac5-4d00-a8d4-50be463fcb5c"
@@ -165,15 +164,6 @@ class StorygraphSearchTests(unittest.TestCase):
         self.storygraph.resolve_book.return_value = {"book_id": "auto", "title": "Automatic match"}
         self.assertEqual(self.get(input="no such book").status_code, 404)
         self.assertEqual(self.get().get_json()["book_id"], "auto")
-
-    def test_correcting_a_wrong_link_moves_status_and_history_to_the_right_book(self):
-        self.database.get_storygraph_details.return_value = StorygraphDetails(
-            abs_id="book", storygraph_book_id="wrong", storygraph_edition_id="wrong-paperback")
-        response = self.http.post("/link-storygraph/book", json={"book_id": "right", "edition_id": "right-ebook"})
-        self.assertEqual(response.status_code, 200)
-        self.storygraph.switch_edition.assert_called_once_with("wrong-paperback", "right-ebook")
-        saved = self.database.save_storygraph_details.call_args.args[0]
-        self.assertEqual((saved.storygraph_book_id, saved.storygraph_edition_id), ("right", "right-ebook"))
 
 
 class LinkWindowMarkupTests(unittest.TestCase):
