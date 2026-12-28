@@ -4,6 +4,27 @@ Measured 2026-11-13 in the isolated `experiment/test-suite-profiling` worktree,
 initially based on `69c86cbc`. The approved implementation was then updated to
 local dev `6dce3694` before verification and merge.
 
+## Dec 28, 2026: pytest scratch directory placement
+
+On baseline `d753b10e`, Windows Temp contained about 1.42 million directories.
+Across two samples of 10, median directory creation took 143-145 ms at its
+root and 0.14-0.18 ms one level down. Pytest's Python `tempfile` scratch is now
+redirected to a unique owned run folder under a dedicated nested parent; xdist
+workers use child folders. The controller lock remains at the same real OS temp
+path and is acquired before redirection. SQLite behavior and durability are
+unchanged.
+
+A serial run of `pytest --randomly-seed=722
+tests/test_suggestions_search_tab.py tests/test_kindle_sync_client.py
+tests/test_cross_user_mapping_guard.py` passed 101 tests and 33 subtests in
+41.07 s before and 25.46 s after. This is a focused serial comparison, not a
+full-suite timing claim. Cleanup targets only the current controller-owned folder.
+Open SQLite handles can leave files behind, and older folders are not swept.
+
+The four-worker run with seed 722 and `--durations=20` passed 10,812 tests
+with 16 skipped in 280.33 seconds (pytest time). Its scratch tree was removed.
+The seven longest calls exercised real database migrations.
+
 ## Measured full runs
 
 | Run | Elapsed, including process startup | Result |

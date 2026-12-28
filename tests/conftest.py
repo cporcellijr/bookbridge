@@ -1,3 +1,4 @@
+import gc
 import os
 import shutil
 import sys
@@ -15,17 +16,46 @@ if str(TESTS) not in sys.path:
     sys.path.insert(0, str(TESTS))
 
 from src.db.database_service import DatabaseService
-from suite_lock import SuiteLock, SuiteLockBusy
+from suite_lock import SYSTEM_TEMP_DIR, SuiteLock, SuiteLockBusy
 
-TEST_SUITE_LOCK_PATH = Path(tempfile.gettempdir()) / "bookbridge-pytest-controller.lock"
+TEST_SUITE_LOCK_PATH = SYSTEM_TEMP_DIR / "bookbridge-pytest-controller.lock"
+TEST_TEMP_PARENT = SYSTEM_TEMP_DIR / "bookbridge-pytest-tmp"
+_WORKER_TEMP_ROOT_KEY = "bookbridge_test_temp_root"
+
+
+def _create_temp_dir(parent: Path, prefix: str) -> Path:
+    """Create an isolated pytest scratch directory below a low-cardinality parent."""
+    parent.mkdir(parents=True, exist_ok=True)
+    return Path(tempfile.mkdtemp(prefix=prefix, dir=parent))
+
+
+def _restore_tempdir(previous: str | None, owned_root: Path | None = None) -> None:
+    """Restore tempfile state and remove only a root created by this controller."""
+    tempfile.tempdir = previous
+    if owned_root is not None:
+        if os.name == "nt":
+            # Release unreachable SQLite pools before removing their scratch files.
+            gc.collect()
+        shutil.rmtree(owned_root, ignore_errors=True)
 
 
 def pytest_sessionstart(session: pytest.Session) -> None:
     """Prevent two pytest controllers from running the suite at once."""
     config = session.config
     if hasattr(config, "workerinput"):
+        # xdist workers receive the controller-owned root through workerinput. Fake
+        # worker configs in lock tests have no root and preserve their no-op behavior.
+        root = config.workerinput.get(_WORKER_TEMP_ROOT_KEY)
+        if root is not None:
+            previous = tempfile.tempdir
+            worker_dir = _create_temp_dir(
+                Path(root), f"w_{config.workerinput.get('workerid', 'xdist')}_"
+            )
+            tempfile.tempdir = str(worker_dir)
+            config.add_cleanup(lambda: _restore_tempdir(previous))
         return
 
+    # Lock acquisition must use the stable real OS temp path, before redirection.
     lock = SuiteLock(TEST_SUITE_LOCK_PATH)
     config.add_cleanup(lock.close)
     try:
@@ -35,6 +65,20 @@ def pytest_sessionstart(session: pytest.Session) -> None:
             "Another BookBridge pytest controller is already running "
             f"(lock: {exc}). Wait for it to finish before retrying."
         ) from exc
+
+    previous = tempfile.tempdir
+    owned_root = _create_temp_dir(TEST_TEMP_PARENT, "controller_")
+    config._bookbridge_temp_root = owned_root
+    config.add_cleanup(lambda: _restore_tempdir(previous, owned_root))
+    tempfile.tempdir = str(owned_root)
+
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_configure_node(node) -> None:
+    """Give xdist workers the controller-owned root without changing their env."""
+    root = getattr(node.config, "_bookbridge_temp_root", None)
+    if root is not None:
+        node.workerinput[_WORKER_TEMP_ROOT_KEY] = str(root)
 
 # Env keys the per-module restore must NOT rewind (see restore_environ_after_module).
 _ENVIRON_CARRY_OVER = ("DATA_DIR",)
