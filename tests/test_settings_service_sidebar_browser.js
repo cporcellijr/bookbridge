@@ -18,8 +18,8 @@ if (process.platform === 'linux' && process.env.CI) {
 const browser = spawn(chrome, chromeArgs, { stdio: ['ignore', 'ignore', 'inherit'] });
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-async function until(fn) {
-    for (let i = 0; i < 100; i++) {
+async function until(fn, seconds = 10) {
+    for (let i = 0; i < seconds * 10; i++) {
         if (browser.exitCode !== null || browser.signalCode !== null) {
             throw new Error(`Chrome exited: code=${browser.exitCode}, signal=${browser.signalCode}`);
         }
@@ -33,7 +33,7 @@ async function main() {
     const port = await until(() => {
         const file = path.join(profile, 'DevToolsActivePort');
         return fs.existsSync(file) && fs.readFileSync(file, 'utf8').split('\n')[0].trim();
-    });
+    }, 30);  // Chrome starts slowly while the other test workers are busy
     const targets = await (await fetch('http://127.0.0.1:' + port + '/json/list')).json();
     const ws = new WebSocket(targets.find(target => target.type === 'page').webSocketDebuggerUrl);
     await new Promise((resolve, reject) => {
