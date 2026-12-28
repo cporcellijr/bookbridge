@@ -647,6 +647,36 @@ class SyncManager:
                 failed[client_name] = SyncResult(None, False)
         return failed
 
+    def _follow_when_linked_behind(
+        self, book: Book, config: dict, prev_states_by_client: dict, abs_id: str, title_snip: str,
+    ) -> None:
+        """Make a newly linked BookOrbit follow when its old position is behind the book's.
+
+        BookOrbit reports 0% for an unstarted book, so a position it already has on its first
+        sync dates from before the link. Measured against no saved state it looks like
+        movement, and as the only mover it would pull every other app back (#725).
+        """
+        known = [name for name, state in config.items()
+                 if name.lower() in prev_states_by_client and not state.follower_only
+                 and self.sync_clients[name].can_be_leader() and state.current.get('pct') is not None]
+        for name in ('BookOrbit', 'BookOrbitAudio'):
+            state = config.get(name)
+            if not known or state is None or name.lower() in prev_states_by_client or not state.current.get('pct'):
+                continue
+            positions = self._normalize_for_cross_format_comparison(book, config) or {}
+            if positions.get(name) is None or not any(positions.get(peer) is not None for peer in known):
+                positions = {peer: config[peer].current['pct'] for peer in (name, *known)}
+            furthest = max((peer for peer in known if positions.get(peer) is not None), key=positions.get)
+            if positions[name] >= positions[furthest]:
+                continue
+            state.follower_only = True
+            get_persistent_condition_logger().warn(
+                logger, f"linked-behind:{get_current_user_id()}:{abs_id}:{name}",
+                "🔗 '%s' '%s' '%s' was linked with an older position (%.2f%%) behind '%s' (%.2f%%); it follows until its first sync",
+                abs_id, title_snip, name, state.current['pct'] * 100, furthest, config[furthest].current['pct'] * 100,
+                level=logging.INFO,
+            )
+
     def _should_initialize_followers(self, config: dict, abs_id: str, title_snip: str) -> bool:
         """True when a follower_only client should be filled now.
 
@@ -6420,6 +6450,8 @@ class SyncManager:
                 held_clients = self._hold_unrestored_clients(abs_id, config, restore_holds.get(abs_id))
                 if not config:
                     continue
+
+                self._follow_when_linked_behind(book, config, prev_states_by_client, abs_id, title_snip)
 
                 # A follower_only state (a service with no record of this book) carries a
                 # placeholder position: it receives writes but takes no part in change

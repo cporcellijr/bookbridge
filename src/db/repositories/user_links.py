@@ -1,7 +1,10 @@
 from typing import List, Optional
+from sqlalchemy import func
+from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Session
 from ..models import (
     Book,
+    State,
     User,
     UserBook,
     UserBookFusionLink,
@@ -258,6 +261,11 @@ class UserLinksMixin:
                 UserBookOrbitLink.user_id == user_id,
                 UserBookOrbitLink.abs_id == abs_id,
             ).first()
+            if e_id and (existing is None or existing.ebook_id != e_id):
+                # The saved position belongs to the previous ebook; compared with the new one it reads as a rewind.
+                session.query(State).filter_by(
+                    user_id=user_id, abs_id=abs_id, client_name="bookorbit",
+                ).delete(synchronize_session=False)
             if existing is None:
                 existing = UserBookOrbitLink(
                     user_id=user_id,
@@ -282,6 +290,26 @@ class UserLinksMixin:
             if a_id and session.query(UserBook).filter_by(user_id=user_id, abs_id=abs_id).first():
                 self._clear_audio_autolink_removal_in_session(session, user_id, "BookOrbit", a_id)
             return self._serialize_bookorbit_link(existing)
+
+    def fill_user_bookorbit_link(
+        self, user_id: int, abs_id: str, ebook_id: str = None, audio_id: str = None, title: str = None,
+    ) -> None:
+        """Add the missing halves of a reader's BookOrbit link in one statement.
+
+        Unlike ``set_user_bookorbit_link`` it never replaces an id, not even one saved a
+        moment ago, and it is not a reader's choice, so audio removal markers stay.
+        """
+        now = utcnow()
+        with self.get_session() as session:
+            stmt = insert(UserBookOrbitLink).values(
+                user_id=user_id, abs_id=abs_id, title=title, created_at=now, updated_at=now,
+                ebook_id=str(ebook_id) if ebook_id else None, audio_id=str(audio_id) if audio_id else None,
+            )
+            session.execute(stmt.on_conflict_do_update(
+                index_elements=["user_id", "abs_id"],
+                set_={**{field: func.coalesce(func.nullif(getattr(UserBookOrbitLink, field), ""), stmt.excluded[field])
+                         for field in ("ebook_id", "audio_id", "title")}, "updated_at": now},
+            ))
 
     def delete_user_bookorbit_link(self, user_id: int, abs_id: str) -> bool:
         """Delete a user's BookOrbit link for one BookBridge book."""

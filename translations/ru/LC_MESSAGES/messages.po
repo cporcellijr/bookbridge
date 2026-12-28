@@ -3946,7 +3946,7 @@ msgstr "Осиротевшая"
 
 #: templates/mapping_maintenance.html:23
 msgid "Claimants"
-msgstr "Заявители"
+msgstr "Читатели"
 
 #: templates/mapping_maintenance.html:25 templates/next/display.html:159
 msgid "None"

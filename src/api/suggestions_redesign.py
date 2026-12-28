@@ -561,7 +561,10 @@ def suggestions_redesign_ebook_only_create() -> Any:
         and not database.is_user_linked(user_id, existing.abs_id)
     ):
         database.link_user_book(user_id, existing.abs_id)
-        web._set_bookorbit_link_for_current_user(existing, existing.audio_source)
+        # The other reader's copy can have another id here; without a BookOrbit pick the next sync checks it.
+        if resolved["ebook_source"] == "BookOrbit":
+            web._set_bookorbit_link_for_current_user(
+                existing, existing.audio_source, ebook_id=resolved["ebook_source_id"])
         return jsonify({"ok": True, "claimed": True, "ebook_key": ebook_key, "abs_id": existing.abs_id})
     if existing or database.get_book(target_id) or (document and document.linked_abs_id):
         return _api_error("already_mapped", 409)

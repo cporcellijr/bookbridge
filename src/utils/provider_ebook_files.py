@@ -81,8 +81,15 @@ def same_ebook_selection(mapping, filename, source, source_id, file_id=None):
             and (not old_source or normalize_ebook_source(old_source) == normalize_ebook_source(source)))
 
 
-def mapped_ebook_selection(book):
-    """Only new explicit selections opt into file pinning; preserve legacy behavior."""
+def mapped_ebook_selection(book, entry_id=None):
+    """Only new explicit selections opt into file pinning; preserve legacy behavior.
+
+    The pin names a file of the shared entry, so it is dropped for a reader whose
+    own link (``entry_id``) is a different entry.
+    """
+    shared_id = getattr(book, "ebook_source_id", None)
+    if entry_id is not None and shared_id and str(entry_id) != str(shared_id):
+        return {}
     file_id = getattr(book, "ebook_source_file_id", None)
     if isinstance(file_id, bool) or not isinstance(file_id, (str, int)) or not str(file_id).strip():
         return {}
