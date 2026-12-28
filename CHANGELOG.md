@@ -16,7 +16,6 @@ All notable changes to BookBridge will be documented in this file.
 
 ### Fixed
 
-- **Correcting a wrong StoryGraph link no longer moves your reading history.** When you linked a book to a different StoryGraph book, BookBridge asked StoryGraph to move your status and history from the old book to the new one. It now does that only between editions of the same book. (#722)
 - **Hardcover edition links and number titles open the right book.** Pasting a link to an edition, or to a book like *1984*, could open an unrelated book. (#722)
 - **BookOrbit syncs for everyone who shares a book.** When more than one reader had a book, matching an Audiobookshelf audiobook to a BookOrbit ebook by hand left BookOrbit out of the sync without saying so, and its progress stayed at 0%. The same happened to readers who got the book through Shared Library. Each reader is now linked if their own BookOrbit account can see the ebook. Existing books are repaired on the next sync, with progress and alignment kept. Matching a book again to a different BookOrbit ebook now switches the sync to that ebook too. (#725)
 - **Audiobookshelf podcasts no longer count as audiobook listening.** Podcast shows appeared as books on the Stats page, and their time was added to your hours, heatmap, streaks and yearly recap. Only audiobooks count now, including for past listening. (#715)

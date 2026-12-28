@@ -166,25 +166,14 @@ class StorygraphSearchTests(unittest.TestCase):
         self.assertEqual(self.get(input="no such book").status_code, 404)
         self.assertEqual(self.get().get_json()["book_id"], "auto")
 
-    def test_correcting_a_wrong_link_leaves_the_old_books_history_alone(self):
-        self.storygraph.add_to_read_if_untracked.return_value = True
-        novel = dict(abs_id="book", storygraph_book_id="novel", storygraph_edition_id="novel-paperback")
-        for name, existing, shelved, moved in (
-                ("other book", StorygraphDetails(**novel), None, []),
-                ("other book, already shelved in another edition", StorygraphDetails(**novel),
-                 {"id": "comic-ebook"}, [("comic-ebook", "comic-print")]),
-                ("same book", StorygraphDetails(abs_id="book", storygraph_book_id="comic", storygraph_edition_id="comic-ebook"),
-                 None, [("comic-ebook", "comic-print")]),
-                ("new link", None, None, [("comic", "comic-print")])):
-            with self.subTest(name):
-                self.storygraph.switch_edition.reset_mock()
-                self.storygraph.find_shelved_edition.return_value = shelved
-                self.database.get_storygraph_details.return_value = existing
-                response = self.http.post("/link-storygraph/book", json={"book_id": "comic", "edition_id": "comic-print"})
-                self.assertEqual(response.status_code, 200)
-                self.assertEqual([call.args for call in self.storygraph.switch_edition.call_args_list], moved)
-                saved = self.database.save_storygraph_details.call_args.args[0]
-                self.assertEqual((saved.storygraph_book_id, saved.storygraph_edition_id), ("comic", "comic-print"))
+    def test_correcting_a_wrong_link_moves_status_and_history_to_the_right_book(self):
+        self.database.get_storygraph_details.return_value = StorygraphDetails(
+            abs_id="book", storygraph_book_id="wrong", storygraph_edition_id="wrong-paperback")
+        response = self.http.post("/link-storygraph/book", json={"book_id": "right", "edition_id": "right-ebook"})
+        self.assertEqual(response.status_code, 200)
+        self.storygraph.switch_edition.assert_called_once_with("wrong-paperback", "right-ebook")
+        saved = self.database.save_storygraph_details.call_args.args[0]
+        self.assertEqual((saved.storygraph_book_id, saved.storygraph_edition_id), ("right", "right-ebook"))
 
 
 class LinkWindowMarkupTests(unittest.TestCase):

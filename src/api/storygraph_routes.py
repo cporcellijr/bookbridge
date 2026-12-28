@@ -338,20 +338,18 @@ def link_storygraph(abs_id):
         if (pages is None or pages == 0) and audio_seconds:
             pages = -1
 
-        # Move the reader's status to the chosen edition, from another edition of the same book only:
-        # when a wrong link is corrected, the old book's history stays with the old book.
+        # Handle edition switch if needed
         existing_details = database_service.get_storygraph_details(abs_id)
-        if edition_id:
+        if existing_details and edition_id and existing_details.storygraph_edition_id != edition_id:
             try:
-                if not existing_details:
-                    switch_from = book_id
-                elif str(existing_details.storygraph_book_id) == book_id:
-                    switch_from = existing_details.storygraph_edition_id or book_id
-                else:
-                    switch_from = (storygraph_client.find_shelved_edition(book_id) or {}).get("id")
-                if switch_from and switch_from != edition_id:
-                    storygraph_client.switch_edition(switch_from, edition_id)
+                storygraph_client.switch_edition(existing_details.storygraph_edition_id or existing_details.storygraph_book_id, edition_id)
             except Exception as exc:
+                logger.warning("Failed to switch StoryGraph edition: %s", exc, exc_info=True)
+        elif not existing_details and edition_id and book_id != edition_id:
+             # If new link and edition is different from parent, try to switch
+             try:
+                storygraph_client.switch_edition(book_id, edition_id)
+             except Exception as exc:
                 logger.warning("Failed to switch StoryGraph edition: %s", exc, exc_info=True)
 
         _, meta = _get_abs_metadata(abs_id, database_service, container)
