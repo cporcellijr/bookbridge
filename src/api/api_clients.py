@@ -504,7 +504,10 @@ class ABSClient:
             return []
 
     def get_ebook_files(self, item_id, *, strict: bool = False):
-        """Get ebook files for an item (from libraryFiles)."""
+        """Get an item's EPUB files (from libraryFiles).
+
+        ABS also holds PDF, MOBI and AZW3 books, but no caller can align, sync or forge one.
+        """
         # ABS can never serve a key BookBridge minted for a book with no ABS item.
         if is_synthetic_book_key(item_id):
             return []
@@ -531,7 +534,7 @@ class ABSClient:
                 for f in library_files:
                     ext = f.get('metadata', {}).get('ext') or f.get('ext') or ""
                     ext = ext.lower().replace('.', '')
-                    if ext in ['epub', 'mobi', 'pdf', 'azw3']:
+                    if ext == 'epub':
                          stream_url = f"{self.base_url}/api/items/{item_id}/file/{f['ino']}?token={self.token}"
                          ebook_files.append({
                              "stream_url": stream_url,

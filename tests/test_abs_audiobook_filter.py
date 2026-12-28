@@ -31,6 +31,19 @@ class TestABSAudiobookFilter(unittest.TestCase):
         resp.json.return_value = {"results": items}
         return resp
 
+    def test_only_epubs_count_as_an_items_ebooks(self):
+        """Fleet 11842: "The Way of Kings: Ebook input refused: ..._abs.pdf is not an EPUB".
+        Every picker takes an item's first file, so a PDF was offered and linked as the ebook."""
+        def files(*extensions):
+            response = MagicMock(status_code=200)
+            response.json.return_value = {"libraryFiles": [
+                {"ino": str(n), "metadata": {"ext": ext}} for n, ext in enumerate(extensions)]}
+            self.client.session.get.return_value = response
+            return [(f["ino"], f["ext"]) for f in self.client.get_ebook_files("item-1", strict=True)]
+
+        self.assertEqual(files(".pdf", ".EPUB", ".m4b"), [("1", "epub")])
+        self.assertEqual(files(".pdf", ".mobi", ".azw3"), [])
+
     def _item_with_audiofiles(self, title: str, count: int = 1) -> dict:
         return {
             "id": f"id-{title}",
