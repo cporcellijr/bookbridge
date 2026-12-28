@@ -327,6 +327,22 @@ class TestBookOrbitApiOnlyAcquisition(unittest.TestCase):
         self.assertEqual(result, cached_path)
         self.assertTrue(cached_path.exists())
 
+    def test_a_folder_vanishing_during_the_search_does_not_end_the_sync(self):
+        """Fleet 10862: "❌ Sync error: [Errno 2] No such file or directory: '...'" from the
+        folder scan (Python 3.11 raises it), so the book was skipped for that cycle."""
+        manager = self._setup_manager_for_resolution(_build_manager(self.tmp_path))
+        ebook_filename = "Renamed Folder.epub"
+        manager.database_service.get_book_by_ebook_filename.return_value = _make_book_row(
+            ebook_filename, "BookOrbit", "47")
+        manager.bookorbit_client.is_configured.return_value = True
+        manager.bookorbit_client.download_ebook_to_path.side_effect = streams(b"epub")
+
+        with patch("pathlib.Path.glob", side_effect=FileNotFoundError(2, "No such file or directory", "gone")) as scan:
+            result = manager._resolve_local_epub_uncached(ebook_filename)
+
+        scan.assert_called_once()
+        self.assertEqual(result, manager.epub_cache_dir / ebook_filename)
+
     def test_filename_fallback_skips_the_mapped_id_that_just_failed(self):
         """Fleet 9725: a BookOrbit entry with no ebook file was downloaded twice per
         cycle, by mapped id and again via the filename search that found the same id:

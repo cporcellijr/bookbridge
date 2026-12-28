@@ -2669,7 +2669,13 @@ class SyncManager:
         books_search_dir = self.books_dir or Path("/books")
         if is_plain_basename(ebook_filename):
             escaped_filename = glob.escape(ebook_filename)
-            filesystem_matches = list(books_search_dir.glob(f"**/{escaped_filename}"))
+            try:
+                filesystem_matches = list(books_search_dir.glob(f"**/{escaped_filename}"))
+            except OSError as e:
+                # A folder renamed or removed mid-scan must not end this book's sync.
+                logger.warning("Could not finish searching the books folder for '%s': %s",
+                               sanitize_log_data(ebook_filename), e, exc_info=True)
+                filesystem_matches = []
         else:
             # The parser already looked a folder name up inside the roots; a glob would follow its "..".
             filesystem_matches = []
