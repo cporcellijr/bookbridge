@@ -10,6 +10,8 @@ from src.utils.user_config import resolve_setting
 
 logger = logging.getLogger(__name__)
 
+UNMATCHED_RETRY_SECONDS = 3600
+
 
 class BookOrbitPageStatService:
     """Relay canonical KOReader page events to BookOrbit."""
@@ -97,6 +99,14 @@ class BookOrbitPageStatService:
             unmatched = response.get('unmatched')
             if not isinstance(unmatched, list):
                 continue
+            missing = [event_id for md5, ids in receipts.items() if md5 in unmatched for event_id in ids]
+            if missing:
+                # A future attempt time keeps them out of the queue; every sync cycle rewrote and resent them.
+                self.database.mark_bookorbit_page_stat_exports_attempted(
+                    self.scope, self.user_id, missing, time.time() + UNMATCHED_RETRY_SECONDS,
+                )
+                logger.info('BookOrbit page relay: %d page events belong to books BookOrbit does not have; '
+                            'retrying in %d minutes', len(missing), UNMATCHED_RETRY_SECONDS // 60)
             acknowledged = []
             seen = set()
             for result in response['results']:

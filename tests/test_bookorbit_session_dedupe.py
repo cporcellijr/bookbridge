@@ -1,6 +1,7 @@
 """Native page relay and aggregate export use real SQLite, without progress writes."""
 import json
 import logging
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -420,6 +421,22 @@ def test_unmatched_head_of_queue_does_not_starve_later_books(setup):
     service.flush()
     assert statuses(db).count('delivered') == 1
     assert statuses(db).count('pending') == 500
+
+
+def test_events_of_a_book_bookorbit_does_not_have_are_retried_hourly_not_every_cycle(setup, monkeypatch):
+    db, _, client, _ = setup
+    service = enqueue(db, client)
+    matched = client._koreader_plugin_request.side_effect
+    client._koreader_plugin_request.side_effect = lambda *args: {'results': [], 'unmatched': [HASH]}
+    service.flush()
+    client._koreader_plugin_request.side_effect = matched
+    service.flush()
+    assert client._koreader_plugin_request.call_count == 1
+    assert statuses(db) == ['pending']
+    later = time.time() + 3601
+    monkeypatch.setattr('time.time', lambda: later)
+    service.flush()
+    assert statuses(db) == ['delivered']
 
 
 def test_native_request_book_limit_is_preserved(setup):
