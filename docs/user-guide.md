@@ -261,9 +261,11 @@ is not shared with the ebook library), it writes the EPUB there directly and tri
 there is no size limit. Otherwise — different mount paths, or the ebook and audiobook sitting
 in one combined library folder — it uploads the EPUB through BookOrbit into the audiobook's
 entry, so it is subject to BookOrbit's maximum upload size (BookOrbit Settings) and to any
-reverse proxy or tunnel in front of it. A refused oversized upload names the file size in the
-log; a shared local mount lets BookBridge deliver directly instead. Audio loose in a library's
-root folder is refused either way: move it into its own book folder first.
+reverse proxy or tunnel in front of it. From BookOrbit 3.14 your BookOrbit account also needs
+Editor access to the audiobook's library; Viewer access is refused with status 403. A refused
+oversized upload names the file size in the log; a shared local mount lets BookBridge deliver
+directly instead. Audio loose in a library's root folder is refused either way: move it into its
+own book folder first.
 
 Regenerating through an upload adds the new EPUB beside the old one, under a new name, because
 BookOrbit refuses an upload whose filename is taken. BookBridge never deletes the old copy or

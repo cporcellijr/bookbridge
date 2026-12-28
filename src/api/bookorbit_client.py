@@ -1679,6 +1679,8 @@ class BookOrbitClient:
                         headers={
                             "Authorization": f"Bearer {token}",
                             "Content-Type": f"multipart/form-data; boundary={body.boundary}",
+                            # BookOrbit can refuse before reading the file; a reused connection then hangs.
+                            "Connection": "close",
                         },
                         data=body,
                         timeout=(15, 1800),

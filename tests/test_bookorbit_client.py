@@ -886,6 +886,57 @@ def test_upload_streams_the_file_as_multipart_and_returns_the_new_row(client, tm
     assert kwargs["headers"]["Content-Type"] == f"multipart/form-data; boundary={body.boundary}"
 
 
+def test_nothing_reuses_a_connection_after_an_upload_attempt(client, tmp_path):
+    """BookOrbit can refuse before reading the file, and the next request on that connection hangs."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    seen = []
+    upload_answers = [(401, b"{}"), (403, b'{"message": "Insufficient library access level"}')]
+
+    class Recording(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def _answer(self, status, payload):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            seen.append((self.path, self.client_address[1]))
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def do_POST(self):
+            self._answer(*(upload_answers.pop(0) if self.path.endswith("/files")
+                           else (200, b'{"accessToken": "tok2"}')))
+
+        def do_GET(self):
+            self._answer(200, b'[{"id": 3}]')
+
+        def log_message(self, *args):
+            pass
+
+    path = tmp_path / "Book.readalong.epub"
+    path.write_bytes(b"PK\x03\x04epub-bytes")
+    client._token = "tok"
+    client._token_timestamp = 10**12
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Recording)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        with patch.dict(os.environ, {"BOOKORBIT_SERVER": f"http://127.0.0.1:{server.server_port}"}):
+            with pytest.raises(Exception, match="Insufficient library access level"):
+                client.upload_book_file(7, path, "Book.readalong.epub")
+            assert client.get_libraries() == [{"id": 3}]
+    finally:
+        client.session.close()
+        server.shutdown()
+        server.server_close()
+    assert [p.rsplit("/", 1)[-1] for p, _ in seen] == ["files", "login", "files", "libraries"]
+    ports = [port for _, port in seen]
+    assert ports[0] not in ports[1:]
+    assert ports[2] not in ports[3:]
+
+
 def test_multipart_body_streams_in_chunks_with_an_exact_length(tmp_path):
     from email.parser import BytesParser
     from email.policy import HTTP
