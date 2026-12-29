@@ -936,10 +936,10 @@ class AudioTranscriber:
                                     f"Normalization lost audio for part {idx + 1}: source "
                                     f"{source_seconds:.0f}s -> WAV {normalized_seconds:.0f}s"
                                 )
-                                # Raise when there is no expected_duration to judge against
-                                # (e.g., forge_service callers), OR when this is a single-part
-                                # book (the WAV is the whole book) and the decoded audio fails
-                                # the coverage check against the library runtime.
+                                # Raise when there is no expected_duration to judge against,
+                                # OR when this is a single-part book (the WAV is the whole
+                                # book) and the decoded audio fails the coverage check
+                                # against the library runtime.
                                 if not expected_duration or (
                                     len(audio_urls) == 1
                                     and not self._audio_covers_runtime(normalized_seconds, expected_duration)

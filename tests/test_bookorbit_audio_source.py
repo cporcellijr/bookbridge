@@ -504,6 +504,28 @@ def test_copy_bookorbit_audio_files_fails_when_download_fails(tmp_path):
     assert svc._copy_bookorbit_audio_files("7", tmp_path) is False
 
 
+def test_a_partial_bookorbit_copy_is_not_used_as_the_whole_book(tmp_path):
+    """A failed track left the others in the cache, and the next try took them for the full audiobook."""
+    bo = MagicMock()
+    bo.get_audiobook_info.return_value = {"tracks": [{"id": 11, "format": "mp3"}, {"id": 12, "format": "mp3"}]}
+    broken = {12}
+
+    def download(file_id, dest):
+        if file_id in broken:
+            return False
+        Path(dest).write_bytes(b"audio")
+        return True
+
+    bo.download_file_to_path.side_effect = download
+    parser = MagicMock()
+    parser.epub_cache_dir = tmp_path / "cache"
+    svc = _forge_service(bo, ebook_parser=parser)
+    args = (tmp_path / "empty", "bookorbit:7", "BookOrbit", "7")
+    assert svc._get_whisper_audio_inputs(*args) == []
+    broken.clear()
+    assert len(svc._get_whisper_audio_inputs(*args)) == 2
+
+
 def test_whisper_inputs_use_namespaced_bookorbit_cache(tmp_path):
     bo = MagicMock()
     parser = MagicMock()

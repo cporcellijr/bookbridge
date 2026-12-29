@@ -11,9 +11,10 @@ from urllib.parse import urljoin
 import requests
 
 from src.services.aligned_shelf import defer_shelf_add, add_grimmory_shelf_assignment, shared_grimmory_shelf_configured
+from src.services.audio_cache_ownership import remove_owned
 from src.utils.user_config import resolve_setting
 from src.services.alignment_service import ingest_storyteller_transcripts
-from src.services.transcription_preflight import record_preflight
+from src.services.transcription_preflight import metadata_duration, record_preflight
 from src.utils.cache_paths import safe_library_path
 from src.utils.file_transfers import copy_file_to_path, hardlink_file_to_path
 from src.utils.storyteller_transcript import StorytellerTranscript
@@ -1203,6 +1204,15 @@ class ForgeService:
             for path in audio_files
         ]
 
+    def _whisper_source_cache(self, audio_source: str | None, audio_source_id: str | None) -> Path | None:
+        """Where a library provider's audio is kept for the Whisper fallback; None for ABS audio."""
+        if audio_source not in ("BookLore", "BookOrbit") or not audio_source_id:
+            return None
+        # BookOrbit cache keys are namespaced so they can't collide with a
+        # same-numbered Grimmory book; legacy Grimmory keys stay bare.
+        cache_key = str(audio_source_id) if audio_source == "BookLore" else f"bookorbit_{audio_source_id}"
+        return self.ebook_parser.epub_cache_dir / "whisper_source_audio" / cache_key
+
     def _get_whisper_audio_inputs(
         self,
         course_dir: Path,
@@ -1215,12 +1225,9 @@ class ForgeService:
             logger.info("Auto-Forge: Whisper fallback using staged source audio")
             return self._build_local_audio_inputs(staged_audio)
 
-        if audio_source in ("BookLore", "BookOrbit") and audio_source_id:
+        cache_root = self._whisper_source_cache(audio_source, audio_source_id)
+        if cache_root:
             source_label = "Grimmory" if audio_source == "BookLore" else "BookOrbit"
-            # BookOrbit cache keys are namespaced so they can't collide with a
-            # same-numbered Grimmory book; legacy Grimmory keys stay bare.
-            cache_key = str(audio_source_id) if audio_source == "BookLore" else f"bookorbit_{audio_source_id}"
-            cache_root = self.ebook_parser.epub_cache_dir / "whisper_source_audio" / cache_key
             cache_root.mkdir(parents=True, exist_ok=True)
             cached_audio = self._collect_audio_files(cache_root)
             if not cached_audio:
@@ -1229,6 +1236,8 @@ class ForgeService:
                 else:
                     copied = self._copy_bookorbit_audio_files(audio_source_id, cache_root, stage_mode=DEFAULT_STAGE_MODE)
                 if not copied:
+                    # The next try would take the tracks that did arrive for the whole book.
+                    remove_owned(cache_root, cache_root.parent, direct_child=True)
                     return []
                 cached_audio = self._collect_audio_files(cache_root)
             if cached_audio:
@@ -2024,8 +2033,8 @@ class ForgeService:
                 if not raw_transcript:
                     # A failed Storyteller/SMIL alternative may need Whisper.
                     # Measure from existing text and catalog metadata first.
+                    preflight_book = self.database_service.get_book(abs_id)
                     try:
-                        preflight_book = self.database_service.get_book(abs_id)
                         if preflight_book:
                             advisory = record_preflight(
                                 self.database_service, preflight_book, book_text, item_details,
@@ -2044,10 +2053,18 @@ class ForgeService:
                         raise Exception(
                             f"Auto-Forge: no audio files available for Whisper fallback (source={source_name})."
                         )
-                    raw_transcript = self.transcriber.process_audio(
-                        abs_id, whisper_audio, full_book_text=book_text,
-                        language=ebook_language_hint(text_source_path),
-                    )
+                    try:
+                        raw_transcript = self.transcriber.process_audio(
+                            abs_id, whisper_audio, full_book_text=book_text,
+                            expected_duration=metadata_duration(preflight_book, item_details) if preflight_book else None,
+                            language=ebook_language_hint(text_source_path),
+                        )
+                    except ValueError:
+                        # Unusable or short audio: fetch it again on the next try, not the same copy.
+                        cached_source = self._whisper_source_cache(audio_source, audio_source_id)
+                        if cached_source and cached_source.exists():
+                            remove_owned(cached_source, cached_source.parent, direct_child=True)
+                        raise
                     if raw_transcript:
                         transcript_source = "whisper"
                 if not raw_transcript:
