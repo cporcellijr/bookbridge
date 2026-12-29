@@ -360,6 +360,31 @@ class TestABSWritesMatchingLocatorShape(unittest.TestCase):
         self.assertAlmostEqual(parsed["chapter_progress"], 0.336)
         self.assertEqual(parsed["cfi"], "epubcfi(/6/32!/4/2/4/46/6:0)")
 
+    def test_href_with_spaces_is_written_percent_encoded(self):
+        """#726: Readium refuses a locator whose href is not a valid URL, so AudioBooth
+        dropped ours and opened the book by percentage, a few pages early."""
+        written = self._push(
+            '{"href":"The%20Lost%20World_split_002.htm","locations":{"progression":0.106}}',
+            percentage=0.0442, href="The Lost World_split_002.htm", chapter_progress=0.1734)
+        payload = json.loads(written)
+        self.assertEqual(payload["href"], "The%20Lost%20World_split_002.htm")
+        self.assertAlmostEqual(payload["locations"]["progression"], 0.1734)
+        self.assertAlmostEqual(payload["locations"]["totalProgression"], 0.0442)
+
+    def test_written_href_is_a_valid_url_that_reads_back_as_the_same_file(self):
+        from src.utils.ebook_utils import normalize_href
+        for name, encoded in (
+            # AudioBooth leaves the apostrophe alone (see test_readium_encoded_href.py).
+            ("The Night's Dawn, (3)_split_016.htm", "The%20Night's%20Dawn,%20(3)_split_016.htm"),
+            ("OEBPS/Track #1?.xhtml", "OEBPS/Track%20%231%3F.xhtml"),
+            ("OEBPS/100%.xhtml", "OEBPS/100%25.xhtml"),
+            ("OEBPS/Café.xhtml", "OEBPS/Caf%C3%A9.xhtml"),
+        ):
+            with self.subTest(name=name):
+                written = json.loads(self._push(self.READIUM, href=name))["href"]
+                self.assertEqual(written, encoded)
+                self.assertEqual(normalize_href(written), name)
+
     def test_reset_to_zero_is_unchanged(self):
         self.client.update_progress(self.book, UpdateProgressRequest(LocatorResult(percentage=0)))
         self.mock_abs_client.update_ebook_progress.assert_called_with("dcc", 0, "")

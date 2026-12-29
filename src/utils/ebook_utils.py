@@ -3423,7 +3423,10 @@ def build_readium_locator(locator, total_progression=None) -> Optional[str]:
     if not locations:
         return None
 
-    payload = {"href": href, "type": "application/xhtml+xml", "locations": locations}
+    # Readium drops the whole locator when href is not a valid URL (#726). The spine
+    # href is a decoded path, so "#", "?" and "%" are file-name characters here.
+    encoded_href = urllib.parse.quote(href, safe="/!$&'()*+,=@")
+    payload = {"href": encoded_href, "type": "application/xhtml+xml", "locations": locations}
 
     fragment = getattr(locator, "fragment", None)
     if fragment:
