@@ -32,7 +32,10 @@ from src.utils.forced_aligner import (
     AudioDecodeError,
     AudioProgressCallback,
     ForcedAligner,
-    container_timeline_filter,
+    _build_ffmpeg_decode_args,
+    _decode_error_detail,
+    _probe_first_audio_stream,
+    _validate_decoded_track,
     report_audio_progress,
 )
 
@@ -310,12 +313,13 @@ class QuartzNetAligner(ForcedAligner):
         window_bytes = _WINDOW_SAMPLES * 4
         pending = bytearray()
         for path in audio_paths:
+            stream = _probe_first_audio_stream(path)
+            track_bytes = 0
             # Decode errors must not fill an unread pipe while stdout is streamed.
-            timeline = container_timeline_filter(path)
             with tempfile.TemporaryFile() as errors_file:
                 proc = subprocess.Popen(
                     ["ffmpeg", "-nostdin", "-loglevel", "error", "-i", str(path),
-                     *(["-af", timeline] if timeline else []),
+                     *(stream.ffmpeg_args if stream else _build_ffmpeg_decode_args(None)),
                      "-f", "f32le", "-ac", "1", "-ar", str(_SAMPLE_RATE), "pipe:1"],
                     stdout=subprocess.PIPE, stderr=errors_file,
                 )
@@ -324,6 +328,7 @@ class QuartzNetAligner(ForcedAligner):
                         chunk = proc.stdout.read(window_bytes - len(pending))
                         if not chunk:
                             break
+                        track_bytes += len(chunk)
                         pending += chunk
                         if len(pending) == window_bytes:
                             yield np.frombuffer(bytes(pending), dtype="<f4")
@@ -336,9 +341,12 @@ class QuartzNetAligner(ForcedAligner):
                     errors = errors_file.read()
                     # A signal (OOM kill, shutdown) is not a damaged file.
                     error_type = AudioDecodeError if returncode > 0 else RuntimeError
-                    raise error_type(
-                        f"ffmpeg could not decode {path}: {errors.decode('utf-8', 'replace').strip()[-300:]}"
-                    )
+                    detail = errors.decode("utf-8", "replace").strip()[-300:]
+                    if returncode > 0:
+                        detail = _decode_error_detail(detail, stream)
+                    raise error_type(f"ffmpeg could not decode {path}: {detail}")
+            track_samples = track_bytes // 4
+            _validate_decoded_track(path, track_samples, _SAMPLE_RATE, stream)
         if pending:
             yield np.frombuffer(bytes(pending), dtype="<f4")
 

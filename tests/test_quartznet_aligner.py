@@ -176,7 +176,7 @@ def test_a_damaged_audio_file_is_a_warning_not_an_error(monkeypatch, caplog, ent
         return SimpleNamespace(stdout=io.BytesIO(b""), wait=lambda: returncode)
 
     monkeypatch.setattr(subprocess, "Popen", decoder)
-    monkeypatch.setattr(qn, "container_timeline_filter", lambda path: None)
+    monkeypatch.setattr(qn, "_probe_first_audio_stream", lambda path: None)
     aligner = _aligner_with_fake_session()
     call = {
         "emissions_for": lambda: aligner.emissions_for(["book.mp3"]),
@@ -188,6 +188,30 @@ def test_a_damaged_audio_file_is_a_warning_not_an_error(monkeypatch, caplog, ent
     records = [r for r in caplog.records if "could not decode book.mp3" in r.getMessage()]
     assert [r.levelname for r in records] == [level]
     assert prefix in records[0].getMessage()
+
+
+def test_zero_exit_short_decode_is_not_accepted_as_emissions(monkeypatch, caplog):
+    """A decoder can exit 0 after returning only the decodable AAC prefix."""
+    import io
+    import subprocess
+    from types import SimpleNamespace
+
+    stream = SimpleNamespace(
+        ffmpeg_args=["-xerror", "-map", "0:a:0"], stream_duration=12.0,
+        codec_name="aac", profile="LC",
+    )
+    monkeypatch.setattr(qn, "_probe_first_audio_stream", lambda path: stream)
+    pcm = np.zeros(int(8.01 * qn._SAMPLE_RATE), dtype="<f4").tobytes()
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: SimpleNamespace(
+        stdout=io.BytesIO(pcm), wait=lambda: 0,
+    ))
+
+    aligner = _aligner_with_fake_session()
+    with patch.object(QuartzNetAligner, "is_available", return_value=True), \
+            caplog.at_level("WARNING"):
+        assert aligner.emissions_for(["partial.m4b"]) is None
+
+    assert "decoded only 8.01s of 12.00s (aac/LC)" in caplog.text
 
 
 def test_word_starts_apply_the_onset_offset_and_frame_offset():
@@ -491,7 +515,7 @@ def test_pcm_windows_completes_when_decoder_stderr_exceeds_pipe_capacity(monkeyp
     monkeypatch.setattr(subprocess, "Popen", start_decoder)
     monkeypatch.setattr(qn, "_WINDOW_SAMPLES", 4)
     # The container-timeline header probe is its own subprocess; this replays the decoder pipe only.
-    monkeypatch.setattr(qn, "container_timeline_filter", lambda path: None)
+    monkeypatch.setattr(qn, "_probe_first_audio_stream", lambda path: None)
     try:
         if returncode:
             with pytest.raises(RuntimeError, match="ffmpeg could not decode damaged.mp3") as error:

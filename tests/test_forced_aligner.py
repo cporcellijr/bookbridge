@@ -768,7 +768,7 @@ def test_mms_emissions_distinguish_output_failure_from_empty_audio(monkeypatch, 
     aligner._sample_rate = 16000
     monkeypatch.setattr(aligner, "is_available", lambda: True)
     monkeypatch.setattr(aligner, "_load", Mock())
-    monkeypatch.setattr(forced_aligner, "container_timeline_filter", lambda _: None)
+    monkeypatch.setattr(forced_aligner, "_probe_first_audio_stream", lambda _: None)
     monkeypatch.setitem(sys.modules, "torch", Mock())
 
     def run_ffmpeg(args, **kwargs):
@@ -784,3 +784,119 @@ def test_mms_emissions_distinguish_output_failure_from_empty_audio(monkeypatch, 
         assert aligner.emissions_for("synthetic.wav") is None
 
     assert [r.levelno for r in caplog.records if "CTC emissions failed" in r.getMessage()] == [expected_level]
+
+
+# --------------------------------------------------------------------------- #
+# _decode_to_memmap PCM validation (shortfall > 2s AND > 5%)
+# --------------------------------------------------------------------------- #
+
+def _ffprobe_stdout_single(codec_name="aac", profile="LC", sample_rate=44100,
+                           duration_ts=88200, time_base="1/44100", nb_frames=215) -> str:
+    """Single ffprobe stdout with all fields (codec_name, profile, sample_rate,
+    duration_ts, nb_frames, time_base)."""
+    return (
+        f"codec_name={codec_name}\n"
+        f"profile={profile}\n"
+        f"sample_rate={sample_rate}\n"
+        f"duration_ts={duration_ts}\n"
+        f"nb_frames={nb_frames}\n"
+        f"time_base={time_base}\n"
+    )
+
+
+@pytest.fixture
+def mock_subprocess_decode(monkeypatch):
+    """Install a subprocess.run mock that captures ffprobe/ffmpeg calls.
+
+    Returns a dict with 'ffprobe_responses' (list of stdout strings to return
+    sequentially) and 'pcm_seconds' (list of PCM seconds to write per ffmpeg call).
+    """
+    import subprocess
+    state = {"ffprobe_idx": 0, "ffmpeg_idx": 0, "ffmpeg_commands": [], "ffmpeg_error": None,
+             "ffprobe_responses": [], "pcm_seconds": []}
+
+    def run_subprocess(args, **kwargs):
+        cmd = args[0] if args else ""
+        if cmd == "ffprobe":
+            resp = state["ffprobe_responses"][state["ffprobe_idx"]] if state["ffprobe_responses"] else ""
+            state["ffprobe_idx"] += 1
+            return subprocess.CompletedProcess(args, 0, stdout=resp, stderr="")
+        # ffmpeg call
+        state["ffmpeg_commands"].append(args)
+        if state["ffmpeg_error"]:
+            raise subprocess.CalledProcessError(1, args, stderr=state["ffmpeg_error"])
+        stdout_handle = kwargs.get("stdout")
+        if stdout_handle and state["pcm_seconds"]:
+            pcm_samples = state["pcm_seconds"][state["ffmpeg_idx"]] * 16000
+            stdout_handle.write(b"\x00" * (pcm_samples * 4))
+        state["ffmpeg_idx"] += 1
+        return subprocess.CompletedProcess(args, 0, stdout=None, stderr=b"")
+
+    monkeypatch.setattr(subprocess, "run", run_subprocess)
+    return state
+
+
+@pytest.mark.parametrize(
+    ("declared", "decoded", "profile", "rejected"),
+    [(100, 90, "xHE-AAC", True), (30, 29, "LC", False), (100, 96, "LC", False)],
+)
+def test_memmap_rejects_only_material_shortfall(
+        mock_subprocess_decode, declared, decoded, profile, rejected):
+    from src.utils.forced_aligner import AudioDecodeError
+
+    aligner = ForcedAligner()
+    mock_subprocess_decode["ffprobe_responses"] = [
+        _ffprobe_stdout_single(profile=profile, duration_ts=declared * 44100, nb_frames=44100)
+    ]
+    mock_subprocess_decode["pcm_seconds"] = [decoded]
+    if rejected:
+        with pytest.raises(AudioDecodeError) as exc:
+            aligner._decode_to_memmap(["synthetic.m4b"])
+        assert f"decoded only {decoded:.2f}s of {declared:.2f}s (aac/{profile})" in str(exc.value)
+        assert "xHE-AAC-capable decoder" in str(exc.value)
+    else:
+        memmap = aligner._decode_to_memmap(["synthetic.m4b"])
+        assert memmap.shape[0] == decoded * 16000
+        del memmap
+        aligner._cleanup_tmp_audio()
+
+
+@pytest.mark.parametrize(("decoded", "message"), [
+    (90, "decoded only 90.00s of 100.00s"),
+    (0, "ffmpeg produced no audio samples for part1.m4b"),
+])
+def test_memmap_rejects_incomplete_track_before_decoding_next(mock_subprocess_decode, decoded, message):
+    from src.utils.forced_aligner import AudioDecodeError
+
+    mock_subprocess_decode["ffprobe_responses"] = [
+        _ffprobe_stdout_single(duration_ts=4410000, nb_frames=44100),
+    ]
+    mock_subprocess_decode["pcm_seconds"] = [decoded, 100]
+
+    with pytest.raises(AudioDecodeError, match=message):
+        ForcedAligner()._decode_to_memmap(["part1.m4b", "part2.m4b"])
+    assert len(mock_subprocess_decode["ffmpeg_commands"]) == 1
+
+
+def test_memmap_maps_first_stream_and_uses_strict_decode_without_probe(mock_subprocess_decode):
+    from src.utils.forced_aligner import AudioDecodeError
+
+    with pytest.raises(AudioDecodeError, match="ffmpeg produced no audio samples"):
+        ForcedAligner()._decode_to_memmap(["empty.m4b"])
+    command = mock_subprocess_decode["ffmpeg_commands"][0]
+    assert command[command.index("-map") + 1] == "0:a:0"
+    assert "-xerror" in command
+
+
+def test_strict_decoder_error_names_xhe_aac_and_recommends_capable_conversion(mock_subprocess_decode):
+    from src.utils.forced_aligner import AudioDecodeError
+
+    mock_subprocess_decode["ffprobe_responses"] = [
+        _ffprobe_stdout_single(codec_name="aac", profile="xHE-AAC", duration_ts=4410000, nb_frames=21500)
+    ]
+    mock_subprocess_decode["ffmpeg_error"] = b"Not yet implemented in FFmpeg, patches welcome"
+    with pytest.raises(AudioDecodeError) as exc:
+        ForcedAligner()._decode_to_memmap(["damaged.m4b"])
+    assert "(aac/xHE-AAC)" in str(exc.value)
+    assert "convert to AAC-LC using an xHE-AAC-capable decoder" in str(exc.value)
+    assert "Not yet implemented in FFmpeg, patches welcome" in str(exc.value)

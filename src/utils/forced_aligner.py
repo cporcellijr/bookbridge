@@ -25,9 +25,10 @@ from __future__ import annotations
 import bisect
 import errno
 import logging
+import math
 import os
 import re
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple, Union
 
 logger = logging.getLogger(__name__)
 
@@ -68,32 +69,37 @@ CONTAINER_TIMELINE_FILTER = "aresample=async=1:min_hard_comp=0.01:first_pts=0"
 _CONTAINER_GAP_MIN_SECONDS = 0.05
 
 
-def container_timeline_filter(path: Union[str, os.PathLike]) -> Optional[str]:
-    """The ffmpeg ``-af`` filter that keeps ``path``'s decode on its container
-    timeline, or ``None`` when it needs none (or cannot be probed).
+def _probe_audio_stream(path: Union[str, os.PathLike]) -> Optional[Dict[str, str]]:
+    """Probe the first audio stream (a:0) once, returning all relevant fields.
 
-    Reads only the stream header: an AAC track whose declared duration exceeds
-    ``nb_frames`` x samples-per-frame has timestamp gaps a plain decode would
-    drop (see :data:`CONTAINER_TIMELINE_FILTER`). Anything else decodes as before.
+    Returns None if the probe fails.
     """
     import subprocess
 
     try:
-        out = subprocess.run(
+        result = subprocess.run(
             ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
-             "stream=codec_name,profile,sample_rate,duration_ts,nb_frames,time_base",
+             "stream=codec_name,profile,sample_rate,duration,duration_ts,nb_frames,time_base",
              "-of", "default=nw=1", str(path)],
             capture_output=True, text=True, timeout=60, check=True,
-        ).stdout
-        fields = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
-        if fields.get("codec_name") != "aac":
-            return None
+        )
+        out = result.stdout or ""
+        return dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    except (subprocess.SubprocessError, OSError, ValueError) as e:
+        logger.debug("Could not probe the container timeline of '%s': %s", path, e)
+        return None
+
+
+def _compute_timeline_filter(fields: Dict[str, str], path: Union[str, os.PathLike]) -> Optional[str]:
+    """Compute the container timeline filter from probe fields, logging if applied."""
+    if fields.get("codec_name") != "aac":
+        return None
+    try:
         num, den = (int(x) for x in fields["time_base"].split("/"))
         declared = int(fields["duration_ts"]) * num / den
         samples_per_frame = 2048 if fields.get("profile", "").startswith("HE-AAC") else 1024
         decoded = int(fields["nb_frames"]) * samples_per_frame / int(fields["sample_rate"])
-    except (subprocess.SubprocessError, OSError, KeyError, ValueError, ZeroDivisionError) as e:
-        logger.debug("Could not probe the container timeline of '%s': %s", path, e)
+    except (KeyError, ValueError, ZeroDivisionError):
         return None
     if declared - decoded > _CONTAINER_GAP_MIN_SECONDS:
         logger.info(
@@ -102,6 +108,122 @@ def container_timeline_filter(path: Union[str, os.PathLike]) -> Optional[str]:
         )
         return CONTAINER_TIMELINE_FILTER
     return None
+
+
+def container_timeline_filter(path: Union[str, os.PathLike]) -> Optional[str]:
+    """The ffmpeg ``-af`` filter that keeps ``path``'s decode on its container
+    timeline, or ``None`` when it needs none (or cannot be probed).
+
+    Reads only the stream header: an AAC track whose declared duration exceeds
+    ``nb_frames`` x samples-per-frame has timestamp gaps a plain decode would
+    drop (see :data:`CONTAINER_TIMELINE_FILTER`). Anything else decodes as before.
+    """
+    fields = _probe_audio_stream(path)
+    if not fields:
+        return None
+    return _compute_timeline_filter(fields, path)
+
+
+class _AudioStreamInfo(NamedTuple):
+    """First audio stream metadata and ffmpeg decode args for CTC alignment."""
+    codec_name: str
+    profile: str
+    stream_duration: Optional[float]
+    ffmpeg_args: List[str]
+
+
+def _probe_first_audio_stream(path: Union[str, os.PathLike]) -> Optional[_AudioStreamInfo]:
+    """Probe the first audio stream (a:0) and return metadata + ffmpeg decode args.
+
+    Returns None if the stream cannot be probed. The ffmpeg args include:
+      - ``-xerror`` to stop on errors
+      - ``-map 0:a:0`` to explicitly select the first audio stream
+      - ``-af <timeline_filter>`` when the container has AAC timestamp gaps
+
+    The duration is the declared audio-stream duration in seconds, when available.
+    """
+    fields = _probe_audio_stream(path)
+    if not fields:
+        return None
+
+    # Prefer the stream's direct duration; duration_ts * time_base is a fallback.
+    stream_duration: Optional[float] = None
+    try:
+        direct_duration = float(fields.get("duration", "nan"))
+        if math.isfinite(direct_duration) and direct_duration > 0:
+            stream_duration = direct_duration
+    except (TypeError, ValueError):
+        pass
+    if stream_duration is None:
+        try:
+            duration_ts = int(fields.get("duration_ts", "0") or 0)
+            num, den = (int(x) for x in fields["time_base"].split("/"))
+            if duration_ts > 0 and den > 0:
+                stream_duration = duration_ts * num / den
+                if not (math.isfinite(stream_duration) and stream_duration > 0):
+                    stream_duration = None
+        except (KeyError, ValueError, ZeroDivisionError):
+            stream_duration = None
+
+    return _AudioStreamInfo(
+        codec_name=fields.get("codec_name", ""),
+        profile=fields.get("profile", ""),
+        stream_duration=stream_duration,
+        ffmpeg_args=_build_ffmpeg_decode_args(_compute_timeline_filter(fields, path)),
+    )
+
+
+def _build_ffmpeg_decode_args(timeline_filter: Optional[str]) -> List[str]:
+    """Build the base ffmpeg decode arguments for CTC alignment.
+
+    Always includes ``-xerror`` and ``-map 0:a:0``. Adds ``-af`` with the
+    timeline filter when provided.
+    """
+    args = ["-xerror", "-map", "0:a:0"]
+    if timeline_filter:
+        args.extend(["-af", timeline_filter])
+    return args
+
+
+def _codec_shortfall_hint(codec_name: str, profile: str) -> str:
+    """Return a hint for codec/profile shortfall errors.
+
+    For xHE-AAC/USAC, suggests converting to AAC-LC using an xHE-AAC-capable
+    decoder. For HE-AAC, suggests converting to AAC-LC. Other codecs return
+    an empty string.
+    """
+    if codec_name == "aac":
+        if profile.startswith("xHE-AAC") or profile.startswith("USAC"):
+            return " (xHE-AAC/USAC: convert to AAC-LC using an xHE-AAC-capable decoder)"
+        if profile.startswith("HE-AAC"):
+            return " (HE-AAC: convert to AAC-LC)"
+    return ""
+
+
+def _validate_decoded_track(
+    path: Union[str, os.PathLike], samples: int, sample_rate: int, stream: Optional[_AudioStreamInfo],
+) -> None:
+    """Reject empty PCM and material per-track duration loss."""
+    if samples == 0:
+        raise AudioDecodeError(f"ffmpeg produced no audio samples for {path}")
+    if stream is None or stream.stream_duration is None:
+        return
+    decoded_duration = samples / sample_rate
+    shortfall = stream.stream_duration - decoded_duration
+    if shortfall > 2.0 and shortfall > stream.stream_duration * 0.05:
+        raise AudioDecodeError(
+            f"ffmpeg decoded only {decoded_duration:.2f}s of {stream.stream_duration:.2f}s "
+            f"{_decode_error_detail(f'for {path}', stream)}"
+        )
+
+
+def _decode_error_detail(errors: str, stream: Optional[_AudioStreamInfo]) -> str:
+    """Add probed codec details to an FFmpeg failure when available."""
+    if stream is None or not stream.codec_name:
+        return errors
+    codec = "/".join(filter(None, (stream.codec_name, stream.profile)))
+    hint = _codec_shortfall_hint(stream.codec_name, stream.profile)
+    return f"({codec}){hint} {errors}"
 
 
 class AudioDecodeError(RuntimeError):
@@ -331,7 +453,13 @@ class ForcedAligner:
 
     def _decode_to_memmap(self, audio_paths):
         """Decode ``audio_paths`` (see `_load_audio`) into a temp file and return a
-        ``[samples]`` float32 memory-map of it; the file is unlinked after `align`."""
+        ``[samples]`` float32 memory-map of it; the file is unlinked after `align`.
+
+        Validates the decoded PCM: rejects empty output, and rejects a shortfall
+        greater than both 2 seconds AND 5% of the expected stream duration with
+        an ``AudioDecodeError`` that includes the codec, expected/decoded durations,
+        and an xHE-AAC/USAC conversion hint when applicable.
+        """
         import subprocess
         import tempfile
 
@@ -346,14 +474,13 @@ class ForcedAligner:
         try:
             with open(tmp_path, "wb") as out:
                 for path in audio_paths:
-                    timeline = container_timeline_filter(path)
+                    stream_info = _probe_first_audio_stream(path)
+                    ffmpeg_args = stream_info.ffmpeg_args if stream_info else _build_ffmpeg_decode_args(None)
+                    start_pos = out.tell()
                     try:
                         subprocess.run(
-                            [
-                                "ffmpeg", "-nostdin", "-loglevel", "error", "-i", str(path),
-                                *(["-af", timeline] if timeline else []),
-                                "-f", "f32le", "-ac", "1", "-ar", str(self._sample_rate), "pipe:1",
-                            ],
+                            ["ffmpeg", "-nostdin", "-loglevel", "error", "-i", str(path), *ffmpeg_args,
+                             "-f", "f32le", "-ac", "1", "-ar", str(self._sample_rate), "pipe:1"],
                             stdout=out, stderr=subprocess.PIPE, check=True,
                         )
                     except subprocess.CalledProcessError as e:
@@ -361,7 +488,10 @@ class ForcedAligner:
                         # A signal (OOM kill, shutdown) or a full disk is not a damaged file.
                         if e.returncode <= 0 or os.strerror(errno.ENOSPC) in errors:
                             raise
+                        errors = _decode_error_detail(errors, stream_info)
                         raise AudioDecodeError(f"ffmpeg could not decode {path}: {errors}") from e
+                    _validate_decoded_track(path, (out.tell() - start_pos) // 4, self._sample_rate, stream_info)
+
             num_samples = os.path.getsize(tmp_path) // 4
             if num_samples == 0:
                 raise AudioDecodeError("ffmpeg produced no audio samples")
