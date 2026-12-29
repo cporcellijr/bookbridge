@@ -66,7 +66,7 @@ from src.utils.transcription_providers import ebook_language_hint
 from src.utils.source_fingerprint import AcquiredPaths, SourceAudioChanged, verify_unchanged
 from src.utils.logging_utils import sanitize_log_data, get_persistent_condition_logger, redact_url_secrets
 from src.utils.progress_metadata import state_metadata_kwargs
-from src.utils.ebook_utils import LINKABLE_EBOOK_EXTENSIONS, is_in_hidden_folder, is_linkable_ebook_filename, normalize_href
+from src.utils.ebook_utils import LINKABLE_EBOOK_EXTENSIONS, find_spine_item, is_in_hidden_folder, is_linkable_ebook_filename
 from src.utils.epub_readalong import audio_matches_single_embedded_track, embedded_audio
 from src.utils.fixed_page_progress import coerce_page, is_cbz_book, is_cbz_filename
 from src.utils.ebook_sources import (
@@ -1484,16 +1484,7 @@ class SyncManager:
             if not spine_map:
                 return None, None
 
-            href_norm = normalize_href(href).lower()
-            target_item = None
-            for item in spine_map:
-                item_href = normalize_href(item.get("href", "")).lower()
-                if not item_href:
-                    continue
-                if href_norm in item_href or item_href in href_norm:
-                    target_item = item
-                    break
-
+            target_item = find_spine_item(spine_map, href)
             if not target_item:
                 return None, None
 

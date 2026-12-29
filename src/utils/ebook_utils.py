@@ -99,6 +99,30 @@ def normalize_href(href: str | None) -> str:
     return urllib.parse.unquote(str(href or '')).strip()
 
 
+def find_spine_item(spine_map: list[dict], href: str | None) -> Optional[dict]:
+    """Return the spine item a locator href points at, or None.
+
+    Spine hrefs are already-decoded paths, so an exact match compares them as they
+    are: decoding them again turns a file named ``a%20b.xhtml`` into ``a b.xhtml``.
+    The partial match covers hrefs that lack the OPF folder or spell the name
+    differently.
+    """
+    decoded = normalize_href(href)
+    if not decoded:
+        return None
+    items = [item for item in spine_map if normalize_href(item.get('href'))]
+    for exact in (decoded, str(href).strip()):
+        for item in items:
+            if item['href'] == exact:
+                return item
+    decoded = decoded.lower()
+    for item in items:
+        item_href = normalize_href(item['href']).lower()
+        if decoded in item_href or item_href in decoded:
+            return item
+    return None
+
+
 def is_in_hidden_folder(path, root) -> bool:
     """True when ``path`` sits in a hidden folder under ``root``.
 
@@ -1098,14 +1122,7 @@ class EbookParser:
             book_path = self.resolve_book_path(filename)
             full_text, spine_map = self.extract_text_and_map(book_path)
 
-            href_norm = normalize_href(href)
-            target_item = None
-            for item in spine_map:
-                item_href = normalize_href(item['href'])
-                if href_norm in item_href or item_href in href_norm:
-                    target_item = item
-                    break
-
+            target_item = find_spine_item(spine_map, href)
             if not target_item: return None
 
             soup = BeautifulSoup(target_item['content'], 'html.parser')
@@ -1178,14 +1195,7 @@ class EbookParser:
             if not full_text or not spine_map:
                 return None
 
-            href_norm = normalize_href(href)
-            target_item = None
-            for item in spine_map:
-                item_href = normalize_href(item['href'])
-                if href_norm in item_href or item_href in href_norm:
-                    target_item = item
-                    break
-
+            target_item = find_spine_item(spine_map, href)
             if not target_item:
                 logger.debug(
                     f"resolve_href_progression: href='{href}' matches no spine item in '{filename}'"
