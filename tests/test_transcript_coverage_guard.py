@@ -215,6 +215,29 @@ class TestProcessAudioGuards(TranscriptCoverageTestCase):
         )
         self.assertEqual(len(result), 1)
 
+    def test_727_a_transcript_of_replaced_audio_is_not_reused(self):
+        """Whether the tracks were downloaded for this run or are streamed."""
+        for local in (True, False):
+            with self.subTest(local=local), \
+                    patch.object(self.transcriber, "get_audio_duration", return_value=100.0), \
+                    patch("src.utils.transcriber.get_transcription_provider") as provider_factory:
+                provider = provider_factory.return_value
+                provider.supports_raw_audio = True
+                provider.uses_vad_filter = False
+
+                def transcript(size, text):
+                    provider.transcribe.return_value = [{"start": 0.0, "end": 100.0, "text": text}]
+                    source = {"stream_url": "http://abs/1", "ext": "mp3", "size": size}
+                    if local:
+                        source["local_path"] = str(self.tmp / "track_000.mp3")
+                        Path(source["local_path"]).write_bytes(b"x" * size)
+                    result = self.transcriber.process_audio(f"swapped-{local}", [source], expected_duration=100.0)
+                    return result[0]["text"]
+
+                self.assertEqual(transcript(10, "old release"), "old release")
+                self.assertEqual(transcript(10, "transcribed again"), "old release")
+                self.assertEqual(transcript(12, "new release"), "new release")
+
     def test_vad_cache_uses_processed_audio_duration_when_music_follows_speech(self):
         abs_id = 'vad-trailing-music'
         progress_file = self._write_completed_cache(abs_id, 60)

@@ -35,6 +35,7 @@ from typing import Any, Optional
 from src.services.alignment_service import ContentMatchRejected
 from src.services.library_service import EbookInputError
 from src.services.audio_cache_ownership import cache_dir_name
+from src.services.audio_source_adapters import track_is_cached
 from src.services.segment_fit import Segment
 from src.utils.config_loader import env_truthy
 from src.utils.logging_utils import sanitize_log_data
@@ -377,7 +378,7 @@ class AlignmentWorkerCoordinator:
         if not ext.isalnum():
             ext = "mp3"
         target = data_dir / "audio_cache" / cache_dir_name(abs_id) / "source_tracks" / f"track_{idx:03d}.{ext}"
-        if not target.is_file() or target.stat().st_size == 0:
+        if not track_is_cached(target, entry.get("size")):
             target.parent.mkdir(parents=True, exist_ok=True)
             if not abs_client.download_file(stream_url, target):
                 raise RuntimeError(f"Audio part {idx} of '{abs_id}' could not be downloaded")

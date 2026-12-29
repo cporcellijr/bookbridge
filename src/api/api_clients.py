@@ -482,6 +482,8 @@ class ABSClient:
                     metadata = af.get("metadata") or {}
                     path = metadata.get("path") if isinstance(metadata, dict) else None
                     size = metadata.get("size") if isinstance(metadata, dict) else None
+                    if self._coerce_optional_int(size):
+                        entry["size"] = self._coerce_optional_int(size)
                     if isinstance(path, str) and os.path.isabs(path) and mounted_root:
                         try:
                             mounted_path = os.path.realpath(path)

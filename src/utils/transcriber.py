@@ -662,14 +662,17 @@ class AudioTranscriber:
         """Delete a book's progress marker unless another live worker owns the cache."""
         return remove_owned(progress_file, self.cache_root, book_id=abs_id, own_token=token)
 
+    # Names a track without a mounted original in the saved progress.
+    _TRACK_KEY = "track "
+
     def _discard_progress_from_other_audio(
         self, abs_id: str, book_cache_dir: Path, progress_file: Path,
         source_fingerprints: dict, token: Optional[CancellationToken] = None,
     ) -> None:
-        """Drop saved progress and derived audio parts not made from these mounted sources.
+        """Drop saved progress and derived audio parts not made from these sources.
 
-        Progress records the fingerprints of the mounted originals it was built from.
-        Progress with no record (downloaded-copy books, written before this existed)
+        Progress records the fingerprints of the mounted originals it was built from, and
+        the sizes of other tracks. Progress with no record (written before this existed)
         keeps resuming. Recorded progress that differs from the freshly acquired
         sources is discarded together with the cached parts decoded from the old audio.
         With no progress file at all, parts of unknown origin are dropped for mounted
@@ -682,7 +685,7 @@ class AudioTranscriber:
                 return
             if recorded is None or recorded == source_fingerprints:
                 return
-        elif not source_fingerprints:
+        elif all(key.startswith(self._TRACK_KEY) for key in source_fingerprints):
             return
         logger.info(
             f"♻️ Cached transcription for {abs_id} was not made from the current source audio; "
@@ -751,10 +754,16 @@ class AudioTranscriber:
         book_cache_dir.mkdir(parents=True, exist_ok=True)
 
         progress_file = book_cache_dir / "_progress.json"
-        source_fingerprints = {
-            f["local_path"]: list(f["source_fingerprint"])
-            for f in audio_urls if isinstance(f, dict) and f.get("local_path") and f.get("source_fingerprint")
-        }
+        source_fingerprints = {}
+        for idx, source in enumerate(audio_urls):
+            path = source.get("local_path")
+            if path and source.get("source_fingerprint"):
+                source_fingerprints[path] = list(source["source_fingerprint"])
+                continue
+            # A download is dated anew each time, so only the size tells one release from another.
+            size = os.path.getsize(path) if path and os.path.isfile(path) else source.get("size")
+            if size:
+                source_fingerprints[f"{self._TRACK_KEY}{idx}"] = [size]
         self._discard_progress_from_other_audio(
             abs_id, book_cache_dir, progress_file, source_fingerprints, cancellation_token)
 
