@@ -23,7 +23,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from src.utils.polisher import Polisher
-from src.utils.transcriber import AudioTranscriber
+from src.utils.transcriber import AudioRejected, AudioTranscriber
 
 # The reporter's actual numbers (issue #362).
 REPORTED_AUDIO_DURATION = 101665.44
@@ -483,14 +483,14 @@ class TestContainerMetadataIsNotAMeasurement(TranscriptCoverageTestCase):
         response.__exit__ = lambda *a: False
         return response
 
-    def _run(self, audio_urls, expected_duration):
+    def _run(self, audio_urls, expected_duration, segments=None):
         with patch("src.utils.transcriber.requests.get", side_effect=self._fake_get),              patch("src.utils.transcriber.get_transcription_provider") as provider_factory:
             provider = MagicMock()
             provider.supports_raw_audio = False
             provider.get_name.return_value = "test"
             provider.transcribe.return_value = [
                 {"start": 0.0, "end": self.DECODED_SECONDS, "text": "hello there"}
-            ]
+            ] if segments is None else segments
             provider_factory.return_value = provider
             return self.transcriber.process_audio(
                 "howls-moving-castle", audio_urls, expected_duration=expected_duration,
@@ -512,13 +512,23 @@ class TestContainerMetadataIsNotAMeasurement(TranscriptCoverageTestCase):
         """The guard survives: decoded audio short of the runtime still fails."""
         audio_urls = self._arrange(self.PART_COUNT)
 
-        with self.assertRaises(ValueError) as ctx:
+        with self.assertRaises(AudioRejected) as ctx:
             self._run(audio_urls, REPORTED_AUDIO_DURATION)
 
         message = str(ctx.exception)
         self.assertIn("Coverage too low", message)
         self.assertIn("[source audio as downloaded]", message)
         self.assertNotIn("Normalization lost audio", message)
+
+    def test_only_bad_audio_is_reported_as_rejected_audio(self):
+        """The caller drops its audio copy on AudioRejected, so complete audio must not raise it."""
+        audio_urls = self._arrange(1)
+        for segments, message in (([], "without any segments"),
+                                  ([{"start": 0.0, "end": 1.0, "text": "hi"}], "Coverage too low")):
+            with self.subTest(message), self.assertRaises(ValueError) as ctx:
+                self._run(audio_urls, self.DECODED_SECONDS, segments)
+            self.assertIn(message, str(ctx.exception))
+            self.assertNotIsInstance(ctx.exception, AudioRejected)
 
     def test_shortfall_stays_fatal_without_a_library_runtime(self):
         """forge_service passes no expected_duration: the container is all we have."""

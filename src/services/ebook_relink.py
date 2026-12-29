@@ -167,6 +167,7 @@ def relink_mapping_ebook(database: Any, parser: Any, client: Any, book: Any, sou
             remote_hash = parser.get_kosync_content_id(target)
             if not remote_hash or _position_signature(target) != signature:
                 return False, "The EPUB content or position structure differs; reprocessing would be required. No mapping was changed."
+            # Kavita looks progress up by this same KOReader partial hash, so nothing stricter is needed.
             if source == "Kavita" and remote_hash != book.kosync_doc_id:
                 return False, "Kavita finds progress by the exact file, and its copy is not the same file. No mapping was changed."
             if _version(target) != candidate_before or _version(canonical) != before:

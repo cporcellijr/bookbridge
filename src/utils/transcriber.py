@@ -51,6 +51,11 @@ WORD_SEGMENT_TOLERANCE_S = 0.5
 class TranscriptionCancelled(Exception):
     """Raised inside a transcription worker when its mapping has been deleted."""
 
+
+class AudioRejected(ValueError):
+    """The source audio is short, empty or unreadable, so the same copy would fail again."""
+
+
 class AudioTranscriber:
     # Accept the SMIL extractor and polisher as dependencies.
     def __init__(self, data_dir, smil_extractor, polisher: Polisher, ollama_client=None):
@@ -222,13 +227,13 @@ class AudioTranscriber:
         if not threshold or not expected_duration or expected_duration <= 0:
             return
         if actual_duration is None or actual_duration <= 0:
-            raise ValueError(
+            raise AudioRejected(
                 f"TRANSCRIPT REJECTED: no audio duration resolved (expected {expected_duration:.0f}s)"
             )
 
         coverage = actual_duration / expected_duration
         if coverage < threshold:
-            raise ValueError(
+            raise AudioRejected(
                 f"TRANSCRIPT REJECTED: Coverage too low ({coverage:.1%}). "
                 f"Expected {expected_duration:.0f}s, got {actual_duration:.0f}s"
                 + (f" [{stage}]" if stage else "")
@@ -898,7 +903,7 @@ class AudioTranscriber:
                                     )
 
                             if not local_path.exists() or local_path.stat().st_size == 0:
-                                raise ValueError(f"File {local_path} is empty or missing.")
+                                raise AudioRejected(f"File {local_path} is empty or missing.")
 
                             # Measure what actually arrived. When a book comes out
                             # short, this is what says whether the source was already
@@ -923,7 +928,7 @@ class AudioTranscriber:
                             raise_if_cancelled()
                             normalized_path = self.normalize_audio_to_wav(local_path)
                             if not normalized_path:
-                                raise ValueError(f"Normalization failed for part {idx+1}")
+                                raise AudioRejected(f"Normalization failed for part {idx+1}")
 
                             # Container metadata (ffprobe on MP3) is a declaration, not a
                             # measurement, and can be wildly wrong. A shortfall is fatal
@@ -944,7 +949,7 @@ class AudioTranscriber:
                                     len(audio_urls) == 1
                                     and not self._audio_covers_runtime(normalized_seconds, expected_duration)
                                 ):
-                                    raise ValueError(msg)
+                                    raise AudioRejected(msg)
                                 logger.warning(
                                     f"⚠️ Part {idx + 1}/{len(audio_urls)}: container claims {source_seconds:.0f}s "
                                     f"but decoded audio is {normalized_seconds:.0f}s — MP3 header is a declaration "
@@ -1095,7 +1100,8 @@ class AudioTranscriber:
             except ValueError as coverage_err:
                 self._discard_progress(abs_id, progress_file, cancellation_token)
                 logger.error(f"❌ '{abs_id}' {coverage_err}", exc_info=True)
-                raise
+                # The audio itself measured long enough above, so it is not what was rejected.
+                raise ValueError(str(coverage_err)) from coverage_err
 
             # Clean up cache only on success. Keep `_progress.json` (it holds the finished
             # transcript) so a later re-align can reuse it via the resume check above and

@@ -526,6 +526,29 @@ def test_a_partial_bookorbit_copy_is_not_used_as_the_whole_book(tmp_path):
     assert len(svc._get_whisper_audio_inputs(*args)) == 2
 
 
+@pytest.mark.parametrize("source, source_id", [
+    ("BookOrbit", "../../library"), ("BookOrbit", "x/../../../library"), ("BookOrbit", "..\\..\\library"),
+    ("BookLore", "../library"), ("BookLore", ".."), ("BookLore", "bookorbit_7"),
+])
+def test_a_malformed_provider_id_never_reaches_the_audio_cache(tmp_path, source, source_id):
+    """The id names a folder that a failed copy deletes, so it must stay one folder in the cache."""
+    parser = MagicMock()
+    parser.epub_cache_dir = tmp_path / "cache"
+    others = [tmp_path / "library" / "keep.mp3", tmp_path / "cache" / "library" / "keep.mp3",
+              tmp_path / "cache" / "whisper_source_audio" / "bookorbit_7" / "track_000.mp3"]
+    for path in others:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"audio")
+    svc = _forge_service(MagicMock(), ebook_parser=parser)
+    with patch.object(svc, "_copy_bookorbit_audio_files", return_value=False) as orbit, \
+         patch.object(svc, "_copy_booklore_audio_files", return_value=False) as grimmory:
+        assert svc._get_whisper_audio_inputs(tmp_path / "empty", "abs-1", source, source_id) == []
+    orbit.assert_not_called()
+    grimmory.assert_not_called()
+    svc.abs_client.get_audio_files.assert_not_called()
+    assert all(path.exists() for path in others)
+
+
 def test_whisper_inputs_use_namespaced_bookorbit_cache(tmp_path):
     bo = MagicMock()
     parser = MagicMock()
