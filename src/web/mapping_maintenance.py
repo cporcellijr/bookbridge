@@ -8,7 +8,7 @@ from collections import OrderedDict
 from urllib.parse import quote
 
 from src.api.api_clients import is_synthetic_book_key
-from src.services.grimmory_relink import unresolved_grimmory_mapping
+from src.services.ebook_relink import unresolved_grimmory_mapping
 
 logger = logging.getLogger(__name__)
 _checks = OrderedDict()

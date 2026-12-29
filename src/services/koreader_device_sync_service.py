@@ -795,15 +795,9 @@ class KOReaderDeviceSyncService:
 
         try:
             from src.utils.provider_ebook_files import mapped_ebook_selection
-            selection = mapped_ebook_selection(book)
-            if selection:
-                return bool(self.bookorbit_client.download_ebook_to_path(book_id, output_path=cache_path, **selection)
-                            and cache_path.is_file() and cache_path.stat().st_size > 0)
-            content = self.bookorbit_client.download_book(book_id)
-            if not content:
-                return False
-            cache_path.write_bytes(content)
-            return cache_path.is_file() and cache_path.stat().st_size > 0
+            selection = mapped_ebook_selection(book) or {"ebook_filename": None}
+            return bool(self.bookorbit_client.download_ebook_to_path(book_id, output_path=cache_path, **selection)
+                        and cache_path.is_file() and cache_path.stat().st_size > 0)
         except Exception as exc:
             logger.warning(
                 "KOReader device-sync BookOrbit download failed for '%s': %s",
@@ -862,12 +856,12 @@ class KOReaderDeviceSyncService:
             return False
 
         try:
-            ebook_files = self.abs_client.get_ebook_files(item_id) or []
+            # Another format must never be saved under the mapped file's name.
+            target_ext = Path(source_filename).suffix.lower().lstrip(".") or "epub"
+            ebook_files = self.abs_client.get_ebook_files(item_id, ext=target_ext)
             if not ebook_files:
                 return False
-            target_ext = Path(source_filename).suffix.lower().lstrip(".")
-            target = next((item for item in ebook_files if str(item.get("ext", "")).lower() == target_ext), ebook_files[0])
-            return bool(self.abs_client.download_file(target["stream_url"], str(cache_path)))
+            return bool(self.abs_client.download_file(ebook_files[0]["stream_url"], str(cache_path)))
         except Exception as e:
             logger.warning(
                 "KOReader device-sync ABS download failed for '%s': %s",

@@ -23,7 +23,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from src.utils.polisher import Polisher
-from src.utils.transcriber import AudioTranscriber
+from src.utils.transcriber import AudioRejected, AudioTranscriber
 
 # The reporter's actual numbers (issue #362).
 REPORTED_AUDIO_DURATION = 101665.44
@@ -214,6 +214,62 @@ class TestProcessAudioGuards(TranscriptCoverageTestCase):
             abs_id, [], expected_duration=REPORTED_AUDIO_DURATION
         )
         self.assertEqual(len(result), 1)
+
+    def test_727_a_transcript_of_replaced_audio_is_not_reused(self):
+        """Whether the tracks were downloaded for this run or are streamed."""
+        for local in (True, False):
+            with self.subTest(local=local), \
+                    patch.object(self.transcriber, "get_audio_duration", return_value=100.0), \
+                    patch("src.utils.transcriber.get_transcription_provider") as provider_factory:
+                provider = provider_factory.return_value
+                provider.supports_raw_audio = True
+                provider.uses_vad_filter = False
+
+                def transcript(size, text):
+                    provider.transcribe.return_value = [{"start": 0.0, "end": 100.0, "text": text}]
+                    source = {"stream_url": "http://abs/1", "ext": "mp3", "size": size}
+                    if local:
+                        source["local_path"] = str(self.tmp / "track_000.mp3")
+                        Path(source["local_path"]).write_bytes(b"x" * size)
+                    result = self.transcriber.process_audio(f"swapped-{local}", [source], expected_duration=100.0)
+                    return result[0]["text"]
+
+                self.assertEqual(transcript(10, "old release"), "old release")
+                self.assertEqual(transcript(10, "transcribed again"), "old release")
+                self.assertEqual(transcript(12, "new release"), "new release")
+
+    def test_727_audio_prepared_before_the_swap_is_not_transcribed(self):
+        """The run stopped after preparing the audio, before it saved any transcript."""
+        track, heard = self.tmp / "track_000.mp3", []
+
+        def to_wav(source):
+            wav = source.with_suffix(".wav")
+            wav.write_bytes(source.read_bytes())
+            source.unlink()
+            return wav
+
+        def transcribe(path, *_args, **_kwargs):
+            heard.append(Path(path).read_bytes())
+            if len(heard) < 3:
+                raise SystemExit
+            return [{"start": 0.0, "end": 100.0, "text": "new release"}]
+
+        with patch.object(self.transcriber, "get_audio_duration", return_value=100.0), \
+                patch.object(self.transcriber, "normalize_audio_to_wav", side_effect=to_wav) as prepare, \
+                patch("src.utils.transcriber.get_transcription_provider") as provider_factory:
+            provider_factory.return_value = self._provider()
+            provider_factory.return_value.uses_vad_filter = False
+            provider_factory.return_value.transcribe.side_effect = transcribe
+            for audio in (b"old", b"old", b"longer"):
+                track.write_bytes(audio)
+                try:
+                    self.transcriber.process_audio(
+                        "swapped", [{"local_path": str(track), "ext": "mp3"}], expected_duration=100.0)
+                except SystemExit:
+                    pass
+
+        self.assertEqual(heard, [b"old", b"old", b"longer"])
+        self.assertEqual(prepare.call_count, 2, "the same audio is prepared once")
 
     def test_vad_cache_uses_processed_audio_duration_when_music_follows_speech(self):
         abs_id = 'vad-trailing-music'
@@ -483,14 +539,14 @@ class TestContainerMetadataIsNotAMeasurement(TranscriptCoverageTestCase):
         response.__exit__ = lambda *a: False
         return response
 
-    def _run(self, audio_urls, expected_duration):
+    def _run(self, audio_urls, expected_duration, segments=None):
         with patch("src.utils.transcriber.requests.get", side_effect=self._fake_get),              patch("src.utils.transcriber.get_transcription_provider") as provider_factory:
             provider = MagicMock()
             provider.supports_raw_audio = False
             provider.get_name.return_value = "test"
             provider.transcribe.return_value = [
                 {"start": 0.0, "end": self.DECODED_SECONDS, "text": "hello there"}
-            ]
+            ] if segments is None else segments
             provider_factory.return_value = provider
             return self.transcriber.process_audio(
                 "howls-moving-castle", audio_urls, expected_duration=expected_duration,
@@ -512,13 +568,23 @@ class TestContainerMetadataIsNotAMeasurement(TranscriptCoverageTestCase):
         """The guard survives: decoded audio short of the runtime still fails."""
         audio_urls = self._arrange(self.PART_COUNT)
 
-        with self.assertRaises(ValueError) as ctx:
+        with self.assertRaises(AudioRejected) as ctx:
             self._run(audio_urls, REPORTED_AUDIO_DURATION)
 
         message = str(ctx.exception)
         self.assertIn("Coverage too low", message)
         self.assertIn("[source audio as downloaded]", message)
         self.assertNotIn("Normalization lost audio", message)
+
+    def test_only_bad_audio_is_reported_as_rejected_audio(self):
+        """The caller drops its audio copy on AudioRejected, so complete audio must not raise it."""
+        audio_urls = self._arrange(1)
+        for segments, message in (([], "without any segments"),
+                                  ([{"start": 0.0, "end": 1.0, "text": "hi"}], "Coverage too low")):
+            with self.subTest(message), self.assertRaises(ValueError) as ctx:
+                self._run(audio_urls, self.DECODED_SECONDS, segments)
+            self.assertIn(message, str(ctx.exception))
+            self.assertNotIsInstance(ctx.exception, AudioRejected)
 
     def test_shortfall_stays_fatal_without_a_library_runtime(self):
         """forge_service passes no expected_duration: the container is all we have."""

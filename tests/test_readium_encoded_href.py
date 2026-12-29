@@ -13,6 +13,7 @@ never matched, so the position fell through to the whole-book percentage
 (about eight pages) past the reader's real position.
 """
 
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -20,8 +21,9 @@ from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from src.sync_clients.sync_client_interface import LocatorResult
 from src.sync_manager import SyncManager
-from src.utils.ebook_utils import EbookParser, normalize_href
+from src.utils.ebook_utils import EbookParser, build_readium_locator, normalize_href
 
 RAW = "Peter F. Hamilton - The Night's Dawn Trilogy 03 - The Naked God_split_016.htm"
 ENCODED = "Peter%20F.%20Hamilton%20-%20The%20Night's%20Dawn%20Trilogy%2003%20-%20The%20Naked%20God_split_016.htm"
@@ -90,6 +92,46 @@ class TestEncodedHrefResolution(unittest.TestCase):
         )
         self.assertEqual(source, "href_progression")
         self.assertEqual(offset, 150)
+
+
+class TestWrittenHrefResolvesToItsOwnChapter(unittest.TestCase):
+    """What build_readium_locator writes must lead back to the same chapter (#726)."""
+
+    def _assert_chapters_resolve(self, names, href_for):
+        full_text = "".join(chr(65 + i) * 100 for i in range(len(names)))
+        spine = [
+            {"start": i * 100, "end": (i + 1) * 100, "char_len": 100, "spine_index": i + 1,
+             "href": name,
+             "content": f'<html><body><p id="anchor">{chr(65 + i) * 100}</p></body></html>'.encode()}
+            for i, name in enumerate(names)
+        ]
+        parser = _parser_with(full_text, spine)
+        fake_self = SimpleNamespace(ebook_parser=parser, _completion_threshold=lambda: 0.99)
+        for i, name in enumerate(names):
+            href = href_for(name)
+            with self.subTest(name=name, href=href):
+                expected = full_text[i * 100:]
+                self.assertEqual(parser.resolve_href_progression("book.epub", href, 0.0), expected)
+                self.assertEqual(parser.resolve_locator_id("book.epub", href, "anchor"), expected)
+                offset, _source = SyncManager._resolve_href_to_char_offset(
+                    fake_self, "book.epub", href, chapter_progress=0.0)
+                self.assertEqual(offset, i * 100)
+
+    @staticmethod
+    def _written(name):
+        return json.loads(build_readium_locator(LocatorResult(
+            percentage=0.5, href=name, chapter_progress=0.0)))["href"]
+
+    def test_a_literal_percent_escape_is_not_confused_with_a_space(self):
+        self._assert_chapters_resolve(
+            ["OEBPS/a b.xhtml", "OEBPS/a%20b.xhtml", "OEBPS/100%.xhtml", "OEBPS/c#1.xhtml"],
+            self._written)
+
+    def test_an_already_decoded_href_with_a_literal_percent_escape_resolves(self):
+        self._assert_chapters_resolve(["OEBPS/a%20b.xhtml", "OEBPS/c.xhtml"], lambda name: name)
+
+    def test_an_exact_name_beats_an_earlier_partial_match(self):
+        self._assert_chapters_resolve(["1.xhtml", "11.xhtml"], self._written)
 
 
 if __name__ == "__main__":

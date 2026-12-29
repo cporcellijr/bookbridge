@@ -143,6 +143,8 @@ class HardcoverAnnotationSync:
         doc_md5 = str(getattr(book, "kosync_doc_id", "") or "").strip().lower()
         if not doc_md5:
             return False
+        if self._db.get_hardcover_blocked(book.abs_id, user_id) is True:
+            return False
 
         # Change detection is version-vs-ack, never updated_at vs
         # hardcover_synced_at: updated_at moves on every bookkeeping write

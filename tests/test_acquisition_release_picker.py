@@ -1,6 +1,7 @@
 """Get the missing half (#585) Phase 3b: BookOrbit release picker and stalled-download note."""
 
 import importlib.util
+import itertools
 import os
 import shutil
 import tempfile
@@ -146,6 +147,34 @@ class TestReleaseList(PickerBase):
             self.assertEqual(self.releases(row["id"]).status_code, 200, remote)
             self.assertEqual(self.svc.get_acquisition_request(self.reg.id, row["id"])["decision_action"],
                              "pick_release")
+
+    def test_audiobook_handbacks_offer_the_picker_when_approved_or_failed(self):
+        self.bo.list_request_releases.return_value = (
+            _result([_release(format="m4b", formats=["m4b"])], media="audiobook"), None)
+        for n, (status, code) in enumerate(itertools.product(
+                ("approved", "failed"), ("NARRATOR_NOT_FOUND", "NARRATOR_UNDECIDED", "ALL_BLOCKED"))):
+            with self.subTest(status=status, code=code):
+                self.bo.get_request.return_value = {
+                    "id": 50 + n, "mediaKind": "audiobook", "status": status, "failureCode": code}
+                row = self.add(media_kind="audiobook", remote_id=str(50 + n), group_key=f"grp{n}")
+                self.assertEqual(self.releases(row["id"]).status_code, 200)
+                self.assertEqual(self.grab(row["id"]).status_code, 200)
+
+    def test_failed_request_saved_as_wait_gets_its_picker_on_the_next_refresh(self):
+        """An older version saved these hand-backs as failed + wait, which no refresh revisited."""
+        saved = dict(media_kind="audiobook", status="failed", remote_status="failed", decision_action="wait")
+        row = self.add(remote_id="61", decision_code="NARRATOR_NOT_FOUND", **saved)
+        other = self.add(remote_id="62", decision_code="DOWNLOAD_UNREADABLE", group_key="grp2", **saved)
+        self.bo.get_request.return_value = {
+            "id": 61, "mediaKind": "audiobook", "status": "failed", "failureCode": "NARRATOR_NOT_FOUND"}
+        service = AcquisitionService(self.svc, MagicMock())
+        service.refresh_user(self.reg.id, self.bo, force=True)
+        now = self.svc.get_acquisition_request(self.reg.id, row["id"])
+        self.assertEqual((now["status"], now["decision_action"]), ("failed", "pick_release"))
+        self.bo.get_request.assert_called_once_with("61")
+        service.refresh_user(self.reg.id, self.bo, force=True)
+        self.bo.get_request.assert_called_once_with("61")
+        self.assertEqual(self.svc.get_acquisition_request(self.reg.id, other["id"])["decision_action"], "wait")
 
     def test_configuration_repair_is_not_a_release_choice(self):
         row = self.add()

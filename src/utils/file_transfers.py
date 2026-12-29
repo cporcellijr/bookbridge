@@ -69,12 +69,18 @@ def response_declares_size(response: Any) -> Optional[int]:
 
 def _staging_file(destination: Path) -> Any:
     """Open a hidden, uniquely named staging file beside ``destination``."""
-    return NamedTemporaryFile(
+    staged = NamedTemporaryFile(
         dir=str(destination.parent),
         prefix=f".{destination.name[:_MAX_PREFIX_LEN]}.",
         suffix=_STAGING_SUFFIX,
         delete=False,
     )
+    try:
+        # Temporary files are owner-only, but Storyteller reads published ones as another user.
+        os.chmod(staged.name, 0o644)
+    except OSError:
+        pass  # some network mounts refuse chmod
+    return staged
 
 
 def _validate_size(

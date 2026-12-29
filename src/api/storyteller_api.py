@@ -940,6 +940,7 @@ class StorytellerAPIClient:
         headers = {"Authorization": f"Bearer {token}", "Accept-Encoding": "identity"}
 
         # Try API Download First
+        not_ready = False
         try:
             if polling:
                 logger.debug(f"Storyteller poll: probing readaloud download for '{book_uuid[:8]}...'")
@@ -960,6 +961,7 @@ class StorytellerAPIClient:
                 else:
                     body_excerpt = (r.text or "")[:200]
                     if self._is_readaloud_not_ready(r.status_code, body_excerpt):
+                        not_ready = True
                         if polling:
                             logger.debug(f"Storyteller poll: readaloud not ready yet for '{book_uuid[:8]}...'")
                             return False
@@ -1028,7 +1030,10 @@ class StorytellerAPIClient:
                         logger, missing_key, f"Storyteller local fallback found '{candidate}'")
                     return True
 
-            # Unmounted library or a book still processing: retried next cycle, so warn once.
+            if not_ready:
+                return False  # Still processing, already logged above: no file is expected yet.
+
+            # Unmounted library: retried next cycle, so warn once.
             get_persistent_condition_logger().warn(
                 logger, missing_key, f"❌ Local fallback file not found: '{' or '.join(candidates)}'")
             return False

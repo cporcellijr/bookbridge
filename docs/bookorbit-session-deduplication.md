@@ -27,8 +27,8 @@ Without the sync login, statistics wait in BookBridge; nothing is sent another w
       and 50 books.
     - Each queued event belongs to one reader and one BookOrbit server and account. If the server address,
       username or API key changes, events already queued stay with the old account.
-    - Failed, unmatched and partly accepted batches stay queued and are tried again. Older history is not sent
-      automatically.
+    - Failed, unmatched and partly accepted batches stay queued and are tried again. Statistics for a book
+      BookOrbit does not have are tried once an hour. Older history is not sent automatically.
     - Older Bridge Sync versions that do not send raw statistics keep their sessions in BookBridge's own Stats
       without sending them to BookOrbit.
     - Position sync, alignment, downloads and read-along do not depend on this.

@@ -113,6 +113,7 @@ def _process_watch_queue_item(item, mode, forge_stage_mode=None):
                     return None, "This mapping is already forging. Retry when it finishes."
                 if existing.status != 'error' and existing.kosync_doc_id and not existing.kosync_doc_id.startswith('forging_'):
                     web._claim_book_for_user_id(uid, existing.abs_id)
+                    web._set_bookorbit_link_for_current_user(existing, existing.audio_source)
                     finish_watch_approval(db, pending, item, existing, uid, web.uc(), shelve_reading)
                     return existing, None
             # Forge completion must consume the suggestion only after the final mapping
@@ -449,6 +450,7 @@ def _process_batch_item(item: dict, *, _watch_validated: bool = False) -> tuple:
         return None, "The existing mapping is not accessible for this selection."
     if access == "join":
         web._claim_book_for_user_id(web.get_current_user_id(), item['abs_id'])
+        web._set_bookorbit_link_for_current_user(current_book_entry, "ABS")
         return current_book_entry, None
 
     if web._conflicting_audio_mapping(web.database_service.get_book_by_kosync_id(kosync_doc_id), item['abs_id']):
@@ -510,6 +512,7 @@ def _process_batch_item(item: dict, *, _watch_validated: bool = False) -> tuple:
     try:
         kindle_discovery.forget_replaced_ebook(web.database_service, current_book_entry, book)
         web._claim_book_for_user_id(web.get_current_user_id(), book.abs_id)
+        web._set_bookorbit_link_for_current_user(book, book.audio_source)
 
         # Trigger Hardcover/StoryGraph automatch in the background.
         web._enqueue_tracker_automatch(clients.sync_clients, book)
@@ -700,6 +703,7 @@ def _process_forge_match_queue(queue_items, *, _watch_validated=False):
                 continue
             if access == "join":
                 web._claim_book_for_user_id(web.get_current_user_id(), item['abs_id'])
+                web._set_bookorbit_link_for_current_user(current_book_entry, "ABS")
                 if _watch_validated:
                     return current_book_entry
                 continue
@@ -740,6 +744,7 @@ def _process_forge_match_queue(queue_items, *, _watch_validated=False):
                 continue
             kindle_discovery.forget_replaced_ebook(web.database_service, current_book_entry, book)
             web._claim_book_for_user_id(web.get_current_user_id(), book.abs_id)
+            web._set_bookorbit_link_for_current_user(book, book.audio_source)
 
             web._enqueue_tracker_automatch(clients.sync_clients, book)
 
@@ -872,6 +877,7 @@ def _process_forge_match_queue(queue_items, *, _watch_validated=False):
             if item.get('watch_review_source_id') and not saved_book:
                 continue
             web._claim_book_for_user_id(web.get_current_user_id(), book.abs_id)
+            web._set_bookorbit_link_for_current_user(book, book.audio_source)
             # Phase 6b: read-along generation needs a finished alignment map, which
             # doesn't exist until this forge completes, so only the intent is
             # recorded here -- ForgeService._maybe_generate_readalong_epub consumes
@@ -930,6 +936,7 @@ def _process_forge_match_queue(queue_items, *, _watch_validated=False):
             if item.get('watch_review_source_id') and not saved_book:
                 continue
             web._claim_book_for_user_id(web.get_current_user_id(), book.abs_id)
+            web._set_bookorbit_link_for_current_user(book, book.audio_source)
             job = web._record_forge_match_job(forge_id, progress=0.02, last_error="Queued Forge & Match")
             if item.get('watch_review_source_id') and not _record_watch_forge_job(item, book, job):
                 continue

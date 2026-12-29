@@ -30,6 +30,15 @@ ABS_DISABLED_SENTINEL = "disabled"
 def is_abs_disabled_value(value) -> bool:
     return str(value or "").strip().lower() == ABS_DISABLED_SENTINEL
 
+# Sessions per request when the whole listening history is read.
+_ALL_SESSIONS_PAGE_SIZE = 500
+
+
+def is_podcast_session(session: object) -> bool:
+    """Whether an ABS listening session is a podcast episode rather than an audiobook."""
+    return isinstance(session, dict) and (session.get("mediaType") == "podcast" or bool(session.get("episodeId")))
+
+
 # User permissions (ABS API docs, "User Permissions") that together let a user
 # access every library item: all libraries, all tags, and explicit content.
 _ABS_ALL_ITEMS_PERMISSIONS = ("accessAllLibraries", "accessAllTags", "accessExplicitContent")
@@ -473,6 +482,8 @@ class ABSClient:
                     metadata = af.get("metadata") or {}
                     path = metadata.get("path") if isinstance(metadata, dict) else None
                     size = metadata.get("size") if isinstance(metadata, dict) else None
+                    if self._coerce_optional_int(size):
+                        entry["size"] = self._coerce_optional_int(size)
                     if isinstance(path, str) and os.path.isabs(path) and mounted_root:
                         try:
                             mounted_path = os.path.realpath(path)
@@ -494,8 +505,12 @@ class ABSClient:
             logger.error(f"❌ Error getting audio files: {e}", exc_info=True)
             return []
 
-    def get_ebook_files(self, item_id, *, strict: bool = False):
-        """Get ebook files for an item (from libraryFiles)."""
+    def get_ebook_files(self, item_id, *, strict: bool = False, ext: str = "epub") -> list[dict]:
+        """Get an item's ebook files of one format (from libraryFiles).
+
+        ABS also holds PDF, MOBI and AZW3 books, but BookBridge can only align, sync or forge EPUBs.
+        Only a caller fetching the file of an existing mapping asks for that mapping's format.
+        """
         # ABS can never serve a key BookBridge minted for a book with no ABS item.
         if is_synthetic_book_key(item_id):
             return []
@@ -520,9 +535,8 @@ class ABSClient:
                 ebook_files = []
                 
                 for f in library_files:
-                    ext = f.get('metadata', {}).get('ext') or f.get('ext') or ""
-                    ext = ext.lower().replace('.', '')
-                    if ext in ['epub', 'mobi', 'pdf', 'azw3']:
+                    file_ext = f.get('metadata', {}).get('ext') or f.get('ext') or ""
+                    if file_ext.lower().replace('.', '') == ext:
                          stream_url = f"{self.base_url}/api/items/{item_id}/file/{f['ino']}?token={self.token}"
                          ebook_files.append({
                              "stream_url": stream_url,
@@ -765,7 +779,7 @@ class ABSClient:
         return None
 
     def get_listening_stats(self):
-        """Fetch aggregated listening stats for the current ABS user."""
+        """Fetch aggregated audiobook listening stats for the current ABS user."""
         if not self.is_configured():
             return None
 
@@ -774,7 +788,7 @@ class ABSClient:
         try:
             r = self.session.get(url, timeout=self.timeout)
             if r.status_code == 200:
-                return r.json()
+                return self._listening_stats_without_podcasts(r.json())
             logger.warning(
                 "ABS: Failed to fetch listening stats (%s) - %s",
                 r.status_code,
@@ -784,10 +798,56 @@ class ABSClient:
             logger.error(f"ABS: Error fetching listening stats: {e}", exc_info=True)
         return None
 
+    def _listening_stats_without_podcasts(self, stats: Optional[dict]) -> Optional[dict]:
+        """ABS adds podcast episodes into its listening totals and has no way to leave them
+        out, so a podcast listener's totals are added up again from the audiobook sessions.
+        None when those cannot be read."""
+        items = ((stats or {}).get("items") or {}).values()
+        # Only a podcast's metadata has a feed.
+        if not any("feedUrl" in ((item or {}).get("mediaMetadata") or {}) for item in items):
+            return stats
+        sessions = self._get_all_listening_sessions()
+        if sessions is None:
+            return None
+        books = [session for session in sessions if not is_podcast_session(session)]
+        totals = {"totalTime": 0.0, "items": {}, "days": {}, "recentSessions": books[:10]}
+        for session in books:
+            seconds = float(session.get("timeListening") or 0)
+            item = totals["items"].setdefault(session.get("libraryItemId"), {
+                "id": session.get("libraryItemId"), "timeListening": 0.0,
+                "mediaMetadata": session.get("mediaMetadata"),
+            })
+            item["timeListening"] += seconds
+            totals["totalTime"] += seconds
+            if session.get("date") and seconds > 0:
+                totals["days"][session["date"]] = totals["days"].get(session["date"], 0.0) + seconds
+        return totals
+
+    def _get_all_listening_sessions(self) -> Optional[list]:
+        """Every listening session of the current ABS user, newest first, or None if a page fails."""
+        sessions = {}
+        page = 0
+        while True:
+            batch = self._get_listening_sessions_page(_ALL_SESSIONS_PAGE_SIZE, page)
+            if batch is None:
+                return None
+            known = len(sessions)
+            # By id: a listen between two reads moves the last row onto the next page.
+            sessions.update((session.get("id"), session) for session in batch if isinstance(session, dict))
+            if len(batch) < _ALL_SESSIONS_PAGE_SIZE or len(sessions) == known:
+                return list(sessions.values())
+            page += 1
+
     def get_listening_sessions(self, limit=10, page=0):
-        """Fetch one page of the current ABS user's listening sessions, newest first."""
+        """Fetch one page of the current ABS user's listening sessions, newest first.
+
+        Podcast episodes are included, so that a short page still means the last one."""
+        return self._get_listening_sessions_page(limit, page) or []
+
+    def _get_listening_sessions_page(self, limit: int, page: int) -> Optional[list]:
+        """One page of listening sessions, or None when it cannot be read."""
         if not self.is_configured():
-            return []
+            return None
 
         self._update_session_headers()
         url = f"{self.base_url}/api/me/listening-sessions"
@@ -807,7 +867,7 @@ class ABSClient:
             )
         except Exception as e:
             logger.error(f"ABS: Error fetching listening sessions: {e}", exc_info=True)
-        return []
+        return None
 
     def get_item_listening_sessions(self, item_id, items_per_page=100, page=0):
         """Fetch one page of the current ABS user's sessions for one library item, newest first."""
@@ -1785,7 +1845,8 @@ class KoSyncClient:
             logger.error(f"❌ Error fetching KoSync progress for doc '{doc_id}': {e}", exc_info=True)
         return None, None, {}
 
-    def update_progress(self, doc_id, percentage, xpath=None, fill_if_absent=False, read_started_at: float | None = None):
+    def update_progress(self, doc_id, percentage, xpath=None, fill_if_absent=False, read_started_at: float | None = None,
+                        keep_newer_report: bool = False):
         if not self.is_configured(): return False
 
         request_kwargs = self._request_kwargs()
@@ -1813,6 +1874,8 @@ class KoSyncClient:
                 payload["fill_if_absent"] = True
         if read_started_at is not None and is_builtin_kosync_url(self.base_url):
             payload["_bridge_observed_at"] = read_started_at
+            if keep_newer_report:
+                payload["_bridge_keep_newer"] = True
             sent_snapshot = True
         try:
             r = self.session.put(url, json=payload, timeout=10, **request_kwargs)

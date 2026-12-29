@@ -20,13 +20,14 @@ import unittest
 import os
 import zipfile
 from pathlib import Path
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import ANY, MagicMock, call, patch
 
 from src.db.models import Book
 from src.sync_manager import SyncManager
 from src.services.library_service import LibraryService
 from src.api.bookorbit_client import BookOrbitClient, _MAX_FILENAME_QUERIES
 from src.utils.cache_paths import safe_cache_path
+from tests._streamed_downloads import streams
 
 
 def _build_manager(tmp_path):
@@ -89,9 +90,9 @@ class TestBookOrbitApiOnlyAcquisition(unittest.TestCase):
 
         Mapping row has ebook_source='BookOrbit', ebook_source_id='47',
         ebook_filename='07. Agent in Place (2018).epub'. BookOrbit client
-        is_configured() True, download_book('47') returns real bytes. Empty
+        is_configured() True, download_ebook_to_path('47') returns real bytes. Empty
         books dir, empty epub cache. Assert: returns the cache path, the bytes
-        are on disk, download_book called once with '47', and find_book_by_filename
+        are on disk, download_ebook_to_path called once with '47', and find_book_by_filename
         was NEVER called.
         """
         manager = _build_manager(self.tmp_path)
@@ -103,7 +104,7 @@ class TestBookOrbitApiOnlyAcquisition(unittest.TestCase):
 
         bookorbit_client = manager.bookorbit_client
         bookorbit_client.is_configured.return_value = True
-        bookorbit_client.download_book.return_value = b"EPUB content bytes"
+        bookorbit_client.download_ebook_to_path.side_effect = streams(b"EPUB content bytes")
         # Track calls to the filename-search branch.
         bookorbit_client.find_book_by_filename = MagicMock(return_value=None)
 
@@ -121,7 +122,7 @@ class TestBookOrbitApiOnlyAcquisition(unittest.TestCase):
         self.assertTrue(cached_path.exists())
         self.assertEqual(cached_path.read_bytes(), b"EPUB content bytes")
         # By-id download called with the stored source_id.
-        bookorbit_client.download_book.assert_called_once_with("47")
+        bookorbit_client.download_ebook_to_path.assert_called_once_with("47", None, ANY)
         # Filename-search branch NOT called — the whole point of the fix.
         bookorbit_client.find_book_by_filename.assert_not_called()
         # BookLore untouched.
@@ -177,7 +178,7 @@ class TestBookOrbitApiOnlyAcquisition(unittest.TestCase):
         booklore_client.download_book.assert_called_once_with("grimmory-123")
         booklore_client.find_book_by_filename.assert_not_called()
         bookorbit_client.find_book_by_filename.assert_not_called()
-        bookorbit_client.download_book.assert_not_called()
+        bookorbit_client.download_ebook_to_path.assert_not_called()
 
     def test_grimmory_source_spelling_variants_all_download_by_id(self):
         for index, source in enumerate(("grimmory", "Booklore", "BookLore")):
@@ -218,7 +219,7 @@ class TestBookOrbitApiOnlyAcquisition(unittest.TestCase):
         """
         C — Legacy mapping falls back.
 
-        Row present, ebook_source_id None. Assert no by-id download_book, and
+        Row present, ebook_source_id None. Assert no by-id download_ebook_to_path, and
         that the pre-existing BookOrbit find_book_by_filename branch still RAN
         (assert it was called) — legacy rows keep their old behaviour.
         """
@@ -231,7 +232,7 @@ class TestBookOrbitApiOnlyAcquisition(unittest.TestCase):
 
         bookorbit_client = manager.bookorbit_client
         bookorbit_client.is_configured.return_value = True
-        bookorbit_client.download_book = MagicMock(return_value=b"legacy epub bytes")
+        bookorbit_client.download_ebook_to_path = MagicMock(side_effect=streams(b"legacy epub bytes"))
         # Return a fake book from filename search so the legacy branch completes.
         bookorbit_client.find_book_by_filename.return_value = {"id": "found-by-filename"}
 
@@ -246,8 +247,8 @@ class TestBookOrbitApiOnlyAcquisition(unittest.TestCase):
         # The ONLY download was the legacy one, keyed by the id the filename search
         # found. The new by-id step never fired, because the row has no source id.
         self.assertEqual(
-            bookorbit_client.download_book.call_args_list,
-            [call("found-by-filename")],
+            bookorbit_client.download_ebook_to_path.call_args_list,
+            [call("found-by-filename", None, ANY)],
         )
         self.assertEqual(result, manager.epub_cache_dir / ebook_filename)
 
@@ -256,7 +257,7 @@ class TestBookOrbitApiOnlyAcquisition(unittest.TestCase):
         D — Storyteller artifacts protected.
 
         _resolve_local_epub_uncached('storyteller_abcd.epub') with a mapping
-        whose ebook_source_id is set must NOT call download_book; caching
+        whose ebook_source_id is set must NOT call download_ebook_to_path; caching
         library bytes under the artifact name would corrupt a tri-link.
         """
         manager = _build_manager(self.tmp_path)
@@ -269,7 +270,7 @@ class TestBookOrbitApiOnlyAcquisition(unittest.TestCase):
 
         bookorbit_client = manager.bookorbit_client
         bookorbit_client.is_configured.return_value = True
-        bookorbit_client.download_book = MagicMock()
+        bookorbit_client.download_ebook_to_path = MagicMock()
         bookorbit_client.find_book_by_filename = MagicMock(return_value=None)
 
         booklore_client = manager.booklore_client
@@ -281,7 +282,7 @@ class TestBookOrbitApiOnlyAcquisition(unittest.TestCase):
         # Returns None (falls through, no by-id download, no filename search for storyteller_)
         self.assertIsNone(result)
         # By-id download NOT called for storyteller_ filenames.
-        bookorbit_client.download_book.assert_not_called()
+        bookorbit_client.download_ebook_to_path.assert_not_called()
         booklore_client.download_book.assert_not_called()
         # The pre-existing filename-search branches still run for storyteller_ names
         # (unchanged behaviour); they simply find nothing here. Only the by-id step
@@ -289,7 +290,7 @@ class TestBookOrbitApiOnlyAcquisition(unittest.TestCase):
 
     def test_failure_falls_through_without_raising_download_returns_none(self):
         """
-        E1 — Failure falls through without raising: download_book returns None.
+        E1 — Failure falls through without raising: download_ebook_to_path returns False.
 
         By-id download returns None; must return normally (not propagate) and
         still let the filename-search branch run.
@@ -304,7 +305,7 @@ class TestBookOrbitApiOnlyAcquisition(unittest.TestCase):
         bookorbit_client = manager.bookorbit_client
         bookorbit_client.is_configured.return_value = True
         # By-id attempt returns nothing; the later fallback download succeeds.
-        bookorbit_client.download_book.side_effect = [None, b"fallback epub bytes"]
+        bookorbit_client.download_ebook_to_path.side_effect = streams(None, b"fallback epub bytes")
         bookorbit_client.find_book_by_filename = MagicMock(return_value={"id": "fallback-id"})
 
         booklore_client = manager.booklore_client
@@ -316,15 +317,45 @@ class TestBookOrbitApiOnlyAcquisition(unittest.TestCase):
         result = manager._resolve_local_epub_uncached(ebook_filename)
 
         # The by-id attempt came FIRST and was not fatal; the fallback then ran.
-        self.assertEqual(bookorbit_client.download_book.call_args_list[0], call("47"))
+        self.assertEqual(bookorbit_client.download_ebook_to_path.call_args_list[0], call("47", None, ANY))
         # Filename search branch ran.
         bookorbit_client.find_book_by_filename.assert_called_once_with(ebook_filename)
         # And it downloaded the fallback.
-        self.assertEqual(bookorbit_client.download_book.call_count, 2)
-        bookorbit_client.download_book.assert_called_with("fallback-id")
+        self.assertEqual(bookorbit_client.download_ebook_to_path.call_count, 2)
+        bookorbit_client.download_ebook_to_path.assert_called_with("fallback-id", None, ANY)
         # Result is the cached file from fallback download.
         self.assertEqual(result, cached_path)
         self.assertTrue(cached_path.exists())
+
+    def test_a_folder_vanishing_during_the_search_does_not_end_the_sync(self):
+        """Fleet 10862: "❌ Sync error: [Errno 2] No such file or directory: '...'" from the
+        folder scan (Python 3.11 raises it), so the book was skipped for that cycle."""
+        manager = self._setup_manager_for_resolution(_build_manager(self.tmp_path))
+        ebook_filename = "Renamed Folder.epub"
+        manager.database_service.get_book_by_ebook_filename.return_value = _make_book_row(
+            ebook_filename, "BookOrbit", "47")
+        manager.bookorbit_client.is_configured.return_value = True
+        manager.bookorbit_client.download_ebook_to_path.side_effect = streams(b"epub")
+
+        with patch("pathlib.Path.glob", side_effect=FileNotFoundError(2, "No such file or directory", "gone")) as scan:
+            result = manager._resolve_local_epub_uncached(ebook_filename)
+
+        scan.assert_called_once()
+        self.assertEqual(result, manager.epub_cache_dir / ebook_filename)
+
+    def test_a_folder_vanishing_after_the_match_keeps_the_local_book(self):
+        """The match was thrown away with the error, so an older cached edition was used."""
+        manager = self._setup_manager_for_resolution(_build_manager(self.tmp_path))
+        local = self.tmp_path / "books" / "Edition.epub"
+        manager.epub_cache_dir.mkdir(parents=True, exist_ok=True)
+        (manager.epub_cache_dir / "Edition.epub").write_bytes(b"stale edition")
+
+        def scan(_self, _pattern):
+            yield local
+            raise FileNotFoundError(2, "No such file or directory", "gone")
+
+        with patch("pathlib.Path.glob", scan):
+            self.assertEqual(manager._resolve_local_epub_uncached("Edition.epub"), local)
 
     def test_filename_fallback_skips_the_mapped_id_that_just_failed(self):
         """Fleet 9725: a BookOrbit entry with no ebook file was downloaded twice per
@@ -339,14 +370,14 @@ class TestBookOrbitApiOnlyAcquisition(unittest.TestCase):
             ebook_filename, "BookOrbit", "2506")
         bookorbit_client = manager.bookorbit_client
         bookorbit_client.is_configured.return_value = True
-        bookorbit_client.download_book.return_value = None
+        bookorbit_client.download_ebook_to_path.side_effect = streams(None)
         bookorbit_client.find_book_by_filename = MagicMock(return_value={"id": 2506})
         manager.booklore_client.is_configured.return_value = False
 
         with self.assertLogs("src.sync_manager", level="DEBUG") as logs:
             self.assertIsNone(manager._resolve_local_epub_uncached(ebook_filename))
 
-        self.assertEqual(bookorbit_client.download_book.call_args_list, [call("2506")])
+        self.assertEqual(bookorbit_client.download_ebook_to_path.call_args_list, [call("2506", None, ANY)])
         self.assertFalse(any("Failed to download EPUB content from BookOrbit" in r.getMessage()
                              for r in logs.records))
 
@@ -368,7 +399,7 @@ class TestBookOrbitApiOnlyAcquisition(unittest.TestCase):
 
     def test_failure_falls_through_without_raising_download_raises(self):
         """
-        E2 — Failure falls through without raising: download_book raises.
+        E2 — Failure falls through without raising: download_ebook_to_path raises.
 
         By-id download raises exception; must return normally (not propagate)
         and still let the filename-search branch run.
@@ -383,10 +414,10 @@ class TestBookOrbitApiOnlyAcquisition(unittest.TestCase):
         bookorbit_client = manager.bookorbit_client
         bookorbit_client.is_configured.return_value = True
         # By-id attempt raises; the later fallback download still succeeds.
-        bookorbit_client.download_book.side_effect = [
+        bookorbit_client.download_ebook_to_path.side_effect = streams(
             Exception("Network error"),
             b"fallback epub bytes",
-        ]
+        )
         bookorbit_client.find_book_by_filename = MagicMock(return_value={"id": "fallback-id"})
 
         booklore_client = manager.booklore_client
@@ -398,12 +429,12 @@ class TestBookOrbitApiOnlyAcquisition(unittest.TestCase):
         result = manager._resolve_local_epub_uncached(ebook_filename)
 
         # The by-id attempt came FIRST and was not fatal; the fallback then ran.
-        self.assertEqual(bookorbit_client.download_book.call_args_list[0], call("47"))
+        self.assertEqual(bookorbit_client.download_ebook_to_path.call_args_list[0], call("47", None, ANY))
         # Filename search branch ran.
         bookorbit_client.find_book_by_filename.assert_called_once_with(ebook_filename)
         # And it downloaded the fallback.
-        self.assertEqual(bookorbit_client.download_book.call_count, 2)
-        bookorbit_client.download_book.assert_called_with("fallback-id")
+        self.assertEqual(bookorbit_client.download_ebook_to_path.call_count, 2)
+        bookorbit_client.download_ebook_to_path.assert_called_with("fallback-id", None, ANY)
         # Result is the cached file from fallback download.
         self.assertEqual(result, cached_path)
         self.assertTrue(cached_path.exists())
@@ -413,7 +444,7 @@ class TestBookOrbitApiOnlyAcquisition(unittest.TestCase):
         F — Local cache still wins.
 
         Pre-create the file in the epub cache dir. Assert the cache path is
-        returned and download_book was never called — no new network round trip
+        returned and download_ebook_to_path was never called — no new network round trip
         for an already-local book.
         """
         manager = _build_manager(self.tmp_path)
@@ -430,7 +461,7 @@ class TestBookOrbitApiOnlyAcquisition(unittest.TestCase):
 
         bookorbit_client = manager.bookorbit_client
         bookorbit_client.is_configured.return_value = True
-        bookorbit_client.download_book = MagicMock()
+        bookorbit_client.download_ebook_to_path = MagicMock()
         bookorbit_client.find_book_by_filename = MagicMock(return_value=None)
 
         booklore_client = manager.booklore_client
@@ -443,7 +474,7 @@ class TestBookOrbitApiOnlyAcquisition(unittest.TestCase):
         self.assertEqual(result, cached_path)
         self.assertEqual(cached_path.read_bytes(), b"Already cached content")
         # No network calls at all.
-        bookorbit_client.download_book.assert_not_called()
+        bookorbit_client.download_ebook_to_path.assert_not_called()
         bookorbit_client.find_book_by_filename.assert_not_called()
         booklore_client.find_book_by_filename.assert_not_called()
 
@@ -510,9 +541,9 @@ class TestLibraryServicePriority0(unittest.TestCase):
 
         book has ebook_source='BookOrbit', ebook_source_id='47',
         ebook_filename='07. Agent in Place (2018).epub'; bookorbit_client.is_configured()
-        True and download_book('47') returns >1024 bytes. Call acquire_ebook(abs_item, book)
+        True and download_ebook_to_path('47') returns >1024 bytes. Call acquire_ebook(abs_item, book)
         with a normal-looking abs_item. Assert: the returned path is inside the cache dir
-        and named after book.ebook_filename, the bytes are on disk, download_book was called
+        and named after book.ebook_filename, the bytes are on disk, download_ebook_to_path was called
         with '47', and — the point of the follow-up — abs_client.get_ebook_files and
         abs_client.search_ebooks were NEVER called.
         """
@@ -522,7 +553,7 @@ class TestLibraryServicePriority0(unittest.TestCase):
 
         self.mock_bookorbit.is_configured.return_value = True
         download_content = b"x" * 2048
-        self.mock_bookorbit.download_book.return_value = download_content
+        self.mock_bookorbit.download_ebook_to_path.side_effect = streams(download_content)
 
         # Track calls to the later priorities
         self.mock_abs.get_ebook_files = MagicMock(return_value=[])
@@ -539,7 +570,7 @@ class TestLibraryServicePriority0(unittest.TestCase):
         self.assertTrue(expected_path.exists())
         self.assertEqual(expected_path.read_bytes(), download_content)
         # By-id download called with the stored source_id
-        self.mock_bookorbit.download_book.assert_called_once_with("47")
+        self.mock_bookorbit.download_ebook_to_path.assert_called_once_with("47", None, ANY)
         # Later priorities NOT called
         self.mock_abs.get_ebook_files.assert_not_called()
         self.mock_abs.search_ebooks.assert_not_called()
@@ -550,7 +581,7 @@ class TestLibraryServicePriority0(unittest.TestCase):
         Grimmory mapping uses self.booklore.
 
         Same as above but ebook_source='BookLore'; assert the booklore client downloaded
-        and bookorbit_client.download_book was not called.
+        and bookorbit_client.download_ebook_to_path was not called.
         """
         ebook_filename = "Agent in Place.epub"
         book = self._make_book_mock(ebook_filename, "BookLore", "grimmory-123")
@@ -561,7 +592,7 @@ class TestLibraryServicePriority0(unittest.TestCase):
         self.mock_booklore.download_book.return_value = download_content
 
         self.mock_bookorbit.is_configured.return_value = True
-        self.mock_bookorbit.download_book = MagicMock()
+        self.mock_bookorbit.download_ebook_to_path = MagicMock()
 
         self.mock_abs.get_ebook_files = MagicMock(return_value=[])
         self.mock_abs.search_ebooks = MagicMock(return_value=[])
@@ -575,7 +606,7 @@ class TestLibraryServicePriority0(unittest.TestCase):
         self.assertTrue(expected_path.exists())
         self.assertEqual(expected_path.read_bytes(), download_content)
         self.mock_booklore.download_book.assert_called_once_with("grimmory-123")
-        self.mock_bookorbit.download_book.assert_not_called()
+        self.mock_bookorbit.download_ebook_to_path.assert_not_called()
         self.mock_abs.get_ebook_files.assert_not_called()
         self.mock_abs.search_ebooks.assert_not_called()
         self.mock_cwa.search_ebooks.assert_not_called()
@@ -585,7 +616,7 @@ class TestLibraryServicePriority0(unittest.TestCase):
         Already-cached file is reused.
 
         Pre-write >1024 bytes at the expected cache path. Assert the path is returned
-        and download_book was NOT called.
+        and download_ebook_to_path was NOT called.
         """
         ebook_filename = "Cached Book.epub"
         book = self._make_book_mock(ebook_filename, "BookOrbit", "47")
@@ -596,7 +627,7 @@ class TestLibraryServicePriority0(unittest.TestCase):
         expected_path.write_bytes(b"z" * 2048)
 
         self.mock_bookorbit.is_configured.return_value = True
-        self.mock_bookorbit.download_book = MagicMock()
+        self.mock_bookorbit.download_ebook_to_path = MagicMock()
 
         self.mock_abs.get_ebook_files = MagicMock(return_value=[])
         self.mock_abs.search_ebooks = MagicMock(return_value=[])
@@ -607,7 +638,7 @@ class TestLibraryServicePriority0(unittest.TestCase):
 
         self.assertEqual(result, str(expected_path))
         self.assertEqual(expected_path.read_bytes(), b"z" * 2048)
-        self.mock_bookorbit.download_book.assert_not_called()
+        self.mock_bookorbit.download_ebook_to_path.assert_not_called()
 
     def test_book_none_leaves_old_chain_untouched(self):
         """
@@ -623,7 +654,7 @@ class TestLibraryServicePriority0(unittest.TestCase):
         self.mock_abs.download_file.side_effect = lambda _url, path: (self._write_epub(path) or True)
 
         self.mock_bookorbit.is_configured.return_value = True
-        self.mock_bookorbit.download_book = MagicMock()
+        self.mock_bookorbit.download_ebook_to_path = MagicMock()
 
         self.mock_cwa.is_configured.return_value = True
         self.mock_cwa.search_ebooks = MagicMock(return_value=[])
@@ -633,21 +664,21 @@ class TestLibraryServicePriority0(unittest.TestCase):
         expected = os.path.join(self.epub_cache_dir, "item1_direct.epub")
         self.assertEqual(result, expected)
         self.mock_abs.get_ebook_files.assert_called_once_with("item1")
-        self.mock_bookorbit.download_book.assert_not_called()
+        self.mock_bookorbit.download_ebook_to_path.assert_not_called()
 
     def test_storyteller_artifacts_skipped(self):
         """
         Storyteller artifacts are skipped.
 
         book.ebook_filename = 'storyteller_abcd.epub' with a BookOrbit source id set;
-        assert download_book was not called and the chain fell through to the later priorities.
+        assert download_ebook_to_path was not called and the chain fell through to the later priorities.
         """
         ebook_filename = "storyteller_abcd1234.epub"
         book = self._make_book_mock(ebook_filename, "BookOrbit", "47")
         abs_item = self._make_abs_item()
 
         self.mock_bookorbit.is_configured.return_value = True
-        self.mock_bookorbit.download_book = MagicMock()
+        self.mock_bookorbit.download_ebook_to_path = MagicMock()
 
         self.mock_abs.get_ebook_files = MagicMock(return_value=[])
         self.mock_abs.search_ebooks = MagicMock(return_value=[])
@@ -658,15 +689,15 @@ class TestLibraryServicePriority0(unittest.TestCase):
 
         # Priority 0 skipped, falls through; no ABS ebook files so returns None
         self.assertIsNone(result)
-        self.mock_bookorbit.download_book.assert_not_called()
+        self.mock_bookorbit.download_ebook_to_path.assert_not_called()
         # Later priorities still got their chance
         self.mock_abs.get_ebook_files.assert_called_once()
 
     def test_failed_download_falls_through_does_not_raise_returns_none(self):
         """
-        A failed download falls through, does not raise: download_book returns None.
+        A failed download falls through, does not raise: download_ebook_to_path returns False.
 
-        download_book returns None; assert acquire_ebook returns normally and the later
+        download_ebook_to_path returns False; assert acquire_ebook returns normally and the later
         priorities still got their chance (e.g. abs_client.get_ebook_files WAS called).
         """
         ebook_filename = "Fail Download.epub"
@@ -674,7 +705,7 @@ class TestLibraryServicePriority0(unittest.TestCase):
         abs_item = self._make_abs_item()
 
         self.mock_bookorbit.is_configured.return_value = True
-        self.mock_bookorbit.download_book.return_value = None
+        self.mock_bookorbit.download_ebook_to_path.side_effect = streams(None)
 
         self.mock_abs.get_ebook_files = MagicMock(return_value=[])
         self.mock_abs.search_ebooks = MagicMock(return_value=[])
@@ -685,15 +716,15 @@ class TestLibraryServicePriority0(unittest.TestCase):
 
         # Returns None (all priorities exhausted)
         self.assertIsNone(result)
-        self.mock_bookorbit.download_book.assert_called_once_with("47")
+        self.mock_bookorbit.download_ebook_to_path.assert_called_once_with("47", None, ANY)
         # Later priorities still ran
         self.mock_abs.get_ebook_files.assert_called_once()
 
     def test_failed_download_falls_through_does_not_raise_raises_exception(self):
         """
-        A failed download falls through, does not raise: download_book raises.
+        A failed download falls through, does not raise: download_ebook_to_path raises.
 
-        download_book raises exception; assert acquire_ebook returns normally and the later
+        download_ebook_to_path raises exception; assert acquire_ebook returns normally and the later
         priorities still got their chance.
         """
         ebook_filename = "Fail Download Raise.epub"
@@ -701,7 +732,7 @@ class TestLibraryServicePriority0(unittest.TestCase):
         abs_item = self._make_abs_item()
 
         self.mock_bookorbit.is_configured.return_value = True
-        self.mock_bookorbit.download_book.side_effect = Exception("Network error")
+        self.mock_bookorbit.download_ebook_to_path.side_effect = Exception("Network error")
 
         self.mock_abs.get_ebook_files = MagicMock(return_value=[])
         self.mock_abs.search_ebooks = MagicMock(return_value=[])
@@ -712,7 +743,7 @@ class TestLibraryServicePriority0(unittest.TestCase):
 
         # Returns None (all priorities exhausted)
         self.assertIsNone(result)
-        self.mock_bookorbit.download_book.assert_called_once_with("47")
+        self.mock_bookorbit.download_ebook_to_path.assert_called_once_with("47", None, ANY)
         # Later priorities still ran
         self.mock_abs.get_ebook_files.assert_called_once()
 

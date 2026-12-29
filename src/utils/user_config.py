@@ -138,6 +138,7 @@ PER_USER_PREFERENCE_KEYS = frozenset({
     "ABS_READING_CHECKPOINTS",
     "STORYTELLER_LISTENING_SESSIONS",
     "SERIES_SHOW_CURRENT_BOOK_DETAIL",
+    "HARDCOVER_ADD_ON_LINK", "STORYGRAPH_ADD_ON_LINK",
 })
 
 
@@ -312,6 +313,7 @@ PER_USER_FIELD_GROUPS = [
     (N_("Hardcover"), [
         ("HARDCOVER_ENABLED", N_("Enabled"), "bool"),
         ("HARDCOVER_TOKEN", N_("API token"), "secret"),
+        ("HARDCOVER_ADD_ON_LINK", N_("Add linked books to Want to Read"), "pref"),
         (
             "HARDCOVER_GRIMMORY_LIST_SYNC",
             N_("Grimmory shelves to Hardcover lists"),
@@ -329,6 +331,7 @@ PER_USER_FIELD_GROUPS = [
         ("STORYGRAPH_ENABLED", N_("Enabled"), "bool"),
         ("STORYGRAPH_SESSION_COOKIE", N_("Session cookie"), "secret"),
         ("STORYGRAPH_REMEMBER_USER_TOKEN", N_("Remember-user token"), "secret"),
+        ("STORYGRAPH_ADD_ON_LINK", N_("Add linked books to To Read"), "pref"),
     ]),
     (N_("Goodreads"), [
         ("GOODREADS_ENABLED", N_("Enabled"), "bool"),
@@ -444,6 +447,11 @@ def resolve_setting(credentials, key, default=None, *, enforce_global_gate: bool
     if key in CONNECT_MANAGED_KEYS:
         return default
     return os.environ.get(key, default)
+
+
+def setting_enabled(credentials, key: str, default: str = "false") -> bool:
+    """Whether a boolean setting is on for the account behind ``credentials``."""
+    return str(resolve_setting(credentials, key, default)).strip().lower() in _TRUTHY_SETTING_VALUES
 
 
 def global_fallback_allowed(database_service, user) -> bool:

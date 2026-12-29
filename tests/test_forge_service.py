@@ -12,7 +12,10 @@ from pathlib import Path
 # Add project root to path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from src.db.models import Book
 from src.services.forge_service import ForgeService
+from src.utils.transcriber import AudioRejected
+from tests._streamed_downloads import streams
 
 
 class TestForgeService(unittest.TestCase):
@@ -739,7 +742,7 @@ class TestForgeService(unittest.TestCase):
         self.mock_booklore.download_book.assert_called_once_with("123")
 
     def test_auto_forge_accepts_bookorbit_text_source(self):
-        self.mock_bookorbit.download_book.return_value = b"source"
+        self.mock_bookorbit.download_ebook_to_path.side_effect = streams(b"source")
 
         self._run_auto_forge_pipeline(
             text_item={"source": "BookOrbit", "bookorbit_id": "42"},
@@ -747,7 +750,7 @@ class TestForgeService(unittest.TestCase):
             storyteller_alignment_ok=False,
         )
 
-        self.mock_bookorbit.download_book.assert_called_once_with("42")
+        self.mock_bookorbit.download_ebook_to_path.assert_called_once_with("42", None, ANY)
 
     def test_auto_forge_uses_storyteller_uuid_collection_path(self):
         """Auto-forge should add Storyteller books to collection by UUID when available."""
@@ -1915,6 +1918,83 @@ class TestForgeResume(unittest.TestCase):
         self.assertEqual(seen, ["preflight-before-audio", "whisper"])
         evidence = self.mock_db.save_transcription_preflight.call_args.kwargs["evidence"]
         self.assertEqual(evidence["assessment"], "uncalibrated")
+
+    def _run_whisper_fallback(self, book, item_details, *, error=None, inputs=None):
+        """Finish a forge whose Storyteller and SMIL transcripts are missing; returns the audio cache folder."""
+        self.mock_db.get_book.return_value = book
+        self.mock_db.get_book_user_ids.return_value = []
+        self.service.storyteller_client.download_book.side_effect = lambda _uuid, path, **_: bool(Path(path).write_bytes(b"x"))
+        self.mock_ebook_parser.extract_text_and_map.return_value = ("a few words", {})
+        self.service.transcriber.transcribe_from_smil.return_value = None
+        self.service.transcriber.process_audio.side_effect = error
+        poll = {"ready": True, "timed_out": False, "processing_triggered": True, "completion_method": "readaloud",
+                "readaloud_status": "ready", "aligned_at": None, "storyteller_title": None, "terminal_error": None}
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        self.mock_ebook_parser.epub_cache_dir = Path(directory)
+        cached = Path(directory) / "whisper_source_audio" / "bookorbit_7"
+        cached.mkdir(parents=True)
+        (cached / "track_000.mp3").write_bytes(b"audio")
+        with patch("src.services.forge_service.time.sleep"), \
+             patch("src.services.forge_service.ingest_storyteller_transcripts", return_value=None), \
+             patch.object(self.service, "_poll_auto_forge_completion", return_value=poll), \
+             patch.object(self.service, "_get_whisper_audio_inputs", **(
+                 {"return_value": inputs} if inputs else {"wraps": self.service._get_whisper_audio_inputs})):
+            self.service._run_forge_match_completion(
+                abs_id=book.abs_id, book_uuid="uuid-1", title="Forge", text_item={"source": "Local File"},
+                item_details=item_details, chapters=[], original_filename=None, original_ebook_filename=None,
+                original_hash=None, audio_source=book.audio_source, audio_source_id=book.audio_source_id,
+            )
+        return cached
+
+    def test_whisper_fallback_is_told_the_known_runtime(self):
+        """Without it, audio cut short passed as the whole book (diagnostics 10415)."""
+        orbit = Book(abs_id="bookorbit:7", audio_source="BookOrbit", audio_source_id="7", audio_duration=36000,
+                     status="forging")
+        self._run_whisper_fallback(orbit, None)
+        self.assertEqual(self.service.transcriber.process_audio.call_args.kwargs["expected_duration"], 36000)
+        shelf = Book(abs_id="abs-1", audio_source="ABS", audio_source_id="abs-1", status="forging")
+        self.mock_abs.get_audio_files.return_value = [{"stream_url": "http://audio.test/1.mp3", "ext": "mp3"}]
+        self._run_whisper_fallback(shelf, {"media": {"duration": 7200}})
+        self.assertEqual(self.service.transcriber.process_audio.call_args.kwargs["expected_duration"], 7200)
+
+    def test_rejected_audio_is_fetched_again_on_the_next_try(self):
+        """Keeping the short copy would fail every retry the same way."""
+        book = Book(abs_id="bookorbit:7", audio_source="BookOrbit", audio_source_id="7", audio_duration=36000,
+                    status="forging")
+        cached = self._run_whisper_fallback(
+            book, None, error=AudioRejected("TRANSCRIPT REJECTED: Coverage too low (10.0%). Expected 36000s, got 3600s"))
+        self.assertFalse(cached.exists())
+        self.assertEqual(book.status, "error")
+        self.service.alignment_service.align_and_store.assert_not_called()
+
+    def test_a_failure_that_is_not_the_audio_keeps_the_copy(self):
+        """Whisper finding no speech, or a rejected staged file, says nothing about the cached copy."""
+        def book():
+            return Book(abs_id="bookorbit:7", audio_source="BookOrbit", audio_source_id="7", audio_duration=36000,
+                        status="forging")
+        self.assertTrue(self._run_whisper_fallback(
+            book(), None, error=ValueError("Transcription completed without any segments")).exists())
+        self.assertTrue(self._run_whisper_fallback(
+            book(), None, error=AudioRejected("too short"),
+            inputs=[{"local_path": "/data/forge/staged/track_000.mp3", "ext": "mp3"}]).exists())
+
+    def test_a_wrong_stored_runtime_does_not_fail_complete_audio(self):
+        """Ten hours of audio with a stored runtime of twelve was rejected on every try."""
+        def expected(tracks, audio_source="BookOrbit"):
+            client = self.service.bookorbit_client if audio_source == "BookOrbit" else self.service.booklore_client
+            client.get_audiobook_info.return_value = {"tracks": tracks}
+            with patch.object(self.service, "_copy_booklore_audio_files", return_value=False):
+                self._run_whisper_fallback(
+                    Book(abs_id="b:7", audio_source=audio_source, audio_source_id="7", audio_duration=43200,
+                         status="forging"), None, inputs=[{"local_path": "/x.mp3", "ext": "mp3"}])
+            return self.service.transcriber.process_audio.call_args.kwargs["expected_duration"]
+        self.assertEqual(expected([{"duration_seconds": 18000.0}, {"duration_seconds": 18000.0}]), 36000)
+        self.assertEqual(expected([{"durationMs": 18000000}, {"durationMs": 18000000}], "BookLore"), 36000)
+        # A length that is missing or higher than the stored one never loosens or tightens the check.
+        self.assertEqual(expected([{"duration_seconds": 18000.0}, {"duration_seconds": 0.0}]), 43200)
+        self.assertEqual(expected([{"duration_seconds": 90000.0}]), 43200)
+        self.assertEqual(expected([]), 43200)
 
     def test_resume_completion_task_noops_when_book_missing(self):
         self.mock_db.get_book.return_value = None

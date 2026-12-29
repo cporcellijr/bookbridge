@@ -729,6 +729,23 @@ class TestStorytellerArtifactPublication(unittest.TestCase):
                 self.assertTrue(target.exists())
                 self.client._make_request.assert_called_once()
 
+    def test_book_still_processing_does_not_warn_about_a_missing_file(self):
+        """Fleet 11055: "readaloud not ready yet" was followed by "❌ Local fallback file not found"."""
+        response = Mock(status_code=404, text="could not open readaloud")
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+        self.client.session.get.return_value = response
+        details = Mock(status_code=200)
+        details.json.return_value = {"readaloud": {"filepath": "/ebooks/Author/Processing.epub"}}
+        self.client._make_request = Mock(return_value=details)
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.dict(os.environ, {"STORYTELLER_LIBRARY_DIR": tmp}), \
+                self.assertLogs("src.api.storyteller_api", level="DEBUG") as logs:
+            self.assertFalse(self.client.download_book("uuid-processing", Path(tmp) / "artifact.epub"))
+        messages = [r.getMessage() for r in logs.records]
+        self.assertTrue(any("readaloud not ready yet" in m for m in messages))
+        self.assertFalse(any("Local fallback file not found" in m for m in messages))
+
     def test_missing_local_fallback_is_a_quiet_retryable_miss(self):
         """Fleet 10492: every cycle logged two ERRORs and a traceback for a file that
         is simply not mounted here. It is a miss the next cycle retries."""

@@ -50,7 +50,7 @@ the corrected alignment accounts for timestamp gaps between audio chapters.
 
 ### KOReader sends progress under the wrong book
 
-Install the current **Bridge Sync** plugin (0.9.32) on each device. Close affected managed books, then run
+Install the current **Bridge Sync** plugin (0.9.33) on each device. Close affected managed books, then run
 **Bridge Sync → Settings → Reading stats & status → Sync stats now** to repair their saved book identities.
 Positions and highlights are retained; do not delete the books' metadata to repair
 the checksum. The plugin also uses KOReader's metadata handling when managed books
@@ -62,6 +62,8 @@ are renamed, replaced or removed.
 - After going back, make some forward progress in the same app. One isolated backward
   report is intentionally held so a stale or echoed position cannot pull every reader
   backward.
+- BookBridge checks some apps, such as the Audiobookshelf ebook reader, only on its regular
+  sync. Keep the book open and read on until the second sync after you went back.
 - If you want the furthest position to win in every case, turn the setting off.
 
 ### Books are not showing up
@@ -115,6 +117,11 @@ are renamed, replaced or removed.
   re-syncing on every cycle even though you have not moved, update to a current release —
   BookOrbit progress now consistently reads and writes the same primary ebook file instead of
   a secondary format that never caught up.
+- If the log says `BookOrbit: the mapped ebook file '…' was removed or replaced`, the file you matched is no
+  longer in BookOrbit. Match the book again to the file that is there now.
+- If highlights or KOReader statistics stop after a password change, correct the BookOrbit KOReader sync login in
+  **My Integrations → BookOrbit**. BookBridge waits 15 minutes after a refused login, and tries at once when you
+  change the details.
 - If you switched from Grimmory to BookOrbit, you do not need to rematch — run `scripts/migrate_grimmory_to_bookorbit.py` (see the [Configuration Guide](configuration.md#bookorbit)).
 
 ### A read-along book keeps shifting position, or BookOrbit and BookBridge disagree
@@ -162,6 +169,11 @@ To find the books affected, look in **Logs** for the reason followed by the retr
 
 Match the book by hand with **Link to Hardcover** or **Link to StoryGraph** on its card.
 New progress posts after the usual cooldown once the book is matched.
+
+If StoryGraph itself turns BookBridge away, **Logs**, the link window and **Test connection** say
+`StoryGraph is blocking BookBridge` with the HTTP status. New cookies and new links won't help:
+check for a BookBridge update, or wait. Progress posts by itself once StoryGraph accepts requests
+again. Before 7.19.0, the link window said "Could not find book" instead.
 
 Automatic tracker matching also remembers a successful search with no confident match for seven days. Relinking the ebook or audiobook allows an immediate new search. Connection failures and rate limits are retried sooner.
 

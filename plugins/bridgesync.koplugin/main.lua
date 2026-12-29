@@ -70,6 +70,7 @@ local KOSYNC_CHECKSUM_FILENAME = 1
 -- Forked children still alive, keyed by pid. Suspend has to be able to kill
 -- work started by any plugin instance, not just the one handling the event.
 local live_subprocess_pids = {}
+local SUBPROCESS_ABANDONED = "stopped because the device went to sleep"
 
 -- One queue for the whole app. KOReader builds a BridgeSync for the file
 -- manager and for every ReaderUI, and overlapping instances each ran their own
@@ -845,6 +846,10 @@ function BridgeSync:_runInSubprocess(task, opts)
                 if ok and decoded then
                     ret_values = decoded
                 else
+                    -- Suspend can stop the child halfway through writing its result.
+                    if not live_subprocess_pids[pid] then
+                        return false, SUBPROCESS_ABANDONED
+                    end
                     live_subprocess_pids[pid] = nil
                     return false, decoded or "malformed subprocess result"
                 end
@@ -867,12 +872,17 @@ function BridgeSync:_runInSubprocess(task, opts)
         end
     end
 
+    -- Only _abandonRunningWork drops the pid while this loop still waits on it.
+    local abandoned = not live_subprocess_pids[pid]
     if FFIUtil.isSubProcessDone(pid) then
         live_subprocess_pids[pid] = nil
     end
 
     if ret_values then
         return true, table.unpack(ret_values, 1, ret_values.n or #ret_values)
+    end
+    if abandoned then
+        return false, SUBPROCESS_ABANDONED
     end
     -- The child exited without writing a result. Reporting success here hands
     -- the caller an empty result set, which it renders as its generic failure
@@ -2430,6 +2440,8 @@ function BridgeSync:syncFromBridge(silent, refresh_browser)
     self.sync_in_progress = false
 
     if not subprocess_ok then
+        -- Suspend stopped it on purpose and already logged that.
+        if success == SUBPROCESS_ABANDONED then return false end
         self:logErr("Bridge Sync subprocess failed", success or "")
         if not silent then
             self:_showMessage(T(_("Bridge Sync failed: %1"), tostring(success or "Subprocess failed")), 5)
@@ -3643,6 +3655,8 @@ function BridgeSync:syncReadingStats(silent)
     self.sync_in_progress = false
 
     if not subprocess_ok then
+        -- Suspend stopped it on purpose and already logged that.
+        if success == SUBPROCESS_ABANDONED then return false end
         self:logErr("Reading stats sync subprocess failed", success or "")
         if not silent then
             self:_showMessage(T(_("Reading stats sync failed: %1"), tostring(success or "Subprocess failed")), 5)

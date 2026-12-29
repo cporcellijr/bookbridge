@@ -44,6 +44,7 @@ def _create_ebook_only_mapping_from_queue_item(item):
         web.logger.warning("⚠️ Add Book (ebook-only) skipped '%s': %s", web.sanitize_log_data(title), err_msg)
     elif saved_book:
         web._claim_book_for_user_id(web.get_current_user_id(), saved_book.abs_id)
+        web._set_bookorbit_link_for_current_user(saved_book, saved_book.audio_source)
     return saved_book if not err_msg else None
 
 

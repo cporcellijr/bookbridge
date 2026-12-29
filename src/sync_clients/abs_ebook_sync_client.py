@@ -8,6 +8,7 @@ from src.sync_clients.sync_client_interface import SyncClient, SyncResult, Updat
 from src.utils.ebook_utils import EbookParser, build_readium_locator, parse_readium_locator
 from src.utils.config_loader import env_truthy
 from src.utils.logging_utils import sanitize_log_data
+from src.utils.progress_metadata import parse_service_timestamp
 
 logger = logging.getLogger(__name__)
 
@@ -133,8 +134,14 @@ class ABSEbookSyncClient(SyncClient):
 
         delta = abs(abs_pct - prev_abs_pct)
 
+        current = self._build_position_state(abs_pct, abs_cfi)
+        # Apps can hand in offline reading late, dated when it was read (#721).
+        service_updated_at = parse_service_timestamp((response or {}).get("lastUpdate"))
+        if service_updated_at is not None:
+            current["service_updated_at"] = service_updated_at
+
         return ServiceState(
-            current=self._build_position_state(abs_pct, abs_cfi),
+            current=current,
             previous_pct=prev_abs_pct,
             delta=delta,
             threshold=self.delta_abs_thresh,

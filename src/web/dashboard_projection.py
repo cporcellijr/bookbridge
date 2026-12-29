@@ -2,6 +2,8 @@
 
 from importlib import import_module
 
+from src.services.ebook_relink import switchable_local_ebook
+
 _WEB_MODULE = None
 
 def _web_server():
@@ -461,6 +463,10 @@ def _build_dashboard_mapping(
         "grimmory_identity_unresolved": (
             str(getattr(book, "ebook_source", "") or "").strip().lower() in ("booklore", "grimmory")
             and bool(book.ebook_filename) and not str(getattr(book, "ebook_source_id", "") or "").strip()
+        ),
+        "local_ebook_switchable": (
+            switchable_local_ebook(book)
+            and any((integrations or {}).get(name) for name in ("booklore", "bookorbit", "kavita"))
         ),
         "kosync_doc_id": book.kosync_doc_id,
         "transcript_file": book.transcript_file,

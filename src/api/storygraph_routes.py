@@ -4,6 +4,8 @@ import time
 
 from flask import Blueprint, flash, g, jsonify, redirect, request, url_for
 
+from src.api.hardcover_routes import MOVE_FAILED
+from src.api.storygraph_client import shelf_lock
 from src.db.models import StorygraphDetails
 from src.utils.ebook_utils import resolve_ebook_identifiers
 from src.utils.user_config import global_fallback_allowed
@@ -162,6 +164,11 @@ def _storygraph_rating_fields(storygraph_client, book_id: str) -> dict:
     }
 
 
+def _is_book_reference(text: str) -> bool:
+    """Whether typed text is a StoryGraph link or book ID rather than words to search for."""
+    return "/books/" in text or bool(re.fullmatch(r"[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", text))
+
+
 @storygraph_bp.route("/api/storygraph/resolve", methods=["GET"])
 def api_storygraph_resolve():
     database_service, container, error_response = _get_dependencies()
@@ -170,6 +177,7 @@ def api_storygraph_resolve():
 
     abs_id = request.args.get("abs_id", "").strip()
     manual_input = request.args.get("input", "").strip()
+    picked_id = request.args.get("book_id", "").strip()
 
     if not abs_id:
         return jsonify({"found": False, "message": "Missing abs_id parameter"}), 400
@@ -184,12 +192,17 @@ def api_storygraph_resolve():
     match = None
     author = ""
 
-    if manual_input:
-        match = storygraph_client.resolve_book_from_input(manual_input)
+    if picked_id or _is_book_reference(manual_input):
+        match = storygraph_client.resolve_book_from_input(picked_id or manual_input)
+    elif manual_input:
+        results = storygraph_client.search_books(manual_input)
+        if len(results) > 1:
+            return jsonify({"found": False, "results": results})
+        match = results[0] if results else None
     elif existing_details and existing_details.storygraph_book_id:
         match = storygraph_client.resolve_book_from_input(existing_details.storygraph_book_id)
 
-    if not match:
+    if not match and not (picked_id or manual_input):
         book, meta = _get_abs_metadata(abs_id, database_service, container)
         if not book:
             return jsonify({"found": False, "message": "Book not found"}), 404
@@ -202,12 +215,13 @@ def api_storygraph_resolve():
         match = storygraph_client.resolve_book(title=title, author=author, isbn=isbn)
 
     if not match:
+        blocked = storygraph_client.block_message()
         return jsonify(
             {
                 "found": False,
-                "message": "Could not find book. Please enter a StoryGraph URL, book ID, or search text.",
+                "message": blocked or "Could not find book. Please enter a StoryGraph URL, book ID, or search text.",
             }
-        ), 404
+        ), 502 if blocked else 404
 
     book_id = str(match.get("book_id") or "").strip()
     if not book_id:
@@ -218,17 +232,19 @@ def api_storygraph_resolve():
         rating_fields.get("storygraph_rating") is not None
         or rating_fields.get("storygraph_review_count") is not None
     ):
-        existing_details.storygraph_rating = rating_fields.get("storygraph_rating")
-        existing_details.storygraph_review_count = rating_fields.get("storygraph_review_count")
-        existing_details.storygraph_rating_updated_at = rating_fields.get("storygraph_rating_updated_at")
         try:
-            database_service.save_storygraph_details(existing_details)
+            database_service.save_storygraph_rating(
+                abs_id, book_id, rating_fields.get("storygraph_rating"),
+                rating_fields.get("storygraph_review_count"), rating_fields.get("storygraph_rating_updated_at"))
         except Exception as exc:
             logger.warning("Failed to save StoryGraph rating for %s: %s", abs_id, exc, exc_info=True)
 
     edition_page = _fetch_edition_page(storygraph_client, book_id, 1)
     if edition_page is None:
-        return jsonify({"found": False, "message": "Failed to load StoryGraph editions"}), 502
+        return jsonify({
+            "found": False,
+            "message": storygraph_client.block_message() or "Failed to load StoryGraph editions",
+        }), 502
 
     linked = bool(existing_details and str(existing_details.storygraph_book_id) == book_id)
     return jsonify(
@@ -284,7 +300,32 @@ def api_storygraph_editions():
     return jsonify(result)
 
 
+def _replace_wrong_book(database_service, storygraph_client, abs_id: str, old_details, book_id: str,
+                        edition_id: str = "") -> bool:
+    """When a link will name another book, move the reader's status and history to it and drop the wrong one.
+
+    False means the wrong book is still there; the link should then stay as it is, so a new try can finish this.
+    """
+    old_id = (old_details.storygraph_edition_id or old_details.storygraph_book_id) if old_details else None
+    new_id = edition_id or book_id
+    user_id = getattr(getattr(g, "current_user", None), "id", None)
+    if not old_id or str(old_details.storygraph_book_id) == book_id or old_id == new_id:
+        return True
+    if not database_service.is_readers_only_link("storygraph", old_id, abs_id, user_id):
+        logger.info("StoryGraph: keeping %s on the lists; it isn't only linked to this reader's %s", old_id, abs_id)
+        return True
+    try:
+        if storygraph_client.replace_book(old_id, new_id):
+            logger.info("StoryGraph: link corrected, %s replaced by %s", old_id, new_id)
+            return True
+        logger.warning("StoryGraph: could not replace %s by %s; the link stays as it is", old_id, new_id)
+    except Exception as exc:
+        logger.warning("Failed to replace StoryGraph book %s: %s", old_id, exc, exc_info=True)
+    return False
+
+
 @storygraph_bp.route("/link-storygraph/<abs_id>", methods=["POST"])
+@shelf_lock()
 def link_storygraph(abs_id):
     database_service, container, error_response = _get_dependencies()
     if error_response:
@@ -325,7 +366,8 @@ def link_storygraph(abs_id):
 
         # Handle edition switch if needed
         existing_details = database_service.get_storygraph_details(abs_id)
-        if existing_details and edition_id and existing_details.storygraph_edition_id != edition_id:
+        if (existing_details and edition_id and str(existing_details.storygraph_book_id) == book_id
+                and existing_details.storygraph_edition_id != edition_id):
             try:
                 storygraph_client.switch_edition(existing_details.storygraph_edition_id or existing_details.storygraph_book_id, edition_id)
             except Exception as exc:
@@ -350,6 +392,8 @@ def link_storygraph(abs_id):
             matched_by="manual",
         )
 
+        if not _replace_wrong_book(database_service, storygraph_client, abs_id, existing_details, book_id, edition_id):
+            return jsonify({"error": MOVE_FAILED, "not_moved": True}), 502
         try:
             database_service.save_storygraph_details(details)
             try:
@@ -384,6 +428,10 @@ def link_storygraph(abs_id):
     )
 
     try:
+        old_details = database_service.get_storygraph_details(abs_id)
+        if not _replace_wrong_book(database_service, storygraph_client, abs_id, old_details, str(resolved["book_id"])):
+            flash(MOVE_FAILED, "error")
+            return redirect(url_for("index"))
         database_service.save_storygraph_details(details)
         try:
             storygraph_client.add_to_read_if_untracked(str(resolved["book_id"]))

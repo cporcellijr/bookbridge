@@ -22,14 +22,15 @@ It is a pure recorder: nothing here decides anything. `SyncManager` reads the tr
 to judge whether a backward mover is corroborated.
 
 Sources: 'put' (KoSync device PUT), 'poll' (ClientPoller fingerprint change),
-'socket' (ABS Socket.IO progress event).
+'socket' (ABS Socket.IO progress event), 'cycle' (a backward move only the sync
+cycle saw, for a client none of the others watches).
 """
 
 import logging
 import os
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import List, Optional
 
 logger = logging.getLogger(__name__)
@@ -51,6 +52,11 @@ _MAX_TRAIL_ENTRIES = 12
 # is never starved by cleanup (same discipline as write_tracker's retention).
 _MAX_RETENTION_SECONDS = 3600
 
+# A smaller step is the app rounding the same place differently, not reading: several
+# keep four decimals, and the bridge's own conversion of an unmoved place varies a little.
+_MIN_ADVANCE_PCT = 5e-5
+_MIN_ADVANCE_SECONDS = 2.0
+
 
 @dataclass(frozen=True)
 class Observation:
@@ -60,6 +66,12 @@ class Observation:
     source: str
     device: str = ""
     normalized_ts: Optional[float] = None
+    # Kept at least this long, for a recorder whose reports are further apart than the TTL.
+    keep_seconds: float = 0
+    # Where the furthest other client stood on the audio timeline when a sync first saw this rewind.
+    peer_ts: Optional[float] = None
+    # Already led to an approved rewind: it proves that one, never the next.
+    used: bool = False
 
 
 def trail_ttl_seconds() -> int:
@@ -103,6 +115,7 @@ def record_observation(
     user_id=None,
     device: str = "",
     normalized_ts: Optional[float] = None,
+    keep_seconds: float = 0,
 ) -> None:
     """Append one externally originated observation.
 
@@ -118,10 +131,14 @@ def record_observation(
         source=source,
         device=device or "",
         normalized_ts=normalized_ts,
+        keep_seconds=keep_seconds,
     )
     with _trails_lock:
         _cleanup_stale_locked(now)
         entries = _trails.setdefault(_key(client_name, abs_id, user_id), [])
+        if source != "cycle":
+            # The cycle and this recorder can both see one move, a rounding apart.
+            entries[:] = [entry for entry in entries if entry.source != "cycle"]
         # A client re-reporting the identical position is not new evidence that the
         # reader is moving, so collapse it onto the existing point. Only ever collapse
         # onto the SAME device: two devices sitting at the same percentage are two
@@ -132,7 +149,7 @@ def record_observation(
                 abs(entries[-1].pct - observation.pct) < 1e-9
                 and entries[-1].device == observation.device
             ):
-                entries[-1] = observation
+                entries[-1] = replace(observation, peer_ts=entries[-1].peer_ts)
                 return
         entries.append(observation)
         if len(entries) > _MAX_TRAIL_ENTRIES:
@@ -146,10 +163,10 @@ def get_trail(client_name: str, abs_id: str, user_id=None, ttl_seconds: Optional
     ttl = trail_ttl_seconds() if ttl_seconds is None else ttl_seconds
     if ttl <= 0:
         return []
-    cutoff = time.time() - ttl
+    now = time.time()
     with _trails_lock:
         entries = list(_trails.get(_key(client_name, abs_id, user_id), ()))
-    return [entry for entry in entries if entry.timestamp >= cutoff]
+    return [entry for entry in entries if entry.timestamp >= now - max(ttl, entry.keep_seconds)]
 
 
 def clear(client_name: str = None, abs_id: str = None, user_id=None) -> None:
@@ -159,6 +176,30 @@ def clear(client_name: str = None, abs_id: str = None, user_id=None) -> None:
             _trails.pop(_key(client_name, abs_id, user_id), None)
         elif client_name is None and abs_id is None:
             _trails.clear()
+
+
+def mark_used(client_name: str, abs_id: str, user_id=None) -> None:
+    """Keep a trail from proving another rewind once the one it proved has been carried out."""
+    with _trails_lock:
+        entries = _trails.get(_key(client_name, abs_id, user_id), [])
+        entries[:] = [replace(entry, used=True) for entry in entries]
+
+
+def anchor_to_peer(client_name: str, abs_id: str, peer_ts: float, max_move: float, user_id=None) -> None:
+    """Tie a client's reports of a rewind to where the furthest other client stood when a sync first saw them.
+
+    Later reports get the place of the first one. Once the other client has moved further than
+    `max_move` in all, however slowly, the reader went on there: only the newest report, and any
+    other no sync had seen yet, still count.
+    """
+    with _trails_lock:
+        entries = _trails.get(_key(client_name, abs_id, user_id), [])
+        began = next((entry.peer_ts for entry in entries if not entry.used and entry.peer_ts is not None), peer_ts)
+        if abs(peer_ts - began) > max_move:
+            entries[-1] = replace(entries[-1], peer_ts=None)
+            entries[:] = [entry if entry.peer_ts is None else replace(entry, used=True) for entry in entries]
+            began = peer_ts
+        entries[:] = [entry if entry.peer_ts is not None else replace(entry, peer_ts=began) for entry in entries]
 
 
 @dataclass(frozen=True)
@@ -173,6 +214,8 @@ class Corroboration:
     # Which device's own sequence was judged, when the trail carried more than one
     # (KoSync PUTs are the only source that names a device). Empty otherwise.
     device: str = ""
+    # Where that sequence ends.
+    last_pct: Optional[float] = None
 
     def describe(self) -> str:
         device_note = f", device={self.device}" if self.device else ""
@@ -221,7 +264,17 @@ def _device_under_judgement(trail: List["Observation"]) -> Optional[str]:
     return trail[-1].device
 
 
-def evaluate(client_name: str, abs_id: str, user_id=None, device: Optional[str] = None) -> Corroboration:
+def _advanced(earlier: "Observation", later: "Observation") -> bool:
+    """Whether the reader read on between two reports."""
+    if later.pct - earlier.pct <= _MIN_ADVANCE_PCT:
+        return False
+    if earlier.normalized_ts is None or later.normalized_ts is None:
+        return True
+    return later.normalized_ts - earlier.normalized_ts > _MIN_ADVANCE_SECONDS
+
+
+def evaluate(client_name: str, abs_id: str, user_id=None, device: Optional[str] = None,
+             unused_only: bool = False) -> Corroboration:
     """Judge whether `client_name`'s trail shows the reader moving on from a jump.
 
     The anchor is derived from the trail, never supplied by the caller. The obvious
@@ -242,8 +295,13 @@ def evaluate(client_name: str, abs_id: str, user_id=None, device: Optional[str] 
 
     Pass `device` to ask about one named device instead of letting the trail choose:
     the device arbiter asks that question of each device in turn.
+
+    `unused_only` leaves out reports that already led to an approved rewind.
     """
-    trail = [entry for entry in get_trail(client_name, abs_id, user_id=user_id) if entry.pct is not None]
+    trail = [
+        entry for entry in get_trail(client_name, abs_id, user_id=user_id)
+        if entry.pct is not None and not (unused_only and entry.used)
+    ]
     needed = required_observations()
 
     judged_device = device if device is not None else _device_under_judgement(trail)
@@ -257,18 +315,20 @@ def evaluate(client_name: str, abs_id: str, user_id=None, device: Optional[str] 
     since_anchor = trail[anchor_index:]
     sources = tuple(entry.source for entry in since_anchor)
     span = (since_anchor[-1].timestamp - since_anchor[0].timestamp) if len(since_anchor) > 1 else 0.0
+    last_pct = since_anchor[-1].pct if since_anchor else None
 
     if len(since_anchor) < needed:
         return Corroboration(
             observations=len(since_anchor), advancing=0, sources=sources, span_seconds=span,
             corroborated=False, device=judged_device or "",
-            reason=f"only {len(since_anchor)} observation(s) since the jump, need {needed}",
+            reason=f"only {len(since_anchor)} observation(s) since the jump, need {needed}", last_pct=last_pct,
         )
 
-    advancing = sum(
-        1 for earlier, later in zip(since_anchor, since_anchor[1:])
-        if later.pct > earlier.pct + 1e-9
-    )
+    # Each step counts from the last one that did, so slow reading reported often adds up.
+    advancing, step_from = 0, since_anchor[0]
+    for entry in since_anchor[1:]:
+        if _advanced(step_from, entry):
+            advancing, step_from = advancing + 1, entry
     corroborated = advancing >= needed - 1
     return Corroboration(
         observations=len(since_anchor), advancing=advancing, sources=sources, span_seconds=span,
@@ -276,5 +336,5 @@ def evaluate(client_name: str, abs_id: str, user_id=None, device: Optional[str] 
         reason=(
             f"{advancing} advancing step(s) since the jump" if corroborated
             else f"only {advancing} advancing step(s) since the jump"
-        ),
+        ), last_pct=last_pct,
     )

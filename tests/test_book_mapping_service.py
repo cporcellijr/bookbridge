@@ -222,6 +222,86 @@ def test_cwa_ebook_hashes_through_the_readers_cwa_client():
     parser.get_kosync_id_from_bytes.assert_called_once_with('cwa_476.epub', b'cwa-epub-bytes')
 
 
+def _abs_reader_service(tmp_path, *, files):
+    """A reader whose ebook is hosted in Audiobookshelf while Grimmory is switched off."""
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    reader_abs = MagicMock()
+    reader_abs.is_configured.return_value = True
+    reader_abs.get_ebook_files.return_value = files
+    reader_abs.download_file.side_effect = lambda _url, path: Path(path).write_bytes(b'e' * 2048) or True
+    grimmory = MagicMock()
+    grimmory.is_configured.return_value = False
+    svc, _db, global_grimmory, parser, global_abs = _build_service()
+    global_grimmory.is_configured.return_value = False
+    parser.epub_cache_dir = tmp_path
+    parser.get_kosync_id.return_value = 'abshash0123456789'
+    svc._user_client_registry = MagicMock()
+    svc._user_client_registry.get_clients.return_value = SimpleNamespace(
+        abs_client=reader_abs, booklore_client=grimmory, bookorbit_client=None,
+        kavita_client=None, cwa_client=None, library_service=None, sync_clients={},
+    )
+    return svc, reader_abs, global_abs, parser
+
+
+def test_abs_hosted_ebook_is_linked_and_cached_for_alignment(tmp_path):
+    """#718: "Shelf-watch: could not compute kosync id for '<item id>_abs.epub' (source_id=<item id>);
+    skipping mapping". An ABS ebook was hashed through the Grimmory client, which is off."""
+    from src.services.library_service import LibraryService
+
+    files = [{'ext': 'pdf', 'ino': '1', 'stream_url': 'http://abs/pdf'},
+             {'ext': 'epub', 'ino': '2', 'stream_url': 'http://abs/epub'}]
+    svc, reader_abs, global_abs, parser = _abs_reader_service(tmp_path, files=files)
+
+    saved = svc.create_audio_mapping_from_match(
+        audio_source='ABS', audio_source_id='audio-item', audio_title='Dune',
+        ebook_filename='ebook-item_abs.epub', ebook_source='ABS', ebook_source_id='ebook-item', user_id=2,
+    )
+
+    assert saved is not None
+    assert saved.kosync_doc_id == 'abshash0123456789'
+    reader_abs.get_ebook_files.assert_called_once_with('ebook-item')
+    assert reader_abs.download_file.call_args.args[0] == 'http://abs/epub'
+    global_abs.get_ebook_files.assert_not_called()
+    # The alignment job must read the file that was hashed, not search ABS for the title.
+    cached = tmp_path / 'ebook-item_abs.epub'
+    parser.get_kosync_id.assert_called_once_with(cached)
+    library = LibraryService(MagicMock(), None, None, reader_abs, str(tmp_path))
+    acquired = library.acquire_ebook({'id': 'audio-item', 'media': {'metadata': {'title': 'Dune'}}}, saved)
+    assert acquired == str(cached)
+
+    # A later attempt reuses the cached copy.
+    assert svc._compute_kosync_id('ebook-item_abs.epub', 'ebook-item', 'ABS', user_id=2) == 'abshash0123456789'
+    assert reader_abs.download_file.call_count == 1
+
+
+def test_unscoped_abs_ebook_hashes_through_the_shared_abs_client(tmp_path):
+    svc, reader_abs, global_abs, _parser = _abs_reader_service(tmp_path, files=[])
+    global_abs.is_configured.return_value = True
+    global_abs.get_ebook_files.return_value = [{'ext': 'epub', 'ino': '2', 'stream_url': 'http://abs/epub'}]
+    global_abs.download_file.return_value = True
+
+    assert svc._compute_kosync_id('ebook-item_abs.epub', 'ebook-item', 'ABS') == 'abshash0123456789'
+    reader_abs.get_ebook_files.assert_not_called()
+
+
+@pytest.mark.parametrize('files, download_ok', [
+    ([], True),
+    ([{'ext': 'epub', 'ino': '1', 'stream_url': 'a'}, {'ext': 'epub', 'ino': '2', 'stream_url': 'b'}], True),
+    ([{'ext': 'epub', 'ino': '1', 'stream_url': 'a'}], False),
+])
+def test_abs_ebook_that_cannot_be_chosen_or_downloaded_is_not_hashed(tmp_path, files, download_ok):
+    """An item with two EPUBs is the reader's choice, never an automatic one."""
+    svc, reader_abs, _global_abs, parser = _abs_reader_service(tmp_path, files=files)
+    if not download_ok:
+        reader_abs.download_file.side_effect = None
+        reader_abs.download_file.return_value = False
+
+    assert svc._compute_kosync_id('ebook-item_abs.epub', 'ebook-item', 'ABS', user_id=2) is None
+    parser.get_kosync_id.assert_not_called()
+
+
 def test_bookorbit_ebook_hashes_the_saved_file_not_the_entrys_primary():
     """Review 2026-12-01: an entry holding Title.epub and a primary generated Title.readalong.epub
     saved the plain filename with the read-along's hash, because the download took the primary file."""

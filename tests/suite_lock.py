@@ -2,8 +2,13 @@
 
 import errno
 import os
+import tempfile
 from pathlib import Path
 from typing import BinaryIO
+
+
+# Cache the OS-selected temp directory once, before pytest redirects tempfile.tempdir.
+SYSTEM_TEMP_DIR = Path(tempfile.gettempdir())
 
 
 class SuiteLockBusy(Exception):

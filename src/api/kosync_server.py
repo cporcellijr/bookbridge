@@ -2289,6 +2289,27 @@ def _resent_over_newer_report(user_id, doc_hash: str, device_id, progress, perce
     )
 
 
+def _repeats_report_before_restore(abs_id: str, user_id, doc_hash: str, device_id, progress, percentage,
+                                   data: dict) -> bool:
+    """Whether a device only re-sends what it had reported before the reader restored an
+    earlier position. KOReader pushes on every close and suspend, moved or not, and that
+    push would undo the restore. One marked deliberate is the reader's own choice."""
+    metadata = data.get("metadata")
+    if not device_id or data.get("force") or (isinstance(metadata, dict) and metadata.get("deliberate") is True):
+        return False
+    try:
+        last = _database_service.get_kosync_device_report(doc_hash, device_id, user_id)
+        if last is None or last[0] != str(progress or "") or abs(last[1] - float(percentage)) >= 1e-6:
+            return False
+        reports = _database_service.get_kosync_reports_before_restore(abs_id, user_id)
+        before = reports.get(f"{doc_hash}|{device_id}") if isinstance(reports, dict) else None
+        return bool(before) and before[0] == last[0] and abs(before[1] - last[1]) < 1e-6
+    except Exception as e:
+        logger.warning("KOSync: Could not compare '%s' with its report before the restore: %s", device_id, e,
+                       exc_info=True)
+        return False
+
+
 def _record_device_report(user_id, doc_hash: str, device_id, progress, percentage) -> None:
     if device_id:
         # The position is saved by now. If this fails, the table keeps the device's previous
@@ -2549,6 +2570,16 @@ def kosync_put_progress():
                 _record_device_report(request_user_id, doc_hash, device_id, progress, percentage)
         return _defer_kosync_book_access(doc_hash, put_book, source="put", discover=may_match)
 
+    if not is_internal and put_book and _repeats_report_before_restore(
+        put_book.abs_id, request_user_id, doc_hash, device_id, progress, percentage, data,
+    ):
+        logger.info(
+            "KOSync: Kept the restored position for doc %s: '%s' only repeated %.2f%%, which it had "
+            "reported before the reader went back",
+            doc_hash, device, float(percentage) * 100,
+        )
+        return jsonify({"document": doc_hash, "timestamp": int(datetime_to_epoch(now))}), 200
+
     # Optional "furthest wins" protection
     furthest_wins = user_preference_enabled('KOSYNC_FURTHEST_WINS', 'true', _database_service)
     force_update = data.get('force', False)
@@ -2776,7 +2807,9 @@ def kosync_put_progress():
                     )
                     return jsonify({"document": doc_hash, "timestamp": int(datetime_to_epoch(now))}), 200
             progress_timestamp = kosync_doc.timestamp = resent_at or utcnow()
-        if is_internal and read_started_at is not None and put_book and not furthest_wins:
+        if is_internal and read_started_at is not None and put_book and (
+            not furthest_wins or data.get("_bridge_keep_newer") is True
+        ):
             rows = _database_service.get_user_kosync_progress_for_book(
                 put_book.abs_id, user_id=request_user_id,
             )

@@ -207,6 +207,7 @@ def _delete_or_unlink_book(user, abs_id, book, *, catalog_delete=False, expected
     if not catalog_delete and user is not None and user.id in claimants and len(claimants) > 1:
         web.database_service.unlink_user_book(user.id, abs_id)
         web.database_service.delete_states_for_book(abs_id, user_id=user.id)
+        web.database_service.delete_position_history(abs_id, user.id)
         web.database_service.remove_pending_shelf_adds(abs_id, user.id)
         return
     worker_cancelled = web.manager.cancel_background_job(abs_id)

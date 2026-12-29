@@ -34,6 +34,8 @@ Search for it on Discover's **Search** tab. When only one half is in your librar
 
 Your requests show as **My requests** on Discover and under **Book requests** in [Processing](processing.md), from request to download, import and pairing. **My requests** shows the provider's status, including **Arrived**, and a request ends as **Paired**, **Declined**, **Cancelled** or **Failed**. Processing separately follows download, library import, edition review and pairing. An arrived download is not necessarily paired or ready to sync. If BookBridge cannot be sure the new file is the book you asked for, it marks it **Needs a look** and sends it to Discover for you to check instead of guessing.
 
+BookOrbit can hand a request back when it cannot settle on a release, for example because none names the narrator you asked for. Press **Pick a release** under **My requests** (**Choose a release** in Processing) to choose one yourself.
+
 A download with no progress for 30 minutes says so. Nothing is cancelled for you.
 
 ## 4. If it isn't found

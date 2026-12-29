@@ -3,7 +3,7 @@ import os
 import time
 from typing import Optional
 
-from src.api.storygraph_client import MIN_PAGE_COUNT, StorygraphClient
+from src.api.storygraph_client import MIN_PAGE_COUNT, StorygraphClient, shelf_lock
 from src.db.models import Book, State, StorygraphDetails
 from src.services.llm_matching import craft_search_terms, judge_best_candidate, tracker_match_enabled
 from src.sync_clients.sync_client_interface import SyncClient, SyncResult, UpdateProgressRequest, ServiceState
@@ -82,6 +82,7 @@ class StorygraphSyncClient(SyncClient):
 
         return title, author, isbn, asin
 
+    @shelf_lock()
     @track_lookup_failures
     def _automatch_storygraph(self, book: Book, set_initial_status: bool = True) -> None:
         """Automatically match an ABS book to StoryGraph during processing."""
@@ -272,6 +273,7 @@ class StorygraphSyncClient(SyncClient):
             matched_by,
         )
 
+    @shelf_lock()
     def update_progress(self, book: Book, request: UpdateProgressRequest) -> SyncResult:
         if not self.is_configured():
             return SyncResult(None, False)
@@ -283,6 +285,11 @@ class StorygraphSyncClient(SyncClient):
                 return SyncResult(None, False)
 
             percentage = float(request.locator_result.percentage or 0.0)
+            if percentage <= 0.02 and not self.storygraph_client.adds_on_link():
+                # The book goes on a list with its first real progress, never as To Read.
+                known, status_id = self.storygraph_client.get_reading_status(book_id)
+                if not status_id:
+                    return SyncResult(None, known, skipped=known)
             if percentage > 0.99:
                 self.storygraph_client.update_status(book_id, 3)
             elif percentage > 0.02:
@@ -297,18 +304,17 @@ class StorygraphSyncClient(SyncClient):
             return SyncResult(None, False)
 
     def _resolve_book_id(self, book: Book) -> Optional[str]:
-        cached = self._book_id_cache.get(book.abs_id)
-        if cached:
-            return cached
-
+        # The saved link comes first: it changes when a reader corrects it.
         if self.database_service:
             details = self.database_service.get_storygraph_details(book.abs_id)
             if details:
                 book_id = details.storygraph_edition_id or details.storygraph_book_id
                 if book_id:
-                    book_id = str(book_id)
-                    self._book_id_cache[book.abs_id] = book_id
-                    return book_id
+                    return str(book_id)
+
+        cached = self._book_id_cache.get(book.abs_id)
+        if cached:
+            return cached
 
         if self.database_service and miss_active(self.database_service, "storygraph", book):
             return None

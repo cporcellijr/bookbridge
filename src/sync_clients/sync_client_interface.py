@@ -86,6 +86,9 @@ class UpdateProgressRequest:
     # Last synced KoSync baseline carried separately when that placeholder state
     # is omitted from `current_state`.
     kosync_synced_pct: Optional[float] = None
+    # KoSync refuses this write when a device reported after `kosync_read_started_at`,
+    # with furthest-wins on as well.
+    keep_newer_report: bool = False
 
 @dataclass
 class SyncResult:

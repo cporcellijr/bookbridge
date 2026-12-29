@@ -29,9 +29,19 @@ class TestStorygraphClient(unittest.TestCase):
     def tearDown(self):
         self.env_patcher.stop()
 
+    def test_add_to_read_if_untracked_does_nothing_when_adding_on_link_is_off(self):
+        with patch.dict(os.environ, {"STORYGRAPH_ADD_ON_LINK": "false"}), \
+                patch.object(self.client, "get_reading_status") as status, \
+                patch.object(self.client, "update_status") as update:
+            self.assertTrue(self.client.add_to_read_if_untracked("book-1"))
+        status.assert_not_called()
+        update.assert_not_called()
+
     @patch("src.api.storygraph_client.requests.get")
     def test_check_connection_ok(self, mock_get):
-        mock_get.return_value = Mock(status_code=302, headers={"Location": "/books/book-1"})
+        mock_get.side_effect = [
+            Mock(status_code=302, headers={"Location": "/books/book-1"}), Mock(status_code=200, headers={}),
+        ]
         self.assertTrue(self.client.check_connection())
 
     @patch("src.api.storygraph_client.requests.get")

@@ -16,11 +16,12 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 from src.api.api_clients import ABSClient
 from src.services.koreader_device_sync_service import KOReaderDeviceSyncService
 from src.utils.cache_paths import safe_cache_path
+from tests._streamed_downloads import streams
 
 
 class TestDeviceSyncCacheFreshness(unittest.TestCase):
@@ -41,7 +42,7 @@ class TestDeviceSyncCacheFreshness(unittest.TestCase):
         # BookOrbit client mock - configured and returns content by default
         self.bookorbit_client = MagicMock()
         self.bookorbit_client.is_configured.return_value = True
-        self.bookorbit_client.download_book.return_value = b"EPUBBYTES"
+        self.bookorbit_client.download_ebook_to_path.side_effect = streams(b"EPUBBYTES")
 
         # Other clients - not configured so their download helpers fail fast
         self.abs_client = MagicMock()
@@ -111,7 +112,7 @@ class TestDeviceSyncCacheFreshness(unittest.TestCase):
         result = self.service._resolve_source_path(self.book, source_filename)
 
         self.assertEqual(result, cache_path)
-        self.bookorbit_client.download_book.assert_not_called()
+        self.bookorbit_client.download_ebook_to_path.assert_not_called()
 
     def test_expired_cached_copy_triggers_revalidation(self):
         """TTL 60, cache file backdated 7200s (2h) -> revalidation triggers download."""
@@ -126,7 +127,7 @@ class TestDeviceSyncCacheFreshness(unittest.TestCase):
         )
 
         self.assertEqual(result, cache_path)
-        self.bookorbit_client.download_book.assert_called_once_with("42")
+        self.bookorbit_client.download_ebook_to_path.assert_called_once_with("42", output_path=ANY, ebook_filename=None)
 
     def test_device_facing_path_never_downloads_an_expired_copy(self):
         """Refreshing costs a network round trip, so it must stay off the request path.
@@ -145,7 +146,7 @@ class TestDeviceSyncCacheFreshness(unittest.TestCase):
         result = self.service._resolve_source_path(self.book, source_filename)
 
         self.assertEqual(result, cache_path)
-        self.bookorbit_client.download_book.assert_not_called()
+        self.bookorbit_client.download_ebook_to_path.assert_not_called()
 
     def test_first_acquisition_still_downloads_without_revalidation(self):
         """No cached copy at all must still be fetched, or the book can never ship."""
@@ -154,7 +155,7 @@ class TestDeviceSyncCacheFreshness(unittest.TestCase):
         result = self.service._resolve_source_path(self.book, "never-seen.epub")
 
         self.assertIsNotNone(result)
-        self.bookorbit_client.download_book.assert_called_once_with("42")
+        self.bookorbit_client.download_ebook_to_path.assert_called_once_with("42", output_path=ANY, ebook_filename=None)
 
     def test_zero_ttl_never_expires(self):
         """TTL 0, cache file backdated 30 days -> still served, no download."""
@@ -167,7 +168,7 @@ class TestDeviceSyncCacheFreshness(unittest.TestCase):
         result = self.service._resolve_source_path(self.book, source_filename)
 
         self.assertEqual(result, cache_path)
-        self.bookorbit_client.download_book.assert_not_called()
+        self.bookorbit_client.download_ebook_to_path.assert_not_called()
 
     def test_malformed_ttl_falls_back_to_default(self):
         """TTL 'abc', fresh cache file -> served (default 360 min applies)."""
@@ -179,7 +180,7 @@ class TestDeviceSyncCacheFreshness(unittest.TestCase):
         result = self.service._resolve_source_path(self.book, source_filename)
 
         self.assertEqual(result, cache_path)
-        self.bookorbit_client.download_book.assert_not_called()
+        self.bookorbit_client.download_ebook_to_path.assert_not_called()
 
     def test_failed_revalidation_reuses_stale_copy(self):
         """TTL 60, expired cache, download fails -> stale copy returned (not None)."""
@@ -188,7 +189,7 @@ class TestDeviceSyncCacheFreshness(unittest.TestCase):
 
         cache_path = self._write_cache_file(source_filename, content=b"OLD")
         self._backdate_mtime(cache_path, 7200)  # Expired
-        self.bookorbit_client.download_book.return_value = None  # Download fails
+        self.bookorbit_client.download_ebook_to_path.side_effect = streams(None)  # Download fails
 
         result = self.service._resolve_source_path(
             self.book, source_filename, allow_revalidation=True
@@ -196,7 +197,7 @@ class TestDeviceSyncCacheFreshness(unittest.TestCase):
 
         self.assertEqual(result, cache_path)
         self.assertEqual(cache_path.read_bytes(), b"OLD")
-        self.bookorbit_client.download_book.assert_called_once()
+        self.bookorbit_client.download_ebook_to_path.assert_called_once()
 
     def test_failed_revalidation_backs_off_a_full_ttl(self):
         """A failing source must not be retried by every manifest rebuild.
@@ -210,7 +211,7 @@ class TestDeviceSyncCacheFreshness(unittest.TestCase):
 
         cache_path = self._write_cache_file(source_filename)
         self._backdate_mtime(cache_path, 7200)
-        self.bookorbit_client.download_book.return_value = None
+        self.bookorbit_client.download_ebook_to_path.side_effect = streams(None)
 
         self.service._resolve_source_path(
             self.book, source_filename, allow_revalidation=True
@@ -222,11 +223,11 @@ class TestDeviceSyncCacheFreshness(unittest.TestCase):
         )
 
         # A second immediate pass therefore attempts no further download.
-        self.bookorbit_client.download_book.reset_mock()
+        self.bookorbit_client.download_ebook_to_path.reset_mock()
         self.service._resolve_source_path(
             self.book, source_filename, allow_revalidation=True
         )
-        self.bookorbit_client.download_book.assert_not_called()
+        self.bookorbit_client.download_ebook_to_path.assert_not_called()
 
     def test_cwa_is_not_asked_for_another_providers_id(self):
         """ebook_source_id is namespaced per source and must not leak into CWA.
@@ -347,14 +348,14 @@ class TestDeviceSyncCacheFreshness(unittest.TestCase):
         cache_path = self._write_cache_file(source_filename, content=b"GOOD")
         self._backdate_mtime(cache_path, 7200)
 
-        def destructive_download(book_id):
+        def destructive_download(book_id, ebook_filename, output_path):
             # Simulate a helper that truncates/removes its target then fails.
             for candidate in self.cache_dir.iterdir():
                 if candidate.name.endswith(".refresh"):
                     candidate.unlink()
-            return None
+            return False
 
-        self.bookorbit_client.download_book.side_effect = destructive_download
+        self.bookorbit_client.download_ebook_to_path.side_effect = destructive_download
 
         result = self.service._resolve_source_path(
             self.book, source_filename, allow_revalidation=True
@@ -390,7 +391,7 @@ class TestDeviceSyncCacheFreshness(unittest.TestCase):
         cache_path = self._write_cache_file(source_filename)
         self._backdate_mtime(cache_path, 7200)
         before = cache_path.stat().st_mtime_ns
-        self.bookorbit_client.download_book.return_value = None
+        self.bookorbit_client.download_ebook_to_path.side_effect = streams(None)
 
         self.service._resolve_source_path(self.book, source_filename, allow_revalidation=True)
 
@@ -415,9 +416,9 @@ class TestDeviceSyncCacheFreshness(unittest.TestCase):
             cwa_client=self.cwa_client, kavita_client=self.kavita_client,
             epub_cache_dir=self.cache_dir, bookorbit_client=self.bookorbit_client,
         )
-        self.bookorbit_client.download_book.reset_mock()
+        self.bookorbit_client.download_ebook_to_path.reset_mock()
         restarted._resolve_source_path(self.book, source_filename, allow_revalidation=True)
-        self.bookorbit_client.download_book.assert_not_called()
+        self.bookorbit_client.download_ebook_to_path.assert_not_called()
 
     def test_successful_revalidation_swaps_in_new_bytes(self):
         """A successful refresh replaces the cached copy atomically and leaves no temp."""
@@ -426,7 +427,7 @@ class TestDeviceSyncCacheFreshness(unittest.TestCase):
 
         cache_path = self._write_cache_file(source_filename, content=b"OLD")
         self._backdate_mtime(cache_path, 7200)
-        self.bookorbit_client.download_book.return_value = b"NEWBYTES"
+        self.bookorbit_client.download_ebook_to_path.side_effect = streams(b"NEWBYTES")
 
         result = self.service._resolve_source_path(
             self.book, source_filename, allow_revalidation=True
@@ -441,12 +442,12 @@ class TestDeviceSyncCacheFreshness(unittest.TestCase):
         """No cache file, download fails -> returns None."""
         os.environ["DEVICE_SYNC_EBOOK_CACHE_TTL_MINUTES"] = "60"
         source_filename = "test-book.epub"
-        self.bookorbit_client.download_book.return_value = None
+        self.bookorbit_client.download_ebook_to_path.side_effect = streams(None)
 
         result = self.service._resolve_source_path(self.book, source_filename)
 
         self.assertIsNone(result)
-        self.bookorbit_client.download_book.assert_called_once_with("42")
+        self.bookorbit_client.download_ebook_to_path.assert_called_once_with("42", output_path=ANY, ebook_filename=None)
 
     def test_resolver_returning_cached_copy_does_not_bypass_ttl(self):
         """A resolver that hands back the cache copy must not skip revalidation.
@@ -471,7 +472,7 @@ class TestDeviceSyncCacheFreshness(unittest.TestCase):
         )
 
         self.assertEqual(result, cache_path)
-        self.bookorbit_client.download_book.assert_called_once_with("42")
+        self.bookorbit_client.download_ebook_to_path.assert_called_once_with("42", output_path=ANY, ebook_filename=None)
 
     def test_real_library_file_wins_and_skips_cache_logic(self):
         """A genuine library file outside the cache dir short-circuits, as before."""
@@ -493,7 +494,7 @@ class TestDeviceSyncCacheFreshness(unittest.TestCase):
         result = self.service._resolve_source_path(self.book, source_filename)
 
         self.assertEqual(result, library_file)
-        self.bookorbit_client.download_book.assert_not_called()
+        self.bookorbit_client.download_ebook_to_path.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -92,10 +92,15 @@ class BookOrbitSyncClient(SyncClient):
         # belongs to Grimmory/CWA/ABS/etc. just because BookOrbit also hosts the
         # same file (both libraries can point at the same /books disk).
         src = (getattr(book, "ebook_source", None) or "").strip().lower()
+        if src and src != "bookorbit":
+            return False
+        # A reader's reads and writes go through their own link only, so a shared
+        # filename without that link would fail every cycle.
+        if (self._database_service is not None and self._user_id is not None
+                and not self._database_service.resolve_bookorbit_ebook_id(self._user_id, book)):
+            return False
         if src:
-            if src == "bookorbit" and self._database_service is not None and self._user_id is not None:
-                return bool(self._database_service.resolve_bookorbit_ebook_id(self._user_id, book))
-            return src == "bookorbit"
+            return True
         epub = self._resolve_epub_filename(book)
         if not epub:
             return False
@@ -136,7 +141,7 @@ class BookOrbitSyncClient(SyncClient):
         rich = None
         if hasattr(self.client, "get_ebook_progress_rich"):
             from src.utils.provider_ebook_files import mapped_ebook_selection
-            candidate = self.client.get_ebook_progress_rich(info["id"], **mapped_ebook_selection(book))
+            candidate = self.client.get_ebook_progress_rich(info["id"], **mapped_ebook_selection(book, info["id"]))
             if candidate is None:
                 return None
             if isinstance(candidate, dict):
@@ -197,7 +202,7 @@ class BookOrbitSyncClient(SyncClient):
         if request.current_state is not None and isinstance(request.current_state.current, dict):
             edited_at = request.current_state.current.get("service_updated_at")
         from src.utils.provider_ebook_files import mapped_ebook_selection
-        selection = mapped_ebook_selection(book)
+        selection = mapped_ebook_selection(book, info["id"])
         if selection:
             info = dict(info, bridgeEbookFilename=selection["ebook_filename"], bridgeEbookFileId=selection["ebook_file_id"])
         success = self.client.update_ebook_progress(info, pct, request.locator_result, edited_at=edited_at)

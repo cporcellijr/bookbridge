@@ -236,6 +236,7 @@ def match():
             web.logger.info("Match: ebook-only mapping ready for '%s'", web.sanitize_log_data(saved_book.abs_id))
             if saved_book:
                 web._claim_book_for_current_user(saved_book.abs_id)
+                web._set_bookorbit_link_for_current_user(saved_book, saved_book.audio_source)
                 web._shelve_saved_ebook(saved_book)
             return web.redirect(web.url_for('index'))
 
@@ -349,6 +350,7 @@ def match():
                 web.database_service.dismiss_suggestion(kosync_doc_id)
 
             web._claim_book_for_current_user(forge_book_id)
+            web._set_bookorbit_link_for_current_user(book, book.audio_source)
             return web.redirect(web.url_for('index'))
 
         if not selected_ab:
@@ -441,6 +443,7 @@ def match():
             return web._FOREIGN_MAPPING_MESSAGE, 403
         if access == "join":
             web._claim_book_for_current_user(abs_id)
+            web._set_bookorbit_link_for_current_user(current_book_entry, "ABS")
             return web.redirect(web.url_for('index'))
         migration_source_id = None
         abs_ebook_item_id = None
@@ -582,6 +585,8 @@ def match():
 
         # Trigger Hardcover/StoryGraph automatch in the background (redirect now).
         web._enqueue_tracker_automatch(clients.sync_clients, book)
+
+        web._set_bookorbit_link_for_current_user(book, "ABS")
 
         # Record the per-user BookFusion link so progress + annotation sync resolve
         # the remote book (the EPUB was cached above as original_ebook_filename).

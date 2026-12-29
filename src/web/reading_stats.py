@@ -3,6 +3,8 @@
 import math
 from importlib import import_module
 
+from src.api.api_clients import is_podcast_session
+
 _WEB_MODULE = None
 
 def _web_server():
@@ -296,6 +298,7 @@ def _build_listening_book_list():
 
 
 def _abs_session_pages(abs_client, per_page=100, max_pages=10):
+    """Pages of the reader's ABS audiobook sessions, newest first."""
     for page in range(max_pages):
         try:
             batch = abs_client.get_listening_sessions(limit=per_page, page=page)
@@ -304,7 +307,7 @@ def _abs_session_pages(abs_client, per_page=100, max_pages=10):
             break
         if not isinstance(batch, list):
             break
-        yield batch
+        yield [session for session in batch if not is_podcast_session(session)]
         if len(batch) < per_page:
             break
 

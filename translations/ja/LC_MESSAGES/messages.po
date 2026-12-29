@@ -379,6 +379,14 @@ msgstr "Kobo同期トークン"
 msgid "Hardcover"
 msgstr "Hardcover"
 
+#: src/utils/user_config.py templates/next/_settings_form.html
+msgid "Add linked books to Want to Read"
+msgstr "リンクした本を「Want to Read」に追加"
+
+#: templates/next/_settings_form.html
+msgid "When off, a book first appears on Hardcover once you are more than 2%% in, as Currently Reading. This is the default for all readers; each can change it under My Integrations."
+msgstr "オフにすると、本は2%%を超えて読み進めた時点で初めて「Currently Reading」としてHardcoverに登録されます。これは全読者の既定値で、各読者はマイ連携で変更できます。"
+
 #: src/utils/user_config.py:317
 msgid "Grimmory shelves to Hardcover lists"
 msgstr "Grimmoryの棚をHardcoverリストへ同期"
@@ -392,6 +400,14 @@ msgstr "Hardcoverリスト名の接頭辞"
 #: templates/next/settings.html:33
 msgid "StoryGraph"
 msgstr "StoryGraph"
+
+#: src/utils/user_config.py templates/next/_settings_form.html
+msgid "Add linked books to To Read"
+msgstr "リンクした本を「To Read」に追加"
+
+#: templates/next/_settings_form.html
+msgid "When off, a book first appears on StoryGraph once you are more than 2%% in, as Currently Reading. This is the default for all readers; each can change it under My Integrations."
+msgstr "オフにすると、本は2%%を超えて読み進めた時点で初めて「Currently Reading」としてStoryGraphに登録されます。これは全読者の既定値で、各読者はマイ連携で変更できます。"
 
 #: src/utils/user_config.py:330
 msgid "Session cookie"
@@ -2634,6 +2650,22 @@ msgstr "このEPUBを検証して再紐付け"
 msgid "No EPUB candidates found. Try a shorter title or author."
 msgstr "EPUB候補が見つかりませんでした。短いタイトルまたは著者名で試してください。"
 
+#: templates/ebook_relink.html
+msgid "This book uses a local ebook file, so its progress does not reach your ebook server. Choose the copy on your server. BookBridge switches only if the text is the same, and keeps the alignment and progress."
+msgstr "この本はローカルの電子書籍ファイルを使用しているため、進捗が電子書籍サーバーに反映されません。サーバー上のコピーを選択してください。BookBridgeは本文が同じ場合にのみ切り替え、位置合わせと進捗は維持されます。"
+
+#: templates/ebook_relink.html
+msgid "Verify and switch to this copy"
+msgstr "検証してこのコピーに切り替える"
+
+#: templates/index.html templates/next/_book_detail.html
+msgid "This book uses a local ebook file, so its progress does not reach your ebook server."
+msgstr "この本はローカルの電子書籍ファイルを使用しているため、進捗が電子書籍サーバーに反映されません。"
+
+#: templates/index.html templates/next/_book_detail.html
+msgid "Use a server copy"
+msgstr "サーバー上のコピーを使用"
+
 #: templates/grimmory_relink.html:32
 msgid "Back to Mapping Maintenance"
 msgstr "紐付けメンテナンスへ戻る"
@@ -3173,6 +3205,14 @@ msgstr "紐付け失敗"
 msgid "BookFusion link failed"
 msgstr "BookFusionの紐付けに失敗しました"
 
+#: templates/_hardcover_block.html
+msgid "Keep this book off Hardcover"
+msgstr "この本をHardcoverに送らない"
+
+#: templates/_hardcover_block.html
+msgid "Your progress, highlights and lists for it are no longer sent. What is already on Hardcover stays there."
+msgstr "この本の進捗、ハイライト、リストは今後送信されません。Hardcoverにすでにある内容はそのまま残ります。"
+
 #: templates/index.html:3661 templates/next/_book_scripts.html:34
 msgid "Link to Hardcover"
 msgstr "Hardcoverに紐付け"
@@ -3239,6 +3279,10 @@ msgstr "進捗同期なしでHardcover上で記録する"
 #: templates/index.html:3714 templates/next/_book_scripts.html:87
 msgid "Failed to link book"
 msgstr "書籍の紐付けに失敗しました"
+
+#: templates/index.html templates/next/_book_scripts.html
+msgid "Your reading history could not be moved off the old book, so the link was not changed. Try again, or remove the old book there yourself and link again."
+msgstr "古い本から読書履歴を移せなかったため、リンクは変更されていません。もう一度試すか、そのサービスで古い本を自分で削除してからリンクし直してください。"
 
 #: templates/index.html:3715 templates/next/_book_scripts.html:88
 #: templates/next/_stats_scripts.html:29
@@ -9976,3 +10020,86 @@ msgstr "キューに追加"
 msgid "Review queue"
 msgstr "キューを確認"
 
+#: templates/next/_book_detail.html
+msgid "Go back to {place} ({when})? This moves your place in every linked app."
+msgstr "{place}（{when}）に戻りますか？ 連携しているすべてのアプリの位置が移動します。"
+
+#: templates/next/_book_detail.html
+msgid "First stop playback and close the book on your devices, or they can move it again."
+msgstr "先に再生を止め、各デバイスで本を閉じてください。開いたままだと位置がまた動くことがあります。"
+
+#: templates/next/_book_detail.html
+msgid "Restoring…"
+msgstr "復元中…"
+
+#: templates/next/_book_detail.html
+msgid "Restored to {place}. Moved: {apps}."
+msgstr "{place} に復元しました。移動したアプリ: {apps}。"
+
+#: templates/next/_book_detail.html
+msgid "Could not move: {apps}."
+msgstr "移動できなかったアプリ: {apps}。"
+
+#: templates/next/_book_detail.html
+msgid "Could not restore this position."
+msgstr "この位置を復元できませんでした。"
+
+#: templates/next/_book_detail.html
+msgid "History"
+msgstr "履歴"
+
+#: templates/next/_book_detail.html
+msgid "Restored by you"
+msgstr "自分で復元"
+
+#: templates/next/_book_detail.html
+msgid "Position cleared"
+msgstr "位置をクリア"
+
+#: templates/next/_book_detail.html
+msgid "Marked complete"
+msgstr "読了にしました"
+
+#: templates/next/_book_detail.html
+msgid "Current"
+msgstr "現在"
+
+#: templates/next/_book_detail.html
+msgid "Show older"
+msgstr "以前の履歴を表示"
+
+#: templates/next/_book_detail.html
+msgid "No history yet. Your places appear here as this book syncs, and you can go back to any of them."
+msgstr "履歴はまだありません。この本が同期されるたびに位置がここに記録され、どの位置にも戻れます。"
+
+#: src/web/routes/book_actions.py
+msgid "Not found"
+msgstr "見つかりません"
+
+#: src/web/routes/book_actions.py
+msgid "That position is no longer in the history."
+msgstr "その位置はもう履歴にありません。"
+
+#: src/web/routes/book_actions.py
+msgid "A sync is running. Try again in a minute."
+msgstr "同期中です。1分ほどしてからもう一度お試しください。"
+
+#: src/web/routes/book_actions.py
+msgid "None of your apps could be moved to this position."
+msgstr "この位置に移動できたアプリはありませんでした。"
+
+#: src/web/routes/book_actions.py
+msgid "Could not restore this position. Check the logs."
+msgstr "この位置を復元できませんでした。ログを確認してください。"
+
+#: templates/index.html templates/next/_book_scripts.html
+msgid "Title, author, URL or ID"
+msgstr "タイトル、著者、URL、またはID"
+
+#: templates/index.html templates/next/_book_scripts.html
+msgid "Choose a book"
+msgstr "書籍を選択"
+
+#: templates/index.html templates/next/_book_scripts.html
+msgid "Filter by format, language or publisher"
+msgstr "形式・言語・出版社で絞り込み"

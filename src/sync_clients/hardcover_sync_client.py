@@ -4,7 +4,7 @@ import os
 import time
 from typing import Optional, Tuple, Dict, Any
 
-from src.api.hardcover_client import HardcoverClient, HardcoverRateLimitError
+from src.api.hardcover_client import HardcoverClient, HardcoverRateLimitError, shelf_lock
 from src.db.models import Book, State, HardcoverDetails
 from src.services.llm_matching import craft_search_terms, judge_best_candidate, tracker_match_enabled
 from src.sync_clients.sync_client_interface import SyncClient, SyncResult, UpdateProgressRequest, ServiceState
@@ -33,8 +33,9 @@ class HardcoverSyncClient(SyncClient):
     This integrates Hardcover as a proper sync client in the sync cycle.
     """
 
-    def __init__(self, hardcover_client: HardcoverClient, ebook_parser: EbookParser, abs_client=None, database_service=None, ollama_client=None, booklore_client=None, bookorbit_client=None, kavita_client=None):
+    def __init__(self, hardcover_client: HardcoverClient, ebook_parser: EbookParser, abs_client=None, database_service=None, ollama_client=None, booklore_client=None, bookorbit_client=None, kavita_client=None, user_id: Optional[int] = None):
         super().__init__(ebook_parser)
+        self.user_id = user_id
         self.hardcover_client = hardcover_client
         self.abs_client = abs_client  # For fetching book metadata
         self.database_service = database_service
@@ -45,6 +46,10 @@ class HardcoverSyncClient(SyncClient):
         self.bookorbit_client = bookorbit_client
         self.kavita_client = kavita_client
         self._grimmory_list_sync_attempted = set()
+
+    def _blocked(self, book: Book) -> bool:
+        """Whether this reader keeps the book off Hardcover."""
+        return self.database_service.get_hardcover_blocked(book.abs_id, self.user_id) is True
 
     def is_configured(self) -> bool:
         """Check if Hardcover is configured."""
@@ -120,6 +125,7 @@ class HardcoverSyncClient(SyncClient):
 
         return title, author, isbn, asin
 
+    @shelf_lock()
     @track_lookup_failures
     def _automatch_hardcover(self, book, *, add_to_shelf=True):
         """
@@ -133,6 +139,9 @@ class HardcoverSyncClient(SyncClient):
         existing_details = self.database_service.get_hardcover_details(book.abs_id)
         if existing_details:
             return  # Already matched
+
+        if self._blocked(book):
+            return
 
         if miss_active(self.database_service, "hardcover", book):
             return
@@ -273,7 +282,7 @@ class HardcoverSyncClient(SyncClient):
             )
 
             self.database_service.save_hardcover_details(hardcover_details)
-            if add_to_shelf:
+            if add_to_shelf and self.hardcover_client.adds_on_link():
                 user_book = self.hardcover_client.get_or_add_user_book(
                     hardcover_details.hardcover_book_id, hardcover_details.hardcover_edition_id
                 )
@@ -567,6 +576,7 @@ class HardcoverSyncClient(SyncClient):
             return float(state.percentage)
         return 1.0
 
+    @shelf_lock()
     def update_progress(self, book: Book, request: UpdateProgressRequest) -> SyncResult:
         """
         Update progress in Hardcover based on the incoming locator result.
@@ -574,6 +584,13 @@ class HardcoverSyncClient(SyncClient):
         """
         if not self.is_configured() or not self.database_service:
             return SyncResult(None, False)
+        if self._blocked(book):
+            get_persistent_condition_logger().warn(
+                logger, f"hardcover_blocked:{self.user_id}:{book.abs_id}",
+                "Hardcover: '%s' is kept off Hardcover by its reader; nothing posted",
+                sanitize_log_data(book.abs_title), level=logging.INFO,
+            )
+            return SyncResult(None, True, skipped=True)
 
         # The shelf lookup below handles existing and newly matched books in one call.
         self._automatch_hardcover(book, add_to_shelf=False)
@@ -589,6 +606,17 @@ class HardcoverSyncClient(SyncClient):
             ub = self.hardcover_client.get_user_book(hardcover_details.hardcover_book_id)
             if ub == {}:
                 return SyncResult(None, False)
+        elif not self.hardcover_client.adds_on_link():
+            # The book goes on the shelf with its first real progress, never as Want to Read.
+            if percentage <= 0.02:
+                ub = self.hardcover_client.get_user_book(hardcover_details.hardcover_book_id)
+                if ub == {}:
+                    return SyncResult(None, True, skipped=True)
+            else:
+                ub = self.hardcover_client.get_or_add_user_book(
+                    hardcover_details.hardcover_book_id, hardcover_details.hardcover_edition_id,
+                    status_id=3 if percentage > 0.99 else 2,
+                )
         else:
             ub = self.hardcover_client.get_or_add_user_book(
                 hardcover_details.hardcover_book_id, hardcover_details.hardcover_edition_id

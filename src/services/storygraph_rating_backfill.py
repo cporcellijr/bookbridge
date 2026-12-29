@@ -79,13 +79,11 @@ class StorygraphRatingBackfill:
                 time.sleep(self.request_delay_sec)
                 continue
 
-            details.storygraph_rating = rating
-            details.storygraph_review_count = review_count
-            details.storygraph_rating_updated_at = time.time()
-
             try:
-                self.database_service.save_storygraph_details(details)
-                updated += 1
+                if self.database_service.save_storygraph_rating(
+                    details.abs_id, book_id, rating, review_count, time.time()
+                ):
+                    updated += 1
             except Exception as exc:
                 logger.warning(
                     "StoryGraph rating backfill: save failed for %s: %s",

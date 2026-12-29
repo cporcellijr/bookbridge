@@ -529,6 +529,7 @@ Hardcover provides modern reading tracking with a beautiful UI. BookBridge can p
 | Grimmory Shelves to Hardcover Lists | `HARDCOVER_GRIMMORY_LIST_SYNC` | `off` | Per-reader. `off`, `all`, `magic`, or `shelf`. |
 | Hardcover List Name Prefix | `HARDCOVER_GRIMMORY_LIST_PREFIX` | `Grimmory: ` | Prefix for lists created from Grimmory shelves. |
 | Excluded Grimmory Shelves | `HARDCOVER_GRIMMORY_LIST_EXCLUDED_SHELVES` | empty | Comma-separated shelf names to skip during list projection. |
+| Add linked books to Want to Read | `HARDCOVER_ADD_ON_LINK` | `true` | Server default; each reader can override. When off, linking a book does not put it on your shelf. It is added once you are more than 2% in, as Currently Reading, or as Read if you have finished it. |
 
 ??? note "More about Hardcover"
 
@@ -537,6 +538,7 @@ Hardcover provides modern reading tracking with a beautiful UI. BookBridge can p
     - Each reader supplies their own Hardcover token under **Account → My Integrations**.
     - Hardcover lists can also be used as KOReader collections when **KOReader Collections → Collection Source** is set to **Hardcover Lists**.
     - Grimmory shelf projection creates or updates Hardcover lists for books already matched to Hardcover. It is per-reader, so one reader's shelves are not projected into another reader's account.
+    - To keep one book off Hardcover, open the Hardcover link window on that book and tick **Keep this book off Hardcover**. This stops progress, highlights and lists for that book. What is already on Hardcover stays. A newly linked book goes on Want to Read right away, so turn **Add linked books to Want to Read** off if a book must never show up there.
 
 ### StoryGraph
 
@@ -548,6 +550,7 @@ StoryGraph is a popular alternative to Goodreads that focuses on reading data an
 | Session Cookie | `STORYGRAPH_SESSION_COOKIE` | empty | `_storygraph_session` cookie value. |
 | Remember User Token | `STORYGRAPH_REMEMBER_USER_TOKEN` | empty | `remember_user_token` cookie value. |
 | Update Cooldown (minutes) | `STORYGRAPH_UPDATE_COOLDOWN_MINS` | `60` | Global. Minutes of no new progress before a book's position is posted; new progress restarts the wait. Finishing a book posts at once. `0` posts on every sync cycle. |
+| Add linked books to To Read | `STORYGRAPH_ADD_ON_LINK` | `true` | Server default; each reader can override. When off, linking a book does not put it on a list. It is added once you are more than 2% in, as Currently Reading, or as Read if you have finished it. |
 
 ??? note "More about StoryGraph"
 
@@ -764,7 +767,7 @@ Enabled under **Settings → Library & Matching**. The Discover page (Pairs and 
 | --- | --- | --- | --- |
 | Enable Suggestions | `SUGGESTIONS_ENABLED` | `false` | Enables Discover's suggestions and background suggestion discovery. |
 | Auto-link audiobooks I start listening to | `AUDIO_AUTOLINK_ENABLED` | `false` | Per-reader, under My Integrations → Audiobook discovery. Links newly started Audiobookshelf and BookOrbit audiobooks; a unique exact BookOrbit ebook match is paired automatically. See [automatic audiobook linking](user-guide.md#audiobooks-you-start-listening-to). |
-| Auto-match suggestions at or above a score | `SUGGESTIONS_AUTO_MATCH_ENABLED` | `false` | Links a book automatically when a scan finds a candidate at or above the threshold; lower-scoring suggestions stay on the page for review. |
+| Auto-match suggestions at or above a score | `SUGGESTIONS_AUTO_MATCH_ENABLED` | `false` | Links a book automatically when a scan finds a candidate at or above the threshold; lower-scoring suggestions stay on the page for review, and so does an Audiobookshelf item that holds more than one EPUB. |
 | Auto-Match Threshold (%) | `SUGGESTIONS_AUTO_MATCH_THRESHOLD` | `100` | 100 links only exact matches (an identifier agreement, or an identical title and author). Below 95 the top candidate is often a different book. |
 | Also generate a read-along EPUB for books auto-matched to a BookOrbit audiobook | `SUGGESTIONS_AUTO_MATCH_READALONG` | `false` | Requests a [read-along EPUB](user-guide.md#read-along-epubs-for-bookorbit) for each auto-match to a BookOrbit audiobook, generated once alignment finishes. |
 | Scheduled Scan Interval | `SUGGESTIONS_AUTO_SCAN_MINUTES` | `0` | Minutes between scheduled library scans, counted from the end of the previous one (0 = off, minimum 5). Runs as the primary admin, reusing cached results like a normal scan. |
@@ -1156,6 +1159,7 @@ settings read only at startup, which restart the app when saved in Settings.
 | [`HARDCOVER_GRIMMORY_LIST_SYNC`](#hardcover) | `off` | each reader |  |
 | [`HARDCOVER_GRIMMORY_LIST_PREFIX`](#hardcover) | `Grimmory: ` | each reader |  |
 | [`HARDCOVER_GRIMMORY_LIST_EXCLUDED_SHELVES`](#hardcover) | empty | each reader |  |
+| [`HARDCOVER_ADD_ON_LINK`](#hardcover) | `true` | server default; each reader can override |  |
 
 ### StoryGraph { #every-setting-storygraph }
 
@@ -1165,6 +1169,7 @@ settings read only at startup, which restart the app when saved in Settings.
 | [`STORYGRAPH_SESSION_COOKIE`](#storygraph) | empty | each reader |  |
 | [`STORYGRAPH_REMEMBER_USER_TOKEN`](#storygraph) | empty | each reader |  |
 | [`STORYGRAPH_UPDATE_COOLDOWN_MINS`](#storygraph) | `60` | server |  |
+| [`STORYGRAPH_ADD_ON_LINK`](#storygraph) | `true` | server default; each reader can override |  |
 
 ### Goodreads { #every-setting-goodreads }
 

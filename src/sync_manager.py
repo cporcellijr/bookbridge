@@ -66,7 +66,7 @@ from src.utils.transcription_providers import ebook_language_hint
 from src.utils.source_fingerprint import AcquiredPaths, SourceAudioChanged, verify_unchanged
 from src.utils.logging_utils import sanitize_log_data, get_persistent_condition_logger, redact_url_secrets
 from src.utils.progress_metadata import state_metadata_kwargs
-from src.utils.ebook_utils import LINKABLE_EBOOK_EXTENSIONS, is_in_hidden_folder, is_linkable_ebook_filename, normalize_href
+from src.utils.ebook_utils import LINKABLE_EBOOK_EXTENSIONS, find_spine_item, is_in_hidden_folder, is_linkable_ebook_filename
 from src.utils.epub_readalong import audio_matches_single_embedded_track, embedded_audio
 from src.utils.fixed_page_progress import coerce_page, is_cbz_book, is_cbz_filename
 from src.utils.ebook_sources import (
@@ -81,6 +81,8 @@ from src.services.alignment_service import AlignmentService, ContentMatchRejecte
 from src.services.audio_source_adapters import ABSAudioSourceAdapter, BookLoreAudioSourceAdapter, BookOrbitAudioSourceAdapter
 from src.services.library_service import EbookInputError, LibraryService
 from src.services.map_quality import find_slips
+from src.services import observation_trail, position_history
+from src.services.bookorbit_shared_links import adopt_shared_bookorbit_links
 from src.services.transcription_preflight import record_preflight
 from src.services.readalong_delivery import is_generated_readalong_epub
 from src.services.migration_service import MigrationService
@@ -106,6 +108,8 @@ if not hasattr(root_logger, '_configured') or not root_logger._configured:
 logger = logging.getLogger(__name__)
 
 _STATE_FETCH_SLOW_SECONDS = 15.0
+# How long a restore waits for a running sync before asking the reader to try again.
+_RESTORE_LOCK_SECONDS = 15
 
 # Clients that must not receive completion propagation writes.
 # StoryGraph, Hardcover, Goodreads and Fable are write-only trackers driven by the
@@ -144,6 +148,11 @@ _TRACKER_RETRY_MAX_SECONDS: float = 6 * 3600
 # Module-level because both the single-delta guard and the zero-delta discrepancy
 # path judge against it (issue #215).
 MATERIAL_ROLLBACK_SECONDS: float = 30.0
+
+# A proven rewind counts only where the app still stands: up to this far before the last
+# report that proved it (two ways of measuring one place), or read on this far past it.
+_REWIND_PLACE_SLACK: float = 0.002
+_REWIND_READ_ON: float = 0.02
 
 # Normalization sources that resolved a real locator (xpath/CFI/href) rather than
 # falling back to `pct * total_len`. `_normalize_for_cross_format_comparison`
@@ -643,6 +652,36 @@ class SyncManager:
                 failed[client_name] = SyncResult(None, False)
         return failed
 
+    def _follow_when_linked_behind(
+        self, book: Book, config: dict, prev_states_by_client: dict, abs_id: str, title_snip: str,
+    ) -> None:
+        """Make a newly linked BookOrbit follow when its old position is behind the book's.
+
+        BookOrbit reports 0% for an unstarted book, so a position it already has on its first
+        sync dates from before the link. Measured against no saved state it looks like
+        movement, and as the only mover it would pull every other app back (#725).
+        """
+        known = [name for name, state in config.items()
+                 if name.lower() in prev_states_by_client and not state.follower_only
+                 and self.sync_clients[name].can_be_leader() and state.current.get('pct') is not None]
+        for name in ('BookOrbit', 'BookOrbitAudio'):
+            state = config.get(name)
+            if not known or state is None or name.lower() in prev_states_by_client or not state.current.get('pct'):
+                continue
+            positions = self._normalize_for_cross_format_comparison(book, config) or {}
+            if positions.get(name) is None or not any(positions.get(peer) is not None for peer in known):
+                positions = {peer: config[peer].current['pct'] for peer in (name, *known)}
+            furthest = max((peer for peer in known if positions.get(peer) is not None), key=positions.get)
+            if positions[name] >= positions[furthest]:
+                continue
+            state.follower_only = True
+            get_persistent_condition_logger().warn(
+                logger, f"linked-behind:{get_current_user_id()}:{abs_id}:{name}",
+                "🔗 '%s' '%s' '%s' was linked with an older position (%.2f%%) behind '%s' (%.2f%%); it follows until its first sync",
+                abs_id, title_snip, name, state.current['pct'] * 100, furthest, config[furthest].current['pct'] * 100,
+                level=logging.INFO,
+            )
+
     def _should_initialize_followers(self, config: dict, abs_id: str, title_snip: str) -> bool:
         """True when a follower_only client should be filled now.
 
@@ -782,8 +821,6 @@ class SyncManager:
         The trail's own timestamps supply the expiry, so there is no pending-hold
         record to keep, reconcile, or leak.
         """
-        from src.services import observation_trail
-
         if not self._trust_corroborated_rewind_enabled():
             return False
         state = config.get(client_name) if config else None
@@ -825,6 +862,32 @@ class SyncManager:
         )
         return True
 
+    def _record_cycle_rewind(self, abs_id: str, client_name: str, pct: float | None, ts: float,
+                             peer_ts: float) -> None:
+        """Record a backward move that only this sync cycle saw.
+
+        Nothing else reports the ABS ebook reader, or a client polled only by the global
+        cycle, so its trail stayed empty and reading on could never prove the rewind (#719).
+        `ts` is the move on the audio timeline and `peer_ts` where the furthest other client stands.
+        """
+        if client_name == "KoSync":
+            return
+        trail = observation_trail.get_trail(client_name, abs_id)
+        if not trail or trail[-1].source == "cycle":
+            observation_trail.record_observation(
+                client_name, abs_id, pct, source="cycle", normalized_ts=ts,
+                keep_seconds=self._own_writeback_window_seconds(),
+            )
+        self._anchor_rewind(abs_id, client_name, peer_ts)
+
+    @staticmethod
+    def _anchor_rewind(abs_id: str, client_name: str, peer_ts: float) -> None:
+        """Void a rewind's earlier reports once the reader has gone on in another client (#721).
+
+        KoSync is left out: it proves a rewind per device, from its own PUTs."""
+        if client_name != "KoSync":
+            observation_trail.anchor_to_peer(client_name, abs_id, peer_ts, MATERIAL_ROLLBACK_SECONDS)
+
     def _rewind_trust(self, abs_id: str, config: dict, client_name: str, echo_clients=None,
                       primary_audio_client: str | None = None):
         """Judge whether `client_name`'s backward move is a deliberate rewind.
@@ -837,17 +900,19 @@ class SyncManager:
         A backward report is trusted only when ALL of:
           - the trail shows sustained independent movement advancing from the new
             anchor (`observation_trail.evaluate`) — a reader who genuinely went back
-            keeps reading; a stale or echoed report never advances;
+            keeps reading; a stale or echoed report never advances — and that movement
+            ends where the client stands now, and has not already led to a rewind;
           - the position resolved through a real locator, not `pct * total_len`
             (a collapsed or percent-derived offset is #420's signature);
           - the locator did not collapse to start-of-book;
           - the client is not one of this cycle's own write-back echoes (#413/#416).
         """
-        from src.services import observation_trail
-
         state = config.get(client_name) if config else None
         current = state.current if state is not None else {}
-        corroboration = observation_trail.evaluate(client_name, abs_id)
+        corroboration = observation_trail.evaluate(client_name, abs_id, unused_only=True)
+        pct, last_pct = current.get("pct"), corroboration.last_pct
+        elsewhere = (pct is not None and last_pct is not None
+                     and not -_REWIND_PLACE_SLACK <= pct - last_pct <= _REWIND_READ_ON)
 
         # Locator quality is an EBOOK concept. `_normalize_for_cross_format_comparison`
         # only resolves a locator for ebook clients — the primary audio client's
@@ -876,10 +941,11 @@ class SyncManager:
         is_echo = bool(echo_clients) and client_name in echo_clients
         trusted = bool(
             corroboration.corroborated and high_confidence and not collapsed and not is_echo
+            and not elsewhere
         )
         detail = (
             f"{corroboration.describe()}; source={source} high_conf={high_confidence} "
-            f"collapsed={collapsed} echo={is_echo}"
+            f"collapsed={collapsed} echo={is_echo} elsewhere={elsewhere}"
         )
         return trusted, detail
 
@@ -1429,16 +1495,7 @@ class SyncManager:
             if not spine_map:
                 return None, None
 
-            href_norm = normalize_href(href).lower()
-            target_item = None
-            for item in spine_map:
-                item_href = normalize_href(item.get("href", "")).lower()
-                if not item_href:
-                    continue
-                if href_norm in item_href or item_href in href_norm:
-                    target_item = item
-                    break
-
+            target_item = find_spine_item(spine_map, href)
             if not target_item:
                 return None, None
 
@@ -2515,7 +2572,13 @@ class SyncManager:
             selection = mapped_ebook_selection(book)
             if selection and normalized_source in {"BookOrbit", "Booklore"}:
                 return cached_path if client.download_ebook_to_path(ebook_source_id, output_path=cached_path, **selection) else None
-            content = client.download_book(ebook_source_id)
+            if normalized_source == "BookOrbit":
+                content = None
+                if client.download_ebook_to_path(ebook_source_id, None, cached_path):
+                    logger.info(f"✅ Downloaded EPUB to cache: '{cached_path}'")
+                    return cached_path
+            else:
+                content = client.download_book(ebook_source_id)
         except Exception as e:
             logger.warning(
                 "⚠️ %s by-id download failed for '%s': %s",
@@ -2608,13 +2671,20 @@ class SyncManager:
         books_search_dir = self.books_dir or Path("/books")
         if is_plain_basename(ebook_filename):
             escaped_filename = glob.escape(ebook_filename)
-            filesystem_matches = list(books_search_dir.glob(f"**/{escaped_filename}"))
+            try:
+                # Stops at the first match, so a folder vanishing later in the scan cannot lose it.
+                filesystem_match = next(books_search_dir.glob(f"**/{escaped_filename}"), None)
+            except OSError as e:
+                # A folder renamed or removed mid-scan must not end this book's sync.
+                logger.warning("Could not finish searching the books folder for '%s': %s",
+                               sanitize_log_data(ebook_filename), e, exc_info=True)
+                filesystem_match = None
         else:
             # The parser already looked a folder name up inside the roots; a glob would follow its "..".
-            filesystem_matches = []
-        if filesystem_matches:
-            logger.info(f"🔍 Found EPUB on filesystem: {filesystem_matches[0]}")
-            return filesystem_matches[0]
+            filesystem_match = None
+        if filesystem_match:
+            logger.info(f"🔍 Found EPUB on filesystem: {filesystem_match}")
+            return filesystem_match
         
         # Check persistent EPUB cache
         self.epub_cache_dir.mkdir(parents=True, exist_ok=True)
@@ -2677,9 +2747,7 @@ class SyncManager:
                     logger.debug("BookOrbit filename match is the mapped id '%s' that already failed", mapped_bookorbit_id)
                 elif bo_book:
                     logger.info(f"⚡ Downloading EPUB from BookOrbit: {sanitize_log_data(ebook_filename)}")
-                    content = bookorbit_client.download_book(bo_book.get('id'))
-                    if content:
-                        self._write_bytes_atomic(cached_path, content)
+                    if bookorbit_client.download_ebook_to_path(bo_book.get('id'), None, cached_path):
                         logger.info(f"✅ Downloaded EPUB to cache: '{cached_path}'")
                         return cached_path
                     logger.error("❌ Failed to download EPUB content from BookOrbit")
@@ -4991,6 +5059,9 @@ class SyncManager:
 
             if posted_pct is not None and abs(current_pct - posted_pct) <= EPS:
                 return  # Already in sync with the tracker.
+            if (posted_pct is not None and current_pct < posted_pct
+                    and self.database_service.get_latest_position_kind(abs_id) == 'restore'):
+                return  # Going back in the history is not reading; follow once the reader reads on.
 
             settled = cooldown_mins <= 0 or (now - changed_at) >= cooldown_mins * 60
             if not (is_completion or settled):
@@ -5020,6 +5091,11 @@ class SyncManager:
                 raise
             if not (result and result.success):
                 self._defer_tracker_retry(rec, cooldown_lock, now, abs_id, client_key, current_pct)
+                return
+            if getattr(result, 'skipped', False) is True:
+                # Nothing was posted, so nothing is recorded: a changed choice posts on a later look.
+                with cooldown_lock:
+                    rec['retry_at'] = now + _TRACKER_RETRY_BASE_SECONDS
                 return
 
             # Persist the client's metadata too: Hardcover's re-read candidate lives in
@@ -5324,6 +5400,8 @@ class SyncManager:
 
                     material_rollback = changed_ts < (max_other_ts - MATERIAL_ROLLBACK_SECONDS)
                     mismatch_not_ahead = has_locator_mismatch and changed_ts <= (max_other_ts + NORMALIZED_LEAD_EPSILON_SECONDS)
+                    if material_rollback:
+                        self._record_cycle_rewind(abs_id, changed_client, changed_raw_pct, changed_ts, max_other_ts)
                     if material_rollback or mismatch_not_ahead:
                         # A deliberate rewind is indistinguishable from a stale read in
                         # a single sample, so this guard demotes both and furthest-wins
@@ -5469,6 +5547,9 @@ class SyncManager:
                             if candidate_ts >= max(peer_ts) - MATERIAL_ROLLBACK_SECONDS:
                                 continue
                             try:
+                                self._anchor_rewind(abs_id, candidate_name, max(
+                                    ts for name, ts in normalized_positions.items()
+                                    if name != candidate_name and name in vals and ts is not None))
                                 trusted, evidence = self._rewind_trust(
                                     abs_id, config, candidate_name, echo_clients,
                                     primary_audio_client,
@@ -6253,6 +6334,13 @@ class SyncManager:
 
         active_books = self._filter_books_for_current_user(active_books, bulk_states_per_client)
 
+        orbit_client = getattr(self.sync_clients.get('BookOrbit'), 'client', None)
+        if orbit_client is not None and get_current_user_id() is not None:
+            try:
+                adopt_shared_bookorbit_links(self.database_service, orbit_client, get_current_user_id(), active_books)
+            except Exception:
+                logger.warning("BookOrbit shared-link check failed", exc_info=True)
+
         blocked_recovery_ids = set()
         for candidate in self._ebook_input_recovery_candidates():
             if not isinstance(candidate, dict):
@@ -6305,6 +6393,16 @@ class SyncManager:
             except Exception as e:
                 logger.warning("Cycle snapshot read failed, reading per book instead: %s", e, exc_info=True)
                 states_by_book = alignment_snapshot = None
+
+        # Apps a reader's restore could not move, by book.
+        try:
+            restore_holds = self.database_service.get_restore_holds()
+        except Exception as e:
+            # Without them an app still at its old place would undo the reader's restore.
+            logger.warning("Could not read restore holds, leaving this sync to the next one: %s", e, exc_info=True)
+            return
+        if not isinstance(restore_holds, dict):
+            restore_holds = {}
 
         for book in active_books:
             book_t0 = time.monotonic()
@@ -6375,6 +6473,14 @@ class SyncManager:
                         f"⚠️ '{abs_id}' '{title_snip}' BookOrbit read-along check failed: {e}",
                         exc_info=True,
                     )
+
+                # An app a restore could not move must not lead from its old place.
+                restore_hold = restore_holds.get(abs_id) or {}
+                held_clients = self._hold_unrestored_clients(abs_id, config, restore_hold)
+                if not config:
+                    continue
+
+                self._follow_when_linked_behind(book, config, prev_states_by_client, abs_id, title_snip)
 
                 # A follower_only state (a service with no record of this book) carries a
                 # placeholder position: it receives writes but takes no part in change
@@ -6748,7 +6854,7 @@ class SyncManager:
                 # hand it to whichever of them are in play.
                 hydrated_locator = None
                 if (not fixed_page_book and not locator.cfi
-                        and any(name in config for name in _CFI_DEPENDENT_CLIENTS)):
+                        and any(name in config or name in held_clients for name in _CFI_DEPENDENT_CLIENTS)):
                     hydrated_locator = self._hydrate_cfi_locator(
                         locator, epub, abs_id, title_snip, leader, leader_pct, leader_formatter
                     )
@@ -6869,9 +6975,12 @@ class SyncManager:
                             continue
                         client_state = config.get(client_name)
                         is_follower = bool(client_state and client_state.follower_only)
-                        kosync_read_started_at = getattr(client_state, "kosync_read_started_at", None)
+                        # A held app still hands its read to the write; the guards below, which keep
+                        # an app where it is, are not for one the reader asked to move.
+                        read_state = client_state or held_clients.get(client_name)
+                        kosync_read_started_at = getattr(read_state, "kosync_read_started_at", None)
                         kosync_synced_pct = (
-                            getattr(client_state, "previous_pct", None)
+                            getattr(read_state, "previous_pct", None)
                             if client_name == "KoSync" else None
                         )
                         if kindle_fill_only and client_name != "Kindle":
@@ -6883,11 +6992,11 @@ class SyncManager:
                                 f"⚠️ '{abs_id}' '{title_snip}' Skipping '{client_name}' write — "
                                 f"state read failed this cycle (avoiding blind overwrite without CAS/completion guard)"
                             )
-                            results[client_name] = SyncResult(None, False)
+                            results[client_name] = SyncResult(None, False, error_code="state_read_failed")
                             continue
                         if is_follower:
                             # Its state is a placeholder, not a prior read to reuse.
-                            client_state = None
+                            client_state = read_state = None
                         if (
                             propagating_completion
                             and client_name.lower() != 'abs'
@@ -6950,13 +7059,13 @@ class SyncManager:
                         request = UpdateProgressRequest(
                             target_locator,
                             txt,
-                            previous_location=client_state.previous_pct if client_state else None,
+                            previous_location=read_state.previous_pct if read_state else None,
                             listening_seconds=(
                                 listening_seconds if client_name == primary_audio_client else 0.0
                             ),
                             # This cycle already read this client; handing the read back
                             # lets it skip re-fetching state it just had.
-                            current_state=client_state,
+                            current_state=read_state,
                             kosync_read_started_at=kosync_read_started_at,
                             kosync_synced_pct=kosync_synced_pct,
                             target_audio_ts=target_audio_ts,
@@ -6965,8 +7074,12 @@ class SyncManager:
                             # write and the reader is left split: ebook moved back,
                             # audio still ahead, and the next cycle drags them
                             # forward again (issue #215 / #391).
-                            allow_rewind=bool(leader_state.current.get("_approved_rewind")),
+                            # An app a restore could not move is still ahead of it, and the
+                            # reader asked for that app to go back too.
+                            allow_rewind=bool(leader_state.current.get("_approved_rewind")) or client_name in held_clients,
                             fill_if_absent=is_follower,
+                            # A page turned since this cycle read KOReader is newer than the restore.
+                            keep_newer_report=client_name == "KoSync" and client_name in held_clients,
                         )
                         result = client.update_progress(book, request)
                         results[client_name] = result
@@ -7093,6 +7206,8 @@ class SyncManager:
                     **state_metadata_kwargs(leader_state_data),
                 )
                 self.database_service.save_state(leader_state_model)
+                if leader_state_data.get("_approved_rewind") and all(result.success for result in results.values()):
+                    observation_trail.mark_used(leader, abs_id)
 
                 # Save sync results from other clients
                 for client_name, result in results.items():
@@ -7126,6 +7241,19 @@ class SyncManager:
                         self.database_service.save_state(client_state_model)
 
                 logger.info(f"💾 '{abs_id}' '{title_snip}' States saved to database")
+
+                applied = {name: result for name, result in results.items() if self._sync_result_was_applied(result)}
+                try:
+                    position_history.record_sync(
+                        self.database_service, book, leader, leader_state, applied, prev_states_by_client,
+                        leader_state.current.get('ts') if leader == primary_audio_client else leader_normalized_ts,
+                        current_time,
+                    )
+                except Exception as exc:
+                    get_persistent_condition_logger().warn(
+                        logger, f"position-history:{get_current_user_id()}:{book.abs_id}",
+                        "Position history was not recorded for '%s': %s", book.abs_id, exc, exc_info=True,
+                    )
 
                 # One movement feeds local/Grimmory history independently of progress writes.
                 if leader_pct != leader_state.previous_pct:
@@ -7559,6 +7687,67 @@ class SyncManager:
                     sides['BookOrbitAudio'] = str(companion_id)
         return sides
 
+    def _hold_unrestored_clients(self, abs_id: str, config: dict, hold: dict) -> dict[str, ServiceState]:
+        """Take the apps still at the place a restore left behind out of ``config``, and return them.
+
+        Without this, an app that was unreachable during the restore would pull every
+        other one forward again. One seen anywhere else has taken a position since, or is
+        reading, and takes part as usual; that it accepted a write proves neither.
+        One that could not be read then is judged from where it is first seen: that is where
+        it was, not something the reader did since.
+        """
+        held = {}
+        for client_name in [name for name in config if name.lower() in hold]:
+            position = hold[client_name.lower()]
+            current, no_record = config[client_name].current, config[client_name].follower_only
+            # An app whose server does not answer can report 0%: that says nothing about its place.
+            unclear = not no_record and not current.get("pct")
+            if not position and not unclear:
+                if no_record:
+                    continue
+                position = position_history.position_of(client_name, current)
+                self.database_service.set_restore_hold(abs_id, client_name.lower(), position)
+            if unclear or position_history.still_at(position, current):
+                held[client_name] = config.pop(client_name)
+                logger.info(f"↩️ '{abs_id}' '{client_name}' is still where it was before the restore; not following it")
+            else:
+                self.database_service.release_restore_hold(abs_id, client_name.lower())
+        return held
+
+    def restore_position(self, abs_id: str, entry_id: int, user_id: int | None = None, bundle=None,
+                         shown_at: float | None = None) -> dict:
+        """Move a book's linked apps back to one of the reader's history entries.
+
+        ``shown_at`` is the entry's time as the reader saw it. ``bundle`` is the reader's own
+        client bundle; without it the global clients are used. Raises position_history.RestoreError when nothing could be restored.
+        """
+        clients = bundle.sync_clients if bundle is not None else self.sync_clients
+        tokens = []
+        if bundle is not None:
+            configured = {name: client for name, client in clients.items() if client.is_configured()}
+            tokens = [
+                (_sync_clients_override, _sync_clients_override.set(configured)),
+                (_client_bundle_override, _client_bundle_override.set(bundle)),
+                (_library_service_override, _library_service_override.set(getattr(bundle, "library_service", None))),
+            ]
+        user_token = set_current_user_id(user_id) if user_id is not None else None
+        creds_token = set_current_user_credentials(bundle.credentials) if bundle is not None else None
+        try:
+            if not self._sync_lock.acquire(timeout=_RESTORE_LOCK_SECONDS):
+                raise position_history.RestoreError("busy")
+            try:
+                return position_history.restore(self, abs_id, entry_id, user_id, clients, shown_at)
+            finally:
+                self._sync_lock.release()
+                self._dispatch_pending_syncs()
+        finally:
+            for variable, token in tokens:
+                variable.reset(token)
+            if user_token is not None:
+                reset_current_user_id(user_token)
+            if creds_token is not None:
+                reset_current_user_credentials(creds_token)
+
     @staticmethod
     def _reset_applicable_clients(book: Book, clients: dict) -> dict:
         """The clients a reset of ``book`` writes to: configured, right sync type, book supported."""
@@ -7635,6 +7824,12 @@ class SyncManager:
                     if mode == BOOKORBIT_CLEAR_STATE and (sync_clients is None or not personal_clients_available):
                         return {'personal_clients_unavailable': True}
 
+                # Keep the place being cleared, so the reader can go back to it.
+                try:
+                    position_history.record_reader_action(self.database_service, book, "clear", 0.0, user_id)
+                except Exception as e:
+                    logger.warning("Position history was not recorded for '%s': %s", sanitize_log_data(abs_id), e, exc_info=True)
+
                 # Clear states for this book (scoped to the user when given)
                 cleared_count = self.database_service.delete_states_for_book(abs_id, user_id=user_id)
                 logger.info(f"💾 Cleared {cleared_count} state records from database")
@@ -7682,6 +7877,9 @@ class SyncManager:
                     try:
                         result = client.update_progress(book, request)
                         self._record_bridge_write(client_name, book.abs_id, result)
+                        if client_name in ('Hardcover', 'StoryGraph') and getattr(result, 'skipped', False) is True:
+                            logger.info(f"⏭️ '{client_name}' left alone: this book is not posted there")
+                            continue
                         reset_results[client_name] = {
                             'success': result.success,
                             'message': 'Reset to 0%' if result.success else 'Failed to reset'

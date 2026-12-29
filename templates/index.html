@@ -257,7 +257,7 @@
 
                 {# [CHANGED] Show Grimmory if state exists OR if it was successfully linked/resolved #}
                 {% if mapping.grimmory_identity_unresolved %}
-                <a class="service-item" href="{{ url_for('relink_grimmory_ebook', abs_id=mapping.abs_id) }}" title="{{ _('Grimmory ebook identity unresolved') }}">
+                <a class="service-item" href="{{ url_for('relink_ebook', abs_id=mapping.abs_id) }}" title="{{ _('Grimmory ebook identity unresolved') }}">
                     <img src="/static/grimmory.webp" alt="Grimmory" class="service-icon">
                     <span class="service-name">{{ _('Re-link Ebook') }}</span>
                 </a>
@@ -487,6 +487,10 @@
                                 data-ctc-aligned="{{ 'true' if mapping.ctc_aligned else 'false' }}"
                                 {% if mapping.ctc_aligned %}disabled title="{{ _('This book already has a CTC alignment map') }}"{% endif %}
                                 onclick='remapAlignment({{ mapping.abs_id|tojson }}, this)'>{% if mapping.ctc_aligned %}✓ {{ _('Already using CTC') }}{% else %}🎯 {{ _('Remap alignment') }}{% endif %}</button>
+                            {% if mapping.local_ebook_switchable %}
+                            <a role="menuitem" class="reset-menu-item" href="{{ url_for('relink_ebook', abs_id=mapping.abs_id) }}"
+                                title="{{ _('This book uses a local ebook file, so its progress does not reach your ebook server.') }}">🔁 {{ _('Use a server copy') }}</a>
+                            {% endif %}
                             <button type="button" role="menuitem" class="reset-menu-item readalong-generate-btn"
                                 {% if mapping.readalong_ready %}hidden {% endif %}{% if not mapping.readalong_eligible %}title="{{ mapping.readalong_ineligible_reason }}"{% endif %}
                                 onclick='generateReadalongEpub({{ mapping.abs_id|tojson }}, this)'>📖 {{ _('Create read-along EPUB') }}</button>
@@ -1288,6 +1292,7 @@
             color: inherit;
             font-size: 13px;
             text-align: left;
+            text-decoration: none;
             cursor: pointer;
             border-radius: 6px;
         }
@@ -1590,6 +1595,22 @@
             color: var(--text);
         }
 
+        /* Only the middle scrolls: the title, search box and buttons stay in view. */
+        .hc-modal > .hc-modal-content {
+            display: flex;
+            flex-direction: column;
+        }
+
+        .hc-modal > .hc-modal-content > * {
+            flex: none;
+        }
+
+        .hc-modal > .hc-modal-content > .hc-modal-body {
+            flex: 0 1 auto;
+            min-height: 0;
+            max-height: none;
+        }
+
         .hc-modal-body {
             padding: 1.5rem;
             max-height: calc(85vh - 140px);
@@ -1686,7 +1707,21 @@
             font-weight: 600;
         }
 
+        .hc-status {
+            position: absolute;
+            width: 1px;
+            height: 1px;
+            overflow: hidden;
+            clip-path: inset(50%);
+            white-space: nowrap;
+        }
+
         .hc-edition-option {
+            width: 100%;
+            padding: 0;
+            font: inherit;
+            color: inherit;
+            text-align: left;
             display: flex;
             align-items: stretch;
             border: 1px solid rgba(255, 255, 255, 0.08);
@@ -1786,36 +1821,59 @@
             opacity: 0.6;
         }
 
-        /* Manual input */
-        #hc-manual p {
-            color: rgba(255, 255, 255, 0.6);
-            font-size: 0.9rem;
-            margin-bottom: 0.75rem;
+        /* Search box, search results and edition filter */
+        .hc-search {
+            display: flex;
+            gap: 0.5rem;
+            padding: 1rem 1.5rem;
+            border-bottom: 1px solid var(--border);
         }
 
-        #hc-input {
+        .hc-search input,
+        .hc-filter {
+            flex: 1;
             width: 100%;
-            padding: 0.75rem 1rem;
+            min-width: 0;
+            box-sizing: border-box;
+            padding: 0.6rem 0.9rem;
             border-radius: 8px;
             border: 1px solid var(--border);
             background: rgba(0, 0, 0, 0.3);
             color: var(--text);
-            margin-bottom: 0.75rem;
             font-size: 0.9rem;
             transition: all 0.2s;
         }
 
-        #hc-input::placeholder {
+        .hc-filter {
+            margin-bottom: 0.75rem;
+        }
+
+        .hc-result .hc-edition-main {
+            flex-direction: column;
+            align-items: flex-start;
+            gap: 4px;
+            min-width: 0;
+            overflow-wrap: anywhere;
+        }
+
+        .hc-result .hc-edition-details {
+            flex-wrap: wrap;
+            gap: 4px 12px;
+        }
+
+        .hc-search input::placeholder,
+        .hc-filter::placeholder {
             color: rgba(255, 255, 255, 0.3);
         }
 
-        #hc-input:focus {
+        .hc-search input:focus,
+        .hc-filter:focus {
             outline: none;
             border-color: rgba(102, 126, 234, 0.5);
             box-shadow: 0 0 0 3px rgba(102, 126, 234, 0.1);
         }
 
-        #hc-manual button {
+        .hc-search button {
             background: var(--gradient);
             color: var(--text);
             border: none;
@@ -1827,7 +1885,7 @@
             transition: all 0.2s;
         }
 
-        #hc-manual button:hover {
+        .hc-search button:hover {
             box-shadow: 0 4px 16px rgba(102, 126, 234, 0.35);
             transform: translateY(-1px);
         }
@@ -3666,6 +3724,11 @@
                         </svg>
                     </button>
                 </div>
+                <form class="hc-search" onsubmit="searchHardcoverBooks(); return false;">
+                    <input type="text" id="hc-input" placeholder="{{ _('Title, author, URL or ID') }}" aria-label="{{ _('Title, author, URL or ID') }}">
+                    <button type="submit">{{ _('Search') }}</button>
+                </form>
+                <div id="hc-status" class="hc-status" role="status"></div>
                 <div class="hc-modal-body">
                     <div id="hc-loading" class="hc-loading" style="display:none;">
                         <div class="hc-loading-spinner"></div>
@@ -3677,19 +3740,18 @@
                             <div class="hc-book-author" id="hc-author"></div>
                         </div>
                         <div class="hc-editions-label">{{ _('Select Edition') }}</div>
+                        <input type="text" id="hc-filter" class="hc-filter" oninput="filterTrackerEditions('hc')" placeholder="{{ _('Filter by format, language or publisher') }}" aria-label="{{ _('Filter by format, language or publisher') }}">
                         <div id="hc-editions"></div>
-                        <p class="hc-text-muted"><a href="#" onclick="showManualInput(); return false;">{{ _('Wrong book? Enter URL manually') }}</a></p>
                     </div>
-                    <div id="hc-manual" style="display:none;">
-                        <p>{{ _('Enter Hardcover URL or book ID:') }}</p>
-                        <input type="text" id="hc-input" placeholder="https://hardcover.app/books/...">
-                        <button onclick="resolveManualInput()">{{ _('Search') }}</button>
+                    <div id="hc-results" style="display:none;">
+                        <div class="hc-editions-label">{{ _('Choose a book') }}</div>
+                        <div id="hc-results-list"></div>
                     </div>
                     <div id="hc-error" style="display:none;">
                         <p id="hc-error-msg" class="hc-text-error"></p>
-                        <p class="hc-text-muted"><a href="#" onclick="showManualInput(); return false;">{{ _('Try entering URL manually') }}</a></p>
                     </div>
                 </div>
+                {% include "_hardcover_block.html" %}
                 <div class="hc-modal-footer">
                     <button class="hc-btn-cancel" onclick="closeHardcoverModal()">{{ _('Cancel') }}</button>
                     <button id="hc-link-btn" class="hc-btn-link" onclick="linkSelectedEdition()" disabled>{{ _('Link Book') }}</button>
@@ -3712,6 +3774,8 @@
             'No specific edition': _('No specific edition'),
             'Track on Hardcover without progress sync': _('Track on Hardcover without progress sync'),
             'Failed to link book': _('Failed to link book'),
+            'Your reading history could not be moved off the old book, so the link was not changed. Try again, or remove the old book there yourself and link again.': _('Your reading history could not be moved off the old book, so the link was not changed. Try again, or remove the old book there yourself and link again.'),
+            'Choose a book': _('Choose a book'),
             '{hours}h': _('{hours}h'),
             '{minutes}m': _('{minutes}m'),
             'Open current StoryGraph link': _('Open current StoryGraph link'),
@@ -3752,6 +3816,7 @@
             }|tojson }});
             window.BB_STRINGS['{count} pages'] = {% call(n) plural_forms() %}{{ ngettext('{count} page', '{count} pages', n) }}{% endcall %};
         </script>
+        <script src="/static/js/tracker-link.js"></script>
         <script src="/static/js/hardcover-modal.js"></script>
         <div id="storygraph-modal" class="hc-modal" style="display:none;">
             <div class="hc-modal-backdrop" onclick="closeStorygraphModal()"></div>
@@ -3765,6 +3830,11 @@
                         </svg>
                     </button>
                 </div>
+                <form class="hc-search" onsubmit="searchStorygraphBooks(); return false;">
+                    <input type="text" id="sg-input" placeholder="{{ _('Title, author, URL or ID') }}" aria-label="{{ _('Title, author, URL or ID') }}">
+                    <button type="submit">{{ _('Search') }}</button>
+                </form>
+                <div id="sg-status" class="hc-status" role="status"></div>
                 <div class="hc-modal-body">
                     <div id="sg-loading" class="hc-loading" style="display:none;">
                         <div class="hc-loading-spinner"></div>
@@ -3775,7 +3845,8 @@
                             <div class="hc-book-title" id="sg-title"></div>
                             <div class="hc-book-author" id="sg-author"></div>
                         </div>
-                        <div class="sg-editions-label" id="sg-editions-label">{{ _('Select Edition') }}</div>
+                        <div class="hc-editions-label" id="sg-editions-label">{{ _('Select Edition') }}</div>
+                        <input type="text" id="sg-filter" class="hc-filter" oninput="filterTrackerEditions('sg')" placeholder="{{ _('Filter by format, language or publisher') }}" aria-label="{{ _('Filter by format, language or publisher') }}">
                         <div id="sg-editions"></div>
                         <p id="sg-selection-hint" class="hc-text-muted" role="status"></p>
                         <button type="button" id="sg-load-more" class="hc-btn-cancel" onclick="loadMoreStorygraphEditions()" style="display:none;">{{ _('Load more') }}</button>
@@ -3783,16 +3854,13 @@
                         <p class="hc-text-muted">
                             <a id="sg-found-url" href="#" target="_blank" rel="noopener noreferrer">{{ _('Open in StoryGraph') }}</a>
                         </p>
-                        <p class="hc-text-muted"><a href="#" onclick="showStorygraphManualInput(); return false;">{{ _('Wrong book? Enter URL, ID, or search text manually') }}</a></p>
                     </div>
-                    <div id="sg-manual" style="display:none;">
-                        <p>{{ _('Enter StoryGraph URL, book ID, or search text:') }}</p>
-                        <input type="text" id="sg-input" placeholder="https://app.thestorygraph.com/books/...">
-                        <button onclick="resolveStorygraphManualInput()">{{ _('Resolve') }}</button>
+                    <div id="sg-results" style="display:none;">
+                        <div class="hc-editions-label">{{ _('Choose a book') }}</div>
+                        <div id="sg-results-list"></div>
                     </div>
                     <div id="sg-error" style="display:none;">
                         <p id="sg-error-msg" class="hc-text-error"></p>
-                        <p class="hc-text-muted"><a href="#" onclick="showStorygraphManualInput(); return false;">{{ _('Try entering a URL or search text manually') }}</a></p>
                     </div>
                 </div>
                 <div class="hc-modal-footer">

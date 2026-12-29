@@ -79,6 +79,25 @@ def _series_label(series_name: str | None, series_index: str | int | float | Non
     return name
 
 
+def track_is_cached(path: Path, library_size: object = None, rounding: int = 0) -> bool:
+    """Whether a kept track is still the library's file, going by the size the library reports.
+
+    Tracks are kept by their position in the book, so once its audio is replaced the old
+    release sits under the same names (#727). Without a size any non-empty file counts.
+    ``rounding`` is how many bytes the reported size may fall short of the real one.
+    """
+    size = path.stat().st_size if path.is_file() else 0
+    try:
+        expected = int(library_size or 0)
+    except (TypeError, ValueError):
+        expected = 0
+    if not size or expected <= 0 or 0 <= size - expected <= rounding:
+        return bool(size)
+    logger.info("♻️ Kept audio track '%s' has %s bytes and the library's file %s; downloading it again",
+                path.name, size, expected)
+    return False
+
+
 class AudioSourceAdapter:
     source_name = ""
 
@@ -290,7 +309,7 @@ class ABSAudioSourceAdapter(AudioSourceAdapter):
             if not ext.isalnum():
                 ext = "mp3"
             local_path = source_cache_dir / f"track_{idx:03d}.{ext}"
-            if not local_path.exists() or local_path.stat().st_size == 0:
+            if not track_is_cached(local_path, audio_file.get("size")):
                 source_cache_dir.mkdir(parents=True, exist_ok=True)
                 if not self.abs_client.download_file(audio_file["stream_url"], local_path):
                     logger.warning(
@@ -544,7 +563,11 @@ class BookLoreAudioSourceAdapter(AudioSourceAdapter):
                 download_index = idx
             ext = self._safe_ext(track)
             local_path = source_cache_dir / f"track_{idx:03d}.{ext}"
-            if not local_path.exists() or local_path.stat().st_size == 0:
+            # A track's size is exact; a single file's comes from whole kilobytes.
+            size, rounding = track.get("fileSizeBytes"), 0
+            if track_mode == "chapter_markers_single_stream":
+                size, rounding = info.get("totalSizeBytes"), 1023
+            if not track_is_cached(local_path, size, rounding):
                 ok = self.booklore_client.download_audiobook_track(source_id, download_index, local_path)
                 if not ok:
                     raise RuntimeError(

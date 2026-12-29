@@ -6,9 +6,11 @@ from flask import Response
 from flask_babel import gettext as _
 
 from src.utils.user_config import BOOKORBIT_CLEAR_PROGRESS, bookorbit_reset_mode
-from src.services.grimmory_relink import (
-    relink_candidates, repair_grimmory_mapping, unresolved_grimmory_mapping,
+from src.services.position_history import RestoreError, record_reader_action
+from src.services.ebook_relink import (
+    RELINK_CLIENTS, relink_candidates, relink_mapping_ebook, relink_sources, switchable_local_ebook,
 )
+from src.utils.ebook_sources import local_ebook_filename
 
 
 _WEB_MODULE = None
@@ -29,7 +31,7 @@ def register(app: Any, web_module: Any) -> None:
     _WEB_MODULE = web_module
     rules = (
         ('/api/books/<abs_id>/current-chapter', 'api_current_audio_chapter', api_current_audio_chapter, ['GET']),
-        ('/book/<abs_id>/relink-ebook', 'relink_grimmory_ebook', relink_grimmory_ebook, ['GET', 'POST']),
+        ('/book/<abs_id>/relink-ebook', 'relink_ebook', relink_ebook, ['GET', 'POST']),
         ('/delete/<abs_id>', 'delete_mapping', delete_mapping, ['POST']),
         ('/delete-selected', 'delete_selected_mappings', delete_selected_mappings, ['POST']),
         ('/clear-progress/<abs_id>', 'clear_progress', clear_progress, ['POST']),
@@ -37,6 +39,7 @@ def register(app: Any, web_module: Any) -> None:
         ('/api/remap-alignment/<abs_id>', 'remap_alignment', remap_alignment, ['POST']),
         ('/api/sync-now/<abs_id>', 'sync_now', sync_now, ['POST']),
         ('/api/mark-complete/<abs_id>', 'mark_complete', mark_complete, ['POST']),
+        ('/api/book/<abs_id>/restore-position', 'restore_position', restore_position, ['POST']),
         ('/update-hash/<abs_id>', 'update_hash', update_hash, ['POST']),
     )
     for rule, endpoint, view, methods in rules:
@@ -108,8 +111,8 @@ def api_current_audio_chapter(abs_id: str) -> object:
 
 
 
-def relink_grimmory_ebook(abs_id: str) -> object:
-    """Search and confirm a non-destructive Grimmory source identity repair."""
+def relink_ebook(abs_id: str) -> object:
+    """Search for and confirm the ebook server copy a mapping should follow."""
     web = _web_server()
     user = web.current_user()
     if not web._user_may_modify_book(user, abs_id):
@@ -117,37 +120,81 @@ def relink_grimmory_ebook(abs_id: str) -> object:
     book = web.database_service.get_book(abs_id)
     if book is None:
         return ("Mapping not found", 404)
-    if not unresolved_grimmory_mapping(book):
-        return ("This mapping has no unresolved Grimmory ebook identity", 409)
+    sources = relink_sources(book)
+    if not sources:
+        return ("This mapping has no unresolved ebook identity", 409)
+    local = switchable_local_ebook(book)
     maintenance = bool(user and user.is_admin and web.request.values.get("maintenance") == "1")
     query = (web.request.values.get("q") or book.abs_title or "").strip()[:200]
-    error = None
+    errors = []
     candidates = []
     status = 200
     try:
-        client = web._scan_user_clients().booklore_client
-        if not client.is_configured():
-            error, status = "Configure your Grimmory connection before repairing the ebook.", 503
-        elif web.request.method == "POST":
-            success, message = repair_grimmory_mapping(
-                web.database_service, web.container.ebook_parser(), client, book,
+        bundle = web._scan_user_clients()
+        clients = {source: getattr(bundle, RELINK_CLIENTS[source]) for source in sources}
+        clients = {source: client for source, client in clients.items() if client.is_configured()}
+    except Exception:
+        web.logger.warning("Ebook re-link clients unavailable for %s", abs_id, exc_info=True)
+        clients = {}
+    if not clients:
+        errors.append("Configure your ebook server connection before linking the ebook." if local
+                      else "Configure your Grimmory connection before repairing the ebook.")
+        status = 503
+    elif web.request.method == "POST":
+        source = web.request.form.get("source") or sources[0]
+        if source in clients:
+            success, message = relink_mapping_ebook(
+                web.database_service, web.container.ebook_parser(), clients[source], book, source,
                 (web.request.form.get("source_id") or "").strip(),
                 (web.request.form.get("filename") or "").strip(),
                 actor_id=user.id if user else None,
             )
-            if success:
-                web.flash(message, "success")
-                return web.redirect(web.url_for("mapping_maintenance" if maintenance else "index"))
-            error, status = message, 409
-        if client.is_configured():
-            candidates = relink_candidates(client, query)
-    except Exception:
-        web.logger.warning("Grimmory re-link search unavailable for %s", abs_id, exc_info=True)
-        error, status = "Grimmory is unavailable. Check your connection and retry.", 503
+        else:
+            success, message = False, "That ebook server is not connected."
+        if success:
+            if local:
+                _follow_server_copy(abs_id, user)
+            web.flash(message, "success")
+            return web.redirect(web.url_for("mapping_maintenance" if maintenance else "index"))
+        errors.append(message)
+        status = 409
+    for source, client in clients.items():
+        try:
+            # "Title - Author", the usual name of a local file, needs the bare title to be found.
+            for term in web._audiobook_search_variants(query):
+                found = relink_candidates(client, term, source)
+                if found:
+                    candidates += found
+                    break
+        except Exception:
+            display = "Grimmory" if source == "Booklore" else source
+            web.logger.warning("%s re-link search unavailable for %s", display, abs_id, exc_info=True)
+            errors.append(f"{display} is unavailable. Check your connection and retry.")
+    if status == 200 and len(errors) == len(clients):
+        status = 503
+    name = (local_ebook_filename(book) or "").lower()
+    candidates.sort(key=lambda row: row["filename"].lower() != name)
     return web.render_template(
-        "grimmory_relink.html", base_template=web.ui_template("base.html"), book=book,
-        query=query, candidates=candidates, error=error, maintenance=maintenance,
+        "ebook_relink.html", base_template=web.ui_template("base.html"), book=book, local=local,
+        query=query, candidates=candidates, errors=errors, maintenance=maintenance,
     ), status
+
+
+def _follow_server_copy(abs_id: str, user: Any) -> None:
+    """Finish what a fresh match does for a server ebook: link the reader, shelve it, sync it."""
+    web = _web_server()
+    book = web.database_service.get_book(abs_id)
+    if user is None or web.database_service.is_user_linked(user.id, abs_id):
+        web._set_bookorbit_link_for_current_user(book, None)
+        try:
+            web._shelve_matched_ebook(
+                book.ebook_filename, ebook_source=book.ebook_source, ebook_source_id=book.ebook_source_id, book=book,
+            )
+        except Exception:
+            web.logger.warning("Failed to shelve re-linked ebook '%s'",
+                               web.sanitize_log_data(book.ebook_filename), exc_info=True)
+    _start_book_sync(abs_id, user)
+
 
 def delete_mapping(abs_id):
     web = _web_server()
@@ -352,6 +399,13 @@ def sync_now(abs_id):
     if not web._user_may_modify_book(user, abs_id):
         return web._forbidden_book_response(json_response=True)
 
+    _start_book_sync(abs_id, user)
+    return web.jsonify({"success": True})
+
+
+def _start_book_sync(abs_id: str, user: Any) -> None:
+    """Sync one book in the background, for the acting reader when there is one."""
+    web = _web_server()
     if user is not None and not web.current_app.config.get('LOGIN_DISABLED'):
         web.threading.Thread(
             target=web.manager.sync_cycle,
@@ -360,7 +414,37 @@ def sync_now(abs_id):
         ).start()
     else:
         web.threading.Thread(target=web.manager.run_sync_for_all_users, kwargs={'target_abs_id': abs_id}, daemon=True).start()
-    return web.jsonify({"success": True})
+
+
+def restore_position(abs_id: str) -> object:
+    """Move this reader's linked apps back to one of their history entries for the book."""
+    web = _web_server()
+    user_id = web.get_current_user_id()
+    if user_id is None:
+        return web.jsonify({"error": _("Authentication required")}), 401
+    if web.database_service.get_book(abs_id) is None or not web.database_service.is_user_linked(user_id, abs_id):
+        return web.jsonify({"error": _("Not found")}), 404
+    payload = web.request.get_json(silent=True)
+    entry_id = payload.get("entry") if isinstance(payload, dict) else None
+    if not isinstance(entry_id, int) or isinstance(entry_id, bool):
+        return web.jsonify({"error": _("Not found")}), 400
+    shown_at = payload.get("recorded_at")
+    if isinstance(shown_at, bool) or not isinstance(shown_at, (int, float, type(None))):
+        return web.jsonify({"error": _("Not found")}), 400
+    try:
+        clients = web._scan_user_clients()
+        bundle = None if isinstance(clients, web._GlobalClients) else clients
+        result = web.manager.restore_position(abs_id, entry_id, user_id=user_id, bundle=bundle, shown_at=shown_at)
+    except RestoreError as exc:
+        status, message = {
+            "not_found": (404, _("That position is no longer in the history.")),
+            "busy": (409, _("A sync is running. Try again in a minute.")),
+        }.get(exc.code, (502, _("None of your apps could be moved to this position.")))
+        return web.jsonify({"error": message}), status
+    except Exception:
+        web.logger.exception("Restoring a position failed for '%s'", web.sanitize_log_data(abs_id))
+        return web.jsonify({"error": _("Could not restore this position. Check the logs.")}), 500
+    return web.jsonify({"success": True, **result})
 
 
 def mark_complete(abs_id):
@@ -380,6 +464,12 @@ def mark_complete(abs_id):
 
     locator = web.LocatorResult(percentage=1.0)
     update_req = web.UpdateProgressRequest(locator_result=locator, txt="Book finished", previous_location=None)
+
+    if not perform_delete:
+        try:
+            record_reader_action(web.database_service, book, "complete", 1.0, user.id if user else None)
+        except Exception as e:
+            web.logger.warning("Position history was not recorded for '%s': %s", web.sanitize_log_data(abs_id), e, exc_info=True)
 
     # Push through the acting user's own clients (not the global/admin bundle) so a
     # user's "finished" never lands on another account's trackers.

@@ -43,6 +43,7 @@ See [Supported apps](supported-apps.md) for what BookBridge syncs with each app:
 - **Flexible source support**: use Audiobookshelf, Grimmory, or BookOrbit as the audio source; use Audiobookshelf ebooks, BookFusion-linked books, Grimmory, BookOrbit, Kavita, CWA, or local files as the text side; or create ebook-only links when no audiobook is needed.
 - **Split-port security** so the KOSync endpoint can be exposed separately from the dashboard.
 - **Smart conflict handling** with anti-regression guardrails, a deadband for tiny cross-format bounce-backs, and deliberate rewinds that stick once you continue from the new position.
+- **Position history** for every book, with a button to move all your apps back to an earlier place (see [Library](using/library.md#the-book-drawer)).
 - **Highlight and note sync** for KOReader devices using the current Bridge Sync plugin, with optional Grimmory, BookOrbit, BookFusion, Readest, and Hardcover relay.
 - **Stock Kindle sync** was disabled in 7.17.1, including sending books and connecting new devices. See [Kindle](apps/kindle.md).
 - **Book upload to Readest** (optional, per reader) that copies matched books, or just the
@@ -56,7 +57,7 @@ See [Supported apps](supported-apps.md) for what BookBridge syncs with each app:
 - **Multiple readers** with their own sign-in, their own service logins, and their own progress — each person sees only the books they are reading.
 - **Scripted reader setup** through an optional [admin API](configuration.md#admin-api-optional) for accounts and integrations.
 - **Listening stats without Audiobookshelf**, using retained BookBridge sessions for daily totals, the heatmap, recent sessions and yearly recap when your own ABS account is not configured.
-- **English or Russian interface** in both Classic and New, chosen by each reader on the Account page.
+- **English, Russian or Japanese interface** in both Classic and New, chosen by each reader on the Account page.
 - **A Job Queue page** showing waiting, processing and recently finished books, with staged work you can reorder.
 - **Self-service integrations** so each reader can manage their own usernames, passwords, tokens, API keys, and sync toggles from Account → My Integrations, while admins can still manage them centrally.
 - **Dashboard** for live sync status, reading session details, direct service links, source badges, author/series/format filters, richer sorting, optional one-card-per-series display, and a **Show position** excerpt of the text where you are currently synced.

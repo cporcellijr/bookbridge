@@ -15,8 +15,8 @@ def _web_server():
     return import_module("src.web_server")
 
 
-def _set_bookorbit_link_for_current_user(book, audio_source) -> None:
-    """Point the acting user's BookOrbit link at ``book``.
+def _set_bookorbit_link_for_current_user(book, audio_source, ebook_id=None) -> None:
+    """Point the acting user's BookOrbit link at ``book``, or at their own ``ebook_id`` for it.
 
     The per-user link outranks the book row in the BookOrbit resolvers, so a link
     created audio-only (e.g. by shelf-watch) hides the ebook until it is refreshed
@@ -29,8 +29,8 @@ def _set_bookorbit_link_for_current_user(book, audio_source) -> None:
             web.database_service.set_user_bookorbit_link(
                 user_id,
                 book.abs_id,
-                ebook_id=book.ebook_source_id if book.ebook_source == "BookOrbit" else None,
-                audio_id=book.audio_provider_book_id if audio_source == "BookOrbit" else None,
+                ebook_id=(ebook_id or book.ebook_source_id) if book.ebook_source == "BookOrbit" else None,
+                audio_id=(book.audio_provider_book_id or book.audio_source_id) if audio_source == "BookOrbit" else None,
                 title=book.abs_title,
             )
         except Exception as link_err:

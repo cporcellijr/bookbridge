@@ -12,23 +12,45 @@ Key features:
 """
 
 import os
+import json
 import logging
 import hashlib
 import math
+import re
 import threading
 import time
 from typing import Any, Optional, Dict, List
 from datetime import date
+from collections import Counter
+from contextlib import contextmanager
 
 import requests
 
 from src.utils.logging_utils import get_persistent_condition_logger
 from src.utils.string_utils import author_match_floor, calculate_similarity, clean_book_title, same_volume
-from src.utils.user_config import resolve_setting
+from src.utils.user_config import resolve_setting, setting_enabled
 
 from src.utils.tracker_match_misses import mark_lookup_failed
 
 logger = logging.getLogger(__name__)
+
+
+# Pause before each request of a link correction: a quick burst gets a 429, and refused writes aren't repeated.
+SHELF_PAUSE_SECONDS = 1.0
+
+_SHELF_LOCK = threading.RLock()
+
+
+@contextmanager
+def shelf_lock():
+    """Keep link corrections and sync writes apart, so neither works from a link the other just changed."""
+    # shortcut: one lock for all readers; split it per reader if corrections start to hold up a sync.
+    with _SHELF_LOCK:
+        yield
+
+
+def _read_dates(read: Dict) -> tuple:
+    return read.get("started_at"), read.get("finished_at")
 
 
 class HardcoverRateLimitError(Exception):
@@ -210,6 +232,10 @@ class HardcoverClient:
             return False
         return bool(self.token)
 
+    def adds_on_link(self) -> bool:
+        """Whether a linked book goes on Want to Read before there is progress to post."""
+        return setting_enabled(self._creds, "HARDCOVER_ADD_ON_LINK", "true")
+
     def check_connection(self):
         """Test connection to Hardcover API by trying to get user ID."""
         if not self.is_configured():
@@ -381,14 +407,147 @@ class HardcoverClient:
 
         return None
 
-    def get_or_add_user_book(self, book_id, edition_id=None) -> Optional[Dict]:
-        """Only a confirmed empty shelf lookup may add the book as Want to Read."""
+    def get_or_add_user_book(self, book_id, edition_id=None, status_id: int = 1) -> Optional[Dict]:
+        """Only a confirmed empty shelf lookup may add the book, as Want to Read unless told otherwise."""
         user_book = self.get_user_book(book_id)
         if user_book == {}:
-            user_book = self.update_status(book_id, 1, edition_id)
+            user_book = self.update_status(book_id, status_id, edition_id)
             if not user_book or not user_book.get("id"):
                 return None
         return user_book
+
+    def replace_user_book(self, from_book_id: Any, to_book_id: Any, to_edition_id: Any = None) -> bool:
+        """Correct a link: move the shelf entry and its reads to the right book, then delete the wrong entry.
+
+        A right book with a status of its own keeps it and gains what it lacks: reads, rating, notes, review.
+        The wrong entry goes only after the right one was read back with everything on it. After False nothing
+        is lost, and a new try picks up where this one stopped.
+        """
+        from_id, to_id = int(from_book_id), int(to_book_id)
+        if from_id == to_id:
+            return True
+        shelf = self._get_shelf_entries(from_id, to_id)
+        if shelf is None:
+            return False
+        wrong = shelf.get(from_id)
+        if not wrong:
+            return True
+        if not self._move_user_book(wrong, shelf.get(to_id), to_id, to_edition_id):
+            return False
+        deleted = self._shelf_query(
+            "mutation DeleteUserBook($id: Int!) { delete_user_book(id: $id) { id } }", {"id": wrong["id"]}
+        )
+        return bool(((deleted or {}).get("delete_user_book") or {}).get("id"))
+
+    def _shelf_query(self, query: str, variables: Optional[Dict] = None) -> Optional[Dict]:
+        time.sleep(SHELF_PAUSE_SECONDS)
+        return self.query(query, variables)
+
+    def _get_shelf_entries(self, *book_ids: int) -> Optional[Dict[int, Dict]]:
+        """This reader's shelf entries for these books, by book id; None when they couldn't be read."""
+        user_id = self.get_user_id()
+        if not user_id:
+            return None
+        result = self._shelf_query(
+            """
+            query GetShelfEntries($book_ids: [Int!]!, $user_id: Int!) {
+                user_books(where: {book_id: {_in: $book_ids}, user_id: {_eq: $user_id}}) {
+                    id book_id status_id privacy_setting_id date_added rating private_notes
+                    has_review review_slate review_has_spoilers reviewed_at
+                    user_book_reads(order_by: {id: asc}) { id started_at finished_at }
+                }
+            }
+            """,
+            {"book_ids": list(book_ids), "user_id": int(user_id)},
+        )
+        if not result or not isinstance(result.get("user_books"), list):
+            return None
+        return {row["book_id"]: row for row in result["user_books"]}
+
+    def _move_user_book(self, wrong: Dict, right: Optional[Dict], book_id: int, edition_id: Any) -> bool:
+        """Put everything on the wrong entry on the right book's entry too, and read it back to be sure."""
+        if not right:
+            # Want to Read until its reads are there, so an interrupted move is recognized and finished later.
+            entry = {"book_id": book_id, "status_id": 1, "edition_id": int(edition_id) if edition_id else None,
+                     "privacy_setting_id": wrong.get("privacy_setting_id"), "date_added": wrong.get("date_added")}
+            result = self._shelf_query(
+                """
+                mutation AddUserBook($object: UserBookCreateInput!) {
+                    insert_user_book(object: $object) {
+                        error user_book { id status_id user_book_reads { id started_at finished_at } }
+                    }
+                }
+                """,
+                {"object": {key: value for key, value in entry.items() if value is not None}},
+            )
+            created = (result or {}).get("insert_user_book") or {}
+            right = created.get("user_book")
+            if created.get("error") or not right:
+                logger.error("❌ Hardcover could not add the right book to the shelf: %s", created.get("error"))
+                return False
+
+        own_reads = right.get("user_book_reads") or []
+        own_ids = {read["id"] for read in own_reads}
+        known = [*(wrong.get("user_book_reads") or []), *own_reads]
+        status_set, drop = False, []
+        for _ in range(2):  # the second round puts right what a new status did to the reads
+            reads, fields = self._missing_from_entry(wrong, right)
+            if not (reads or fields or drop):
+                return True
+            status_set = status_set or "status_id" in fields
+            self._change_shelf(drop + reads, right["id"], fields)
+            right = (self._get_shelf_entries(book_id) or {}).get(book_id)
+            if not right:
+                return False
+            if status_set:
+                # Hardcover starts a read, or finishes an open one, on the day the status is set.
+                extra = Counter(map(_read_dates, right["user_book_reads"])) - Counter(map(_read_dates, known))
+                drop, keep = [], []
+                for read in reversed(right["user_book_reads"]):
+                    if read["id"] not in own_ids and extra[_read_dates(read)] > 0:
+                        extra[_read_dates(read)] -= 1
+                        drop.append(f"delete_user_book_read(id: {int(read['id'])}) {{ error }}")
+                    else:
+                        keep.insert(0, read)
+                right["user_book_reads"] = keep
+        if drop:
+            logger.warning("⚠️ Hardcover: book %s keeps %d extra read(s) dated today", book_id, len(drop))
+        return not any(self._missing_from_entry(wrong, right))
+
+    @staticmethod
+    def _missing_from_entry(wrong: Dict, right: Dict) -> tuple[list[str], Dict]:
+        """What the right shelf entry still lacks: (mutations for its reads, fields to set)."""
+        own_reads = right.get("user_book_reads") or []
+        own_open = next((read for read in own_reads if not read.get("finished_at")), None)
+        missing = Counter(map(_read_dates, wrong.get("user_book_reads") or [])) - Counter(map(_read_dates, own_reads))
+        reads = []
+        for started, finished in missing.elements():
+            dates = f"{{started_at: {json.dumps(started)}, finished_at: {json.dumps(finished)}}}"
+            if finished or not own_open:
+                reads.append(f"insert_user_book_read(user_book_id: {int(right['id'])}, user_book_read: {dates}) {{ error }}")
+            elif started and started < (own_open.get("started_at") or "9999"):
+                # An unfinished read on both books is one read; it began on the earlier day.
+                reads.append(f"update_user_book_read(id: {int(own_open['id'])}, object: {dates}) {{ error }}")
+
+        fields = {key: wrong[key] for key in ("rating", "private_notes") if wrong.get(key) and not right.get(key)}
+        if wrong.get("has_review") and not right.get("has_review"):
+            fields.update({key: wrong[key] for key in ("review_slate", "review_has_spoilers", "reviewed_at")
+                           if wrong.get(key) is not None})
+        if right.get("status_id") == 1 and (wrong.get("status_id") or 1) != 1:
+            fields["status_id"] = wrong["status_id"]
+        return reads, fields
+
+    def _change_shelf(self, changes: list[str], user_book_id: Any, fields: Dict) -> None:
+        """Send read mutations, then the fields of a shelf entry, in one request; the caller checks the outcome."""
+        if fields:
+            changes = [*changes, f"update_user_book(id: {int(user_book_id)}, object: $fields) {{ error }}"]
+        if not changes:
+            return True
+        self._shelf_query(
+            f"mutation ChangeShelf{'($fields: UserBookUpdateInput!)' if fields else ''} {{ "
+            + " ".join(f"c{i}: {change}" for i, change in enumerate(changes)) + " }",
+            {"fields": fields} if fields else None,
+        )
 
     def _extract_authors_from_cached(self, cached_contributors) -> list[str]:
         """
@@ -511,6 +670,36 @@ class HardcoverClient:
             return []
 
         return book_result["books"]
+
+    def search_books(self, text: str) -> List[Dict]:
+        """Books matching text a reader typed, best match first, in one request.
+
+        The text goes out as typed: the auto-match clean-up cuts "American Gods: My Ainsel #1"
+        down to "American Gods".
+        """
+        query = """
+        query ($query: String!) {
+            search(query: $query, per_page: 20, page: 1, query_type: "Book") {
+                results
+            }
+        }
+        """
+        result = self.query(query, {"query": text})
+        found = ((result or {}).get("search") or {}).get("results") or {}
+        books = []
+        for hit in found.get("hits") or []:
+            doc = hit.get("document") or {}
+            if not doc.get("id"):
+                continue
+            books.append({
+                "book_id": int(doc["id"]),
+                "title": doc.get("title"),
+                "author": (doc.get("author_names") or [""])[0],
+                "slug": doc.get("slug"),
+                "year": doc.get("release_year"),
+                "series": (doc.get("series_names") or [""])[0],
+            })
+        return books
 
     def list_candidates_by_title_author(self, title: str, author: str = None) -> List[Dict]:
         """Return search candidates normalized to {book_id, title, author, slug} for LLM judging."""
@@ -793,20 +982,18 @@ class HardcoverClient:
         if not input_str:
             return None
 
-        from urllib.parse import urlparse
-
         s = input_str.strip()
-        # If it's a URL, try to extract the last segment of the path
-        try:
-            parsed = urlparse(s)
-            if parsed.scheme and parsed.netloc and parsed.path:
-                path = parsed.path.rstrip("/")
-                if "/" in path:
-                    s = path.split("/")[-1]
-                else:
-                    s = path
-        except Exception:
-            pass
+        link = re.search(r"/books/([^/?#\s]+)", s)
+        if link:
+            s = link.group(1)
+            if s.isdigit():
+                # /books/1984 is a slug on Hardcover, but BookBridge's own links can carry an ID.
+                result = self.query(
+                    "query ($slug: String!) { books(where: { slug: { _eq: $slug }}, limit: 1) { id } }",
+                    {"slug": s},
+                )
+                if result and result.get("books"):
+                    s = str(result["books"][0]["id"])
 
         # If it looks numeric, treat as book ID
         book = None

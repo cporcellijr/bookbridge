@@ -134,6 +134,22 @@ class TestCwaOnDemandExactIdMatch(unittest.TestCase):
                 cwa_client.get_book_by_id.assert_called_once_with(cwa_id)
                 cwa_client.download_ebook.assert_called_once_with(correct_url, ANY)
 
+    def test_abs_hash_asks_for_the_mapped_files_own_format(self):
+        """Hashing the EPUB of an item mapped by its PDF gave a hash no device would send."""
+        clients = self._clients(MagicMock())
+        clients.abs_client = MagicMock()
+        clients.abs_client.get_ebook_files.side_effect = lambda item_id, ext="epub": [
+            {"ext": ext, "stream_url": f"http://abs/{item_id}.{ext}"}]
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(web_server, "uc", return_value=clients), \
+                 patch.object(web_server, "container", self._container(tmp)), \
+                 patch.object(web_server, "find_ebook_file", return_value=None), \
+                 patch.object(web_server, "EBOOK_DIR", Path(tmp) / "no-books", create=True):
+                for ext in ("pdf", "epub"):
+                    self.assertEqual(web_server.get_kosync_id_for_ebook(f"item-9_abs.{ext}"), "hashed-id")
+        self.assertEqual([call.args[0] for call in clients.abs_client.download_file.call_args_list],
+                         ["http://abs/item-9.pdf", "http://abs/item-9.epub"])
+
     def test_exact_id_search_hit_skips_get_book_by_id(self):
         cwa_client = MagicMock()
         cwa_client.is_configured.return_value = True

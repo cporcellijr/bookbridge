@@ -53,7 +53,7 @@ def test_reading_checkpoint_is_opt_in(abs_sync, monkeypatch, setting, expected):
     (100.0, 0.0, 0.0, 0.0),  # unchanged
     (50.0, 0.0, 0.0, 0.0),  # approved rewind
     (0.0, 0.0, 0.0, 0.0),  # reset
-    (0.0, 10.0, 0.0, 0.0),  # reset with an offset
+    (0.0, 10.0, 0.0, 0.0),  # reset with an offset: the start of the book has none
     (150.0, -60.0, 0.0, 0.0),  # offset makes the write move backward
     (150.0, -50.0, 0.0, 0.0),  # offset makes the write unchanged
     (150.0, -40.0, 0.0, 1.0),  # offset still leaves forward progress
@@ -74,7 +74,7 @@ def test_checkpoints_only_credit_forward_reading(
 
     assert result.success
     payload = api.session.post.call_args.kwargs["json"]
-    assert payload == {"currentTime": max(target + offset, 0.0), "timeListened": expected}
+    assert payload == {"currentTime": max(target + offset, 0.0) if target else 0.0, "timeListened": expected}
 
 
 def test_unapproved_rewind_still_skips_write(abs_sync, monkeypatch):

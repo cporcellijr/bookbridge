@@ -100,6 +100,25 @@ class TestHardcoverCooldown(unittest.TestCase):
         self.mgr._handle_hardcover_cooldown(self.book, self._config(0.5), now=0.0)
         self.assertEqual(self.hc.calls, [])
 
+    def test_a_skipped_post_saves_nothing_and_waits_fifteen_minutes(self):
+        def skip(book, request):
+            self.hc.calls.append(request.locator_result.percentage)
+            return SyncResult(None, True, skipped=True)
+
+        self.hc.update_progress = skip
+        self.mgr._handle_hardcover_cooldown(self.book, self._config(0.015), now=0.0)
+        with self.assertNoLogs('src.sync_manager', level='WARNING'):
+            for now in (3600.0, 3600.0 + 899):
+                self.mgr._handle_hardcover_cooldown(self.book, self._config(0.015), now=now)
+        self.assertEqual(self.hc.calls, [0.015])
+        self.assertEqual(self.db.saved, [])
+        self.mgr._handle_hardcover_cooldown(self.book, self._config(0.015), now=3600.0 + 900)
+        self.assertEqual(self.hc.calls, [0.015, 0.015])
+        # Moved progress drops the wait and is judged on its own.
+        self.mgr._handle_hardcover_cooldown(self.book, self._config(0.5), now=4501.0)
+        self.mgr._handle_hardcover_cooldown(self.book, self._config(0.5), now=4501.0 + 3600)
+        self.assertEqual(self.hc.calls, [0.015, 0.015, 0.5])
+
     def test_posts_once_after_idle_then_no_duplicate(self):
         # t=0: progress observed, cooldown starts.
         self.mgr._handle_hardcover_cooldown(self.book, self._config(0.5), now=0.0)

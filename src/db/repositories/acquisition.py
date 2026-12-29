@@ -3,7 +3,7 @@ import time
 import uuid
 from collections import defaultdict
 from datetime import datetime, timedelta
-from typing import Optional
+from typing import Collection, Optional
 from ..models import AcquisitionRequest, AcquisitionJob
 from src.utils.time_utils import utcnow
 import logging
@@ -785,13 +785,15 @@ class AcquisitionMixin:
             row = query.first()
             return self._acquisition_dict(row) if row else None
 
-    def get_refreshable_acquisition_requests(self, user_id: int, arrived_since) -> list[dict]:
+    def get_refreshable_acquisition_requests(self, user_id: int, arrived_since: datetime,
+                                             pick_codes: Collection[str] = ()) -> list[dict]:
         """Return the user's BookOrbit and Shelfmark requests still worth checking.
 
         That is every open request, plus a request that arrived on or after
         ``arrived_since`` and still has to be paired (it has a partner or a
         "Both" sibling but no mapping yet), or a Shelfmark download whose book
-        the library has not shown yet.
+        the library has not shown yet. A failed BookOrbit request saved as "wait"
+        under one of ``pick_codes`` is included until a check offers its release picker.
         """
         from sqlalchemy import and_, or_
 
@@ -803,6 +805,13 @@ class AcquisitionMixin:
                 AcquisitionRequest.dismissed.is_(False),
                 or_(
                     AcquisitionRequest.status.in_(("waiting", "in_progress", "needs_look")),
+                    and_(
+                        AcquisitionRequest.service == "BookOrbit",
+                        AcquisitionRequest.status == "failed",
+                        AcquisitionRequest.decision_action == "wait",
+                        AcquisitionRequest.decision_code.in_(pick_codes),
+                        AcquisitionRequest.created_at >= arrived_since,
+                    ),
                     and_(
                         AcquisitionRequest.status == "arrived",
                         AcquisitionRequest.linked_abs_id.is_(None),

@@ -171,6 +171,21 @@ class MembershipsMixin:
                 UserBook.user_id == user_id, UserBook.abs_id == abs_id
             ).first() is not None
 
+    def get_hardcover_blocked(self, abs_id: str, user_id: Optional[int] = None) -> Optional[bool]:
+        """Whether the reader keeps this book off Hardcover; None when they haven't claimed it."""
+        with self.get_session() as session:
+            row = session.query(UserBook.hardcover_blocked).filter(
+                UserBook.user_id == self._resolve_uid(user_id), UserBook.abs_id == abs_id
+            ).first()
+            return None if row is None else bool(row[0])
+
+    def set_hardcover_blocked(self, abs_id: str, blocked: bool, user_id: Optional[int] = None) -> bool:
+        """Keep one reader's book off Hardcover, or allow it again. False when they haven't claimed it."""
+        with self.get_session() as session:
+            return session.query(UserBook).filter(
+                UserBook.user_id == self._resolve_uid(user_id), UserBook.abs_id == abs_id
+            ).update({UserBook.hardcover_blocked: blocked}, synchronize_session=False) > 0
+
     def get_linked_abs_ids(self, user_id: int) -> set:
         """All abs_ids the user has claimed."""
         if user_id is None:

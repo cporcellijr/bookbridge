@@ -58,6 +58,12 @@ _MANIFEST_PAGE_SIZE = 200
 _MANIFEST_MAX_PAGES = 10000
 _manifest_refused_logins: set[tuple] = set()
 _manifest_refused_lock = threading.Lock()
+# (server, user, key) -> monotonic time before which a refused KOReader login is not sent again.
+# BookOrbit locks a login out for a minute after 5 failures (3.14).
+_koreader_refused_until: dict[tuple, float] = {}
+_koreader_refused_lock = threading.Lock()
+_KOREADER_REFUSED_RETRY_SECONDS = 900
+_KOREADER_LOCKED_RETRY_SECONDS = 60
 # Login is throttled to 5/min; the JWT lives 15 min. Cache it for 14 min so a
 # normal poll cadence never re-logs-in, and refresh just ahead of expiry.
 _TOKEN_MAX_AGE = 840
@@ -1679,6 +1685,8 @@ class BookOrbitClient:
                         headers={
                             "Authorization": f"Bearer {token}",
                             "Content-Type": f"multipart/form-data; boundary={body.boundary}",
+                            # BookOrbit can refuse before reading the file; a reused connection then hangs.
+                            "Connection": "close",
                         },
                         data=body,
                         timeout=(15, 1800),
@@ -2131,6 +2139,23 @@ class BookOrbitClient:
         cfi = (text_block.get("cfi") if isinstance(text_block, dict) else None) or progress.get("cfi")
         return latest_ts, cfi
 
+    def _select_progress_file(self, book_id, filename: str, file_id=None) -> Optional[dict]:
+        """Return the entry's file a mapping points at, warning once when it is gone."""
+        from src.utils.provider_ebook_files import select_ebook_file
+        detail = self.get_book_detail(book_id, force=True, fresh_only=True)
+        selected = select_ebook_file(detail, "BookOrbit", filename, file_id)
+        key = f"bookorbit-mapped-file-gone:{book_id}:{file_id}:{filename}"
+        if selected:
+            get_persistent_condition_logger().resolve(
+                logger, key, "BookOrbit: the mapped ebook file '%s' is back in book %s", filename, book_id)
+        elif isinstance(detail, dict):  # no detail means the request failed, which is logged there
+            get_persistent_condition_logger().warn(
+                logger, key,
+                "⚠️ BookOrbit: the mapped ebook file '%s' (file %s) was removed or replaced in book %s; "
+                "its BookOrbit progress stops syncing until you match the book again",
+                filename, file_id, book_id)
+        return selected
+
     def get_ebook_progress_rich(self, book_id, ebook_filename=None, ebook_file_id=None) -> Optional[dict]:
         """Ebook progress plus BookOrbit's own metadata, or None on failure.
 
@@ -2150,8 +2175,7 @@ class BookOrbitClient:
         }
         selected_id = None
         if ebook_filename:
-            from src.utils.provider_ebook_files import select_ebook_file
-            selected = select_ebook_file(self.get_book_detail(book_id, force=True, fresh_only=True), "BookOrbit", ebook_filename, ebook_file_id)
+            selected = self._select_progress_file(book_id, ebook_filename, ebook_file_id)
             if not selected:
                 return None
             selected_id = selected["id"]
@@ -2233,8 +2257,7 @@ class BookOrbitClient:
         book_id = book_info.get("id")
         filename = book_info.get("bridgeEbookFilename")
         if filename:
-            from src.utils.provider_ebook_files import select_ebook_file
-            selected = select_ebook_file(self.get_book_detail(book_id, force=True, fresh_only=True), "BookOrbit", filename, book_info.get("bridgeEbookFileId"))
+            selected = self._select_progress_file(book_id, filename, book_info.get("bridgeEbookFileId"))
             if not selected:
                 return False
             file_id = selected["id"]
@@ -2789,8 +2812,17 @@ class BookOrbitClient:
             if callable(close_fn):
                 close_fn()
 
-    def download_ebook_to_path(self, book_id, ebook_filename, output_path, *, ebook_file_id=None) -> bool:
-        """Stream the exact selected publication, including large read-alongs."""
+    def download_ebook_to_path(self, book_id, ebook_filename: Optional[str], output_path, *, ebook_file_id=None) -> bool:
+        """Stream the exact selected publication, or the entry's primary ebook when no file is named.
+
+        A pinned file id without a filename still fails closed: it must not become the primary.
+        """
+        if ebook_filename is None and ebook_file_id is None:
+            file_id = self._resolve_primary_file_id(book_id, "ebook")
+            if file_id is None:
+                logger.warning("BookOrbit: no primary ebook file to download for book %s", book_id)
+                return False
+            return bool(self.download_file_to_path(file_id, output_path))
         from src.utils.provider_ebook_files import select_ebook_file
         selected = select_ebook_file(self.get_book_detail(book_id, force=True, fresh_only=True), "BookOrbit", ebook_filename, ebook_file_id)
         return bool(selected and self.download_file_to_path(selected["id"], output_path))
@@ -2943,11 +2975,19 @@ class BookOrbitClient:
         # BookOrbit's KOReader plugin protocol requires MD5(password) auth keys.
         return hashlib.md5(value.encode("utf-8")).hexdigest()  # nosec B324
 
+    def koreader_login_refused(self, kosync_user: str, kosync_key: str) -> bool:
+        """True while a KOReader login BookOrbit refused is waiting for its next try.
+
+        A changed username, password or server is a new login, so it is tried at once.
+        """
+        login = (self._get_base_url(), kosync_user, kosync_key)
+        return time.monotonic() < _koreader_refused_until.get(login, 0.0)
+
     def _koreader_plugin_request(self, kosync_user: str, kosync_key: str,
                                  path: str, payload: dict,
                                  fallback_payload: Optional[dict] = None) -> Optional[dict]:
         """POST to a BookOrbit /koreader/plugin endpoint with x-auth headers."""
-        if not kosync_user or not kosync_key:
+        if not kosync_user or not kosync_key or self.koreader_login_refused(kosync_user, kosync_key):
             return None
         url = f"{self._get_base_url()}{path}"
         headers = {
@@ -2980,6 +3020,13 @@ class BookOrbitClient:
                 "BookOrbit koreader request %s returned %s: %s",
                 path, resp.status_code, response_text[:200],
             )
+            if resp.status_code in (401, 429):
+                wait = _KOREADER_REFUSED_RETRY_SECONDS if resp.status_code == 401 else _KOREADER_LOCKED_RETRY_SECONDS
+                login = (self._get_base_url(), kosync_user, kosync_key)
+                with _koreader_refused_lock:
+                    # The annotation and page syncs overlap: a late 429 must not shorten a 401's wait.
+                    _koreader_refused_until[login] = max(
+                        _koreader_refused_until.get(login, 0.0), time.monotonic() + wait)
             return None
         return self._parse_json(resp) or {}
 

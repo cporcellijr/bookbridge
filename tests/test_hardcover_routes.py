@@ -26,6 +26,7 @@ class MockHardcoverClient:
         self.editions_result = []
         self.author_result = None
         self.get_or_add_user_book = Mock(return_value={"id": 1, "status_id": 2})
+        self.adds_on_link = Mock(return_value=True)
 
     def is_configured(self):
         return self._configured
@@ -250,6 +251,7 @@ class TestLinkHardcoverEndpoint(unittest.TestCase):
         os.environ['BOOKS_DIR'] = self.temp_dir
 
         self.mock_container = MockContainer()
+        self.mock_container.mock_database_service.get_hardcover_details.return_value = None
 
         import src.db.migration_utils
         self.original_init_db = src.db.migration_utils.initialize_database
@@ -297,6 +299,14 @@ class TestLinkHardcoverEndpoint(unittest.TestCase):
         response = self.client.post('/link-hardcover/test-abs-id', data={'hardcover_url': '42'})
         self.assertEqual(response.status_code, 302)
         api.get_or_add_user_book.assert_called_once_with(42, 51)
+
+    def test_link_adds_nothing_to_the_shelf_when_adding_on_link_is_off(self):
+        api = self.mock_container.mock_hardcover_client
+        api.adds_on_link.return_value = False
+        response = self.client.post('/link-hardcover/test-abs-id', json={'book_id': 12345})
+        self.assertEqual(response.status_code, 200)
+        self.mock_container.mock_database_service.save_hardcover_details.assert_called_once()
+        api.get_or_add_user_book.assert_not_called()
 
     def test_link_json_missing_book_id_returns_400(self):
         """Test that missing book_id returns 400."""

@@ -58,10 +58,12 @@ class BookOrbitStatsMixin:
     def get_pending_bookorbit_page_stat_exports(
         self, scope: str, user_id: int | None,
     ) -> list[tuple[str, dict]]:
-        """Return the oldest 500 pending exports for one account scope."""
+        """Return the oldest 500 pending exports for one account scope that are due."""
         with self.get_session() as session:
             rows = session.query(BookOrbitPageStatExport).filter_by(
                 account_scope=scope, user_id=user_id, status='pending',
+            ).filter(
+                BookOrbitPageStatExport.last_attempt_at <= time.time(),
             ).order_by(BookOrbitPageStatExport.last_attempt_at, BookOrbitPageStatExport.created_at,
                        BookOrbitPageStatExport.event_id).limit(500).all()
             return [(row.event_id, json.loads(row.payload_json)) for row in rows]

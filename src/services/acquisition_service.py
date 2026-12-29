@@ -47,6 +47,11 @@ _READER_CLIENTS: ContextVar[Any] = ContextVar("acquisition_reader_clients", defa
 _ACQUISITION_JUDGE_BUDGET: ContextVar[list[int] | None] = ContextVar("acquisition_judge_budget", default=None)
 STALLED_AFTER = timedelta(minutes=30)
 OPEN_STATUSES = ("waiting", "in_progress", "needs_look")
+# BookOrbit failure codes that hand the request back for a release picked by hand.
+_PICK_RELEASE_CODES = frozenset({
+    "AUTOMATION_DISABLED", "BELOW_SCORE_FLOOR", "PROFILE_EXCLUDED_ALL", "ALL_TRIED", "ALL_BLOCKED",
+    "ATTEMPT_LIMIT", "SEARCH_FAILED", "NARRATOR_NOT_FOUND", "NARRATOR_UNDECIDED",
+})
 STATUS_MAP = {
     "pending": "waiting",
     "approved": "in_progress",
@@ -160,7 +165,8 @@ class AcquisitionService:
                 or self._adoption_due(user_id, force=force))
 
     def _refreshable(self, user_id: int) -> list[dict]:
-        return self.database_service.get_refreshable_acquisition_requests(user_id, utcnow() - GIVE_UP_AFTER)
+        return self.database_service.get_refreshable_acquisition_requests(
+            user_id, utcnow() - GIVE_UP_AFTER, pick_codes=_PICK_RELEASE_CODES)
 
     def refresh_user(self, user_id: int, client: Any, shelfmark: Any = None,
                      library_clients: Any = None, force: bool = False) -> list[dict]:
@@ -1399,8 +1405,7 @@ class AcquisitionService:
             return code, "repair_configuration"
         if remote.get("selfServe") is True:
             return "self_serve", "pick_release"
-        if code in {"AUTOMATION_DISABLED", "BELOW_SCORE_FLOOR", "PROFILE_EXCLUDED_ALL",
-                    "ALL_TRIED", "ATTEMPT_LIMIT", "SEARCH_FAILED"}:
+        if code in _PICK_RELEASE_CODES:
             return code, "pick_release"
         return code or "automation_unknown", "wait"
 

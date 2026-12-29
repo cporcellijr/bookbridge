@@ -1,6 +1,7 @@
 """Native page relay and aggregate export use real SQLite, without progress writes."""
 import json
 import logging
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -420,6 +421,71 @@ def test_unmatched_head_of_queue_does_not_starve_later_books(setup):
     service.flush()
     assert statuses(db).count('delivered') == 1
     assert statuses(db).count('pending') == 500
+
+
+def test_events_of_a_book_bookorbit_does_not_have_are_retried_hourly_not_every_cycle(setup, monkeypatch):
+    db, _, client, _ = setup
+    service = enqueue(db, client)
+    matched = client._koreader_plugin_request.side_effect
+    client._koreader_plugin_request.side_effect = lambda *args: {'results': [], 'unmatched': [HASH]}
+    service.flush()
+    client._koreader_plugin_request.side_effect = matched
+    service.flush()
+    assert client._koreader_plugin_request.call_count == 1
+    assert statuses(db) == ['pending']
+    later = time.time() + 3601
+    monkeypatch.setattr('time.time', lambda: later)
+    service.flush()
+    assert statuses(db) == ['delivered']
+
+
+@pytest.mark.parametrize(('status', 'wait'), [(401, 900), (429, 60)])
+def test_refused_sync_login_waits_instead_of_being_sent_every_cycle(setup, monkeypatch, status, wait):
+    """Fleet 11927: "BookOrbit koreader request ... returned 401" every minute from the page relay,
+    then 429, because BookOrbit locks a login out after five failures in a minute."""
+    db, _, client, _ = setup
+    del client._koreader_plugin_request
+    client.session.post = Mock(return_value=SimpleNamespace(status_code=status, text='refused'))
+    now = [1000.0]
+    monkeypatch.setattr('src.api.bookorbit_client.time.monotonic', lambda: now[0])
+    service = enqueue(db, client)
+
+    for _ in range(3):
+        service.flush()
+    assert client.session.post.call_count == 1
+    assert statuses(db) == ['pending']
+
+    now[0] += wait
+    service.flush()
+    assert client.session.post.call_count == 2
+
+    client._creds['BOOKORBIT_KOSYNC_KEY'] = 'corrected'
+    service.flush()
+    assert client.session.post.call_count == 3
+
+
+def test_a_late_lockout_answer_does_not_shorten_the_wait_of_a_refused_login(monkeypatch):
+    """The annotation and page syncs share a login and overlap: the second one's 429 replaced
+    the 15 minutes set by the first one's 401 with 60 seconds."""
+    client = BookOrbitClient()
+    client._get_base_url = lambda: 'https://bookorbit.test'
+    now = [1000.0]
+    monkeypatch.setattr('src.api.bookorbit_client.time.monotonic', lambda: now[0])
+    answers = [429, 401]
+
+    def post(*_args, **_kwargs):
+        status = answers.pop(0)
+        if answers:  # the other sync sends and is refused while this request is still waiting
+            client._koreader_plugin_request('reader', 'key', '/other', {})
+        return SimpleNamespace(status_code=status, text='refused')
+
+    client.session.post = post
+    client._koreader_plugin_request('reader', 'key', '/first', {})
+    assert answers == []
+    now[0] += 61
+    assert client.koreader_login_refused('reader', 'key')
+    now[0] += 840
+    assert not client.koreader_login_refused('reader', 'key')
 
 
 def test_native_request_book_limit_is_preserved(setup):

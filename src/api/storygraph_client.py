@@ -1,6 +1,10 @@
+import calendar
 import logging
 import os
 import re
+import threading
+from collections import Counter
+from contextlib import contextmanager
 from datetime import date
 from typing import Optional
 from urllib.parse import quote, unquote, urlparse
@@ -8,8 +12,9 @@ from urllib.parse import quote, unquote, urlparse
 import requests
 from bs4 import BeautifulSoup
 
+from src.utils.logging_utils import get_persistent_condition_logger
 from src.utils.string_utils import author_match_floor, calculate_similarity, clean_book_title, same_volume
-from src.utils.user_config import resolve_setting
+from src.utils.user_config import resolve_setting, setting_enabled
 from src.utils.tracker_match_misses import mark_lookup_failed
 
 _AUDIO_FORMAT_MAP = (
@@ -89,18 +94,39 @@ logger = logging.getLogger(__name__)
 
 # Editions pages searched for the one on your lists before automatch falls back to its own pick.
 SHELVED_EDITION_MAX_PAGES = 5
+# How StoryGraph shows a read without a date.
+UNDATED_READ = "No date"
 # Below this a page count is usually a placeholder or an audio CD's disc count (#645); progress
 # posted in pages would round to 0 or 100%.
 MIN_PAGE_COUNT = 50
+# Names BookBridge honestly: a browser's name here gets every request challenged by Cloudflare (#720).
+USER_AGENT = "ABS-KoSync-Bridge/StoryGraph"
+
+_SHELF_LOCK = threading.RLock()
+
+
+@contextmanager
+def shelf_lock():
+    """Keep link corrections and sync writes apart, so neither works from a link the other just changed."""
+    # shortcut: one lock for all readers; split it per reader if corrections start to hold up a sync.
+    with _SHELF_LOCK:
+        yield
+
+
+class StorygraphAuthError(Exception):
+    """StoryGraph answered, but the saved cookies do not sign the reader in."""
 
 
 class StorygraphClient:
     """StoryGraph client using unofficial web endpoints + session cookies."""
 
-    def __init__(self, credentials: dict = None):
+    def __init__(self, credentials: dict = None, *, enforce_global_gate: bool = True):
         # `credentials` (multi-user) overrides per-user StoryGraph cookies/token
         # and ENABLED; base URL stays global. None => global client.
         self._creds = credentials
+        self._enforce_global_gate = enforce_global_gate
+        # HTTP status of StoryGraph's latest answer when it refused to serve BookBridge, else None.
+        self._blocked_status: Optional[int] = None
         self.base_url = os.environ.get("STORYGRAPH_BASE_URL", "https://app.thestorygraph.com").rstrip("/")
         self.timeout = 12
         self.user_id = "storygraph_user"
@@ -121,10 +147,16 @@ class StorygraphClient:
         # Hardcover and StoryGraph are independent now — each is gated solely by its
         # own enable toggle (global, or per-user via the user's integrations), not by
         # a global either-or provider selector.
-        enabled_val = str(resolve_setting(self._creds, "STORYGRAPH_ENABLED", "")).strip().lower()
+        enabled_val = str(resolve_setting(
+            self._creds, "STORYGRAPH_ENABLED", "", enforce_global_gate=self._enforce_global_gate,
+        )).strip().lower()
         if enabled_val == "false":
             return False
         return bool(self._session_cookie() and self._remember_user_token())
+
+    def adds_on_link(self) -> bool:
+        """Whether a linked book goes on To Read before there is progress to post."""
+        return setting_enabled(self._creds, "STORYGRAPH_ADD_ON_LINK", "true")
 
     def _cookie_header(self, fresh_cookies: Optional[dict] = None) -> str:
         fresh_cookies = fresh_cookies or {}
@@ -156,10 +188,7 @@ class StorygraphClient:
     def _headers(self, *, accept: str = "text/html,application/xhtml+xml",
                  fresh_cookies: Optional[dict] = None) -> dict:
         return {
-            "User-Agent": (
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-            ),
+            "User-Agent": USER_AGENT,
             "Cookie": self._cookie_header(fresh_cookies),
             "Accept": accept,
             "Origin": self.base_url,
@@ -310,40 +339,71 @@ class StorygraphClient:
         if headers:
             req_headers.update(headers)
 
+        self._blocked_status = None
         try:
             if method.upper() == "POST":
-                return requests.post(
+                resp = requests.post(
                     url,
                     data=data or {},
                     headers=req_headers,
                     timeout=self.timeout,
                     allow_redirects=allow_redirects,
                 )
-            return requests.get(
-                url,
-                headers=req_headers,
-                timeout=self.timeout,
-                allow_redirects=allow_redirects,
-            )
+            else:
+                resp = requests.get(
+                    url,
+                    headers=req_headers,
+                    timeout=self.timeout,
+                    allow_redirects=allow_redirects,
+                )
         except Exception as exc:
             logger.warning("StoryGraph request failed for %s: %s", url, exc, exc_info=True)
             return None
+        self._note_block(resp)
+        return resp
+
+    def _note_block(self, resp) -> None:
+        """Remember whether StoryGraph refused this request, and log a block once until it lifts."""
+        condition = get_persistent_condition_logger()
+        if resp.status_code in (403, 429) or resp.headers.get("cf-mitigated") == "challenge":
+            self._blocked_status = resp.status_code
+            condition.warn(
+                logger, "storygraph_blocked",
+                "⚠️ StoryGraph is blocking BookBridge (HTTP %s): progress and linking wait until it stops",
+                resp.status_code,
+            )
+        else:
+            condition.resolve(logger, "storygraph_blocked", "✅ StoryGraph is accepting requests again")
+
+    def block_message(self) -> Optional[str]:
+        """What to tell the reader when StoryGraph refused the latest request; None when it did not."""
+        status = self._blocked_status
+        if not status:
+            return None
+        return f"StoryGraph is blocking BookBridge (HTTP {status}). New cookies won't help; try again later."
 
     def check_connection(self) -> bool:
         if not self.is_configured():
             raise Exception("StoryGraph is disabled or missing cookies")
 
-        resp = self._request("/users/sign_in", headers={"Accept": "text/html"}, allow_redirects=False)
-        if not resp:
-            raise Exception("StoryGraph request failed")
+        # The sign-in page sends a signed-in reader elsewhere. The search page is one that linking
+        # loads: StoryGraph can serve the first and still block the second.
+        for path, expected in (("/users/sign_in", (302, 303)), ("/browse?search_term=dune", (200,))):
+            resp = self._request(path, headers={"Accept": "text/html"}, allow_redirects=False)
+            if resp is None:
+                raise Exception("StoryGraph request failed")
+            blocked = self.block_message()
+            if blocked:
+                raise Exception(blocked)
+            if self._is_sign_in_redirect(resp):
+                raise StorygraphAuthError("StoryGraph authentication failed")
+            if resp.status_code not in expected:
+                if resp.status_code in (200, 401):
+                    raise StorygraphAuthError("StoryGraph authentication failed")
+                raise Exception(f"StoryGraph returned HTTP {resp.status_code}")
 
-        if resp.status_code in (302, 303) and not self._is_sign_in_redirect(resp):
-            logger.info("StoryGraph connection verified")
-            return True
-        if self._is_sign_in_redirect(resp) or resp.status_code in (200, 401, 403):
-            raise Exception("StoryGraph authentication failed")
-
-        raise Exception(f"StoryGraph returned HTTP {resp.status_code}")
+        logger.info("StoryGraph connection verified")
+        return True
 
     def search_books(self, title: str, author: str = "") -> list[dict]:
         query = f"{title} {author}".strip()
@@ -523,6 +583,8 @@ class StorygraphClient:
 
         Linking used to set To Read unconditionally, which moved books you had read or were reading
         back to To Read. If the status can't be read, nothing is changed."""
+        if not self.adds_on_link():
+            return True
         ok, status_id = self.get_reading_status(book_id)
         if not ok:
             logger.warning("StoryGraph: could not read the status of %s; not setting To Read", book_id)
@@ -588,6 +650,167 @@ class StorygraphClient:
         )
 
         return bool(resp and resp.status_code in (200, 204, 302, 303))
+
+    def replace_book(self, from_book_id: str, to_book_id: str) -> bool:
+        """Correct a link: move status, progress and read dates to the right book, then remove the wrong one.
+
+        StoryGraph's own switch only works between editions of one book. For two different books it answers
+        with success and moves nothing, so they are copied here. A right book with a status of its own keeps
+        it and gains the reads it lacks. The wrong book goes only after the right one was read back with
+        everything on it. After False nothing is lost, and a new try picks up where this one stopped.
+        """
+        if from_book_id.casefold() == to_book_id.casefold():
+            return True
+        from_ok, status = self.get_reading_status(from_book_id)
+        if not from_ok or not status:
+            return from_ok
+        same_book = self._is_edition_of(from_book_id, to_book_id)
+        if same_book is None:
+            return False
+        if same_book:
+            return self.switch_edition(from_book_id, to_book_id)
+        return self._move_book(from_book_id, to_book_id, status) and self.remove_book(from_book_id)
+
+    def remove_book(self, book_id: str) -> bool:
+        """Take a book off your lists, reads and tags included."""
+        return (self._post_from_page(f"/books/{book_id}", f"/remove-book/{book_id}?remove_tags=true")
+                and self.get_reading_status(book_id) == (True, None))
+
+    def get_reads(self, book_id: str) -> Optional[list[dict]]:
+        """Every read of a book as {"id", "dates"}, oldest first; None when they can't be read.
+
+        "dates" is StoryGraph's own text: "1 February 2020 to 10 February 2020", "9 March 2021" or "No date".
+        """
+        page = self._request(f"/read_instances/new?book_id={book_id}", allow_redirects=False)
+        if not page or page.status_code != 200 or self._is_sign_in_redirect(page):
+            return None
+        soup = BeautifulSoup(page.text, "html.parser")
+        summary = soup.select_one("#reading-summary")
+        if not summary or not soup.select_one("form#new_read_instance"):
+            return None
+        rows = [row.get_text(" ", strip=True) for row in summary.select(".font-semibold")]
+        ids = [marker["id"].removeprefix("edit_") for marker in summary.select('div[id^="edit_"]')]
+        remove_links = summary.select('a[href*="/remove-reread?"]')
+        # A page that lists reads in a form not known here must not pass for "never read".
+        if not len(rows) == len(ids) == len(remove_links) or not all(rows) or (
+                not rows and summary.select("a, span, div")):
+            logger.warning("StoryGraph: could not make out the reads of %s", book_id)
+            return None
+        return [{"id": read_id, "dates": dates} for read_id, dates in zip(ids, rows)][::-1]
+
+    def _is_edition_of(self, book_id: str, other_id: str) -> Optional[bool]:
+        """Whether two StoryGraph books are editions of the same book; None when that can't be read."""
+        # An editions page lists the edition itself, then the book's most popular ones. So two editions of one
+        # book share entries on their first page, however many editions there are.
+        listings = []
+        for edition_id in (book_id, other_id):
+            page = self.get_book_editions_page(edition_id)
+            listings.append({edition["id"] for edition in page["editions"]} if page else set())
+            if edition_id not in listings[-1]:
+                return None
+        return not listings[0].isdisjoint(listings[1])
+
+    @staticmethod
+    def _missing_reads(reads: list[dict], present: list[dict]) -> list[str]:
+        """The dates of the reads that `present` lacks. A read without a date only adds to their number."""
+        dated, undated = [], []
+        for read in reads:
+            (undated if read["dates"] == UNDATED_READ else dated).append(read["dates"])
+        missing = list((Counter(dated) - Counter(read["dates"] for read in present)).elements())
+        return missing + undated[:max(0, len(reads) - len(present) - len(missing))]
+
+    def _move_book(self, from_book_id: str, to_book_id: str, status_id: int) -> bool:
+        """Put the status, progress and reads of one book on another too, and read them back to be sure."""
+        source, reads = self.get_user_book(from_book_id), self.get_reads(from_book_id)
+        target, own_reads = self.get_user_book(to_book_id), self.get_reads(to_book_id)
+        if not source or reads is None or not target or own_reads is None:
+            return False
+        own_status = target["status_id"]
+        # To Read until its reads are there, so an interrupted move is recognized and finished later.
+        unstarted = own_status in (None, 1)
+        if not own_status and not self.update_status(to_book_id, 1):
+            return False
+
+        missing = self._missing_reads(reads, own_reads)
+        if unstarted and status_id == 3 and UNDATED_READ in missing:
+            missing.remove(UNDATED_READ)  # marking the book as read adds this one
+        for dates in missing:
+            fields = self._read_date_fields(dates)
+            if not fields or not self._post_from_page(
+                f"/read_instances/new?book_id={to_book_id}", "/read_instances", {**fields, "book_id": to_book_id}
+            ):
+                return False
+
+        final_status = status_id if unstarted else own_status
+        # A right book marked as finished has no use for a position, one still being read keeps the further one.
+        percent = source["last_reached_percent"] if status_id in (2, 4, 5) and final_status in (2, status_id) else 0
+        report = percent and (unstarted or percent > target["last_reached_percent"])
+        if report:
+            # Reporting progress marks a book as currently reading, so any other status is set after it.
+            self.update_status(to_book_id, 2)
+            self.update_progress(to_book_id, percent / 100)
+        if final_status != (2 if report else own_status or 1):
+            self.update_status(to_book_id, final_status)
+
+        moved_reads = self.get_reads(to_book_id)
+        if moved_reads is None:
+            return False
+        if unstarted:
+            known = [read["dates"] for read in reads + own_reads].count(UNDATED_READ)
+            for read in [read for read in moved_reads if read["dates"] == UNDATED_READ][known:]:
+                self._post_from_page(
+                    f"/read_instances/new?book_id={to_book_id}",
+                    f"/remove-reread?book_id={to_book_id}&read_instance_id={read['id']}", {"_method": "delete"})
+            moved_reads = self.get_reads(to_book_id)
+        moved = self.get_user_book(to_book_id)
+        if moved_reads is None or not moved:
+            return False
+        # A page number stands for the percentage, so it comes back rounded to a page and to a whole percent.
+        pages = moved["book_num_of_pages"]
+        slack = 1 + (100 / pages if pages >= MIN_PAGE_COUNT else 0)
+        return (not self._missing_reads(reads, moved_reads)
+                and moved["status_id"] == final_status
+                and moved["last_reached_percent"] >= percent - slack)
+
+    @staticmethod
+    def _read_date_fields(dates: str) -> Optional[dict]:
+        """The "add a read" form fields for a read's dates as StoryGraph shows them."""
+        start, _, end = ("" if dates == UNDATED_READ else dates).rpartition(" to ")
+        fields = {}
+        for prefix, text in (("start_", start), ("", end)):
+            match = re.fullmatch(r"(?:(?:(\d{1,2}) )?([A-Z][a-z]+) )?(\d{4})", text)
+            if text and (not match or (match[2] and match[2] not in calendar.month_name)):
+                return None
+            day, month, year = match.groups() if match else (None, None, None)
+            fields[f"new_read_instance[{prefix}day]"] = day or ""
+            fields[f"new_read_instance[{prefix}month]"] = str(list(calendar.month_name).index(month)) if month else ""
+            fields[f"new_read_instance[{prefix}year]"] = year or ""
+        return fields
+
+    def _post_from_page(self, page_path: str, path: str, fields: Optional[dict] = None) -> bool:
+        """Open a page for its form token, then post to `path` the way that page does."""
+        page = self._request(page_path, allow_redirects=False)
+        if not page or page.status_code != 200 or self._is_sign_in_redirect(page):
+            return False
+        csrf = self._extract_csrf(page.text)
+        if not csrf:
+            logger.warning("StoryGraph: could not extract CSRF token for %s", path.partition("?")[0])
+            return False
+        resp = self._request(
+            path,
+            method="POST",
+            data={"authenticity_token": csrf, **(fields or {})},
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Accept": "text/javascript, text/html",
+                "X-CSRF-Token": csrf,
+                "X-Requested-With": "XMLHttpRequest",
+                "Referer": f"{self.base_url}{page_path}",
+            },
+            allow_redirects=False,
+            fresh_cookies=self._rotated_cookies(page),
+        )
+        return bool(resp and resp.status_code in (200, 204, 302, 303) and not self._is_sign_in_redirect(resp))
 
     def _extract_book_id_from_input(self, input_str: str) -> str:
         value = (input_str or "").strip()
