@@ -10,6 +10,8 @@ POSITION_HISTORY_LIMIT = 200
 _MERGE_SECONDS = 600
 # A bigger move, or any move back, opens its own entry so the place before it is kept.
 _JUMP_FRACTION = 0.02
+# The kind of a restore that has not finished: not a place the book is known to have been.
+_RESTORING = "restoring"
 # Rounding between a write and its read-back, not movement.
 _SAME_PCT = 0.0005
 _SAME_AUDIO_SECONDS = 2.0
@@ -31,8 +33,15 @@ class PositionHistoryMixin:
     @staticmethod
     def _position_history_query(session, user_id: int, abs_id: str):
         return session.query(PositionHistory).filter(
-            PositionHistory.user_id == user_id, PositionHistory.abs_id == abs_id,
+            PositionHistory.user_id == user_id, PositionHistory.abs_id == abs_id, PositionHistory.kind != _RESTORING,
         ).order_by(PositionHistory.recorded_at.desc(), PositionHistory.id.desc())
+
+    @staticmethod
+    def _restore_hold_row(session, user_id: int, abs_id: str) -> Optional[PositionHistory]:
+        """The last restore, finished or not, that an app may still be waiting for."""
+        return session.query(PositionHistory).filter(
+            PositionHistory.user_id == user_id, PositionHistory.abs_id == abs_id, PositionHistory.hold_json.isnot(None),
+        ).order_by(PositionHistory.recorded_at.desc(), PositionHistory.id.desc()).first()
 
     def record_position(self, abs_id: str, *, kind: str, leader_client: Optional[str], percentage: float,
                         audio_ts: Optional[float] = None, positions: Optional[dict] = None,
@@ -43,8 +52,8 @@ class PositionHistoryMixin:
 
         ``baseline`` (leader_client, percentage, audio_ts, positions, recorded_at) is where
         the book was before; it is added first when the book has no history yet. ``pending``
-        is a restore about to move the apps: an earlier restore's hold stays until
-        ``finish_restore``. Returns the id of a newly added entry.
+        is a restore about to move the apps: it is not in the history, and an earlier restore's
+        hold stays, until ``finish_restore``. Returns the id of a newly added entry.
         """
         uid = self._resolve_uid(user_id)
         if uid is None or percentage is None:
@@ -84,7 +93,7 @@ class PositionHistoryMixin:
                     PositionHistory.hold_json.isnot(None),
                 ).update({PositionHistory.hold_json: None}, synchronize_session=False)
             entry = PositionHistory(
-                user_id=uid, abs_id=abs_id, kind=kind, leader_client=leader_client,
+                user_id=uid, abs_id=abs_id, kind=_RESTORING if pending else kind, leader_client=leader_client,
                 started_at=now, recorded_at=now, percentage=float(percentage), audio_ts=audio_ts,
                 positions_json=json.dumps(positions or {}), hold_json=json.dumps(hold) if hold else None,
             )
@@ -99,7 +108,7 @@ class PositionHistoryMixin:
             return entry.id
 
     def finish_restore(self, entry_id: int, clients: dict) -> None:
-        """Wait only for ``clients`` from here on, not for what an earlier restore left behind."""
+        """Add the restore to the history, and wait only for ``clients``, not for what an earlier one left behind."""
         with self.get_session() as session:
             entry = session.get(PositionHistory, entry_id)
             if entry is None:
@@ -108,7 +117,9 @@ class PositionHistoryMixin:
                 PositionHistory.user_id == entry.user_id, PositionHistory.abs_id == entry.abs_id,
                 PositionHistory.id != entry_id, PositionHistory.hold_json.isnot(None),
             ).update({PositionHistory.hold_json: None}, synchronize_session=False)
-            entry.hold_json = json.dumps({**json.loads(entry.hold_json), "clients": clients})
+            entry.kind = "restore"
+            if entry.hold_json:  # gone when the reader chose another place meanwhile
+                entry.hold_json = json.dumps({**json.loads(entry.hold_json), "clients": clients})
 
     def cancel_restore(self, entry_id: int) -> None:
         """Forget a restore that moved nothing."""
@@ -160,8 +171,7 @@ class PositionHistoryMixin:
         """Note where an app the restore could not read turned out to be; None stops waiting for it."""
         uid = self._resolve_uid(user_id)
         with self.get_session() as session:
-            row = self._position_history_query(session, uid, abs_id).filter(
-                PositionHistory.hold_json.isnot(None)).first()
+            row = self._restore_hold_row(session, uid, abs_id)
             if row is None:
                 return
             hold = json.loads(row.hold_json)
@@ -177,8 +187,7 @@ class PositionHistoryMixin:
         """{"hash|device_id": [progress, percentage]} as reported before the last restore."""
         uid = self._resolve_uid(user_id)
         with self.get_session() as session:
-            row = self._position_history_query(session, uid, abs_id).filter(
-                PositionHistory.hold_json.isnot(None)).first()
+            row = self._restore_hold_row(session, uid, abs_id)
             return (json.loads(row.hold_json).get("reports") or {}) if row else {}
 
     def get_kosync_device_reports_for_book(self, abs_id: str, user_id: int = None) -> dict:

@@ -531,6 +531,10 @@ class KoSyncSyncClient(SyncClient):
         snapshot = {"read_started_at": read_started_at} if read_started_at is not None else {}
         if snapshot and getattr(request, "keep_newer_report", False):
             snapshot["keep_newer_report"] = True
+            if request.allow_rewind:
+                # The server gives a device position up to a second older than a rewind the benefit
+                # of the doubt. Here it checks for later reports itself, so any older one is retired.
+                rewind_at += 1.0
 
         epub = (
             (getattr(book, "original_ebook_filename", None) or getattr(book, "ebook_filename", None))

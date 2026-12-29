@@ -868,25 +868,28 @@ class SyncManager:
 
         Nothing else reports the ABS ebook reader, or a client polled only by the global
         cycle, so its trail stayed empty and reading on could never prove the rewind (#719).
-        KoSync is left out: it proves a rewind per device, from its own PUTs. `ts` is the move on
-        the audio timeline and `peer_ts` where the furthest other client stands. Every report keeps
-        the `peer_ts` of the first one: once that client has moved in all, however slowly, the
-        reader went on there and the reports before no longer count towards this rewind (#721).
+        `ts` is the move on the audio timeline and `peer_ts` where the furthest other client stands.
         """
-        trail = observation_trail.get_trail(client_name, abs_id)
-        if client_name == "KoSync" or (trail and trail[-1].source != "cycle"):
+        if client_name == "KoSync":
             return
-        proof_peer_ts = next((entry.peer_ts for entry in trail if not entry.used), peer_ts)
-        if abs(peer_ts - proof_peer_ts) > MATERIAL_ROLLBACK_SECONDS:
-            observation_trail.clear(client_name, abs_id)
-            proof_peer_ts = peer_ts
-        observation_trail.record_observation(
-            client_name, abs_id, pct, source="cycle", normalized_ts=ts,
-            keep_seconds=self._own_writeback_window_seconds(), peer_ts=proof_peer_ts,
-        )
+        trail = observation_trail.get_trail(client_name, abs_id)
+        if not trail or trail[-1].source == "cycle":
+            observation_trail.record_observation(
+                client_name, abs_id, pct, source="cycle", normalized_ts=ts,
+                keep_seconds=self._own_writeback_window_seconds(),
+            )
+        self._anchor_rewind(abs_id, client_name, peer_ts)
+
+    @staticmethod
+    def _anchor_rewind(abs_id: str, client_name: str, peer_ts: float) -> None:
+        """Void a rewind's earlier reports once the reader has gone on in another client (#721).
+
+        KoSync is left out: it proves a rewind per device, from its own PUTs."""
+        if client_name != "KoSync":
+            observation_trail.anchor_to_peer(client_name, abs_id, peer_ts, MATERIAL_ROLLBACK_SECONDS)
 
     def _rewind_trust(self, abs_id: str, config: dict, client_name: str, echo_clients=None,
-                      primary_audio_client: str | None = None, peer_ts: float | None = None):
+                      primary_audio_client: str | None = None):
         """Judge whether `client_name`'s backward move is a deliberate rewind.
 
         Returns `(trusted, detail)`. This is the single evaluator behind both the
@@ -898,8 +901,7 @@ class SyncManager:
           - the trail shows sustained independent movement advancing from the new
             anchor (`observation_trail.evaluate`) — a reader who genuinely went back
             keeps reading; a stale or echoed report never advances — and that movement
-            ends where the client stands now, has not already led to a rewind, and began
-            with the furthest other client where it still is (`peer_ts`);
+            ends where the client stands now, and has not already led to a rewind;
           - the position resolved through a real locator, not `pct * total_len`
             (a collapsed or percent-derived offset is #420's signature);
           - the locator did not collapse to start-of-book;
@@ -911,8 +913,6 @@ class SyncManager:
         pct, last_pct = current.get("pct"), corroboration.last_pct
         elsewhere = (pct is not None and last_pct is not None
                      and not -_REWIND_PLACE_SLACK <= pct - last_pct <= _REWIND_READ_ON)
-        peer_moved = (peer_ts is not None and corroboration.peer_ts is not None
-                      and abs(peer_ts - corroboration.peer_ts) > MATERIAL_ROLLBACK_SECONDS)
 
         # Locator quality is an EBOOK concept. `_normalize_for_cross_format_comparison`
         # only resolves a locator for ebook clients — the primary audio client's
@@ -941,11 +941,11 @@ class SyncManager:
         is_echo = bool(echo_clients) and client_name in echo_clients
         trusted = bool(
             corroboration.corroborated and high_confidence and not collapsed and not is_echo
-            and not elsewhere and not peer_moved
+            and not elsewhere
         )
         detail = (
             f"{corroboration.describe()}; source={source} high_conf={high_confidence} "
-            f"collapsed={collapsed} echo={is_echo} elsewhere={elsewhere} peer_moved={peer_moved}"
+            f"collapsed={collapsed} echo={is_echo} elsewhere={elsewhere}"
         )
         return trusted, detail
 
@@ -5547,11 +5547,12 @@ class SyncManager:
                             if candidate_ts >= max(peer_ts) - MATERIAL_ROLLBACK_SECONDS:
                                 continue
                             try:
+                                self._anchor_rewind(abs_id, candidate_name, max(
+                                    ts for name, ts in normalized_positions.items()
+                                    if name != candidate_name and name in vals and ts is not None))
                                 trusted, evidence = self._rewind_trust(
                                     abs_id, config, candidate_name, echo_clients,
                                     primary_audio_client,
-                                    peer_ts=max(ts for name, ts in normalized_positions.items()
-                                                if name != candidate_name and name in vals and ts is not None),
                                 )
                             except Exception as trust_err:
                                 logger.debug(
@@ -6394,7 +6395,14 @@ class SyncManager:
                 states_by_book = alignment_snapshot = None
 
         # Apps a reader's restore could not move, by book.
-        restore_holds = self._load_restore_holds()
+        try:
+            restore_holds = self.database_service.get_restore_holds()
+        except Exception as e:
+            # Without them an app still at its old place would undo the reader's restore.
+            logger.warning("Could not read restore holds, leaving this sync to the next one: %s", e, exc_info=True)
+            return
+        if not isinstance(restore_holds, dict):
+            restore_holds = {}
 
         for book in active_books:
             book_t0 = time.monotonic()
@@ -7070,6 +7078,8 @@ class SyncManager:
                             # reader asked for that app to go back too.
                             allow_rewind=bool(leader_state.current.get("_approved_rewind")) or client_name in held_clients,
                             fill_if_absent=is_follower,
+                            # A page turned since this cycle read KOReader is newer than the restore.
+                            keep_newer_report=client_name == "KoSync" and client_name in held_clients,
                         )
                         result = client.update_progress(book, request)
                         results[client_name] = result
@@ -7233,9 +7243,6 @@ class SyncManager:
                 logger.info(f"💾 '{abs_id}' '{title_snip}' States saved to database")
 
                 applied = {name: result for name, result in results.items() if self._sync_result_was_applied(result)}
-                for client_name in applied:
-                    if client_name.lower() in restore_hold:
-                        self.database_service.release_restore_hold(abs_id, client_name.lower())
                 try:
                     position_history.record_sync(
                         self.database_service, book, leader, leader_state, applied, prev_states_by_client,
@@ -7680,32 +7687,27 @@ class SyncManager:
                     sides['BookOrbitAudio'] = str(companion_id)
         return sides
 
-    def _load_restore_holds(self) -> dict:
-        try:
-            holds = self.database_service.get_restore_holds()
-        except Exception as e:
-            logger.warning("Could not read restore holds: %s", e, exc_info=True)
-            return {}
-        return holds if isinstance(holds, dict) else {}
-
     def _hold_unrestored_clients(self, abs_id: str, config: dict, hold: dict) -> dict[str, ServiceState]:
         """Take the apps still at the place a restore left behind out of ``config``, and return them.
 
         Without this, an app that was unreachable during the restore would pull every
-        other one forward again. One that has moved since is reading, and leads as usual.
+        other one forward again. One seen anywhere else has taken a position since, or is
+        reading, and takes part as usual; that it accepted a write proves neither.
         One that could not be read then is judged from where it is first seen: that is where
         it was, not something the reader did since.
         """
         held = {}
         for client_name in [name for name in config if name.lower() in hold]:
             position = hold[client_name.lower()]
-            current = config[client_name].current
-            if not position:
-                if config[client_name].follower_only:
+            current, no_record = config[client_name].current, config[client_name].follower_only
+            # An app whose server does not answer can report 0%: that says nothing about its place.
+            unclear = not no_record and not current.get("pct")
+            if not position and not unclear:
+                if no_record:
                     continue
                 position = position_history.position_of(client_name, current)
                 self.database_service.set_restore_hold(abs_id, client_name.lower(), position)
-            if position_history.still_at(position, current):
+            if unclear or position_history.still_at(position, current):
                 held[client_name] = config.pop(client_name)
                 logger.info(f"↩️ '{abs_id}' '{client_name}' is still where it was before the restore; not following it")
             else:

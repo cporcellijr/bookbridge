@@ -114,6 +114,14 @@ class TestPositionHistoryStorage(unittest.TestCase):
                 self.db.cancel_restore(entry)
                 self.assertEqual(self.db.get_restore_holds(self.alice)['book']['abs'], {'pct': .62})
 
+    def test_a_place_chosen_while_a_restore_runs_leaves_nothing_waiting(self):
+        entry = self.db.record_position('book', kind='restore', leader_client='abs', percentage=.41, recorded_at=1000,
+                                        user_id=self.alice, hold={'clients': {'abs': {'pct': .62}}}, pending=True)
+        self.at(1001, 1.0, kind='complete')
+        self.db.finish_restore(entry, {'abs': {'pct': .62}})
+        self.assertEqual(self.places(), [1.0, .41])
+        self.assertEqual(self.db.get_restore_holds(self.alice), {})
+
     def test_history_goes_with_the_book_the_reader_and_a_merge(self):
         for abs_id in ('book', 'other'):
             self.at(1000, .40, abs_id=abs_id)

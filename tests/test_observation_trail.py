@@ -87,11 +87,18 @@ class TestCorroboration(unittest.TestCase):
             observation_trail.record_observation("KoSync", "abs-1", pct, source=source, user_id=1)
 
     def test_one_move_seen_by_the_cycle_and_the_poller_is_not_corroborated(self):
-        observation_trail.record_observation("ABS", "abs-1", 0.3100, source="cycle", peer_ts=1000)
+        observation_trail.record_observation("ABS", "abs-1", 0.3100, source="cycle")
         observation_trail.record_observation("ABS", "abs-1", 0.3102, source="socket")
         self.assertFalse(observation_trail.evaluate("ABS", "abs-1").corroborated)
         observation_trail.record_observation("ABS", "abs-1", 0.3150, source="socket")
         self.assertTrue(observation_trail.evaluate("ABS", "abs-1").corroborated)
+
+    def test_small_steps_add_up(self):
+        """A player that reports every few seconds moves less than a step at a time."""
+        self._record(0.70, 0.31, 0.31004)
+        self.assertFalse(observation_trail.evaluate("KoSync", "abs-1", user_id=1).corroborated)
+        self._record(0.31008)
+        self.assertTrue(observation_trail.evaluate("KoSync", "abs-1", user_id=1).corroborated)
 
     def test_a_single_backward_report_is_not_corroborated(self):
         """Kyomorie's case: one genuinely new report that never advances."""

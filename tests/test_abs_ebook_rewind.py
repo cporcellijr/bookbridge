@@ -229,6 +229,45 @@ def test_listening_on_slowly_in_between_starts_the_proof_again(cycle, monkeypatc
     assert abs_api.audio_ts == AUDIO_TS + 40
 
 
+@pytest.mark.parametrize("sync_after_listening", [True, False])
+def test_listening_on_ends_the_proof_of_a_polled_client_too(cycle, sync_after_listening):
+    """The poller records the reports, so the sync has to tie them to the listening place."""
+    manager, abs_api = cycle
+
+    def polled_page(pct):
+        abs_api.turn_page(pct)
+        observation_trail.record_observation("ABSEbook", ABS_ID, pct, source="poll")
+        manager.sync_cycle()
+
+    polled_page(0.7156)
+    abs_api.listen_to(AUDIO_TS + 600)
+    if sync_after_listening:
+        manager.sync_cycle()
+    polled_page(0.7197)
+    assert abs_api.audio_ts == AUDIO_TS + 600, "one report since the listening proves nothing"
+
+    polled_page(0.7207)
+    assert abs_api.ebook[0] == 0.7207, "reading on after the listening does"
+
+
+def test_reports_no_sync_has_seen_are_not_voided_by_earlier_listening(cycle):
+    """A stray report, then listening, then a rewind the poller only hands over once it settles."""
+    manager, abs_api = cycle
+    abs_api.turn_page(0.7100)
+    observation_trail.record_observation("ABSEbook", ABS_ID, 0.7100, source="poll")
+    manager.sync_cycle()
+    abs_api.listen_to(AUDIO_TS + 600)
+    manager.sync_cycle()
+
+    for pct in (0.7156, 0.7197, 0.7207):
+        abs_api.turn_page(pct)
+        observation_trail.record_observation("ABSEbook", ABS_ID, pct, source="poll")
+    manager.sync_cycle()
+
+    assert abs_api.ebook[0] == 0.7207
+    assert abs_api.audio_ts == pytest.approx((0.7207 - 0.009 - TEXT_AHEAD) * DURATION, abs=1)
+
+
 @pytest.mark.parametrize("again", [0.71560001, 0.71563])
 def test_the_same_page_rounded_differently_is_not_reading_on(cycle, again):
     manager, abs_api = cycle

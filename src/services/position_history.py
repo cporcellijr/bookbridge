@@ -26,8 +26,8 @@ _BOOKKEEPING_KEYS = ("synced_pct", "kosync_approved_rewind_at", "kindle_sent")
 # How far Audiobookshelf may read back from the time, or the share of the ebook, it was sent.
 _ABS_READ_BACK_SECONDS = 5.0
 _ABS_READ_BACK_PCT = 0.001
-# Apps known to be at the restored place once they took it: both sides of Audiobookshelf are
-# read back, and the KoSync server is the bridge's own.
+# Apps known to be at the restored place once a restore moved them: both sides of Audiobookshelf
+# are read back, and the KoSync server is the bridge's own.
 _CONFIRMED = frozenset({"ABS", "ABSEbook", "KoSync"})
 
 
@@ -218,7 +218,7 @@ def restore(manager, abs_id: str, entry_id: int, user_id: Optional[int], clients
     The new entry is written before any app moves. Each app's old place in it keeps that app from
     leading from there, whatever happens on the way.
 
-    Returns {"percentage", "audio_ts", "moved": [client], "failed": [client]}; raises
+    Returns {"percentage", "audio_ts", "moved": [client], "failed": [client known to have the book]}; raises
     RestoreError when there is nothing to restore, or no app could be moved.
     """
     import src.sync_manager as sync_manager
@@ -254,14 +254,16 @@ def restore(manager, abs_id: str, entry_id: int, user_id: Optional[int], clients
             locator, manager._get_locator_target_epub(book, None), abs_id, title, "history",
             entry.percentage, "{:.1%}".format)
 
-    left = {}
+    left, has_book = {}, set(unreadable) | {manager._get_primary_audio_client_name(book)}
     for name in targets:
         state = before.get(name)
+        if state and state.current.get("_readalong_mirror"):
+            continue
+        # No answer, or 0% where the app has a record of the book, can also be a read that failed.
+        known = state and (state.follower_only or state.current.get("pct"))
+        left[name.lower()] = position_of(name, state.current) if known else {}
         if state:
-            if not state.current.get("_readalong_mirror"):
-                left[name.lower()] = position_of(name, state.current)
-        elif name in unreadable or name == manager._get_primary_audio_client_name(book):
-            left[name.lower()] = {}
+            has_book.add(name)
     latest = db.get_latest_position_kind(abs_id, user_id)
     pending = db.record_position(
         abs_id, kind="restore", leader_client=entry.leader_client, percentage=entry.percentage,
@@ -270,7 +272,7 @@ def restore(manager, abs_id: str, entry_id: int, user_id: Optional[int], clients
     )
 
     logger.info("↩️ Restoring '%s' to %.1f%%", title, entry.percentage * 100)
-    moved, failed, saved = [], [], {}
+    moved, failed, saved, unsure = [], [], {}, False
     for name, client in manager._iter_update_targets(targets, None):
         state = before.get(name)
         if state and state.current.get("_readalong_mirror"):
@@ -297,25 +299,27 @@ def restore(manager, abs_id: str, entry_id: int, user_id: Optional[int], clients
                         taken = None
         except Exception as exc:
             logger.warning("⚠️ Restore of '%s': '%s' could not be moved: %s", title, name, exc, exc_info=True)
+            unsure = unsure or taken is not None  # it took the position, but could not be read back
             taken = None
         if taken is not None:
             moved.append(name)
             saved[name] = taken
-        elif name.lower() in left:  # an app that has never had this book has nothing to undo
+        elif name in has_book:
             failed.append(name)
-    if not moved:
+    if not moved and not unsure:
         db.cancel_restore(pending)
         raise RestoreError("nothing_moved")
 
     # An app that only said it took the position is let go once a sync sees it somewhere else.
-    waiting = {name.lower(): left[name.lower()] for name in failed}
-    waiting.update({
-        name.lower(): left[name.lower()] for name, current in saved.items()
-        if name not in _CONFIRMED and left.get(name.lower()) and not still_at(left[name.lower()], current)
-    })
+    settled = {
+        name.lower() for name, current in saved.items()
+        if name in _CONFIRMED or still_at(left[name.lower()], current)
+    }
+    waiting = {name: position for name, position in left.items() if name not in settled}
     try:
         now = time.time()
-        for name, current in saved.items():
+        # KoSync first: its saved position is what a KOReader is told.
+        for name, current in sorted(saved.items(), key=lambda item: item[0] != "KoSync"):
             db.save_state(State(
                 abs_id=abs_id, client_name=name.lower(), last_updated=now, percentage=current.get("pct"),
                 timestamp=current.get("ts"), xpath=current.get("xpath"), cfi=current.get("cfi"), user_id=user_id,

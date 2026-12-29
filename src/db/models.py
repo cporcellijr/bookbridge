@@ -665,7 +665,7 @@ class PositionHistory(Base):
     id = Column(Integer, primary_key=True, autoincrement=True)
     user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
     abs_id = Column(String(255), ForeignKey("books.abs_id", ondelete="CASCADE"), nullable=False)
-    kind = Column(String(20), nullable=False)  # 'sync', 'restore', 'clear' or 'complete'
+    kind = Column(String(20), nullable=False)  # 'sync', 'restore', 'restoring', 'clear' or 'complete'
     leader_client = Column(String(50), nullable=True)  # State client name; NULL when the reader acted here
     started_at = Column(Float, nullable=False)  # when the entry opened; later small moves are merged into it
     recorded_at = Column(Float, nullable=False)
