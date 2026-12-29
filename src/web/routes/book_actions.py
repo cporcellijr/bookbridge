@@ -160,7 +160,12 @@ def relink_ebook(abs_id: str) -> object:
         status = 409
     for source, client in clients.items():
         try:
-            candidates += relink_candidates(client, query, source)
+            # "Title - Author", the usual name of a local file, needs the bare title to be found.
+            for term in web._audiobook_search_variants(query):
+                found = relink_candidates(client, term, source)
+                if found:
+                    candidates += found
+                    break
         except Exception:
             display = "Grimmory" if source == "Booklore" else source
             web.logger.warning("%s re-link search unavailable for %s", display, abs_id, exc_info=True)

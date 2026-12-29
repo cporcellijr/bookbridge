@@ -105,6 +105,16 @@ class TestRelinkEbookRoute(unittest.TestCase):
                      for name in (LOCAL, "grimmory.epub", "orbit.epub")]
         self.assertEqual(positions, sorted(positions))
 
+    def test_a_title_with_the_author_in_it_still_finds_the_book(self):
+        """BookOrbit found nothing for a local file's usual "Title - Author" name."""
+        self.svc.update_book_fields("b1", abs_title="Murtagh - Christopher Paolini")
+        self.clients.booklore_client.search_books.return_value = []
+        self.clients.kavita_client.search_ebooks.return_value = []
+        self.clients.bookorbit_client.search_ebooks.side_effect = (
+            lambda term, **kw: [self._hit(2, "orbit.epub")] if term == "Murtagh" else [])
+        self._login()
+        self.assertIn("orbit.epub", self.client.get(URL).get_data(as_text=True))
+
     def test_one_server_failing_still_shows_the_others(self):
         self.clients.booklore_client.search_books.side_effect = RuntimeError("down")
         self._login()
