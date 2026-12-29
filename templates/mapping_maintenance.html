@@ -45,7 +45,7 @@
             </form>
             {% endif %}
             {% if row.unresolved %}
-            <a class="btn" href="{{ url_for('relink_grimmory_ebook', abs_id=row.id, maintenance=1) }}">{{ _('Re-link Ebook') }}</a>
+            <a class="btn" href="{{ url_for('relink_ebook', abs_id=row.id, maintenance=1) }}">{{ _('Re-link Ebook') }}</a>
             {% endif %}
             <details>
                 <summary>{{ _('Delete Mapping') }}</summary>

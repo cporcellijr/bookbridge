@@ -872,21 +872,21 @@ class BooksMixin:
         return bool(updated)
 
 
-    def relink_legacy_grimmory_ebook(
-        self, expected: Book, source_id: str, filename: str, candidate_hash: str,
+    def relink_mapping_ebook(
+        self, expected: Book, source: str, source_id: str, filename: str, candidate_hash: str,
         *, actor_id: Optional[int] = None,
     ) -> bool:
         """Atomically claim an unowned source ID without changing positional identity."""
         from sqlalchemy import func
         from sqlalchemy.orm import aliased
 
-        from src.utils.ebook_sources import is_grimmory_source
-        if (not is_grimmory_source(expected.ebook_source) or expected.ebook_source_id
+        from src.utils.ebook_sources import source_name_variants
+        if (normalize_ebook_source(expected.ebook_source) not in (source, "Local File") or expected.ebook_source_id
                 or not source_id or not filename or not candidate_hash):
             return False
         other = aliased(Book)
         conflict = (
-            (func.lower(func.trim(other.ebook_source)).in_(("booklore", "grimmory"))
+            (func.lower(func.trim(other.ebook_source)).in_(source_name_variants(source))
              & (other.ebook_source_id == source_id))
             | (other.kosync_doc_id == candidate_hash)
         )
@@ -914,7 +914,7 @@ class BooksMixin:
                     query = query.filter(getattr(Book, field) == getattr(expected, field))
                 updated = query.update({
                     Book.ebook_source_id: source_id,
-                    Book.ebook_source: "Booklore",
+                    Book.ebook_source: source,
                     Book.ebook_filename: filename,
                     Book.original_ebook_filename: expected.original_ebook_filename or expected.ebook_filename,
                 }, synchronize_session=False)

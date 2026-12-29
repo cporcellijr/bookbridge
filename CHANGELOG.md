@@ -12,6 +12,8 @@ All notable changes to BookBridge will be documented in this file.
 
 - **Search for the right book when linking Hardcover or StoryGraph.** The link window now has a search box at the top. Type a title, an author, a URL or an ID and pick from the results. **Cancel** and **Link Book** stay in view while the editions scroll, and you can filter a long edition list by format, language or publisher. Editions can be chosen from the keyboard, and screen readers announce the results. Typing words into the StoryGraph window used to take the first result without asking, or show the automatic match when nothing was found. (#722)
 
+- **Switch a book from a local file to the copy on your ebook server.** A book matched to a Local File never synced its ebook progress to Grimmory, BookOrbit or Kavita, even after you added the same file there. Open the book's page, or its reset menu in the Classic UI, and choose **Use a server copy**. BookBridge checks that the text is the same before it switches, and keeps your alignment and progress. Kavita needs the exact same file. (#709)
+
 - **The newest screens are in Russian.** Mapping Maintenance, Grimmory re-linking, the BookOrbit reset choice, Add service and the audiobook discovery settings are now translated. Contributed by [@chuzhba1-art](https://github.com/chuzhba1-art) in #724.
 
 ### Fixed

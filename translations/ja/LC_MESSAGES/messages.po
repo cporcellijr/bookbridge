@@ -2634,6 +2634,22 @@ msgstr "このEPUBを検証して再紐付け"
 msgid "No EPUB candidates found. Try a shorter title or author."
 msgstr "EPUB候補が見つかりませんでした。短いタイトルまたは著者名で試してください。"
 
+#: templates/ebook_relink.html
+msgid "This book uses a local ebook file, so its progress does not reach your ebook server. Choose the copy on your server. BookBridge switches only if the text is the same, and keeps the alignment and progress."
+msgstr "この本はローカルの電子書籍ファイルを使用しているため、進捗が電子書籍サーバーに反映されません。サーバー上のコピーを選択してください。BookBridgeは本文が同じ場合にのみ切り替え、位置合わせと進捗は維持されます。"
+
+#: templates/ebook_relink.html
+msgid "Verify and switch to this copy"
+msgstr "検証してこのコピーに切り替える"
+
+#: templates/index.html templates/next/_book_detail.html
+msgid "This book uses a local ebook file, so its progress does not reach your ebook server."
+msgstr "この本はローカルの電子書籍ファイルを使用しているため、進捗が電子書籍サーバーに反映されません。"
+
+#: templates/index.html templates/next/_book_detail.html
+msgid "Use a server copy"
+msgstr "サーバー上のコピーを使用"
+
 #: templates/grimmory_relink.html:32
 msgid "Back to Mapping Maintenance"
 msgstr "紐付けメンテナンスへ戻る"

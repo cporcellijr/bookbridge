@@ -7,7 +7,7 @@ import pytest
 
 from src.db.database_service import DatabaseService
 from src.db.models import Book, BookAlignment, KosyncDocument, State
-from src.services.grimmory_relink import repair_grimmory_mapping, relink_candidates
+from src.services.ebook_relink import relink_candidates, relink_mapping_ebook
 from src.utils.ebook_utils import EbookParser
 
 OLD = "05. Murtagh - Christopher Paolini (2023).epub"
@@ -62,7 +62,7 @@ def setup(tmp_path, request):
 def test_metadata_rename_preserves_alignment_progress_and_original_cache(setup):
     db, user, parser, client, old, remote = setup
     before = db.get_book("a1")
-    success, _ = repair_grimmory_mapping(db, parser, client, before, "4", NEW, actor_id=user.id)
+    success, _ = relink_mapping_ebook(db, parser, client, before, "Booklore", "4", NEW, actor_id=user.id)
     assert success
     after = db.get_book("a1")
     assert (after.ebook_source_id, after.ebook_filename, after.original_ebook_filename) == ("4", NEW, OLD)
@@ -94,7 +94,7 @@ def test_repair_refuses_incompatible_or_conflicting_selection(setup, change):
         db.update_book_fields("a1", ebook_filename="changed.epub")
     elif change == "unauthorized":
         user = db.create_user("stranger", "password")
-    success, reason = repair_grimmory_mapping(db, parser, client, snapshot, "4", NEW, actor_id=user.id)
+    success, reason = relink_mapping_ebook(db, parser, client, snapshot, "Booklore", "4", NEW, actor_id=user.id)
     assert not success and reason
     assert db.get_book("a1").ebook_source_id is None
     assert db.get_book("a1").status == "active"
@@ -181,7 +181,7 @@ def make_probe_epub(path, opf, change=None):
 
 
 def test_real_grimmory_opf_rewrite_is_position_compatible(tmp_path):
-    from src.services.grimmory_relink import _position_signature
+    from src.services.ebook_relink import _position_signature
     before, after = tmp_path / "before.epub", tmp_path / "after.epub"
     make_probe_epub(before, _PROBE_BEFORE)
     make_probe_epub(after, _PROBE_AFTER)
@@ -198,7 +198,7 @@ def test_real_grimmory_opf_rewrite_is_position_compatible(tmp_path):
     ('<itemref idref="c1"/>', '<itemref idref="nav"/><itemref idref="c1"/>'),
 ])
 def test_real_grimmory_rewrite_still_rejects_package_structure_changes(tmp_path, old, new):
-    from src.services.grimmory_relink import _position_signature
+    from src.services.ebook_relink import _position_signature
     before, after = tmp_path / "before.epub", tmp_path / "after.epub"
     make_probe_epub(before, _PROBE_BEFORE)
     make_probe_epub(after, _PROBE_AFTER.replace(old, new))
@@ -207,8 +207,125 @@ def test_real_grimmory_rewrite_still_rejects_package_structure_changes(tmp_path,
 
 @pytest.mark.parametrize("member", ["OEBPS/c1.xhtml", "OEBPS/toc.ncx", "OEBPS/nav.xhtml", "OEBPS/cover.png"])
 def test_real_grimmory_rewrite_still_rejects_other_member_changes(tmp_path, member):
-    from src.services.grimmory_relink import _position_signature
+    from src.services.ebook_relink import _position_signature
     before, after = tmp_path / "before.epub", tmp_path / "after.epub"
     make_probe_epub(before, _PROBE_BEFORE)
     make_probe_epub(after, _PROBE_AFTER, change=member)
     assert _position_signature(before) != _position_signature(after)
+
+
+def make_local(db):
+    db.update_book_fields("a1", ebook_source="Local File")
+    return db.get_book("a1")
+
+
+def server_client(remote, source, filename=NEW):
+    client = MagicMock()
+    entry = {"id": 44, "format": "epub", "role": "primary", "filename": filename}
+    client.get_book_detail.return_value = {"id": 4, "files": [entry]}
+    client._make_request.return_value.status_code = 200
+    client._parse_json_response.return_value = {"id": 4, "primaryFile": {"id": 44, "fileName": filename}}
+    client.get_exact_ebook.return_value = {"id": 4, "fileName": filename}
+    client.download_ebook_to_path.side_effect = lambda sid, name, target, **kw: bool(shutil.copyfile(remote, target))
+    return client
+
+
+def assert_untouched(db, before):
+    after = db.get_book("a1")
+    fields = ("ebook_source", "ebook_source_id", "ebook_filename", "original_ebook_filename", "kosync_doc_id", "status")
+    assert [getattr(after, f) for f in fields] == [getattr(before, f) for f in fields]
+    assert db.has_alignment("a1")
+    assert db.get_state("a1", "kosync", user_id=after.user_id).percentage == 0.42
+
+
+@pytest.mark.parametrize("source", ["Booklore", "BookOrbit", "Kavita"])
+def test_local_file_book_switches_to_a_server_copy(setup, source):
+    db, user, parser, _, old, remote = setup
+    if source == "Kavita":
+        shutil.copyfile(old, remote)
+    before = make_local(db)
+    client = server_client(remote, source)
+    success, reason = relink_mapping_ebook(db, parser, client, before, source, "4", NEW, actor_id=user.id)
+    assert success, reason
+    after = db.get_book("a1")
+    assert (after.ebook_source, after.ebook_source_id, after.ebook_filename) == (source, "4", NEW)
+    assert after.original_ebook_filename == OLD
+    assert after.kosync_doc_id == before.kosync_doc_id
+    assert after.status == "active"
+    assert db.has_alignment("a1")
+    assert db.get_state("a1", "kosync", user_id=user.id).percentage == 0.42
+    if source == "BookOrbit":
+        client.get_book_detail.assert_called_once_with("4", force=True, fresh_only=True)
+
+
+@pytest.mark.parametrize("source", ["Booklore", "BookOrbit", "Kavita"])
+def test_local_file_switch_refuses_different_text(setup, source):
+    db, user, parser, _, old, remote = setup
+    make_epub(remote, body="Different text")
+    before = make_local(db)
+    success, reason = relink_mapping_ebook(
+        db, parser, server_client(remote, source), before, source, "4", NEW, actor_id=user.id)
+    assert not success and "differs" in reason
+    assert_untouched(db, before)
+
+
+def test_bookorbit_entry_with_two_epubs_is_refused(setup):
+    db, user, parser, _, old, remote = setup
+    before = make_local(db)
+    client = server_client(remote, "BookOrbit")
+    client.get_book_detail.return_value["files"].append(
+        {"id": 45, "format": "epub", "role": "alternative", "filename": "another.epub"})
+    success, reason = relink_mapping_ebook(db, parser, client, before, "BookOrbit", "4", NEW, actor_id=user.id)
+    assert not success and "unambiguous" in reason
+    assert_untouched(db, before)
+
+
+def test_kavita_copy_with_same_text_but_different_file_is_refused(setup):
+    db, user, parser, _, old, remote = setup
+    before = make_local(db)
+    success, reason = relink_mapping_ebook(
+        db, parser, server_client(remote, "Kavita"), before, "Kavita", "4", NEW, actor_id=user.id)
+    assert not success and "not the same file" in reason
+    assert_untouched(db, before)
+
+
+def test_bookorbit_id_owned_under_any_spelling_is_refused(setup):
+    db, user, parser, _, old, remote = setup
+    before = make_local(db)
+    db.save_book(Book(abs_id="other", ebook_source_id="4", ebook_filename="other.epub", user_id=user.id))
+    with db.get_session() as session:
+        session.query(Book).filter(Book.abs_id == "other").update({"ebook_source": "bookorbit"})
+    assert db.get_book("other").ebook_source == "bookorbit"
+    success, reason = relink_mapping_ebook(
+        db, parser, server_client(remote, "BookOrbit"), before, "BookOrbit", "4", NEW, actor_id=user.id)
+    assert not success and "owns" in reason
+    assert_untouched(db, before)
+
+
+def test_storyteller_artifact_cannot_follow_a_server_copy(setup):
+    db, user, parser, _, old, remote = setup
+    db.update_book_fields("a1", ebook_source="Local File", ebook_filename="storyteller_abc.epub")
+    before = db.get_book("a1")
+    client = server_client(remote, "BookOrbit")
+    success, reason = relink_mapping_ebook(db, parser, client, before, "BookOrbit", "4", NEW, actor_id=user.id)
+    assert not success and reason
+    client.download_ebook_to_path.assert_not_called()
+    assert_untouched(db, before)
+
+
+def test_unresolved_grimmory_mapping_cannot_move_to_bookorbit(setup):
+    db, user, parser, _, old, remote = setup
+    before = db.get_book("a1")
+    client = server_client(remote, "BookOrbit")
+    success, reason = relink_mapping_ebook(db, parser, client, before, "BookOrbit", "4", NEW, actor_id=user.id)
+    assert not success and reason
+    client.download_ebook_to_path.assert_not_called()
+    assert_untouched(db, before)
+
+
+@pytest.mark.parametrize("source", ["BookOrbit", "Kavita"])
+def test_search_uses_the_ebook_search_and_tags_the_source(source):
+    client = MagicMock()
+    client.search_ebooks.return_value = [{"id": 4, "fileName": NEW, "title": "Murtagh"}]
+    assert [(row["source"], row["id"]) for row in relink_candidates(client, "Murtagh", source)] == [(source, "4")]
+    client.search_books.assert_not_called()

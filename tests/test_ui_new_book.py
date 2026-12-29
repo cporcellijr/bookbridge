@@ -87,6 +87,13 @@ class TestBookPage(unittest.TestCase):
             assert 'class="reset-menu"' not in text and 'Show technical details' not in text
             self.client.get('/logout')
 
+    def test_local_file_book_offers_a_server_copy(self):
+        self.service.update_book_fields('book-1', ebook_source='Local File')
+        self._login('ui-reader')
+        with patch('src.web_server._build_dashboard_integrations', return_value={'bookorbit': True}):
+            text = self.client.get('/book/book-1').get_data(as_text=True)
+        assert 'href="/book/book-1/relink-ebook" target="_top">Use a server copy</a>' in text
+
     def test_classic_home_stays_classic_by_default(self):
         self.app.jinja_loader.loaders.pop(0)
         self.app.jinja_env.cache.clear()
