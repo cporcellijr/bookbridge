@@ -870,6 +870,9 @@ class AudioTranscriber:
 
                     # Original logic: Wipe and Start Fresh
                     book_cache_dir.mkdir(parents=True, exist_ok=True)
+                    if source_fingerprints and not progress_file.exists():
+                        # Parts prepared by a run that stops before its first chunk must say whose they are.
+                        progress_file.write_text(json.dumps({'source_fingerprints': source_fingerprints}))
                     downloaded_files = []
 
                     logger.info(f"📥 Phase 1: {'Queuing' if raw_audio else 'Downloading'} {len(audio_urls)} audio file(s)...")

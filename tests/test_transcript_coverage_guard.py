@@ -238,6 +238,39 @@ class TestProcessAudioGuards(TranscriptCoverageTestCase):
                 self.assertEqual(transcript(10, "transcribed again"), "old release")
                 self.assertEqual(transcript(12, "new release"), "new release")
 
+    def test_727_audio_prepared_before_the_swap_is_not_transcribed(self):
+        """The run stopped after preparing the audio, before it saved any transcript."""
+        track, heard = self.tmp / "track_000.mp3", []
+
+        def to_wav(source):
+            wav = source.with_suffix(".wav")
+            wav.write_bytes(source.read_bytes())
+            source.unlink()
+            return wav
+
+        def transcribe(path, *_args, **_kwargs):
+            heard.append(Path(path).read_bytes())
+            if len(heard) < 3:
+                raise SystemExit
+            return [{"start": 0.0, "end": 100.0, "text": "new release"}]
+
+        with patch.object(self.transcriber, "get_audio_duration", return_value=100.0), \
+                patch.object(self.transcriber, "normalize_audio_to_wav", side_effect=to_wav) as prepare, \
+                patch("src.utils.transcriber.get_transcription_provider") as provider_factory:
+            provider_factory.return_value = self._provider()
+            provider_factory.return_value.uses_vad_filter = False
+            provider_factory.return_value.transcribe.side_effect = transcribe
+            for audio in (b"old", b"old", b"longer"):
+                track.write_bytes(audio)
+                try:
+                    self.transcriber.process_audio(
+                        "swapped", [{"local_path": str(track), "ext": "mp3"}], expected_duration=100.0)
+                except SystemExit:
+                    pass
+
+        self.assertEqual(heard, [b"old", b"old", b"longer"])
+        self.assertEqual(prepare.call_count, 2, "the same audio is prepared once")
+
     def test_vad_cache_uses_processed_audio_duration_when_music_follows_speech(self):
         abs_id = 'vad-trailing-music'
         progress_file = self._write_completed_cache(abs_id, 60)
