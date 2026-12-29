@@ -46,19 +46,19 @@ audio files in the same order, then keeps your position in both. Each reader lin
 removes the link without touching the book or its alignment. On Discover, **Link to existing book** does the
 same for a suggested audiobook.
 
-**History** lists the places this book has been: when, which app moved it there, and how far in. Press **Restore**
+**History**, in the New interface, lists the places this book has been: when, which app moved it there, and how far in. Press **Restore**
 to move all your linked reading and listening apps back to one of them.
 
 - Stop playback and close the book on your devices first. An app that is still playing, or a reader where you turn a
   page before it has picked up the restored position, counts as reading and moves the book again.
 - In KOReader, open the book and accept the jump, or use **Pull progress from other devices** if automatic progress
   sync is off.
-- BookBridge names any app it could not move. That app is moved back the next time the book syncs from another one.
+- BookBridge names any app with this book that it could not move. That app is moved back the next time the book syncs from another one.
 - Trackers such as Hardcover and Goodreads keep what they have until you read on.
 - **Clear position**, **Mark Complete** and a restore are in the list too, so you can undo them the same way.
 
-The newest 200 entries per book are kept, separately for each reader. History starts when you update to the version
-that added it, and is deleted with the mapping.
+The newest 200 entries per book are kept, separately for each reader. History starts when you update to
+7.19.0, and is deleted with the mapping.
 
 With **Story so far** on (**Settings → AI**), the book page also shows a recap of what you have read and a
 character list, up to your own furthest position. Each book page has its own **Story so far** switch; **Turn Story
@@ -75,6 +75,8 @@ pick are sent to the AI. See [Configuration](../configuration.md#ai-llm-provider
 | **Remap alignment** | Rebuilds the audiobook-to-ebook map and keeps your position. Admins can compare and restore maps under **Settings → Alignment → Alignment Health**. |
 | **Create read-along EPUB** | Builds an EPUB with highlighted narration for BookOrbit. See [Read-along EPUBs](../user-guide.md#read-along-epubs-for-bookorbit). |
 | **Delete Mapping** | Stops syncing the book. Your files stay where they are. |
+
+A book matched to a **Local File** does not sync its ebook progress to Grimmory, BookOrbit or Kavita. If the same book is on one of them, open **Formats and files** on the book's page, or the reset menu on the book card in Classic, and choose **Use a server copy**. BookBridge checks that the text is the same before it switches, and keeps your alignment and progress. Kavita needs the exact same file.
 
 For a legacy Grimmory ebook whose saved source ID is missing after a rename, use **Re-link Ebook** when offered on the book page. Pick the remote edition and BookBridge verifies compatibility with the original EPUB before repairing the link. Your alignment and progress stay with the existing mapping.
 

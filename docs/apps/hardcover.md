@@ -39,7 +39,12 @@ Then **Save integrations**.
 
 **Correcting a wrong link.** Link the book to the right one, and BookBridge moves your shelf entry there: status, read dates, rating, notes and review. It then checks that everything arrived and removes the wrong book from your Hardcover shelf. This takes up to ten seconds. If the right book is already on your shelf, it keeps its own status, rating, notes and review, and gains the reads it lacks. The next sync sends your reading position. If anything could not be moved, both the wrong book and the link stay as they were and the window tells you; link again to finish. The wrong book also stays if another of your BookBridge books is linked to it.
 
+**Keeping a book off Hardcover.** Tick **Keep this book off Hardcover** in the link window. BookBridge stops sending your progress, highlights and lists for that book. What is already on Hardcover stays, and other readers keep their own choice.
+
 ??? info "Other options"
+    - **Add linked books to Want to Read** (My Integrations, with the default on the Settings card): turn it off and a
+      linked book is added once you are more than 2% in, as
+      Currently Reading. The setting is on by default.
     - BookBridge uses the edition on your current Hardcover read or shelf to calculate pages or listening time. If Hardcover has no edition selected, BookBridge uses the edition linked on the book's page in BookBridge.
     - **Grimmory shelves to Hardcover lists** (My Integrations, with defaults on the Settings card) adds each matched
       Grimmory book to a Hardcover list named after its shelf.

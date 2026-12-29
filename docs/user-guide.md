@@ -307,13 +307,13 @@ No other service can supply audio.
 
 | Service | Notes |
 | :--- | :--- |
-| **Audiobookshelf** | Ebook files attached to an Audiobookshelf item. |
+| **Audiobookshelf** | EPUBs attached to an Audiobookshelf item. |
 | **Grimmory** | Full catalog search and download. |
 | **BookOrbit** | Full catalog search and download. |
 | **Kavita** | EPUB search and download, plus bidirectional progress through Kavita's native KOReader endpoint. |
 | **CWA (Calibre-Web Automated)** | Ebook search and download; optional progress through CWA's Kobo sync protocol. |
 | **BookFusion** | Linked BookFusion books, plus optional upload of a local EPUB into your bookshelf. |
-| **Local file** | Any EPUB inside `BOOKS_DIR` or a folder listed in `EXTRA_EBOOK_DIRS`. |
+| **Local file** | Any EPUB inside `BOOKS_DIR` or a folder listed in `EXTRA_EBOOK_DIRS`. Its ebook progress does not reach an ebook server until you switch the book to [a server copy](using/library.md#the-book-drawer). |
 
 **Storyteller** is not in this list. A Storyteller title is chosen separately, alongside
 the standard ebook, and adds read-along support.

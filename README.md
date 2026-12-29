@@ -97,9 +97,9 @@ Each reader signs in with their own service accounts and their own progress, and
 - Cards, Face-out shelves, Spine shelves or List; cover size, shelf finish and what each card shows are yours to choose.
 - Day and Night themes, a phone layout with bottom navigation, and the Classic interface for anyone who prefers it.
 - Filter by author, series or format; sort by progress, status, last sync, date added, rating and more; group a series into one card.
-- Book drawer showing where you are in every app, recent syncs and a "Show position" excerpt of the text.
+- Book drawer showing where you are in every app, a "Show position" excerpt of the text, and a history of earlier positions you can go back to.
 - Listening and reading stats, with daily totals, a heatmap and a yearly recap, even without Audiobookshelf.
-- English or Russian in both the Classic and New interfaces, chosen by each reader.
+- English, Russian or Japanese in both the Classic and New interfaces, chosen by each reader.
 
 #### Matching and automation
 
