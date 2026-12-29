@@ -10,6 +10,7 @@ import math
 import time
 from typing import Optional
 
+from src.services import observation_trail
 from src.sync_clients.sync_client_interface import LocatorResult, ServiceState, UpdateProgressRequest
 from src.utils.fixed_page_progress import coerce_page, is_cbz_book
 from src.utils.logging_utils import sanitize_log_data
@@ -22,8 +23,12 @@ _AUDIO_STATES = frozenset({"abs", "bookloreaudio", "bookorbitaudio"})
 _TRACKER_STATES = frozenset({"storygraph", "hardcover", "goodreads", "fable"})
 # Sync bookkeeping kept beside a State's locator; it describes that sync, not the place.
 _BOOKKEEPING_KEYS = ("synced_pct", "kosync_approved_rewind_at", "kindle_sent")
-# How far Audiobookshelf may read back from the time it was sent.
+# How far Audiobookshelf may read back from the time, or the share of the ebook, it was sent.
 _ABS_READ_BACK_SECONDS = 5.0
+_ABS_READ_BACK_PCT = 0.001
+# Apps known to be at the restored place once they took it: both sides of Audiobookshelf are
+# read back, and the KoSync server is the bridge's own.
+_CONFIRMED = frozenset({"ABS", "ABSEbook", "KoSync"})
 
 
 class RestoreError(Exception):
@@ -40,7 +45,7 @@ def _finite(value) -> Optional[float]:
     return float(value)
 
 
-def _position(client_name: str, current: dict) -> dict:
+def position_of(client_name: str, current: dict) -> dict:
     """An app's place as plain data: its percentage, audio time and own locator."""
     position = json.loads(extract_locator_json(current) or "{}")
     for key in _BOOKKEEPING_KEYS:
@@ -51,26 +56,32 @@ def _position(client_name: str, current: dict) -> dict:
     return position
 
 
-def _baseline(prev_states: dict, leader: str) -> Optional[dict]:
+def _baseline(prev_states: dict, leader: str, here: Optional[float] = None) -> Optional[dict]:
     """Where the book was before this sync, from the States saved by the one before it.
 
-    Another app's State is preferred: a KoSync PUT has already overwritten KoSync's own.
+    Another app's State is preferred: a KoSync PUT has already overwritten KoSync's own. One at
+    the start of the book counts only when no app was any further. ``here`` is where the leader is
+    now: its own State saying the same is that report, not a place before it.
     """
-    candidates = [
+    others = [
         state for name, state in prev_states.items()
-        if name != leader and name not in _TRACKER_STATES and _finite(state.percentage)
+        if name != leader and name not in _TRACKER_STATES and _finite(state.percentage) is not None
     ]
+    own = prev_states.get(leader)
+    own_pct = _finite(get_kosync_synced_pct(own) if leader == "kosync" else getattr(own, "percentage", None))
+    if own_pct is not None and here is not None and abs(own_pct - here) < 1e-4:
+        own_pct = None
+    candidates = [state for state in others if state.percentage] or (others if not own_pct else [])
     if candidates:
         state = max(candidates, key=lambda s: (s.last_updated or 0, s.client_name in _AUDIO_STATES))
         current = {**json.loads(state.locator_json or "{}"), "pct": state.percentage, "ts": state.timestamp,
                    "xpath": state.xpath, "cfi": state.cfi}
+    elif own_pct is None:
+        return None
     else:
-        state = prev_states.get(leader)
-        pct = _finite(get_kosync_synced_pct(state) if leader == "kosync" else getattr(state, "percentage", None))
-        if not pct:
-            return None
-        current = {"pct": pct, "ts": state.timestamp}
-    position = _position(state.client_name, current)
+        state = own
+        current = {"pct": own_pct, "ts": state.timestamp}
+    position = position_of(state.client_name, current)
     return {
         "leader_client": state.client_name, "percentage": position["pct"], "audio_ts": position.get("ts"),
         "positions": {state.client_name: position}, "recorded_at": state.last_updated,
@@ -84,16 +95,16 @@ def record_sync(database_service, book, leader: str, leader_state, applied: dict
     ``applied`` holds the results of followers that really took the position, by client name.
     ``audio_ts`` is the leader's place on the audio timeline when the cycle knew it.
     """
-    positions = {leader.lower(): _position(leader, leader_state.current)}
+    positions = {leader.lower(): position_of(leader, leader_state.current)}
     for name, result in applied.items():
-        positions[name.lower()] = _position(name, result.updated_state or {"pct": result.location})
+        positions[name.lower()] = position_of(name, result.updated_state or {"pct": result.location})
     if _finite(audio_ts) is None:
         audio_ts = next((positions[name]["ts"] for name in sorted(_AUDIO_STATES & positions.keys())
                          if positions[name].get("ts") is not None), None)
     database_service.record_position(
         book.abs_id, kind="sync", leader_client=leader.lower(), percentage=leader_state.current.get("pct"),
         audio_ts=_finite(audio_ts), positions=positions, duration=_finite(getattr(book, "duration", None)),
-        baseline=_baseline(prev_states, leader.lower()), recorded_at=now,
+        baseline=_baseline(prev_states, leader.lower(), _finite(leader_state.current.get("pct"))), recorded_at=now,
     )
 
 
@@ -184,8 +195,12 @@ def _audio_target(client_name: str, client, entry, positions: dict) -> Optional[
     return max(own - (offset or 0.0), 0.0)
 
 
-def _abs_took_it(client, book, state: dict) -> bool:
+def _abs_took_it(name: str, client, book, state: dict) -> bool:
     """Read Audiobookshelf back: a player still running can have put its own position over ours."""
+    if name == "ABSEbook":
+        progress = client.abs_client.get_progress(client._resolve_target_id(book), strict=True) or {}
+        actual, sent = _finite(progress.get("ebookProgress")), _finite(state.get("pct"))
+        return actual is not None and sent is not None and abs(actual - sent) <= _ABS_READ_BACK_PCT
     progress = client.abs_client.get_progress(client._audio_item_id(book), strict=True) or {}
     if progress.get("isFinished") and (_finite(state.get("pct")) or 0) >= 0.99:
         return True
@@ -193,8 +208,15 @@ def _abs_took_it(client, book, state: dict) -> bool:
     return actual is not None and sent is not None and abs(actual - sent) <= _ABS_READ_BACK_SECONDS
 
 
-def restore(manager, abs_id: str, entry_id: int, user_id: Optional[int], clients: dict) -> dict:
+def restore(manager, abs_id: str, entry_id: int, user_id: Optional[int], clients: dict,
+            shown_at: Optional[float] = None) -> dict:
     """Move every linked app back to a history entry.
+
+    ``shown_at`` is the entry's time on the page the reader chose it from: a sync since may have
+    moved the entry on, and then it is no longer the place they chose.
+
+    The new entry is written before any app moves. Each app's old place in it keeps that app from
+    leading from there, whatever happens on the way.
 
     Returns {"percentage", "audio_ts", "moved": [client], "failed": [client]}; raises
     RestoreError when there is nothing to restore, or no app could be moved.
@@ -205,19 +227,20 @@ def restore(manager, abs_id: str, entry_id: int, user_id: Optional[int], clients
     db = manager.database_service
     book = db.get_book(abs_id)
     entry = db.get_position_history_entry(entry_id, abs_id, user_id) if book else None
-    if entry is None:
+    if entry is None or (shown_at is not None and abs(entry.recorded_at - shown_at) > 0.001):
         raise RestoreError("not_found")
     positions = json.loads(entry.positions_json or "{}")
     title = sanitize_log_data(book.abs_title or abs_id)
 
     targets = {
         name: client for name, client in manager._reset_applicable_clients(book, clients).items()
-        if client.can_be_leader() and not (name == "ABS" and book.sync_mode == "ebook_only")
+        if name.lower() not in _TRACKER_STATES and not (name == "ABS" and book.sync_mode == "ebook_only")
     }
     if not targets:
         raise RestoreError("nothing_moved")
     previous = {state.client_name: state for state in db.get_states_for_book(abs_id, user_id=user_id)}
     unreadable: set[str] = set()
+    started = time.time()
     before = manager._fetch_states_parallel(book, previous, title, None, targets, failed_reads=unreadable)
     try:
         manager._mark_bookorbit_readalong_mirror(book, before, abs_id, title)
@@ -230,6 +253,21 @@ def restore(manager, abs_id: str, entry_id: int, user_id: Optional[int], clients
         hydrated = manager._hydrate_cfi_locator(
             locator, manager._get_locator_target_epub(book, None), abs_id, title, "history",
             entry.percentage, "{:.1%}".format)
+
+    left = {}
+    for name in targets:
+        state = before.get(name)
+        if state:
+            if not state.current.get("_readalong_mirror"):
+                left[name.lower()] = position_of(name, state.current)
+        elif name in unreadable or name == manager._get_primary_audio_client_name(book):
+            left[name.lower()] = {}
+    latest = db.get_latest_position_kind(abs_id, user_id)
+    pending = db.record_position(
+        abs_id, kind="restore", leader_client=entry.leader_client, percentage=entry.percentage,
+        audio_ts=entry.audio_ts, positions=positions, user_id=user_id, pending=True,
+        hold={"clients": left, "reports": db.get_kosync_device_reports_for_book(abs_id, user_id)},
+    )
 
     logger.info("↩️ Restoring '%s' to %.1f%%", title, entry.percentage * 100)
     moved, failed, saved = [], [], {}
@@ -244,15 +282,17 @@ def restore(manager, abs_id: str, entry_id: int, user_id: Optional[int], clients
                 result = client.update_progress(book, UpdateProgressRequest(
                     hydrated if hydrated and name in sync_manager._CFI_DEPENDENT_CLIENTS else locator, text,
                     previous_location=state.previous_pct if state else None,
-                    # Without its read, KoSync takes the write even when a device reported since.
-                    current_state=state if state and name != "KoSync" and not state.follower_only else None,
+                    current_state=state if state and not state.follower_only else None,
+                    # A page turned on a KOReader meanwhile is newer than the reader's choice here.
+                    kosync_read_started_at=started if name == "KoSync" else None,
+                    keep_newer_report=name == "KoSync",
                     target_audio_ts=_audio_target(name, client, entry, positions) if audio_only else None,
                     allow_rewind=True,
                 ))
                 manager._record_bridge_write(name, abs_id, result)
                 if manager._sync_result_was_applied(result):
                     taken = result.updated_state or {"pct": result.location}
-                    if name == "ABS" and not _abs_took_it(client, book, taken):
+                    if name in ("ABS", "ABSEbook") and not _abs_took_it(name, client, book, taken):
                         logger.warning("⚠️ Restore of '%s': Audiobookshelf is not at the restored position", title)
                         taken = None
         except Exception as exc:
@@ -261,30 +301,33 @@ def restore(manager, abs_id: str, entry_id: int, user_id: Optional[int], clients
         if taken is not None:
             moved.append(name)
             saved[name] = taken
-        elif state or name in unreadable:  # an app that has never had this book has nothing to undo
+        elif name.lower() in left:  # an app that has never had this book has nothing to undo
             failed.append(name)
     if not moved:
+        db.cancel_restore(pending)
         raise RestoreError("nothing_moved")
 
-    now = time.time()
-    for name, current in saved.items():
-        db.save_state(State(
-            abs_id=abs_id, client_name=name.lower(), last_updated=now, percentage=current.get("pct"),
-            timestamp=current.get("ts"), xpath=current.get("xpath"), cfi=current.get("cfi"), user_id=user_id,
-            **state_metadata_kwargs(current),
-        ))
-
-    waiting = {}
-    for name in failed:
-        state, saved_state = before.get(name), previous.get(name.lower())
-        current = state.current if state else {"pct": saved_state.percentage, "ts": saved_state.timestamp}
-        waiting[name.lower()] = _position(name, current)
-    latest = db.get_latest_position_kind(abs_id, user_id)
-    db.record_position(
-        abs_id, kind="restore", leader_client=entry.leader_client, percentage=entry.percentage,
-        audio_ts=entry.audio_ts, positions=positions, recorded_at=now, user_id=user_id,
-        hold={"clients": waiting, "reports": db.get_kosync_device_reports_for_book(abs_id, user_id)},
-    )
+    # An app that only said it took the position is let go once a sync sees it somewhere else.
+    waiting = {name.lower(): left[name.lower()] for name in failed}
+    waiting.update({
+        name.lower(): left[name.lower()] for name, current in saved.items()
+        if name not in _CONFIRMED and left.get(name.lower()) and not still_at(left[name.lower()], current)
+    })
+    try:
+        now = time.time()
+        for name, current in saved.items():
+            db.save_state(State(
+                abs_id=abs_id, client_name=name.lower(), last_updated=now, percentage=current.get("pct"),
+                timestamp=current.get("ts"), xpath=current.get("xpath"), cfi=current.get("cfi"), user_id=user_id,
+                **state_metadata_kwargs(current),
+            ))
+        db.finish_restore(pending, waiting)
+    except Exception as exc:
+        logger.error("❌ Restore of '%s': the apps moved, but saving that failed; until they are seen at the "
+                     "restored position none of them is followed: %s", title, exc, exc_info=True)
+    # What the apps did before the reader chose a place proves no rewind from here.
+    for name in targets:
+        observation_trail.clear(name, abs_id, user_id)
     # A retry of an older failed write would put the position it was carrying back.
     manager._write_retry_state().pop((sync_manager.get_current_user_id(), abs_id), None)
     finished = entry.percentage >= manager._completion_threshold()

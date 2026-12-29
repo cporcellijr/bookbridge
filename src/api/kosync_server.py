@@ -2807,7 +2807,9 @@ def kosync_put_progress():
                     )
                     return jsonify({"document": doc_hash, "timestamp": int(datetime_to_epoch(now))}), 200
             progress_timestamp = kosync_doc.timestamp = resent_at or utcnow()
-        if is_internal and read_started_at is not None and put_book and not furthest_wins:
+        if is_internal and read_started_at is not None and put_book and (
+            not furthest_wins or data.get("_bridge_keep_newer") is True
+        ):
             rows = _database_service.get_user_kosync_progress_for_book(
                 put_book.abs_id, user_id=request_user_id,
             )

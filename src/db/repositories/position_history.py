@@ -38,18 +38,21 @@ class PositionHistoryMixin:
                         audio_ts: Optional[float] = None, positions: Optional[dict] = None,
                         duration: Optional[float] = None, baseline: Optional[dict] = None,
                         hold: Optional[dict] = None, recorded_at: Optional[float] = None,
-                        user_id: Optional[int] = None) -> None:
+                        user_id: Optional[int] = None, pending: bool = False) -> Optional[int]:
         """Add where the book is now to its history, or merge it into the newest entry.
 
         ``baseline`` (leader_client, percentage, audio_ts, positions, recorded_at) is where
-        the book was before; it is added first when the book has no history yet.
+        the book was before; it is added first when the book has no history yet. ``pending``
+        is a restore about to move the apps: an earlier restore's hold stays until
+        ``finish_restore``. Returns the id of a newly added entry.
         """
         uid = self._resolve_uid(user_id)
         if uid is None or percentage is None:
-            return
+            return None
         now = time.time() if recorded_at is None else float(recorded_at)
         with self.get_session() as session:
             latest = self._position_history_query(session, uid, abs_id).first()
+            before = None
             if latest is None and baseline:
                 at = min(float(baseline.get("recorded_at") or now), now - 1)
                 before = PositionHistory(
@@ -63,35 +66,54 @@ class PositionHistoryMixin:
                 if _movement(before, percentage, audio_ts, duration) != 0.0:
                     session.add(before)
                     session.flush()
-                    latest = before
             if kind == "sync" and latest is not None:
                 moved = _movement(latest, percentage, audio_ts, duration)
                 if moved == 0.0:
-                    return
+                    return None
                 if (latest.kind == "sync" and latest.leader_client == leader_client
                         and 0 < moved <= _JUMP_FRACTION and now - latest.started_at <= _MERGE_SECONDS):
                     latest.recorded_at = now
                     latest.percentage = float(percentage)
                     latest.audio_ts = audio_ts
                     latest.positions_json = json.dumps(positions or {})
-                    return
-            if kind != "sync":
+                    return None
+            if kind != "sync" and not pending:
                 # The reader chose this place, so what an earlier restore was waiting for is void.
                 session.query(PositionHistory).filter(
                     PositionHistory.user_id == uid, PositionHistory.abs_id == abs_id,
                     PositionHistory.hold_json.isnot(None),
                 ).update({PositionHistory.hold_json: None}, synchronize_session=False)
-            session.add(PositionHistory(
+            entry = PositionHistory(
                 user_id=uid, abs_id=abs_id, kind=kind, leader_client=leader_client,
                 started_at=now, recorded_at=now, percentage=float(percentage), audio_ts=audio_ts,
                 positions_json=json.dumps(positions or {}), hold_json=json.dumps(hold) if hold else None,
-            ))
+            )
+            session.add(entry)
             session.flush()
-            stale = [row.id for row in self._position_history_query(session, uid, abs_id).with_entities(
-                PositionHistory.id).offset(POSITION_HISTORY_LIMIT)]
+            stale = [row.id for row in self._position_history_query(session, uid, abs_id).filter(
+                PositionHistory.hold_json.is_(None),  # an app may still be waiting for that one
+            ).with_entities(PositionHistory.id).offset(POSITION_HISTORY_LIMIT)]
             if stale:
                 session.query(PositionHistory).filter(PositionHistory.id.in_(stale)).delete(
                     synchronize_session=False)
+            return entry.id
+
+    def finish_restore(self, entry_id: int, clients: dict) -> None:
+        """Wait only for ``clients`` from here on, not for what an earlier restore left behind."""
+        with self.get_session() as session:
+            entry = session.get(PositionHistory, entry_id)
+            if entry is None:
+                return
+            session.query(PositionHistory).filter(
+                PositionHistory.user_id == entry.user_id, PositionHistory.abs_id == entry.abs_id,
+                PositionHistory.id != entry_id, PositionHistory.hold_json.isnot(None),
+            ).update({PositionHistory.hold_json: None}, synchronize_session=False)
+            entry.hold_json = json.dumps({**json.loads(entry.hold_json), "clients": clients})
+
+    def cancel_restore(self, entry_id: int) -> None:
+        """Forget a restore that moved nothing."""
+        with self.get_session() as session:
+            session.query(PositionHistory).filter(PositionHistory.id == entry_id).delete(synchronize_session=False)
 
     def get_position_history(self, abs_id: str, user_id: int = None) -> List[PositionHistory]:
         """One reader's history of a book, newest first."""
@@ -119,16 +141,23 @@ class PositionHistoryMixin:
             return row[0] if row else None
 
     def get_restore_holds(self, user_id: int = None) -> dict:
-        """{abs_id: {State client name: position}} of the apps a restore could not move."""
+        """{abs_id: {State client name: position}} of the apps the last restore could not move.
+
+        An empty position is an app that could not even be read then."""
         uid = self._resolve_uid(user_id)
         with self.get_session() as session:
             rows = session.query(PositionHistory.abs_id, PositionHistory.hold_json).filter(
-                PositionHistory.user_id == uid, PositionHistory.hold_json.isnot(None)).all()
+                PositionHistory.user_id == uid, PositionHistory.hold_json.isnot(None),
+            ).order_by(PositionHistory.recorded_at, PositionHistory.id).all()
         holds = {abs_id: json.loads(raw).get("clients") or {} for abs_id, raw in rows}
         return {abs_id: clients for abs_id, clients in holds.items() if clients}
 
     def release_restore_hold(self, abs_id: str, client_name: str, user_id: int = None) -> None:
         """Stop waiting for one app: it moved, or it took the position after all."""
+        self.set_restore_hold(abs_id, client_name, None, user_id)
+
+    def set_restore_hold(self, abs_id: str, client_name: str, position: Optional[dict], user_id: int = None) -> None:
+        """Note where an app the restore could not read turned out to be; None stops waiting for it."""
         uid = self._resolve_uid(user_id)
         with self.get_session() as session:
             row = self._position_history_query(session, uid, abs_id).filter(
@@ -136,8 +165,13 @@ class PositionHistoryMixin:
             if row is None:
                 return
             hold = json.loads(row.hold_json)
-            if (hold.get("clients") or {}).pop(client_name, None) is not None:
-                row.hold_json = json.dumps(hold)
+            clients = hold.get("clients") or {}
+            if client_name not in clients:
+                return
+            clients.pop(client_name)
+            if position is not None:
+                clients[client_name] = position
+            row.hold_json = json.dumps(hold)
 
     def get_kosync_reports_before_restore(self, abs_id: str, user_id: int = None) -> dict:
         """{"hash|device_id": [progress, percentage]} as reported before the last restore."""

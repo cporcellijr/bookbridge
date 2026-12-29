@@ -18,11 +18,17 @@ been, with a Restore button that moves every linked app back to it.
 - A restore, Clear position and Mark Complete are entries themselves, so each can be undone.
 - Each reader sees and restores only their own history. The newest 200 entries per book are
   kept. Deleting the mapping (or the reader's claim on it) deletes them.
-- Audiobookshelf is read back after the write; "restored" is only reported when it moved.
+- Audiobookshelf (audio and ebook) is read back after the write; "restored" is only reported
+  when it moved. Any other app that took the position does not lead until a sync sees it there.
+- The restore is written down before any app is moved, so a failure halfway cannot leave an app
+  that pulls the others back.
+- A page turned on a KOReader while the restore runs wins; the restore reports KOReader as not moved.
+- An entry that a sync has moved on since the page was loaded is refused, not restored.
 - A KOReader device that only repeats the position it had reported before the restore is
   ignored. Any other position, or one the reader pushed deliberately, counts as reading.
 - An app that could not be moved does not lead a sync from its old position. It is moved back
-  by the next sync that has something to write, or leads again once the reader moves it.
+  by the next sync that has something to write, or leads again once the reader moves it. One that
+  could not even be read is judged from where it is first seen afterwards.
 
 Out of scope: history from before the update, restoring a single app, the Classic interface.
 An app that is playing during the restore can still move the book again. That shows up as a

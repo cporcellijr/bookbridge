@@ -86,6 +86,13 @@ class TestCorroboration(unittest.TestCase):
         for pct in pcts:
             observation_trail.record_observation("KoSync", "abs-1", pct, source=source, user_id=1)
 
+    def test_one_move_seen_by_the_cycle_and_the_poller_is_not_corroborated(self):
+        observation_trail.record_observation("ABS", "abs-1", 0.3100, source="cycle", peer_ts=1000)
+        observation_trail.record_observation("ABS", "abs-1", 0.3102, source="socket")
+        self.assertFalse(observation_trail.evaluate("ABS", "abs-1").corroborated)
+        observation_trail.record_observation("ABS", "abs-1", 0.3150, source="socket")
+        self.assertTrue(observation_trail.evaluate("ABS", "abs-1").corroborated)
+
     def test_a_single_backward_report_is_not_corroborated(self):
         """Kyomorie's case: one genuinely new report that never advances."""
         self._record(0.1030)
@@ -253,7 +260,7 @@ class TestShadowLogging(unittest.TestCase):
             observation_trail.record_observation("KoSync", "abs-1", pct, source="put")
         with self.assertLogs("src.sync_manager", level="INFO") as logs:
             self.manager._shadow_evaluate_rewind(
-                "abs-1", "Book", self._config(), "KoSync", "demoted", "is 900.0s behind",
+                "abs-1", "Book", self._config(pct=0.12), "KoSync", "demoted", "is 900.0s behind",
             )
         joined = "\n".join(logs.output)
         self.assertIn("Rewind shadow [demoted]", joined)
@@ -613,6 +620,15 @@ class TestRewindTrustGate(unittest.TestCase):
         self._corroborate()
         trusted, detail = self.manager._rewind_trust("abs-1", self._config(), "KoSync", set())
         self.assertTrue(trusted, detail)
+
+    def test_reports_that_end_somewhere_else_prove_nothing_about_this_place(self):
+        """Another jump that nothing recorded, or another device's position."""
+        self._corroborate()
+        for pct, trusted in ((0.05, False), (0.1195, True), (0.13, True), (0.30, False)):
+            config = self._config()
+            config["KoSync"].current["pct"] = pct
+            with self.subTest(pct=pct):
+                self.assertIs(self.manager._rewind_trust("abs-1", config, "KoSync", set())[0], trusted)
 
     def test_an_uncorroborated_rewind_is_not_trusted(self):
         observation_trail.record_observation("KoSync", "abs-1", 0.12, source="put")

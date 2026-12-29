@@ -5,13 +5,14 @@ import tempfile
 import unittest
 from html import unescape
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import tests.test_ui_new_foundation as foundation
 from src.db.database_service import DatabaseService
 from src.db.models import Book
 from src.db.repositories.position_history import POSITION_HISTORY_LIMIT
-from src.services.position_history import RestoreError
+from src.services.position_history import RestoreError, _abs_took_it
 
 HOUR = 3600.0
 
@@ -60,6 +61,17 @@ class TestPositionHistoryStorage(unittest.TestCase):
         self.at(1100, .95, baseline=before)
         self.assertEqual(self.places(), [.95, .90, .30])
 
+    def test_the_place_before_a_small_first_move_is_kept(self):
+        before = {'leader_client': 'abs', 'percentage': .30, 'audio_ts': None, 'positions': {}, 'recorded_at': 900}
+        self.at(1000, .31, baseline=before)
+        self.assertEqual(self.places(), [.31, .30])
+
+    def test_a_restore_an_app_is_still_waiting_for_is_never_dropped(self):
+        self.at(500, .41, kind='restore', hold={'clients': {'abs': {'pct': .62}}, 'reports': {}})
+        for i in range(POSITION_HISTORY_LIMIT + 5):
+            self.at(1000 + i * 700, i / 1000)
+        self.assertEqual(self.db.get_restore_holds(self.alice), {'book': {'abs': {'pct': .62}}})
+
     def test_only_the_newest_entries_are_kept(self):
         for i in range(POSITION_HISTORY_LIMIT + 5):
             self.at(1000 + i * 700, i / 1000)
@@ -84,6 +96,24 @@ class TestPositionHistoryStorage(unittest.TestCase):
         self.at(2000, .0, kind='clear')
         self.assertEqual(self.db.get_restore_holds(self.alice), {})
 
+    def test_a_restore_under_way_replaces_the_one_before_it_only_once_it_is_finished(self):
+        def hold(pct):
+            return {'clients': {'abs': {'pct': pct}, 'kosync': {'pct': pct}}, 'reports': {'x': ['p', pct]}}
+        self.at(1000, .41, kind='restore', hold=hold(.62))
+        for finish in (False, True):
+            entry = self.db.record_position('book', kind='restore', leader_client='abs', percentage=.30,
+                                            recorded_at=2000, user_id=self.alice, hold=hold(.41), pending=True)
+            self.assertEqual(self.db.get_restore_holds(self.alice)['book']['abs'], {'pct': .41})
+            if finish:
+                self.db.finish_restore(entry, {'abs': {'pct': .41}})
+                self.assertEqual(self.db.get_restore_holds(self.alice), {'book': {'abs': {'pct': .41}}})
+                self.assertEqual(self.db.get_kosync_reports_before_restore('book', self.alice), {'x': ['p', .41]})
+                self.db.release_restore_hold('book', 'abs', self.alice)
+                self.assertEqual(self.db.get_restore_holds(self.alice), {})
+            else:
+                self.db.cancel_restore(entry)
+                self.assertEqual(self.db.get_restore_holds(self.alice)['book']['abs'], {'pct': .62})
+
     def test_history_goes_with_the_book_the_reader_and_a_merge(self):
         for abs_id in ('book', 'other'):
             self.at(1000, .40, abs_id=abs_id)
@@ -96,6 +126,15 @@ class TestPositionHistoryStorage(unittest.TestCase):
         self.assertEqual(self.places('other', self.bob), [])
         self.db.delete_book('other')
         self.assertEqual(self.places('other'), [])
+
+
+class TestAudiobookshelfEbookReadBack(unittest.TestCase):
+    def test_an_ebook_that_did_not_move_is_not_reported_as_moved(self):
+        client = SimpleNamespace(_resolve_target_id=lambda book: 'epub-item', abs_client=Mock())
+        for progress, moved in (({'ebookProgress': .41}, True), ({'ebookProgress': .62}, False), ({}, False), (None, False)):
+            client.abs_client.get_progress.return_value = progress
+            with self.subTest(progress=progress):
+                self.assertIs(_abs_took_it('ABSEbook', client, None, {'pct': .41}), moved)
 
 
 class TestHistorySection(unittest.TestCase):
@@ -157,13 +196,15 @@ class TestHistorySection(unittest.TestCase):
             self.assertEqual((response.status_code, response.json['moved']), (200, ['ABS']))
             self.assertEqual(manager.restore_position.call_args.args, ('book-1', 7))
             self.assertEqual(manager.restore_position.call_args.kwargs['user_id'], self.reader.id)
+            self.client.post(url, json={'entry': 7, 'recorded_at': 1798470123.456789})
+            self.assertEqual(manager.restore_position.call_args.kwargs['shown_at'], 1798470123.456789)
             for code, status in (('not_found', 404), ('busy', 409), ('nothing_moved', 502)):
                 manager.restore_position.side_effect = RestoreError(code)
                 response = self.client.post(url, json={'entry': 7})
                 self.assertEqual(response.status_code, status)
                 self.assertTrue(response.json['error'])
             manager.restore_position.reset_mock()
-            for body in ({}, {'entry': 'x'}, {'entry': True}, []):
+            for body in ({}, {'entry': 'x'}, {'entry': True}, [], {'entry': 7, 'recorded_at': 'x'}):
                 self.assertEqual(self.client.post(url, json=body).status_code, 400)
             self.service.save_book(Book(abs_id='private', abs_title='Private'))
             self.assertEqual(self.client.post('/api/book/private/restore-position', json={'entry': 7}).status_code, 404)

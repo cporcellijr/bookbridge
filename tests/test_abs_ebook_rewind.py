@@ -12,7 +12,7 @@ import json
 import time
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -169,6 +169,86 @@ def test_listening_on_in_between_starts_the_proof_again(cycle):
     assert abs_api.ebook[0] == 0.7207, "reading on after the listening does"
 
 
+def test_the_proof_of_one_rewind_does_not_prove_the_next(cycle):
+    """Back at the old listening place, one stale report must not repeat the approved rewind."""
+    manager, abs_api = cycle
+    for pct in (0.7156, 0.7197):
+        abs_api.turn_page(pct)
+        manager.sync_cycle()
+    assert abs_api.ebook[0] == 0.7197
+    abs_api.listen_to(AUDIO_TS)
+    manager.sync_cycle()
+
+    abs_api.turn_page(0.7200)
+    manager.sync_cycle()
+
+    assert abs_api.audio_ts == AUDIO_TS
+
+
+def test_a_rewind_that_could_not_be_written_keeps_its_proof(cycle):
+    manager, abs_api = cycle
+    abs_api.turn_page(0.7156)
+    manager.sync_cycle()
+    abs_api.turn_page(0.7197)
+    with patch.object(abs_api, "update_progress", return_value={"success": False}):
+        manager.sync_cycle()
+    assert abs_api.audio_ts == AUDIO_TS
+
+    manager.sync_cycle()
+
+    assert abs_api.ebook[0] == 0.7197
+    assert abs_api.audio_ts == pytest.approx((0.7197 - 0.009 - TEXT_AHEAD) * DURATION, abs=1)
+
+
+def test_listening_on_ends_a_proof_that_was_not_carried_out(cycle):
+    """Reading and listening both moved, so no single app is judged against its earlier reports."""
+    manager, abs_api = cycle
+    abs_api.turn_page(0.7156)
+    manager.sync_cycle()
+    abs_api.turn_page(0.7197)
+    with patch.object(abs_api, "update_progress", return_value={"success": False}):
+        manager.sync_cycle()
+
+    abs_api.listen_to(AUDIO_TS + 600)
+    abs_api.turn_page(0.7207)
+    manager.sync_cycle()
+
+    assert abs_api.audio_ts == AUDIO_TS + 600
+
+
+def test_listening_on_slowly_in_between_starts_the_proof_again(cycle, monkeypatch):
+    """No step is large on its own, but the listener is still listening."""
+    monkeypatch.setenv("SYNC_REWIND_CORROBORATION_COUNT", "3")
+    manager, abs_api = cycle
+    for listened, pct in ((0, 0.7156), (20, 0.7197), (40, 0.7207)):
+        abs_api.listen_to(AUDIO_TS + listened)
+        manager.sync_cycle()
+        abs_api.turn_page(pct)
+        manager.sync_cycle()
+
+    assert abs_api.audio_ts == AUDIO_TS + 40
+
+
+@pytest.mark.parametrize("again", [0.71560001, 0.71563])
+def test_the_same_page_rounded_differently_is_not_reading_on(cycle, again):
+    manager, abs_api = cycle
+    for pct in (0.7156, again):
+        abs_api.turn_page(pct)
+        manager.sync_cycle()
+
+    assert abs_api.audio_ts == AUDIO_TS
+
+
+def test_the_same_page_with_another_percentage_is_not_reading_on(cycle):
+    """The app counts the page differently, but its place in the text has not moved."""
+    manager, abs_api = cycle
+    for pct, scale_gap in ((0.7156, 0.009), (0.7166, 0.010)):
+        abs_api.turn_page(pct, scale_gap)
+        manager.sync_cycle()
+
+    assert abs_api.audio_ts == AUDIO_TS
+
+
 def test_a_rewind_is_still_recognised_when_syncs_are_15_minutes_apart(cycle, monkeypatch):
     """Two cycles are the least evidence there is, so the first report must outlive the gap."""
     manager, abs_api = cycle
@@ -194,6 +274,6 @@ def test_the_cycle_only_speaks_for_clients_nothing_else_watches(client, earlier,
     if earlier:
         observation_trail.record_observation(client, ABS_ID, 0.31, source=earlier)
 
-    _base_manager()._record_cycle_rewind(ABS_ID, client, 0.3101, AUDIO_TS)
+    _base_manager()._record_cycle_rewind(ABS_ID, client, 0.3101, 0.3101 * DURATION, AUDIO_TS)
 
     assert [entry.source for entry in observation_trail.get_trail(client, ABS_ID)] == recorded

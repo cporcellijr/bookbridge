@@ -33,10 +33,11 @@ from src.db.models import (
     Book, KosyncDeviceReport, KosyncDocument, KosyncUserProgress, PositionHistory, ReadingSession,
     ReadingSessionBuffer, State,
 )
-from src.services import observation_trail
+from src.services import observation_trail, write_tracker
 from src.services.position_history import RestoreError
 from src.sync_clients.abs_sync_client import ABSSyncClient
 from src.sync_clients.kosync_sync_client import KoSyncSyncClient
+from src.sync_clients.sync_client_interface import ServiceState, SyncClient, SyncResult
 
 BOOK = 'abs-item-1'
 DOC = 'a' * 32
@@ -111,6 +112,44 @@ class _Audiobookshelf:
         self.finished = DURATION - self.time < 10
 
 
+class _Reader(SyncClient):
+    """A reading app that can say yes without moving, or fail to answer."""
+
+    def __init__(self, parser, pct):
+        super().__init__(parser)
+        self.pct, self.up, self.ignores_writes, self.leads = pct, True, False, True
+
+    def is_configured(self):
+        return True
+
+    def check_connection(self):
+        return True
+
+    def can_be_leader(self):
+        return self.leads
+
+    def get_supported_sync_types(self):
+        return {'audiobook', 'ebook'}
+
+    def get_service_state(self, book, prev_state, title_snip='', bulk_context=None):
+        if not self.up:
+            raise ConnectionError('unreachable')
+        previous = prev_state.percentage if prev_state else 0
+        return ServiceState({'pct': self.pct}, previous, abs(self.pct - previous), 0.005, True,
+                            ('Storyteller', '{prev:.4%} -> {curr:.4%}'), '{:.4%}'.format)
+
+    def get_text_from_current_state(self, book, state):
+        return self.ebook_parser.get_text_at_percentage(book.ebook_filename, state.current['pct'])
+
+    def update_progress(self, book, request):
+        if not self.up:
+            return SyncResult(None, False)
+        pct = request.locator_result.percentage
+        if not self.ignores_writes:
+            self.pct = pct
+        return SyncResult(pct, True, {'pct': pct})
+
+
 class RestorePositionTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -175,7 +214,9 @@ class RestorePositionTest(unittest.TestCase):
         registry = patch.object(self.manager.user_client_registry, 'get_clients', return_value=self.bundle)
         registry.start()
         self.addCleanup(registry.stop)
-        environment = patch.dict(os.environ, {'KOSYNC_FURTHEST_WINS': 'true', 'KOSYNC_ENABLED': 'true', 'INSTANT_SYNC_ENABLED': 'false'})
+        environment = patch.dict(os.environ, {
+            'KOSYNC_FURTHEST_WINS': 'true', 'KOSYNC_ENABLED': 'true', 'INSTANT_SYNC_ENABLED': 'false',
+            'KOSYNC_PORT': self.kosync.url.rsplit(':', 1)[1]})
         environment.start()
         self.addCleanup(environment.stop)
 
@@ -205,8 +246,16 @@ class RestorePositionTest(unittest.TestCase):
     def history(self):
         return self.db.get_position_history(BOOK, self.user.id)
 
-    def restore(self, entry):
-        return self.manager.restore_position(BOOK, entry.id, user_id=self.user.id, bundle=self.bundle)
+    def restore(self, entry, **kwargs):
+        return self.manager.restore_position(BOOK, entry.id, user_id=self.user.id, bundle=self.bundle, **kwargs)
+
+    def link_reader(self, pct):
+        """An app like Storyteller, at ``pct`` in every way the sync cycle looks at it."""
+        reader = _Reader(self.parser, pct)
+        self.bundle.sync_clients['Storyteller'] = reader
+        self.db.save_state(State(abs_id=BOOK, client_name='storyteller', percentage=pct, last_updated=time.time(),
+                                 user_id=self.user.id))
+        return reader
 
     def koreader_status(self):
         return {row['md5']: row['status'] for row in self.db.resolve_koreader_book_status(self.user.id)}.get(DOC)
@@ -349,6 +398,18 @@ class RestorePositionTest(unittest.TestCase):
         self.assertEqual(self.restore(entry)['moved'], ['ABS'])
         self.assertAlmostEqual(self.abs.time / DURATION, .41, delta=.01)
 
+    def test_an_unstarted_book_can_be_restored_after_a_bad_jump(self):
+        self.db.save_state(State(abs_id=BOOK, client_name='abs', percentage=0, timestamp=0, last_updated=time.time(),
+                                 user_id=self.user.id))
+        self.koreader(.90)
+        self.sync()
+        latest, before = self.history()
+        self.assertEqual((round(latest.percentage, 2), before.percentage), (.90, 0))
+        self.bundle.sync_clients['ABS'].abs_progress_offset = 30.0
+        self.restore(before)
+        self.assertEqual(self.abs.time, 0)
+        self.assertEqual(self.koreader_opens()['percentage'], 0)
+
     # --- when an app does not take it ---
 
     def test_an_app_that_was_offline_is_reported_and_does_not_pull_the_others_forward(self):
@@ -365,14 +426,147 @@ class RestorePositionTest(unittest.TestCase):
         self.assert_everywhere(.45)  # and it has caught up with the restore
         self.assertEqual(self.db.get_restore_holds(self.user.id), {})
 
-    def test_an_offline_app_that_moved_since_leads_again(self):
+    def test_an_offline_app_leads_again_once_it_moves_from_where_it_is_first_seen(self):
+        """It had read on to 64% before the restore, and nobody could know that then."""
+        entry = self.read_to_41_then_jump_to_62()
+        self.abs.up = False
+        self.abs.seek(.64 * DURATION)
+        self.restore(entry)
+        self.abs.up = True
+        self.sync()
+        self.sync(instant=False)
+        self.assertAlmostEqual(self.koreader_opens()['percentage'], .41, delta=.01)
+        self.abs.seek(.65 * DURATION)
+        self.sync()
+        self.assert_everywhere(.65)
+
+    def test_the_audiobook_that_could_not_be_read_and_never_synced_is_reported(self):
+        entry = self.read_to_41_then_jump_to_62()
+        with self.db.get_session() as session:
+            session.query(State).filter(State.client_name == 'abs').delete()
+        self.abs.up = False
+        self.assertEqual(self.restore(entry)['failed'], ['ABS'])
+        self.abs.up = True
+        self.sync()
+        self.assertAlmostEqual(self.koreader_opens()['percentage'], .41, delta=.01)
+
+    def test_an_app_that_never_synced_and_cannot_be_read_does_not_stop_the_restore(self):
+        entry = self.read_to_41_then_jump_to_62()
+        reader = self.link_reader(.62)
+        with self.db.get_session() as session:
+            session.query(State).filter(State.client_name == 'storyteller').delete()
+        reader.up = False
+        result = self.restore(entry)
+        self.assertEqual((sorted(result['moved']), result['failed']), (['ABS', 'KoSync'], ['Storyteller']))
+        self.assertEqual(self.history()[0].kind, 'restore')
+        self.koreader(.62)  # closing the book there is no reading
+        self.sync()
+        self.assert_everywhere(.41)
+
+    def test_a_page_turned_during_the_restore_wins(self):
+        for furthest_wins in ('true', 'false'):
+            with self.subTest(furthest_wins=furthest_wins), patch.dict(os.environ, {'KOSYNC_FURTHEST_WINS': furthest_wins}):
+                self.setUp()
+                entry = self.read_to_41_then_jump_to_62()
+                client = self.bundle.sync_clients['KoSync']
+                write = client.update_progress
+
+                def page_turned_meanwhile(*args):
+                    self.koreader(.63)
+                    return write(*args)
+                with patch.object(client, 'update_progress', page_turned_meanwhile):
+                    result = self.restore(entry)
+                self.assertEqual((result['moved'], result['failed']), (['ABS'], ['KoSync']))
+                self.assertAlmostEqual(self.koreader_opens()['percentage'], .63, delta=.001)
+                self.sync()
+                self.assert_everywhere(.63)
+
+    def test_closing_the_book_during_the_restore_does_not_stop_it(self):
+        entry = self.read_to_41_then_jump_to_62()
+        client = self.bundle.sync_clients['KoSync']
+        write = client.update_progress
+
+        def closed_meanwhile(*args):
+            self.koreader(.62)
+            return write(*args)
+        with patch.object(client, 'update_progress', closed_meanwhile):
+            self.assertEqual(self.restore(entry)['failed'], [])
+        self.sync()
+        self.assert_everywhere(.41)
+
+    def test_a_failure_after_the_apps_moved_keeps_them_there(self):
+        for broken in ('save_state', 'finish_restore'):
+            with self.subTest(broken=broken):
+                self.setUp()
+                entry = self.read_to_41_then_jump_to_62()
+                with patch.object(self.db, broken, side_effect=RuntimeError('disk full')):
+                    self.assertEqual(sorted(self.restore(entry)['moved']), ['ABS', 'KoSync'])
+                write_tracker._recent_writes.clear()  # the bridge no longer takes what it reads for its own write
+                self.koreader(.62)
+                self.sync()
+                self.sync(instant=False)
+                self.assert_everywhere(.41)
+
+    def test_an_app_that_said_yes_without_moving_does_not_pull_the_others_forward(self):
+        entry = self.read_to_41_then_jump_to_62()
+        reader = self.link_reader(.62)
+        reader.ignores_writes = True
+        self.restore(entry)
+        self.sync()
+        self.sync(instant=False)
+        self.assert_everywhere(.41)
+        reader.pct = .64
+        self.sync()
+        self.assert_everywhere(.64)
+
+    def test_an_app_that_only_follows_goes_back_too(self):
+        entry = self.read_to_41_then_jump_to_62()
+        reader = self.link_reader(.62)
+        reader.leads = False
+        self.assertIn('Storyteller', self.restore(entry)['moved'])
+        self.assertAlmostEqual(reader.pct, .41, delta=.01)
+
+    def test_a_failed_restore_keeps_what_the_one_before_was_waiting_for(self):
         entry = self.read_to_41_then_jump_to_62()
         self.abs.up = False
         self.restore(entry)
-        self.abs.up = True
-        self.abs.seek(.64 * DURATION)
-        self.sync()
-        self.assert_everywhere(.64)
+        holds = self.db.get_restore_holds(self.user.id)
+        kosync = self.bundle.sync_clients.pop('KoSync')
+        with self.assertRaises(RestoreError):
+            self.restore(entry)
+        self.bundle.sync_clients['KoSync'] = kosync
+        self.assertEqual(self.db.get_restore_holds(self.user.id), holds)
+        self.assertEqual([e.kind for e in self.history()].count('restore'), 1)
+
+    def test_a_held_app_is_written_with_its_own_reading(self):
+        """The KoSync write must be refused when a device reported after this cycle's read."""
+        entry = self.read_to_41_then_jump_to_62()
+        reader = self.link_reader(.62)
+        reader.ignores_writes = True
+        self.restore(entry)
+        requests_seen = []
+        write = reader.update_progress
+        with patch.object(reader, 'update_progress', lambda book, request: requests_seen.append(request) or write(book, request)):
+            self.koreader(.45)
+            self.sync()
+        self.assertEqual(requests_seen[0].current_state.current, {**requests_seen[0].current_state.current, 'pct': .62})
+        self.assertTrue(requests_seen[0].allow_rewind)
+
+    def test_an_entry_that_moved_on_since_the_page_was_loaded_is_refused(self):
+        entry = self.read_to_41_then_jump_to_62()
+        with self.assertRaises(RestoreError) as raised:
+            self.restore(entry, shown_at=entry.recorded_at - 60)
+        self.assertEqual(raised.exception.code, 'not_found')
+        self.assertAlmostEqual(self.abs.time / DURATION, .62, delta=.01)
+        self.restore(entry, shown_at=entry.recorded_at)
+        self.assert_everywhere(.41)
+
+    def test_a_restore_ends_the_proof_of_an_earlier_rewind(self):
+        entry = self.read_to_41_then_jump_to_62()
+        for pct in (.30, .31):
+            observation_trail.record_observation('ABS', BOOK, pct, source='socket', user_id=self.user.id)
+        self.restore(entry)
+        self.assertEqual(observation_trail.get_trail('ABS', BOOK, user_id=self.user.id), [])
 
     def test_a_player_still_running_is_reported(self):
         entry = self.read_to_41_then_jump_to_62()

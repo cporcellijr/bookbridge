@@ -231,7 +231,8 @@
             try {
                 const response = await fetch(text.restoreUrl, {method: 'POST',
                     headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({entry: Number(row.dataset.historyEntry)})});
+                    body: JSON.stringify({entry: Number(row.dataset.historyEntry),
+                        recorded_at: Number(row.querySelector('[data-history-time]').dataset.historyTime)})});
                 const data = await response.json().catch(function () { return {}; });
                 if (!response.ok || !data.success) throw new Error(data.error || text.error);
                 let note = window.bbFormat(text.done, {place: place, apps: names(data.moved)});

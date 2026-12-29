@@ -529,6 +529,8 @@ class KoSyncSyncClient(SyncClient):
         if read_started_at is None and request.current_state:
             read_started_at = getattr(request.current_state, "kosync_read_started_at", None)
         snapshot = {"read_started_at": read_started_at} if read_started_at is not None else {}
+        if snapshot and getattr(request, "keep_newer_report", False):
+            snapshot["keep_newer_report"] = True
 
         epub = (
             (getattr(book, "original_ebook_filename", None) or getattr(book, "ebook_filename", None))

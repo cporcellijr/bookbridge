@@ -290,7 +290,8 @@ class ABSSyncClient(SyncClient):
         # one from the locator: it's the exact number the leader decision was
         # made on, and going back through the locator can only lose precision.
         if request.locator_result.percentage == 0.0:
-            ts_for_text = 0.0
+            # Cancels the offset added below: the start of the book is the start.
+            ts_for_text = -float(getattr(self, 'abs_progress_offset', 0.0) or 0.0)
         elif (
             request.target_audio_ts is not None
             and math.isfinite(request.target_audio_ts)

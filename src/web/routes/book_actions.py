@@ -428,10 +428,13 @@ def restore_position(abs_id: str) -> object:
     entry_id = payload.get("entry") if isinstance(payload, dict) else None
     if not isinstance(entry_id, int) or isinstance(entry_id, bool):
         return web.jsonify({"error": _("Not found")}), 400
+    shown_at = payload.get("recorded_at")
+    if isinstance(shown_at, bool) or not isinstance(shown_at, (int, float, type(None))):
+        return web.jsonify({"error": _("Not found")}), 400
     try:
         clients = web._scan_user_clients()
         bundle = None if isinstance(clients, web._GlobalClients) else clients
-        result = web.manager.restore_position(abs_id, entry_id, user_id=user_id, bundle=bundle)
+        result = web.manager.restore_position(abs_id, entry_id, user_id=user_id, bundle=bundle, shown_at=shown_at)
     except RestoreError as exc:
         status, message = {
             "not_found": (404, _("That position is no longer in the history.")),

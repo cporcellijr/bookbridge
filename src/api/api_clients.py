@@ -1845,7 +1845,8 @@ class KoSyncClient:
             logger.error(f"❌ Error fetching KoSync progress for doc '{doc_id}': {e}", exc_info=True)
         return None, None, {}
 
-    def update_progress(self, doc_id, percentage, xpath=None, fill_if_absent=False, read_started_at: float | None = None):
+    def update_progress(self, doc_id, percentage, xpath=None, fill_if_absent=False, read_started_at: float | None = None,
+                        keep_newer_report: bool = False):
         if not self.is_configured(): return False
 
         request_kwargs = self._request_kwargs()
@@ -1873,6 +1874,8 @@ class KoSyncClient:
                 payload["fill_if_absent"] = True
         if read_started_at is not None and is_builtin_kosync_url(self.base_url):
             payload["_bridge_observed_at"] = read_started_at
+            if keep_newer_report:
+                payload["_bridge_keep_newer"] = True
             sent_snapshot = True
         try:
             r = self.session.put(url, json=payload, timeout=10, **request_kwargs)
