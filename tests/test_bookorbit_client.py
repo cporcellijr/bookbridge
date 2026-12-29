@@ -902,6 +902,8 @@ def test_nothing_reuses_a_connection_after_an_upload_attempt(client, tmp_path):
             seen.append((self.path, self.client_address[1]))
             self.send_response(status)
             self.send_header("Content-Length", str(len(payload)))
+            if self.close_connection:  # the client asked for it, and BookOrbit confirms it like this
+                self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(payload)
 
