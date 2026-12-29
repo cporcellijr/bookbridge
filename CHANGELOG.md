@@ -14,6 +14,10 @@ All notable changes to BookBridge will be documented in this file.
 
 - **Switch a book from a local file to the copy on your ebook server.** A book matched to a Local File never synced its ebook progress to Grimmory, BookOrbit or Kavita, even after you added the same file there. Open the book's page, or its reset menu in the Classic UI, and choose **Use a server copy**. BookBridge checks that the text is the same before it switches, and keeps your alignment and progress. Kavita needs the exact same file. (#709)
 
+- **Keep Want to Read for yourself.** By default, linking a book still puts it on Hardcover's Want to Read or StoryGraph's To Read list. Turn off **Add linked books to Want to Read** (Hardcover) or **Add linked books to To Read** (StoryGraph) in Settings, or for yourself in My Integrations, and a book first appears there once you are more than 2% in, as Currently Reading. (#479)
+
+- **Keep a book off Hardcover.** Open the Hardcover link window on a book and tick **Keep this book off Hardcover**. BookBridge then sends no progress, highlights or lists for that book from your account; other readers keep their own choice, and what is already on Hardcover stays there. (#476)
+
 - **The newest screens are in Russian.** Mapping Maintenance, Grimmory re-linking, the BookOrbit reset choice, Add service and the audiobook discovery settings are now translated. Contributed by [@chuzhba1-art](https://github.com/chuzhba1-art) in #724.
 
 ### Fixed

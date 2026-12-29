@@ -383,6 +383,68 @@ class TestHardcoverSyncClient(unittest.TestCase):
             "⚠️ Hardcover: get_user_book returned None for book_id=427554 "
             "('Test Hardcover Book') — skipping progress update")
 
+    def _post(self, percentage):
+        return self.hardcover_sync_client.update_progress(
+            self.test_book, UpdateProgressRequest(locator_result=LocatorResult(percentage=percentage)))
+
+    def test_add_on_link_off_leaves_an_unshelved_book_alone_until_real_progress(self):
+        self._save_matched_details()
+        self.mock_hardcover_client.adds_on_link.return_value = False
+        self.mock_hardcover_client.get_user_book.return_value = {}
+
+        result = self._post(0.02)
+
+        self.assertEqual((result.success, result.skipped), (True, True))
+        self.mock_hardcover_client.update_status.assert_not_called()
+        self.mock_hardcover_client.update_progress.assert_not_called()
+
+    def test_add_on_link_off_still_updates_a_shelved_book_at_the_start(self):
+        self._save_matched_details()
+        self.mock_hardcover_client.adds_on_link.return_value = False
+        self.mock_hardcover_client.get_user_book.return_value = {'id': 'ub', 'status_id': 1, 'user_book_reads': []}
+
+        result = self._post(0.01)
+
+        self.assertTrue(result.success)
+        self.assertFalse(result.skipped)
+        self.assertEqual(self.mock_hardcover_client.update_progress.call_args[0][0], 'ub')
+
+    def test_add_on_link_off_adds_with_the_status_progress_earned(self):
+        self._save_matched_details()
+        self.mock_hardcover_client.adds_on_link.return_value = False
+        self.mock_hardcover_client.get_user_book.return_value = {}
+        self.mock_hardcover_client.update_status.return_value = {'id': 'ub', 'status_id': 2, 'user_book_reads': []}
+        for percentage, status in ((0.5, 2), (0.995, 3)):
+            self.mock_hardcover_client.update_status.reset_mock()
+            self._post(percentage)
+            self.assertEqual(self.mock_hardcover_client.update_status.call_args_list[0][0], ('427554', status, '999'))
+
+    def test_add_on_link_off_automatch_creates_no_shelf_entry(self):
+        self.mock_abs_client.get_item_details.return_value = {
+            'media': {'metadata': {'title': 'T', 'authorName': 'A', 'isbn': '9781234567890'}}}
+        self.mock_hardcover_client.search_by_isbn.return_value = {
+            'book_id': '12345', 'edition_id': '67890', 'pages': 300, 'title': 'T'}
+        self.mock_hardcover_client.adds_on_link.return_value = False
+
+        self.hardcover_sync_client._automatch_hardcover(self.test_book)
+
+        self.assertEqual(
+            self.database_service.get_hardcover_details(self.test_book.abs_id).hardcover_book_id, '12345')
+        self.mock_hardcover_client.get_or_add_user_book.assert_not_called()
+
+    def test_a_blocked_book_is_never_sent_to_hardcover(self):
+        reader = self.database_service.create_user('reader', 'password', role='user')
+        self.database_service.link_user_book(reader.id, self.test_book.abs_id)
+        self.database_service.set_hardcover_blocked(self.test_book.abs_id, True, reader.id)
+        self.hardcover_sync_client.user_id = reader.id
+
+        result = self._post(0.5)
+        self.hardcover_sync_client._automatch_hardcover(self.test_book)
+
+        self.assertEqual((result.success, result.skipped), (True, True))
+        self.assertEqual({c[0] for c in self.mock_hardcover_client.method_calls}, {'is_configured'})
+        self.mock_abs_client.get_item_details.assert_not_called()
+
     def test_update_progress_calls_hardcover_api(self):
         """A status promotion updates the new read returned by Hardcover."""
         # Pre-setup matched book to skip auto-matching

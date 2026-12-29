@@ -19,7 +19,39 @@ function linkHardcover(event) {
     hardcoverModalState.selectedEditionId = null;
     document.getElementById('hc-input').value = '';
     openHardcoverModal();
+    loadHardcoverBlocked(hardcoverModalState.absId);
     resolveHardcoverBook('');
+}
+
+async function loadHardcoverBlocked(absId) {
+    const row = document.getElementById('hc-block');
+    row.style.display = 'none';
+    try {
+        const resp = await fetch('/api/hardcover/block/' + encodeURIComponent(absId));
+        if (!resp.ok || absId !== hardcoverModalState.absId) return;
+        document.getElementById('hc-blocked').checked = (await resp.json()).blocked;
+        row.style.display = 'flex';
+    } catch (err) {
+        // Without an answer the choice stays hidden instead of showing a wrong one.
+    }
+}
+
+async function setHardcoverBlocked(box) {
+    const blocked = box.checked;
+    box.disabled = true;
+    let saved = false;
+    try {
+        const resp = await fetch('/api/hardcover/block/' + encodeURIComponent(hardcoverModalState.absId), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ blocked: blocked })
+        });
+        saved = resp.ok;
+    } catch (err) {
+        // A lost connection leaves the choice as it was.
+    }
+    if (!saved) box.checked = !blocked;
+    box.disabled = false;
 }
 
 function openHardcoverModal() {

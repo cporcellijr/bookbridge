@@ -5081,6 +5081,11 @@ class SyncManager:
             if not (result and result.success):
                 self._defer_tracker_retry(rec, cooldown_lock, now, abs_id, client_key, current_pct)
                 return
+            if getattr(result, 'skipped', False) is True:
+                # Nothing was posted, so nothing is recorded: a changed choice posts on a later look.
+                with cooldown_lock:
+                    rec['retry_at'] = now + _TRACKER_RETRY_BASE_SECONDS
+                return
 
             # Persist the client's metadata too: Hardcover's re-read candidate lives in
             # locator_json and must survive to the next post to ever be confirmed.
@@ -7844,6 +7849,9 @@ class SyncManager:
                     try:
                         result = client.update_progress(book, request)
                         self._record_bridge_write(client_name, book.abs_id, result)
+                        if client_name in ('Hardcover', 'StoryGraph') and getattr(result, 'skipped', False) is True:
+                            logger.info(f"⏭️ '{client_name}' left alone: this book is not posted there")
+                            continue
                         reset_results[client_name] = {
                             'success': result.success,
                             'message': 'Reset to 0%' if result.success else 'Failed to reset'

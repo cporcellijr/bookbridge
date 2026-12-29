@@ -1559,6 +1559,8 @@ class UserBook(Base):
     created_at = Column(DateTime, nullable=True)
     synopsis_text = Column(Text, nullable=True)
     synopsis_checked_at = Column(Float, nullable=True)
+    # This reader keeps the book off Hardcover.
+    hardcover_blocked = Column(Boolean, nullable=True)
 
     __table_args__ = (
         Index('ix_user_books_user_abs', 'user_id', 'abs_id', unique=True),

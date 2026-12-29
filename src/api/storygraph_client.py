@@ -14,7 +14,7 @@ from bs4 import BeautifulSoup
 
 from src.utils.logging_utils import get_persistent_condition_logger
 from src.utils.string_utils import author_match_floor, calculate_similarity, clean_book_title, same_volume
-from src.utils.user_config import resolve_setting
+from src.utils.user_config import resolve_setting, setting_enabled
 from src.utils.tracker_match_misses import mark_lookup_failed
 
 _AUDIO_FORMAT_MAP = (
@@ -153,6 +153,10 @@ class StorygraphClient:
         if enabled_val == "false":
             return False
         return bool(self._session_cookie() and self._remember_user_token())
+
+    def adds_on_link(self) -> bool:
+        """Whether a linked book goes on To Read before there is progress to post."""
+        return setting_enabled(self._creds, "STORYGRAPH_ADD_ON_LINK", "true")
 
     def _cookie_header(self, fresh_cookies: Optional[dict] = None) -> str:
         fresh_cookies = fresh_cookies or {}
@@ -579,6 +583,8 @@ class StorygraphClient:
 
         Linking used to set To Read unconditionally, which moved books you had read or were reading
         back to To Read. If the status can't be read, nothing is changed."""
+        if not self.adds_on_link():
+            return True
         ok, status_id = self.get_reading_status(book_id)
         if not ok:
             logger.warning("StoryGraph: could not read the status of %s; not setting To Read", book_id)

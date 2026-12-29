@@ -35,6 +35,32 @@ class TestStorygraphSyncClient(unittest.TestCase):
             database_service=self.database_service,
         )
 
+    def _post_without_add_on_link(self, percentage, status):
+        self.client.adds_on_link.return_value = False
+        self.client.get_reading_status.return_value = status
+        return self.sync.update_progress(
+            _Book(), UpdateProgressRequest(locator_result=LocatorResult(percentage=percentage)))
+
+    def test_add_on_link_off_skips_an_unlisted_book_at_the_start(self):
+        result = self._post_without_add_on_link(0.02, (True, None))
+        self.assertEqual((result.success, result.skipped), (True, True))
+        self.client.update_status.assert_not_called()
+        self.client.update_progress.assert_not_called()
+
+    def test_add_on_link_off_reports_an_unreadable_status_as_a_failure(self):
+        result = self._post_without_add_on_link(0.01, (False, None))
+        self.assertEqual((result.success, result.skipped), (False, False))
+        self.client.update_status.assert_not_called()
+
+    def test_add_on_link_off_still_updates_a_listed_book_at_the_start(self):
+        result = self._post_without_add_on_link(0.01, (True, 2))
+        self.assertTrue(result.success)
+        self.client.update_progress.assert_called_once_with("sg-1", 0.01)
+
+    def test_add_on_link_off_posts_real_progress_as_currently_reading(self):
+        self._post_without_add_on_link(0.5, (True, None))
+        self.client.update_status.assert_called_once_with("sg-1", 2)
+
     def test_update_progress_resolves_and_updates(self):
         book = _Book()
         req = UpdateProgressRequest(locator_result=LocatorResult(percentage=0.5))

@@ -761,10 +761,12 @@ class DatabaseService(
                 # Carry per-user claims across, deduping against any link the user
                 # already has on the new id (the (user_id, abs_id) pair is unique).
                 existing_new = {
-                    r[0] for r in session.query(UserBook.user_id).filter(UserBook.abs_id == new_abs_id).all()
+                    row.user_id: row for row in session.query(UserBook).filter(UserBook.abs_id == new_abs_id).all()
                 }
                 for link in session.query(UserBook).filter(UserBook.abs_id == old_abs_id).all():
                     if link.user_id in existing_new:
+                        if link.hardcover_blocked:
+                            existing_new[link.user_id].hardcover_blocked = True
                         session.delete(link)
                     else:
                         link.abs_id = new_abs_id

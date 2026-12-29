@@ -66,6 +66,7 @@
                         <p id="hc-error-msg" class="hc-text-error"></p>
                     </div>
                 </div>
+                {% include "_hardcover_block.html" %}
                 <div class="hc-modal-footer">
                     <button class="hc-btn-cancel" onclick="closeHardcoverModal()">{{ _('Cancel') }}</button>
                     <button id="hc-link-btn" class="hc-btn-link" onclick="linkSelectedEdition()" disabled>{{ _('Link Book') }}</button>

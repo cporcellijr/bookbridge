@@ -28,7 +28,7 @@ import requests
 
 from src.utils.logging_utils import get_persistent_condition_logger
 from src.utils.string_utils import author_match_floor, calculate_similarity, clean_book_title, same_volume
-from src.utils.user_config import resolve_setting
+from src.utils.user_config import resolve_setting, setting_enabled
 
 from src.utils.tracker_match_misses import mark_lookup_failed
 
@@ -232,6 +232,10 @@ class HardcoverClient:
             return False
         return bool(self.token)
 
+    def adds_on_link(self) -> bool:
+        """Whether a linked book goes on Want to Read before there is progress to post."""
+        return setting_enabled(self._creds, "HARDCOVER_ADD_ON_LINK", "true")
+
     def check_connection(self):
         """Test connection to Hardcover API by trying to get user ID."""
         if not self.is_configured():
@@ -403,11 +407,11 @@ class HardcoverClient:
 
         return None
 
-    def get_or_add_user_book(self, book_id, edition_id=None) -> Optional[Dict]:
-        """Only a confirmed empty shelf lookup may add the book as Want to Read."""
+    def get_or_add_user_book(self, book_id, edition_id=None, status_id: int = 1) -> Optional[Dict]:
+        """Only a confirmed empty shelf lookup may add the book, as Want to Read unless told otherwise."""
         user_book = self.get_user_book(book_id)
         if user_book == {}:
-            user_book = self.update_status(book_id, 1, edition_id)
+            user_book = self.update_status(book_id, status_id, edition_id)
             if not user_book or not user_book.get("id"):
                 return None
         return user_book

@@ -379,6 +379,14 @@ msgstr "Токен синхронизации Kobo"
 msgid "Hardcover"
 msgstr "Hardcover"
 
+#: src/utils/user_config.py templates/next/_settings_form.html
+msgid "Add linked books to Want to Read"
+msgstr "Добавлять связанные книги в Want to Read"
+
+#: templates/next/_settings_form.html
+msgid "When off, a book first appears on Hardcover once you are more than 2%% in, as Currently Reading. This is the default for all readers; each can change it under My Integrations."
+msgstr "Если выключено, книга впервые появляется в Hardcover, когда вы прочли больше 2%%, в статусе Currently Reading. Это значение по умолчанию для всех читателей; каждый может изменить его в разделе «Мои интеграции»."
+
 #: src/utils/user_config.py:317
 msgid "Grimmory shelves to Hardcover lists"
 msgstr "Полки Grimmory в списки Hardcover"
@@ -392,6 +400,14 @@ msgstr "Префикс названий списков Hardcover"
 #: templates/next/settings.html:33
 msgid "StoryGraph"
 msgstr "StoryGraph"
+
+#: src/utils/user_config.py templates/next/_settings_form.html
+msgid "Add linked books to To Read"
+msgstr "Добавлять связанные книги в To Read"
+
+#: templates/next/_settings_form.html
+msgid "When off, a book first appears on StoryGraph once you are more than 2%% in, as Currently Reading. This is the default for all readers; each can change it under My Integrations."
+msgstr "Если выключено, книга впервые появляется в StoryGraph, когда вы прочли больше 2%%, в статусе Currently Reading. Это значение по умолчанию для всех читателей; каждый может изменить его в разделе «Мои интеграции»."
 
 #: src/utils/user_config.py:330
 msgid "Session cookie"
@@ -3237,6 +3253,14 @@ msgstr "Связать не удалось"
 #: templates/index.html:3136 templates/next/_book_scripts.html:361
 msgid "BookFusion link failed"
 msgstr "Связать BookFusion не удалось"
+
+#: templates/_hardcover_block.html
+msgid "Keep this book off Hardcover"
+msgstr "Не отправлять эту книгу в Hardcover"
+
+#: templates/_hardcover_block.html
+msgid "Your progress, highlights and lists for it are no longer sent. What is already on Hardcover stays there."
+msgstr "Прогресс, выделения и списки для этой книги больше не отправляются. То, что уже есть в Hardcover, остаётся там."
 
 #: templates/index.html:3661 templates/next/_book_scripts.html:34
 msgid "Link to Hardcover"

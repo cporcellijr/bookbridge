@@ -224,6 +224,21 @@ class TestClearProgressMethod(unittest.TestCase):
 
         self.assertIn('Book not found: nonexistent-book-456', str(context.exception))
 
+    def test_clear_progress_leaves_a_skipped_tracker_out_of_the_results(self):
+        from src.sync_clients.sync_client_interface import SyncResult
+        for name in ('Hardcover', 'StoryGraph'):
+            tracker = Mock()
+            tracker.get_supported_sync_types.return_value = {'audiobook', 'ebook'}
+            tracker.supports_book.return_value = True
+            tracker.update_progress.return_value = SyncResult(None, True, skipped=True)
+            self.sync_manager.sync_clients[name] = tracker
+
+        result = self.sync_manager.clear_progress('test-book-123')
+
+        self.assertEqual(set(result['client_reset_results']), {'kosync', 'storyteller', 'abs'})
+        self.assertEqual(result['successful_resets'], 3)
+        self.sync_manager.sync_clients['Hardcover'].update_progress.assert_called_once()
+
     def test_clear_progress_with_client_failures(self):
         """Test clearing progress when some clients fail to reset."""
         # Make storyteller client fail

@@ -207,13 +207,13 @@ const element = () => ({
 });
 const elements = new Map();
 const el = id => { if (!elements.has(id)) elements.set(id, element()); return elements.get(id); };
-const requests = [];
+const requests = [], blocks = [];
 const page = vm.createContext({
     document: { getElementById: el, createElement: element, createElementNS: () => ({ setAttribute() {}, appendChild() {} }),
         createTextNode: text => ({ textContent: text }),
         querySelectorAll: selector => el(selector.startsWith('#') ? selector.slice(1).split(' ')[0] : 'hc-editions').children },
     bbT: key => key, bbPlural: key => key,
-    fetch: url => new Promise(resolve => requests.push({ url, resolve })),
+    fetch: (url, options) => new Promise(resolve => (url.includes('/block/') ? blocks : requests).push({ url, options, resolve })),
 });
 for (const file of ['tracker-link', '""" + name + r"""-modal'])
     vm.runInContext(fs.readFileSync(`static/js/${file}.js`, 'utf8'), page);
@@ -232,6 +232,30 @@ const open = () => page.link""" + name.capitalize() + r"""({ stopPropagation() {
         for name, prefix in (("hardcover", "hc"), ("storygraph", "sg")):
             with self.subTest(window=name):
                 self.run_js(name, prefix, body)
+
+    def test_keeping_a_book_off_hardcover_shows_and_saves_the_readers_choice(self):
+        self.run_js("hardcover", "hc", """
+const settle = () => new Promise(resolve => setImmediate(resolve));
+open();
+assert.equal(el('hc-block').style.display, 'none');
+assert.equal(blocks[0].url, '/api/hardcover/block/my%20book');
+reply(blocks[0], { blocked: true });
+await settle();
+assert.deepEqual([el('hc-block').style.display, el('hc-blocked').checked], ['flex', true]);
+for (const [saved, left] of [[true, false], [false, true]]) {
+    const box = { checked: false };
+    page.setHardcoverBlocked(box);
+    const sent = blocks.at(-1);
+    assert.deepEqual([sent.options.method, JSON.parse(sent.options.body), box.disabled], ['POST', { blocked: false }, true]);
+    reply(sent, {}, saved);
+    await settle();
+    assert.deepEqual([box.checked, box.disabled], [left, false]);
+}
+open();
+reply(blocks.at(-1), {}, false);
+await settle();
+assert.equal(el('hc-block').style.display, 'none');
+""")
 
     def test_search_lists_books_and_a_pick_opens_its_editions(self):
         self.each_window("""

@@ -96,8 +96,11 @@ class TestPreferenceRegistry(unittest.TestCase):
         series_key = 'SERIES_SHOW_CURRENT_BOOK_DETAIL'
         self.assertIn(series_key, PER_USER_PREFERENCE_KEYS)
         self.assertNotIn(series_key, fields)
-        self.assertEqual(set(fields), set(PER_USER_PREFERENCE_KEYS) - {series_key})
+        trackers = {'HARDCOVER_ADD_ON_LINK': 'Hardcover', 'STORYGRAPH_ADD_ON_LINK': 'StoryGraph'}
+        self.assertEqual(set(fields), set(PER_USER_PREFERENCE_KEYS) - {series_key, *trackers})
         self.assertEqual(set(fields.values()), {'pref'})
+        for key, group in trackers.items():
+            self.assertIn((key, 'pref'), [(k, ftype) for k, _label, ftype in groups[group]])
 
     def test_the_admin_api_accepts_only_on_off_or_server_default(self):
         from src.api.admin_api import _validate_field

@@ -18,7 +18,7 @@ from src.db.models import AcquisitionJob, AcquisitionRequest
 
 pytestmark = pytest.mark.real_database_migrations
 ROOT = Path(__file__).resolve().parents[1]
-HEAD = "p34a20261223"
+HEAD = "h28a20261228"
 PREVIOUS = "e3b7c1a9d2f4"
 
 

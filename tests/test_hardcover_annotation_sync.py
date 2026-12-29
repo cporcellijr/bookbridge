@@ -226,6 +226,19 @@ class TestHardcoverAnnotationSyncLogic(unittest.TestCase):
         self.assertEqual(args[0][0], 55)
         self.assertIn("highlighted text", args[0][1])
 
+    def test_a_blocked_book_never_reaches_hardcover(self):
+        db = _make_db()
+        _make_session_with_rows(db, [_make_ann(id=1)])
+        db.get_hardcover_details = MagicMock(return_value=self._details())
+        db.get_unacked_annotation_versions.return_value = {1: 1}
+        db.get_hardcover_blocked.return_value = True
+        client = MagicMock()
+
+        self.assertFalse(self._make_sync(db)._sync_book(1, client, _make_book()))
+
+        db.get_hardcover_blocked.assert_called_once_with("abs-1", 1)
+        self.assertEqual(client.method_calls, [])
+
     def test_skips_if_all_rows_already_acked(self):
         db = _make_db()
         row = _make_ann(id=1, hardcover_synced_at=_NOW, updated_at=_NOW)

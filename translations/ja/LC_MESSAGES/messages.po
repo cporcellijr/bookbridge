@@ -379,6 +379,14 @@ msgstr "Kobo同期トークン"
 msgid "Hardcover"
 msgstr "Hardcover"
 
+#: src/utils/user_config.py templates/next/_settings_form.html
+msgid "Add linked books to Want to Read"
+msgstr "リンクした本を「Want to Read」に追加"
+
+#: templates/next/_settings_form.html
+msgid "When off, a book first appears on Hardcover once you are more than 2%% in, as Currently Reading. This is the default for all readers; each can change it under My Integrations."
+msgstr "オフにすると、本は2%%を超えて読み進めた時点で初めて「Currently Reading」としてHardcoverに登録されます。これは全読者の既定値で、各読者はマイ連携で変更できます。"
+
 #: src/utils/user_config.py:317
 msgid "Grimmory shelves to Hardcover lists"
 msgstr "Grimmoryの棚をHardcoverリストへ同期"
@@ -392,6 +400,14 @@ msgstr "Hardcoverリスト名の接頭辞"
 #: templates/next/settings.html:33
 msgid "StoryGraph"
 msgstr "StoryGraph"
+
+#: src/utils/user_config.py templates/next/_settings_form.html
+msgid "Add linked books to To Read"
+msgstr "リンクした本を「To Read」に追加"
+
+#: templates/next/_settings_form.html
+msgid "When off, a book first appears on StoryGraph once you are more than 2%% in, as Currently Reading. This is the default for all readers; each can change it under My Integrations."
+msgstr "オフにすると、本は2%%を超えて読み進めた時点で初めて「Currently Reading」としてStoryGraphに登録されます。これは全読者の既定値で、各読者はマイ連携で変更できます。"
 
 #: src/utils/user_config.py:330
 msgid "Session cookie"
@@ -3188,6 +3204,14 @@ msgstr "紐付け失敗"
 #: templates/index.html:3136 templates/next/_book_scripts.html:361
 msgid "BookFusion link failed"
 msgstr "BookFusionの紐付けに失敗しました"
+
+#: templates/_hardcover_block.html
+msgid "Keep this book off Hardcover"
+msgstr "この本をHardcoverに送らない"
+
+#: templates/_hardcover_block.html
+msgid "Your progress, highlights and lists for it are no longer sent. What is already on Hardcover stays there."
+msgstr "この本の進捗、ハイライト、リストは今後送信されません。Hardcoverにすでにある内容はそのまま残ります。"
 
 #: templates/index.html:3661 templates/next/_book_scripts.html:34
 msgid "Link to Hardcover"

@@ -136,6 +136,8 @@ def _replace_wrong_book(database_service, hardcover_client, abs_id: str, old_det
     user_id = getattr(getattr(g, "current_user", None), "id", None)
     if not old_id or str(old_id) == str(book_id) or not hardcover_client.is_configured():
         return True
+    if database_service.get_hardcover_blocked(abs_id, user_id) is True:
+        return True
     if not database_service.is_readers_only_link("hardcover", old_id, abs_id, user_id):
         logger.info("Hardcover: keeping book %s on the shelf; it isn't only linked to this reader's %s", old_id, abs_id)
         return True
@@ -154,6 +156,9 @@ def _save_link(database_service, hardcover_client, details, old_details) -> None
     database_service.save_hardcover_details(details)
     if old_details and str(old_details.hardcover_book_id) != str(details.hardcover_book_id):
         database_service.delete_state(details.abs_id, "hardcover")
+    user_id = getattr(getattr(g, "current_user", None), "id", None)
+    if not hardcover_client.adds_on_link() or database_service.get_hardcover_blocked(details.abs_id, user_id) is True:
+        return
     # Preserve the reader's existing shelf status.
     try:
         hardcover_client.get_or_add_user_book(
@@ -161,6 +166,28 @@ def _save_link(database_service, hardcover_client, details, old_details) -> None
         )
     except Exception as e:
         logger.warning(f"⚠️ Failed to set Hardcover status: {e}", exc_info=True)
+
+
+@hardcover_bp.route("/api/hardcover/block/<abs_id>", methods=["GET", "POST"])
+def api_hardcover_block(abs_id: str):
+    """Read or set whether this reader keeps a book off Hardcover. JSON ``{"blocked": true|false}``."""
+    database_service, _, error_response = _get_dependencies()
+    if error_response:
+        return error_response
+    user_id = getattr(getattr(g, "current_user", None), "id", None)
+    if request.method == "POST":
+        payload = request.get_json(silent=True)
+        blocked = payload.get("blocked") if isinstance(payload, dict) else None
+        if not isinstance(blocked, bool):
+            return jsonify({"error": "blocked must be true or false"}), 400
+        if not database_service.set_hardcover_blocked(abs_id, blocked, user_id):
+            return jsonify({"error": "Not found"}), 404
+        logger.info("Hardcover: %s is %s Hardcover for user %s", abs_id, "kept off" if blocked else "allowed on", user_id)
+        return jsonify({"blocked": blocked})
+    blocked = database_service.get_hardcover_blocked(abs_id, user_id)
+    if blocked is None:
+        return jsonify({"error": "Not found"}), 404
+    return jsonify({"blocked": blocked})
 
 
 @hardcover_bp.route("/api/hardcover/resolve", methods=["GET"])

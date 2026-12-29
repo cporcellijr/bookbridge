@@ -621,6 +621,14 @@ def test_the_old_book_stays_when_another_of_the_readers_books_is_linked_to_it(li
     linked.storygraph.replace_book.assert_not_called()
 
 
+def test_correcting_a_blocked_books_link_leaves_the_shelf_alone(linked):
+    linked.db.set_hardcover_blocked("mine", True, linked.reader.id)
+    assert linked.http.post("/link-hardcover/mine", json={"book_id": 2}).status_code == 200
+    linked.hardcover.replace_user_book.assert_not_called()
+    linked.hardcover.get_or_add_user_book.assert_not_called()
+    assert linked.db.get_hardcover_details("mine").hardcover_book_id == "2"
+
+
 def test_an_admin_correcting_someone_elses_book_keeps_their_own_shelf(linked):
     linked.reader.role = "admin"
     linked.db.save_hardcover_details(HardcoverDetails(abs_id="not-mine", hardcover_book_id="3"))

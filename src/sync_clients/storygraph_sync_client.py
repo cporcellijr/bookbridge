@@ -285,6 +285,11 @@ class StorygraphSyncClient(SyncClient):
                 return SyncResult(None, False)
 
             percentage = float(request.locator_result.percentage or 0.0)
+            if percentage <= 0.02 and not self.storygraph_client.adds_on_link():
+                # The book goes on a list with its first real progress, never as To Read.
+                known, status_id = self.storygraph_client.get_reading_status(book_id)
+                if not status_id:
+                    return SyncResult(None, known, skipped=known)
             if percentage > 0.99:
                 self.storygraph_client.update_status(book_id, 3)
             elif percentage > 0.02:
