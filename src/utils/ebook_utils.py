@@ -18,6 +18,7 @@ import glob
 import posixpath
 import threading
 import urllib.parse
+from contextlib import contextmanager
 
 from src.utils.config_loader import env_truthy
 import rapidfuzz
@@ -2030,6 +2031,51 @@ class EbookParser:
             logger.error(f"Error generating sentence-level KOReader XPath: {e}", exc_info=True)
             return None
 
+    # Parses kept for the length of one ``xpath_batch()``; None outside a batch.
+    _xpath_batch_local = threading.local()
+
+    @contextmanager
+    def xpath_batch(self):
+        """Reuse each chapter's parse while many positions are turned into XPaths.
+
+        ``_compute_xpath_at_position`` parses the chapter twice per call
+        (html.parser for the offset, lxml for the path). For one position that
+        is fine; for an export with a position per word it is most of the time
+        spent. Inside this block the parses are kept per chapter, for this
+        thread only, and dropped on exit. The results are the same either way.
+        """
+        previous = getattr(self._xpath_batch_local, "cache", None)
+        self._xpath_batch_local.cache = {}
+        try:
+            yield
+        finally:
+            self._xpath_batch_local.cache = previous
+
+    def _xpath_item_soup(self, target_item):
+        """``(soup, string nodes)`` for a spine item, shared within an ``xpath_batch()``."""
+        cache = getattr(self._xpath_batch_local, "cache", None)
+        content = target_item['content']
+        key = ("soup", id(content))
+        if cache is not None and key in cache:
+            return cache[key][1]
+        soup = BeautifulSoup(content, 'html.parser')
+        parsed = (soup, content_string_nodes(soup))
+        if cache is not None:
+            cache[key] = (content, parsed)       # holding content keeps its id() from being reused
+        return parsed
+
+    def _xpath_item_tree(self, target_item):
+        """The lxml tree for a spine item, shared within an ``xpath_batch()``."""
+        cache = getattr(self._xpath_batch_local, "cache", None)
+        content = target_item['content']
+        key = ("tree", id(content))
+        if cache is not None and key in cache:
+            return cache[key][1]
+        tree = html.fromstring(content)
+        if cache is not None:
+            cache[key] = (content, tree)
+        return tree
+
     def get_perfect_ko_xpath(self, filename, position=0, word_level: bool = False) -> Optional[str]:
         """
         Generate KOReader XPath for a specific character position in the book.
@@ -2087,7 +2133,7 @@ class EbookParser:
             local_pos = clamped_pos - target_item['start']
 
             # Parse HTML content with BeautifulSoup
-            soup = BeautifulSoup(target_item['content'], 'html.parser')
+            soup, elements = self._xpath_item_soup(target_item)
             
             # Find the exact text element matching the character count
             current_char_count = 0
@@ -2098,7 +2144,6 @@ class EbookParser:
             # Only the strings extract_text_and_map counts: soup.find_all(string=True)
             # also returns the <?xml?> declaration and doctype (~40 chars), which
             # put positions near a paragraph start in the previous paragraph.
-            elements = content_string_nodes(soup)
             for string in elements:
                 # Count lengths exactly like extract_text_and_map's get_text(strip=True)
                 clean_text = string.strip()
@@ -2160,7 +2205,7 @@ class EbookParser:
                 if str(string) == search_text:
                     occurrence_index += 1
                     
-            tree = html.fromstring(target_item['content'])
+            tree = self._xpath_item_tree(target_item)
             current_occurrence = 0
             matched_el = None
             matched_text = None  # (owner, carrier, is_tail) of the matched text node

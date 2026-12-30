@@ -74,6 +74,16 @@ The CFIs are for the EPUB named in `epub`. If the app has a different copy of th
 
 The map is built the first time it's asked for after each match or re-match, then kept in memory, so that first request for a long book can take several seconds.
 
+### KOReader positions
+
+```
+GET /device-sync/books/<abs_id>/word-map?locator=xpath
+```
+
+A reader built on crengine, such as KOReader, addresses text by XPath and can't resolve a CFI. With `locator=xpath` each point is `[seconds, chapter, xpath]`, where `xpath` is the word-level position BookBridge writes to KOSync, for example `/body/DocFragment[25]/body/p[205]/text().122`. A KOReader plugin can hand it straight to the document. The body carries `"locator": "xpath"`; everything else is the same as above, and `chapters` still names each chapter's file.
+
+This map is built and kept separately from the CFI one and has its own `ETag`. It takes longer to build: about a minute for a 26-hour book with 90,000 matched words on a small server, and the response for that book is about 6 MB. An unknown `locator` answers `400`.
+
 ## Sync a book now
 
 ```
