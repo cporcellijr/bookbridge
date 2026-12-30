@@ -326,7 +326,7 @@ def test_a_slow_build_for_one_book_does_not_block_another_book():
     assert service._build_locks == {}
 
 
-def test_xpath_locator_gives_the_same_xpaths_as_the_kosync_writer():
+def test_xpath_locator_matches_one_position_at_a_time():
     with tempfile.TemporaryDirectory() as tmp_str:
         tmp = Path(tmp_str)
         parser = _parser(tmp)
@@ -343,9 +343,16 @@ def test_xpath_locator_gives_the_same_xpaths_as_the_kosync_writer():
 
         text, _ = parser.extract_text_and_map(str(epub_path))
         points = _word_points(text)
-        # One call per position, each with its own parse: what the KoSync writer does.
-        expected = [parser.get_perfect_ko_xpath(str(epub_path), p["char"], word_level=True) for p in points]
+        # One call per position, each with its own parse, outside any batch.
+        expected = [
+            parser._compute_xpath_at_position(str(epub_path), p["char"], word_level=True, inline_words=True)
+            for p in points
+        ]
         assert all(expected)
+        # Outside inline markup that is exactly what the KoSync writer sends.
+        writer = [parser.get_perfect_ko_xpath(str(epub_path), p["char"], word_level=True) for p in points]
+        plain = [i for i, xpath in enumerate(expected) if "/em/" not in xpath and "/b/" not in xpath]
+        assert plain and all(expected[i] == writer[i] for i in plain)
 
         exported = build_xpath_word_map(parser, str(epub_path), points)
 
@@ -395,6 +402,7 @@ def test_service_keeps_cfi_and_xpath_maps_apart():
             parser.get_perfect_ko_xpath(str(epub_path), 0, word_level=True),
             parser.get_perfect_ko_xpath(str(epub_path), 6, word_level=True),
         ]
+        assert xpath["points"][1][2].endswith("/p/text().6")
         assert [p[2] for p in cfi["points"]] != [p[2] for p in xpath["points"]]
         assert word_map_etag(cfi) != word_map_etag(xpath)
 
@@ -405,3 +413,111 @@ def test_service_keeps_cfi_and_xpath_maps_apart():
 
         status, body = service.get_word_map(book, str(epub_path), locator="smil")
         assert status == 400 and body["status"] == "bad_locator"
+
+
+def test_xpath_locator_points_inside_inline_markup():
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = Path(tmp_str)
+        parser = _parser(tmp)
+        epub_path = tmp / "books" / "book.epub"
+        _write_epub(epub_path, {"ch1": _xhtml(
+            "<p>What a waste! she cursed. <em>No, not like this!</em></p>"
+            "<p>Plain <span>one <i>deep thought</i></span> and <em>first</em> or <em>second</em> end.</p>"
+        )})
+        text, _ = parser.extract_text_and_map(str(epub_path))
+        exported = build_xpath_word_map(parser, str(epub_path), _word_points(text))
+        by_word = {text[p["char"]:].split()[0]: xpath
+                   for p, (_ts, _chapter, xpath) in zip(_word_points(text), exported["points"])}
+
+        assert exported["skipped"] == 0
+        assert len(exported["points"]) == len(_word_points(text))
+        # The italic sentence starts at its own first character, not at the paragraph's.
+        assert by_word["No,"].endswith("/p[1]/em/text().0")
+        assert by_word["like"].endswith("/p[1]/em/text().8")
+        assert by_word["deep"].endswith("/p[2]/span/i/text().0")
+        assert by_word["thought"].endswith("/p[2]/span/i/text().5")
+        assert by_word["first"].endswith("/p[2]/em[1]/text().0")
+        assert by_word["second"].endswith("/p[2]/em[2]/text().0")
+        # The KoSync writer is unchanged: it still answers with the block start there.
+        char = text.index("No, not")
+        assert parser.get_perfect_ko_xpath(str(epub_path), char, word_level=True).endswith("/p[1]/text().0")
+
+
+def test_xpath_locator_leaves_out_a_word_that_would_step_back_to_its_block_start():
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = Path(tmp_str)
+        parser = _parser(tmp)
+        epub_path = tmp / "books" / "book.epub"
+        # Ruby text is not given an inline path, so its word can only be placed at the block start.
+        _write_epub(epub_path, {"ch1": _xhtml("<p>alpha beta <ruby>gamma<rt>g</rt></ruby> delta</p>")})
+        text, _ = parser.extract_text_and_map(str(epub_path))
+        points = _word_points(text)
+        exported = build_xpath_word_map(parser, str(epub_path), points)
+
+        offsets = [xpath for _ts, _chapter, xpath in exported["points"]]
+        assert exported["skipped"] >= 1
+        assert len(exported["points"]) + exported["skipped"] == len(points)
+        # Nothing after "beta" goes back to the start of the paragraph.
+        beta = next(i for i, xpath in enumerate(offsets) if xpath.endswith("/p/text().6"))
+        assert not any(xpath.endswith("/p/text().0") or xpath.endswith("/p.0") for xpath in offsets[beta + 1:])
+
+
+def test_xpath_locator_keeps_a_word_that_starts_a_later_text_node():
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = Path(tmp_str)
+        parser = _parser(tmp)
+        epub_path = tmp / "books" / "book.epub"
+        # "delta" opens the paragraph's second text node: offset 0, but not the block start.
+        _write_epub(epub_path, {"ch1": _xhtml("<p>alpha beta<br/>delta epsilon</p>")})
+        text, _ = parser.extract_text_and_map(str(epub_path))
+        points = _word_points(text)
+        exported = build_xpath_word_map(parser, str(epub_path), points)
+
+        assert exported["skipped"] == 0
+        assert len(exported["points"]) == len(points)
+        assert exported["points"][2][2].endswith("/p/text()[2].0")
+
+
+def test_xpath_batch_keeps_only_the_last_few_chapters():
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = Path(tmp_str)
+        parser = _parser(tmp)
+        epub_path = tmp / "books" / "book.epub"
+        _write_epub(epub_path, {"ch%d" % n: _xhtml("<p>word%d other%d</p>" % (n, n)) for n in range(1, 8)})
+        text, _ = parser.extract_text_and_map(str(epub_path))
+        sizes = []
+        real = parser._trim_xpath_batch
+
+        def watch(cache):
+            real(cache)
+            sizes.append(len(cache))
+
+        with patch.object(parser, "_trim_xpath_batch", side_effect=watch):
+            xpaths = parser.get_ko_xpaths(str(epub_path), [p["char"] for p in _word_points(text)])
+        assert all(xpaths)
+        assert max(sizes) <= parser._XPATH_BATCH_CHAPTERS * 2
+
+
+def test_service_builds_the_xpath_map_in_the_background_when_asked():
+    import time as _time
+
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = Path(tmp_str)
+        parser = _parser(tmp)
+        epub_path = tmp / "books" / "book.epub"
+        _write_epub(epub_path, {"ch1": _xhtml("<p>alpha beta</p>")})
+        book = SimpleNamespace(abs_id="abs-1", status="active", audio_duration=120.0)
+        db = MagicMock()
+        db.get_alignment_meta.return_value = {"last_updated": None, "align_method": "lexical", "quality_score": 0.9}
+        alignment = MagicMock()
+        alignment._get_alignment.return_value = [{"char": 0, "ts": 0.0}, {"char": 6, "ts": 0.5}]
+        service = WordMapService(db, alignment, parser)
+
+        status, body = service.get_word_map(book, str(epub_path), locator="xpath", background=True)
+        assert status == 202 and body["status"] == "building" and body["retry_after"] > 0
+        for _ in range(100):
+            status, body = service.get_word_map(book, str(epub_path), locator="xpath", background=True)
+            if status == 200:
+                break
+            _time.sleep(0.05)
+        assert status == 200 and body["locator"] == "xpath"

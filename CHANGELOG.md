@@ -6,10 +6,6 @@ All notable changes to BookBridge will be documented in this file.
 
 ## [Unreleased]
 
-### Added
-
-- **Word map with KOReader positions.** `GET /device-sync/books/<abs_id>/word-map?locator=xpath` returns each matched word's audio time with the KOReader XPath BookBridge would write to KOSync, in place of an EPUB CFI. It is for KOReader plugins that follow the audiobook, which could not use the CFI map. The default response is unchanged.
-
 ### Fixed
 
 - **CTC rejects incomplete audiobook decodes.** BookBridge checks the decoded duration of each track and reports decoder errors before saving a CTC map. If an xHE-AAC track fails, use a decoder that supports xHE-AAC to make an AAC-LC copy, then re-align the affected book. (#729)

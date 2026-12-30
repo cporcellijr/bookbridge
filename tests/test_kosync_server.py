@@ -2370,13 +2370,29 @@ class TestKosyncEndpoints(unittest.TestCase):
         book_arg, epub_arg = service.get_word_map.call_args[0]
         self.assertEqual(book_arg.abs_id, "abs-map")
         self.assertEqual(epub_arg, "m.epub")
-        self.assertEqual(service.get_word_map.call_args[1], {"locator": "cfi"})
+        self.assertEqual(service.get_word_map.call_args[1], {"locator": "cfi", "background": False})
+
+    def test_device_word_map_xpath_is_built_off_the_request(self):
+        from src.api import kosync_server
+        self._save_claimed_book("abs-bg", ebook_filename="m.epub")
+        service = MagicMock()
+        service.get_word_map.return_value = (202, {"status": "building", "retry_after": 5})
+
+        with patch.object(kosync_server, '_get_word_map_service', return_value=service), \
+                patch.object(kosync_server, '_manager', None):
+            response = self.client.get('/koreader/device-sync/books/abs-bg/word-map?locator=xpath',
+                                       headers=self.auth_headers)
+
+        self.assertEqual(response.status_code, 202)
+        self.assertEqual(response.get_json()["status"], "building")
+        self.assertEqual(response.headers.get("Retry-After"), "5")
+        self.assertEqual(service.get_word_map.call_args[1], {"locator": "xpath", "background": True})
 
     def test_device_word_map_passes_the_locator_and_rejects_an_unknown_one(self):
         from src.api import kosync_server
         self._save_claimed_book("abs-xp", ebook_filename="m.epub")
         service = MagicMock()
-        service.get_word_map.side_effect = lambda book, epub, locator="cfi": (
+        service.get_word_map.side_effect = lambda book, epub, locator="cfi", background=False: (
             (200, {"abs_id": "abs-xp", "status": "ready", "map_version": "v1", "locator": "xpath",
                    "epub": {"sha256": "abc"}, "chapters": [], "points": []})
             if locator == "xpath" else (400, {"status": "bad_locator", "error": "x"})

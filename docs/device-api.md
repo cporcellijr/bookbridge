@@ -80,9 +80,9 @@ The map is built the first time it's asked for after each match or re-match, the
 GET /device-sync/books/<abs_id>/word-map?locator=xpath
 ```
 
-A reader built on crengine, such as KOReader, addresses text by XPath and can't resolve a CFI. With `locator=xpath` each point is `[seconds, chapter, xpath]`, where `xpath` is the word-level position BookBridge writes to KOSync, for example `/body/DocFragment[25]/body/p[205]/text().122`. A KOReader plugin can hand it straight to the document. The body carries `"locator": "xpath"`; everything else is the same as above, and `chapters` still names each chapter's file.
+A reader built on crengine, such as KOReader, addresses text by XPath and can't resolve a CFI. With `locator=xpath` each point is `[seconds, chapter, xpath]`, where `xpath` is the word-level position BookBridge writes to KOSync, for example `/body/DocFragment[25]/body/p[205]/text().122`. A KOReader plugin can hand it straight to the document. A word inside inline markup is addressed through it (`…/p[169]/em/text().0`), so a sentence set in italics has its own position; the positions BookBridge writes to KOSync still stop at the paragraph for such text. A word that can only be placed at the start of its paragraph, such as ruby text, is left out and counted in `skipped`, so the points never step back up the page. The body carries `"locator": "xpath"`; everything else is the same as above, and `chapters` still names each chapter's file.
 
-This map is built and kept separately from the CFI one and has its own `ETag`. It takes longer to build: about a minute for a 26-hour book with 90,000 matched words on a small server, and the response for that book is about 6 MB. An unknown `locator` answers `400`.
+This map is built and kept separately from the CFI one and has its own `ETag`. It takes longer to build: about a minute for a 26-hour book with 90,000 matched words on a small server, and the response for that book is about 6 MB. So it is built off the request: until it is ready the answer is `202` with `status: "building"` and a `Retry-After` header (the same number of seconds is in the body as `retry_after`); ask again and the finished map is served from memory. An unknown `locator` answers `400`.
 
 ## Sync a book now
 

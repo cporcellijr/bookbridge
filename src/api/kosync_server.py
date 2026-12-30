@@ -3286,9 +3286,14 @@ def device_sync_word_map(abs_id: str) -> ResponseReturnValue:
     # The EPUB whose text the alignment map was built against, when that is certain.
     epub = (_manager and _manager._get_alignment_epub_filename(book)) or getattr(book, "ebook_filename", None)
     locator = (request.args.get("locator") or "cfi").strip().lower()
-    status, body = service.get_word_map(book, epub, locator=locator)
+    # The XPath map is slow to build (about a minute for a long book): build it off
+    # the request and say when to ask again.
+    status, body = service.get_word_map(book, epub, locator=locator, background=(locator == "xpath"))
     if status != 200:
-        return jsonify(body), status
+        response = jsonify(body)
+        if status == 202 and body.get("retry_after"):
+            response.headers["Retry-After"] = str(body["retry_after"])
+        return response, status
 
     from src.services.word_map_service import word_map_etag
     response = jsonify(body)

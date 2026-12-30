@@ -18,6 +18,7 @@ on where a character offset lives in the XHTML.
 import hashlib
 import json
 import logging
+import re
 import threading
 from bisect import bisect_right
 from collections import OrderedDict
@@ -41,6 +42,7 @@ WORD_MAP_FORMAT_VERSION = 1
 # What a point's third field holds. "cfi" is the default; "xpath" is for readers
 # built on crengine (KOReader), which address text by XPath and cannot resolve a CFI.
 WORD_MAP_LOCATORS = ("cfi", "xpath")
+WORD_MAP_BUILD_RETRY_SECONDS = 5
 
 _TEXT_TYPES = (NavigableString, CData)
 
@@ -172,13 +174,31 @@ def _file_sha256(path: Path) -> Optional[str]:
         return None
 
 
+_XPATH_POSITION_RE = re.compile(r"^(?P<block>.*?)(?:/text\(\)(?:\[(?P<node>\d+)\])?)?\.(?P<offset>\d+)$")
+
+
+def _xpath_position(xpath: str) -> Tuple[str, int, int]:
+    """``(element path, text node, character offset)`` of a KOReader XPath.
+
+    ``.../p[3]/text().0`` and ``.../p[3].0`` are both ``(".../p[3]", 1, 0)``: the
+    start of that block. ``.../p[3]/text()[2].4`` is ``(".../p[3]", 2, 4)``: the
+    text after the block's first child element, which comes later on the page
+    whatever its offset. A path into an inline child (``.../p[3]/em/text().0``)
+    keeps the child in the element path, so it is not mistaken for the block start.
+    """
+    match = _XPATH_POSITION_RE.match(xpath)
+    if not match:
+        return xpath, 1, -1
+    return match.group("block"), int(match.group("node") or 1), int(match.group("offset"))
+
+
 def build_xpath_word_map(parser: "EbookParser", epub_filename: str, map_points: List[Dict]) -> Dict:
     """Like :func:`build_word_map`, with KOReader XPaths in place of CFI paths.
 
     Each point is ``[ts, chapter, xpath]`` where ``xpath`` is the word-level
     position the KoSync writer produces (``/body/DocFragment[n]/body/.../text().off``),
     so a KOReader plugin can use it directly. The XPaths come from
-    ``EbookParser._compute_xpath_at_position``; nothing about how they are
+    ``EbookParser.get_ko_xpaths``; nothing about how they are
     formed is repeated here.
     """
     book_path = parser.resolve_book_path(epub_filename)
@@ -190,36 +210,45 @@ def build_xpath_word_map(parser: "EbookParser", epub_filename: str, map_points: 
     points: List[list] = []
     skipped = 0
     previous: Optional[Tuple[int, str]] = None
+    last_in_block: Optional[Tuple[Tuple[int, str], str]] = None
 
-    ordered = sorted(map_points, key=lambda p: float(p.get("ts", 0.0)))
-    with parser.xpath_batch():
-        for point in ordered:
-            char = point.get("global_char", point.get("char"))
-            if char is None or not spine_map or not 0 <= int(char) < len(full_text):
-                skipped += 1
-                continue
-            entry = spine_map[max(0, bisect_right(starts, int(char)) - 1)]
-            xpath = parser._compute_xpath_at_position(
-                epub_filename, int(char),
-                book_path=book_path, full_text=full_text, spine_map=spine_map,
-                word_level=True,
-            )
-            if not xpath:
-                skipped += 1
-                continue
-            spine_index = entry["spine_index"]
-            if spine_index not in chapter_number:
-                chapter_number[spine_index] = len(chapters)
-                chapters.append({
-                    "href": entry.get("href"),
-                    "spine_index": spine_index,
-                    "spine_step": spine_index * 2,
-                })
-            number = chapter_number[spine_index]
-            if previous == (number, xpath):
-                continue
-            previous = (number, xpath)
-            points.append([round(float(point.get("ts", 0.0)), 3), number, xpath])
+    ordered = []
+    for point in sorted(map_points, key=lambda p: float(p.get("ts", 0.0))):
+        char = point.get("global_char", point.get("char"))
+        if char is None or not spine_map or not 0 <= int(char) < len(full_text):
+            skipped += 1
+            continue
+        ordered.append((point, int(char)))
+    xpaths = parser.get_ko_xpaths(epub_filename, [char for _point, char in ordered],
+                                  word_level=True, inline_words=True)
+    for (point, char), xpath in zip(ordered, xpaths):
+        entry = spine_map[max(0, bisect_right(starts, char) - 1)]
+        if not xpath:
+            skipped += 1
+            continue
+        spine_index = entry["spine_index"]
+        # A word that could only be placed at the start of its block (ruby text,
+        # say) while an earlier word was placed further into the same block
+        # would send a follower back up the page. Leave it out.
+        block, text_node, offset = _xpath_position(xpath)
+        if last_in_block is not None and last_in_block[0] == (spine_index, block) \
+                and text_node == 1 and offset == 0 \
+                and last_in_block[1] != xpath:
+            skipped += 1
+            continue
+        last_in_block = ((spine_index, block), xpath)
+        if spine_index not in chapter_number:
+            chapter_number[spine_index] = len(chapters)
+            chapters.append({
+                "href": entry.get("href"),
+                "spine_index": spine_index,
+                "spine_step": spine_index * 2,
+            })
+        number = chapter_number[spine_index]
+        if previous == (number, xpath):
+            continue
+        previous = (number, xpath)
+        points.append([round(float(point.get("ts", 0.0)), 3), number, xpath])
 
     return {"chapters": chapters, "points": points, "skipped": skipped}
 
@@ -317,6 +346,9 @@ class WordMapService:
         self._lock = threading.Lock()
         # One build at a time per key; different books build concurrently.
         self._build_locks: Dict[tuple, threading.Lock] = {}
+        # Background builds under way, and the answer of ones that did not produce a map.
+        self._building: set = set()
+        self._failed: "OrderedDict[tuple, Tuple[int, Dict]]" = OrderedDict()
 
     def status(self, book: "Book") -> Dict:
         """Where matching stands for ``book`` when no map is stored yet."""
@@ -330,10 +362,15 @@ class WordMapService:
                 result["last_error"] = job.last_error
         return result
 
-    def get_word_map(self, book: "Book", epub_filename: Optional[str], locator: str = "cfi") -> Tuple[int, Dict]:
+    def get_word_map(self, book: "Book", epub_filename: Optional[str], locator: str = "cfi",
+                     background: bool = False) -> Tuple[int, Dict]:
         """Return ``(http_status, body)`` for a device's word-map request.
 
         ``locator`` picks what each point carries: "cfi" (default) or "xpath".
+        ``background``: when the map is not in memory, build it on a worker thread
+        and answer ``202 building`` now, instead of holding the request open. The
+        XPath map of a long book takes about a minute, longer than a reverse proxy
+        usually waits.
         """
         if locator not in WORD_MAP_LOCATORS:
             return 400, {"status": "bad_locator", "error": "locator must be one of: " + ", ".join(WORD_MAP_LOCATORS)}
@@ -352,6 +389,16 @@ class WordMapService:
             if cached is not None:
                 self._cache.move_to_end(key)
                 return 200, cached
+            if background:
+                if key in self._failed:
+                    return self._failed[key]
+                if key not in self._building:
+                    self._building.add(key)
+                    threading.Thread(
+                        target=self._build_in_background, args=(key, book, epub_filename),
+                        name="word-map-build", daemon=True,
+                    ).start()
+                return 202, {"status": "building", "retry_after": WORD_MAP_BUILD_RETRY_SECONDS}
             build_lock = self._build_locks.setdefault(key, threading.Lock())
         try:
             with build_lock:
@@ -370,6 +417,21 @@ class WordMapService:
             with self._lock:
                 if self._build_locks.get(key) is build_lock:
                     del self._build_locks[key]
+
+    def _build_in_background(self, key: tuple, book: "Book", epub_filename: str) -> None:
+        """Worker for ``get_word_map(background=True)``: build, then keep the result."""
+        try:
+            status, body = self.get_word_map(book, epub_filename, locator=key[3])
+            if status != 200:
+                with self._lock:
+                    self._failed[key] = (status, body)
+                    while len(self._failed) > 16:
+                        self._failed.popitem(last=False)
+        except Exception:
+            logger.exception("Word map build failed for '%s'", key[0])
+        finally:
+            with self._lock:
+                self._building.discard(key)
 
     def _build(self, book: "Book", epub_filename: str, row: Dict, map_version: Optional[str],
                locator: str = "cfi") -> Tuple[int, Dict]:
