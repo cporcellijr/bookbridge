@@ -8,7 +8,7 @@ All notable changes to BookBridge will be documented in this file.
 
 ### Added
 
-- **Word map with KOReader positions.** `GET /device-sync/books/<abs_id>/word-map?locator=xpath` returns each matched word's audio time with the KOReader XPath BookBridge would write to KOSync, in place of an EPUB CFI. It is for KOReader plugins that follow the audiobook, which could not use the CFI map. The default response is unchanged.
+- **Word map with KOReader positions.** `GET /device-sync/books/<abs_id>/word-map?locator=xpath` returns each matched word's audio time with the KOReader XPath BookBridge would write to KOSync, in place of an EPUB CFI. It is for KOReader plugins that follow the audiobook, which could not use the CFI map. Words inside italics and other inline markup get their own position. The default response and the positions written to KOSync are unchanged.
 
 ### Fixed
 

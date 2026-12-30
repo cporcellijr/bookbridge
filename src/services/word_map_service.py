@@ -18,6 +18,7 @@ on where a character offset lives in the XHTML.
 import hashlib
 import json
 import logging
+import re
 import threading
 from bisect import bisect_right
 from collections import OrderedDict
@@ -172,6 +173,22 @@ def _file_sha256(path: Path) -> Optional[str]:
         return None
 
 
+_BLOCK_START_RE = re.compile(r"^(?P<block>.*?)(?:/text\(\)(?:\[\d+\])?)?\.(?P<offset>\d+)$")
+
+
+def _xpath_block_and_offset(xpath: str) -> Tuple[str, int]:
+    """``(element path, character offset)`` of a KOReader XPath.
+
+    ``.../p[3]/text().0`` and ``.../p[3].0`` are both ``(".../p[3]", 0)``: the
+    start of that block. A path into an inline child (``.../p[3]/em/text().0``)
+    keeps the child in the element path, so it is not mistaken for the block start.
+    """
+    match = _BLOCK_START_RE.match(xpath)
+    if not match:
+        return xpath, -1
+    return match.group("block"), int(match.group("offset"))
+
+
 def build_xpath_word_map(parser: "EbookParser", epub_filename: str, map_points: List[Dict]) -> Dict:
     """Like :func:`build_word_map`, with KOReader XPaths in place of CFI paths.
 
@@ -190,6 +207,7 @@ def build_xpath_word_map(parser: "EbookParser", epub_filename: str, map_points: 
     points: List[list] = []
     skipped = 0
     previous: Optional[Tuple[int, str]] = None
+    last_in_block: Optional[Tuple[Tuple[int, str], str]] = None
 
     ordered = sorted(map_points, key=lambda p: float(p.get("ts", 0.0)))
     with parser.xpath_batch():
@@ -202,12 +220,21 @@ def build_xpath_word_map(parser: "EbookParser", epub_filename: str, map_points: 
             xpath = parser._compute_xpath_at_position(
                 epub_filename, int(char),
                 book_path=book_path, full_text=full_text, spine_map=spine_map,
-                word_level=True,
+                word_level=True, inline_words=True,
             )
             if not xpath:
                 skipped += 1
                 continue
             spine_index = entry["spine_index"]
+            # A word that could only be placed at the start of its block (ruby text,
+            # say) while an earlier word was placed further into the same block
+            # would send a follower back up the page. Leave it out.
+            block, offset = _xpath_block_and_offset(xpath)
+            if last_in_block is not None and last_in_block[0] == (spine_index, block) and offset == 0 \
+                    and last_in_block[1] != xpath:
+                skipped += 1
+                continue
+            last_in_block = ((spine_index, block), xpath)
             if spine_index not in chapter_number:
                 chapter_number[spine_index] = len(chapters)
                 chapters.append({

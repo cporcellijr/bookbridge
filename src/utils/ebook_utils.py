@@ -1877,8 +1877,30 @@ class EbookParser:
 
         return f"/body/DocFragment[{spine_index}]/{xpath_base}{suffix}.0"
 
+    # Inline elements whose text crengine lays out apart from the base text; a
+    # path through them is not attempted.
+    _INLINE_WORD_EXCLUDED_TAGS = frozenset({"ruby", "rb", "rt", "rp", "rtc"})
+
+    def _inline_steps_below_anchor(self, anchor, owner) -> Optional[str]:
+        """``/em`` or ``/span[2]/i``: the element steps from ``anchor`` down to ``owner``.
+
+        None when ``owner`` is not below ``anchor`` or the way down passes ruby markup.
+        """
+        steps = []
+        current = owner
+        while current is not None and current is not anchor:
+            parent = current.getparent()
+            if parent is None or self._local_tag_name(current) in self._INLINE_WORD_EXCLUDED_TAGS:
+                return None
+            step = self._build_inline_step(parent, current)
+            if not step:
+                return None
+            steps.insert(0, step)
+            current = parent
+        return "".join(steps) if current is anchor else None
+
     def _build_word_offset_xpath(self, owner, carrier, is_tail, raw_text, offset_in_string,
-                                 spine_index) -> Optional[str]:
+                                 spine_index, through_inline: bool = False) -> Optional[str]:
         """Word-level KOReader XPointer into one of ``owner``'s direct text nodes.
 
         ``raw_text`` is ``carrier.text`` (``is_tail`` False, carrier is owner) or
@@ -1888,12 +1910,24 @@ class EbookParser:
         caller keeps the element-start pointer. The offset is snapped back to the
         start of its word and counted with whitespace runs collapsed, the way
         crengine stores text.
+
+        ``through_inline`` also accepts text inside inline markup below the anchor
+        (``<p>.. <em>word</em></p>``) and names the inline elements in the path
+        (``p/em/text().0``). The KoSync writer leaves it off and keeps the block
+        start for such text; the device word map turns it on, because one block
+        start for every italic sentence sends a follower back up the page.
         """
         try:
             if owner is None or not raw_text or not raw_text.strip():
                 return None
-            if self._nearest_crengine_anchor(owner) is not owner:
-                return None
+            anchor = self._nearest_crengine_anchor(owner)
+            inline_steps = ""
+            if anchor is not owner:
+                if not through_inline:
+                    return None
+                inline_steps = self._inline_steps_below_anchor(anchor, owner)
+                if not inline_steps:
+                    return None
             index = None
             for i, node in enumerate(owner.xpath("text()"), start=1):
                 if bool(node.is_tail) == is_tail and node.getparent() is carrier:
@@ -1905,16 +1939,16 @@ class EbookParser:
             offset = min(max(0, int(offset_in_string)), len(stripped))
             while offset > 0 and not stripped[offset - 1].isspace():
                 offset -= 1
-            if offset == 0 and index == 1:
+            if offset == 0 and index == 1 and not inline_steps:
                 return None  # element start: the existing builder already says this
             cre_offset = len(re.sub(r"\s+", " ", stripped[:offset]))
-            if is_tail and raw_text[:1].isspace():
-                cre_offset += 1  # a tail keeps its (collapsed) leading space inline
+            if (is_tail or inline_steps) and raw_text[:1].isspace():
+                cre_offset += 1  # text after other inline content keeps its (collapsed) leading space
             suffix = "/text()" if index == 1 else f"/text()[{index}]"
-            xpath_base = self._build_xpath(owner)
+            xpath_base = self._build_xpath(anchor)
             if not xpath_base:
                 return None
-            return f"/body/DocFragment[{spine_index}]/{xpath_base}{suffix}.{cre_offset}"
+            return f"/body/DocFragment[{spine_index}]/{xpath_base}{inline_steps}{suffix}.{cre_offset}"
         except Exception as e:
             logger.debug(f"Word-offset XPath fell back to element start: {e}")
             return None
@@ -2104,7 +2138,8 @@ class EbookParser:
 
     def _compute_xpath_at_position(self, filename, position,
                                     book_path=None, full_text=None, spine_map=None,
-                                    word_level: bool = False) -> Optional[str]:
+                                    word_level: bool = False,
+                                    inline_words: bool = False) -> Optional[str]:
         """Core xpath computation shared by get_perfect_ko_xpath and
         get_locator_from_char_offset.
 
@@ -2236,7 +2271,7 @@ class EbookParser:
                     owner, carrier, is_tail = matched_text
                     word_xpath = self._build_word_offset_xpath(
                         owner, carrier, is_tail, search_text, offset_in_string,
-                        target_item['spine_index'])
+                        target_item['spine_index'], through_inline=inline_words)
                     if word_xpath:
                         return word_xpath
                 return self._build_crengine_safe_text_xpath(
