@@ -472,7 +472,7 @@ class TestLargeWavHeaders(TranscriptCoverageTestCase):
         source.write_bytes(b"x")
         cmds = self._ffmpeg_cmd_for(self.transcriber.normalize_audio_to_wav, source)
         self.assertTrue(cmds, "expected an ffmpeg invocation")
-        cmd = cmds[0]
+        cmd = next(c for c in cmds if c[0] == "ffmpeg")
         self.assertIn("-rf64", cmd)
         self.assertEqual(cmd[cmd.index("-rf64") + 1], "auto")
 

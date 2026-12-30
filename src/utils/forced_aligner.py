@@ -97,8 +97,13 @@ def _compute_timeline_filter(fields: Dict[str, str], path: Union[str, os.PathLik
     try:
         num, den = (int(x) for x in fields["time_base"].split("/"))
         declared = int(fields["duration_ts"]) * num / den
-        samples_per_frame = 2048 if fields.get("profile", "").startswith("HE-AAC") else 1024
-        decoded = int(fields["nb_frames"]) * samples_per_frame / int(fields["sample_rate"])
+        rate, frames = int(fields["sample_rate"]), int(fields["nb_frames"])
+        profile = fields.get("profile", "")
+        samples_per_frame = 2048 if profile.startswith("HE-AAC") else 1024
+        if profile.startswith("xHE-AAC"):
+            # USAC frames hold 1024, 2048 or 4096 samples; the header's own ratio says which.
+            samples_per_frame *= max(1, round(declared * rate / (frames * 1024)))
+        decoded = frames * samples_per_frame / rate
     except (KeyError, ValueError, ZeroDivisionError):
         return None
     if declared - decoded > _CONTAINER_GAP_MIN_SECONDS:
@@ -198,6 +203,21 @@ def _codec_shortfall_hint(codec_name: str, profile: str) -> str:
         if profile.startswith("HE-AAC"):
             return " (HE-AAC: convert to AAC-LC)"
     return ""
+
+
+def strict_decode_args(paths: List[Union[str, os.PathLike]]) -> List[str]:
+    """``["-xerror"]`` when any of ``paths`` is xHE-AAC, else ``[]``.
+
+    FFmpeg lacks parts of USAC and can write damaged audio with exit code 0. Other
+    codecs stay lenient, so a book with one bad frame keeps working.
+    """
+    for path in paths:
+        if (_probe_audio_stream(path) or {}).get("profile", "").startswith("xHE-AAC"):
+            return ["-xerror"]
+    return []
+
+
+XHE_AAC_HINT = _codec_shortfall_hint("aac", "xHE-AAC")
 
 
 def _validate_decoded_track(

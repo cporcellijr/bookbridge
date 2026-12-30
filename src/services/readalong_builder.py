@@ -212,7 +212,7 @@ from src.utils.ebook_dom_map import (
 from src.services.epub3_upgrade import _find_opf_path, upgrade_epub2_to_epub3
 from src.services.readalong_segments import SentenceClip, build_sentence_clips
 from src.utils.audio_duration import probe_duration_seconds as _probe_duration_seconds
-from src.utils.forced_aligner import container_timeline_filter
+from src.utils.forced_aligner import XHE_AAC_HINT, container_timeline_filter, strict_decode_args
 from src.utils.smil_extractor import AUDIO_DURATIONS_ENTRY
 from src.utils.source_fingerprint import SourceAudioChanged, fingerprint, verify_unchanged
 
@@ -936,7 +936,8 @@ def _transcode_audio_for_embed(
         timeline = None if copy_source else container_timeline_filter(audio_paths[0])
         if timeline:
             cmd += ["-af", timeline]
-    cmd += ["-vn", "-sn"]
+    strict = strict_decode_args(audio_paths)
+    cmd += ["-vn", "-sn", *strict]
     if copy_source:
         cmd += ["-c:a", "copy"]
     else:
@@ -980,7 +981,8 @@ def _transcode_audio_for_embed(
         logger.error(
             "Read-along audio transcode failed for %d part(s) at bitrate %s: %s%s",
             len(audio_paths), bitrate, e,
-            f" | ffmpeg: {ffmpeg_output[-800:]}" if ffmpeg_output else "", exc_info=True,
+            f" | ffmpeg: {ffmpeg_output[-800:]}{XHE_AAC_HINT if strict else ''}" if ffmpeg_output else "",
+            exc_info=True,
         )
         return False
 

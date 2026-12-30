@@ -10,6 +10,8 @@ All notable changes to BookBridge will be documented in this file.
 
 - **CTC rejects incomplete audiobook decodes.** BookBridge checks the decoded duration of each track and reports decoder errors before saving a CTC map. If an xHE-AAC track fails, use a decoder that supports xHE-AAC to make an AAC-LC copy, then re-align the affected book. (#729)
 
+- **Whisper transcription and read-along no longer use damaged xHE-AAC audio.** FFmpeg can drop parts of an xHE-AAC file and still report success. Both now stop on such a file and the log says to convert it to AAC-LC. Other formats decode as before. (#729)
+
 ## [7.19.0] - 2026-12-29
 
 ### Added

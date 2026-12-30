@@ -24,6 +24,7 @@ import re
 from bisect import bisect_right
 from collections import OrderedDict
 
+from src.utils.forced_aligner import XHE_AAC_HINT, strict_decode_args
 from src.utils.logging_utils import sanitize_log_data, time_execution
 from src.utils.transcription_providers import get_transcription_provider
 from src.utils.polisher import (
@@ -574,8 +575,9 @@ class AudioTranscriber:
             # only when the file actually grows past the limit.
             '-rf64', 'auto',
             '-loglevel', 'error',
-            str(output_path)
         ]
+        strict = strict_decode_args([input_path])
+        cmd += [*strict, str(output_path)]
 
         try:
             subprocess.run(cmd, check=True, capture_output=True, text=True)
@@ -588,7 +590,8 @@ class AudioTranscriber:
             return output_path
 
         except subprocess.CalledProcessError as e:
-            logger.error(f"❌ FFmpeg conversion failed for '{input_path}': {e.stderr}", exc_info=True)
+            hint = XHE_AAC_HINT if strict else ""
+            logger.error(f"❌ FFmpeg conversion failed for '{input_path}': {e.stderr}{hint}", exc_info=True)
             return None
 
     def split_audio_file(self, file_path, target_max_duration_sec=2700):
