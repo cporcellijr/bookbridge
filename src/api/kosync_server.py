@@ -3301,6 +3301,37 @@ def device_sync_word_map(abs_id: str) -> ResponseReturnValue:
     return response.make_conditional(request)
 
 
+@kosync_sync_bp.route('/device-sync/books/<path:abs_id>/sentences', methods=['GET'])
+@kosync_sync_bp.route('/koreader/device-sync/books/<path:abs_id>/sentences', methods=['GET'])
+@kosync_auth_required
+def device_sync_sentences(abs_id: str) -> ResponseReturnValue:
+    """KOReader positions of the sentences narrated in a stretch of the audiobook.
+
+    ``?from=<seconds>&to=<seconds>`` (at most 15 minutes). For a reader that
+    marks the sentence being narrated: small and quick, where the word map is
+    the whole book. Same 202 / 409 answers as the word map.
+    """
+    book = _device_claimed_book(abs_id)
+    if book is None:
+        return jsonify({"error": "Book not available"}), 404
+    service = _get_word_map_service()
+    if service is None:
+        return jsonify({"error": "Word map service unavailable"}), 503
+    try:
+        start = float(request.args.get("from", 0))
+        end = float(request.args.get("to", start + 300.0))
+    except ValueError:
+        return jsonify({"status": "bad_range", "error": "from and to must be numbers"}), 400
+
+    epub = (_manager and _manager._get_alignment_epub_filename(book)) or getattr(book, "ebook_filename", None)
+    if not (math.isfinite(start) and math.isfinite(end)):
+        return jsonify({"status": "bad_range", "error": "from and to must be numbers"}), 400
+    status, body = service.get_sentences(book, epub, start, end)
+    response = jsonify(body)
+    response.headers["Cache-Control"] = "no-store"
+    return response, status
+
+
 @kosync_sync_bp.route('/device-sync/books/<path:abs_id>/playback', methods=['GET'])
 @kosync_sync_bp.route('/koreader/device-sync/books/<path:abs_id>/playback', methods=['GET'])
 @kosync_auth_required

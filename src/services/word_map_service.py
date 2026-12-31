@@ -23,11 +23,12 @@ import threading
 from bisect import bisect_right
 from collections import OrderedDict
 from pathlib import Path
-from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
 
 from bs4 import BeautifulSoup, CData, NavigableString, Tag
 
-from src.utils.ebook_dom_map import build_dom_anchor_map, content_string_nodes
+from src.services.readalong_segments import split_sentences
+from src.utils.ebook_dom_map import block_break_offsets, build_dom_anchor_map, content_string_nodes
 
 if TYPE_CHECKING:
     from src.db.database_service import DatabaseService
@@ -328,6 +329,77 @@ def build_word_map(parser: "EbookParser", epub_filename: str, map_points: List[D
     return {"chapters": chapters, "points": points, "skipped": skipped}
 
 
+# ---------------------------------------------------------------------------- sentences
+#
+# A reader that follows the narration on e-ink marks a sentence at a time, not a
+# word, and only needs the next few minutes. So sentence starts are found for the
+# whole book (cheap: one pass over the text) and their XPaths worked out only
+# for the stretch that is asked for.
+
+SENTENCE_WINDOW_MAX_SECONDS = 900.0
+
+
+class SentenceIndex:
+    """Where each sentence of a book starts: in the text and in the audio.
+
+    The sentences are the read-along's: ``readalong_segments.split_sentences`` over
+    each chapter with its block breaks, so a mark on a device covers the same words
+    as a read-along clip or an audio bookmark. Times come from
+    ``AlignmentService.get_time_for_char``, which knows about maps whose narration
+    is out of reading order.
+    """
+
+    def __init__(self, parser: "EbookParser", epub_filename: str,
+                 time_for_char: Callable[[int], Optional[float]]) -> None:
+        self.epub_filename = epub_filename
+        self.book_path = parser.resolve_book_path(epub_filename)
+        self.full_text, self.spine_map = parser.extract_text_and_map(self.book_path)
+        self.sha256 = _file_sha256(Path(self.book_path)) if self.book_path else None
+
+        chars: List[int] = []
+        for entry in self.spine_map or []:
+            item_text = self.full_text[entry["start"]:entry["end"]]
+            if not item_text:
+                continue
+            breaks = block_break_offsets(entry["content"], item_text)
+            chars.extend(entry["start"] + start for start, _end in split_sentences(item_text, breaks))
+        # (seconds, sentence start), in the order they are narrated
+        timed = [(time_for_char(char), char) for char in chars]
+        self._narrated: List[Tuple[float, int]] = sorted((float(ts), char) for ts, char in timed if ts is not None)
+        self._times: List[float] = [ts for ts, _char in self._narrated]
+        self._xpaths: Dict[int, Optional[str]] = {}
+        self._lock = threading.Lock()
+
+    def __len__(self) -> int:
+        return len(self._narrated)
+
+    def window(self, parser: "EbookParser", start: float, end: float) -> List[list]:
+        """``[seconds, xpath]`` for each sentence narrated between ``start`` and ``end``,
+        from the one being narrated at ``start`` to the first one after ``end``."""
+        lo = max(0, bisect_right(self._times, start) - 1)
+        hi = min(len(self._times), bisect_right(self._times, end) + 1)
+        points: List[list] = []
+        previous: Optional[Tuple[str, int, int]] = None
+        with self._lock:
+            missing = [char for _ts, char in self._narrated[lo:hi] if char not in self._xpaths]
+            if missing:
+                found = parser.get_ko_xpaths(self.epub_filename, missing, word_level=True, inline_words=True)
+                self._xpaths.update(zip(missing, found))
+            for ts, char in self._narrated[lo:hi]:
+                xpath = self._xpaths.get(char)
+                if not xpath:
+                    continue
+                # A sentence that can only be placed at the start of its block, after one
+                # placed further into the same block, would send the reader back up the
+                # page. Text after an inline child (text()[2]) is further on, whatever its offset.
+                block, text_node, offset = _xpath_position(xpath)
+                if previous is not None and previous[0] == block and (text_node, offset) < previous[1:]:
+                    continue
+                previous = (block, text_node, offset)
+                points.append([round(ts, 3), xpath])
+        return points
+
+
 class WordMapService:
     """Builds and caches device word maps, one per book and map version."""
 
@@ -349,6 +421,7 @@ class WordMapService:
         # Background builds under way, and the answer of ones that did not produce a map.
         self._building: set = set()
         self._failed: "OrderedDict[tuple, Tuple[int, Dict]]" = OrderedDict()
+        self._sentences: "OrderedDict[tuple, SentenceIndex]" = OrderedDict()
 
     def status(self, book: "Book") -> Dict:
         """Where matching stands for ``book`` when no map is stored yet."""
@@ -477,6 +550,87 @@ class WordMapService:
         if locator != "cfi":
             body["locator"] = locator            # absent means CFI, as before
         return 200, body
+
+
+    def get_sentences(self, book: "Book", epub_filename: Optional[str],
+                      start: float, end: float) -> Tuple[int, Dict]:
+        """``(http_status, body)`` with the KOReader position of each sentence narrated
+        between ``start`` and ``end`` seconds of the audiobook."""
+        if not (0.0 <= start <= end):
+            return 400, {"status": "bad_range", "error": "from and to must be seconds, with from <= to"}
+        end = min(end, start + SENTENCE_WINDOW_MAX_SECONDS)
+        if getattr(book, "sync_mode", None) == "ebook_only":
+            return 409, {"status": "no_audio", "error": "This book has no audiobook in BookBridge"}
+        row = self.database_service.get_alignment_meta(book.abs_id)
+        if row is None:
+            return 202, self.status(book)
+        if not epub_filename:
+            return 409, {"status": "no_ebook", "error": "This book has no ebook file in BookBridge"}
+
+        map_version = row["last_updated"].isoformat() if row["last_updated"] else None
+        unsupported = {"status": "unsupported", "error": "This book's text could not be mapped to its EPUB"}
+        try:
+            index = self._sentence_index(book, epub_filename, map_version)
+            if index is None or not len(index):
+                return 409, unsupported
+            points = index.window(self.ebook_parser, start, end)
+        except (ValueError, OSError) as e:
+            logger.warning("Sentence positions failed for '%s': %s", book.abs_id, e, exc_info=True)
+            return 409, unsupported
+        return 200, {
+            "format": WORD_MAP_FORMAT_VERSION,
+            "abs_id": book.abs_id,
+            "status": "ready",
+            "map_version": map_version,
+            "epub": {"filename": Path(str(epub_filename)).name, "sha256": index.sha256},
+            "locator": "xpath",
+            "from": round(start, 3),
+            "to": round(end, 3),
+            "sentences": len(index),
+            "points": points,
+        }
+
+    def _sentence_index(self, book: "Book", epub_filename: str, map_version: Optional[str]) -> Optional[SentenceIndex]:
+        """The book's sentence index, built once per map version and EPUB file.
+
+        One build at a time per book; other books are not held up by it. The file's
+        size and modification time are part of the key, so an EPUB rewritten in
+        place (a metadata edit) is indexed afresh.
+        """
+        book_path = self.ebook_parser.resolve_book_path(epub_filename)
+        if not book_path:
+            return None
+        try:
+            stat = Path(book_path).stat()
+            file_version = (stat.st_mtime_ns, stat.st_size)
+        except OSError:
+            return None
+        key = ("sentences", book.abs_id, map_version, epub_filename, file_version)
+        with self._lock:
+            index = self._sentences.get(key)
+            if index is not None:
+                self._sentences.move_to_end(key)
+                return index
+            build_lock = self._build_locks.setdefault(key, threading.Lock())
+        try:
+            with build_lock:
+                with self._lock:
+                    index = self._sentences.get(key)
+                if index is None:
+                    abs_id = book.abs_id
+                    index = SentenceIndex(
+                        self.ebook_parser, epub_filename,
+                        lambda char: self.alignment_service.get_time_for_char(abs_id, char),
+                    )
+                    with self._lock:
+                        self._sentences[key] = index
+                        while len(self._sentences) > self._cache_size:
+                            self._sentences.popitem(last=False)
+                return index
+        finally:
+            with self._lock:
+                if self._build_locks.get(key) is build_lock:
+                    del self._build_locks[key]
 
 
 def word_map_etag(body: Dict) -> str:

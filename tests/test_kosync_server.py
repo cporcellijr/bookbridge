@@ -2409,6 +2409,25 @@ class TestKosyncEndpoints(unittest.TestCase):
         self.assertEqual(xpath.get_json()["locator"], "xpath")
         self.assertEqual(bad.status_code, 400)
 
+    def test_device_sentences_passes_the_range(self):
+        from src.api import kosync_server
+        self._save_claimed_book("abs-sent", ebook_filename="s.epub")
+        service = MagicMock()
+        service.get_sentences.return_value = (200, {"status": "ready", "points": [[1.0, "/body/x"]]})
+
+        with patch.object(kosync_server, '_get_word_map_service', return_value=service), \
+                patch.object(kosync_server, '_manager', None):
+            ok = self.client.get('/koreader/device-sync/books/abs-sent/sentences?from=100&to=400',
+                                 headers=self.auth_headers)
+            bad = self.client.get('/koreader/device-sync/books/abs-sent/sentences?from=soon',
+                                  headers=self.auth_headers)
+
+        self.assertEqual(ok.status_code, 200)
+        self.assertEqual(ok.get_json()["points"], [[1.0, "/body/x"]])
+        book_arg, epub_arg, start, end = service.get_sentences.call_args[0]
+        self.assertEqual((book_arg.abs_id, epub_arg, start, end), ("abs-sent", "s.epub", 100.0, 400.0))
+        self.assertEqual(bad.status_code, 400)
+
     def test_device_playback_reports_the_live_estimate(self):
         from src.services import playback_service
         self._save_claimed_book("abs-live")

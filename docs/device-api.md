@@ -1,6 +1,6 @@
 # Device API for Reader Apps
 
-Reader apps that pair an ebook with its audiobook can use a few extra routes on the KOSync server: find a book, download its word map, follow the audiobook live, and ask for a sync right away. The word map lets an app highlight each word as the narrator reads it, and jump from the audiobook to the same word in the ebook (and back) without waiting for the next sync.
+Reader apps that pair an ebook with its audiobook can use a few extra routes on the KOSync server: find a book, download its word map, get sentence positions for a stretch of audio, follow the audiobook live, and ask for a sync right away. The word map lets an app highlight each word as the narrator reads it, and jump from the audiobook to the same word in the ebook (and back) without waiting for the next sync.
 
 The routes live beside KOReader's own device-sync routes, so they are served on the KOSync port in split-port mode and use the same sign-in: the `x-auth-user` and `x-auth-key` headers with the reader's KOSync username and password (or its MD5 hash, as KOReader sends it). A device only sees books its reader has matched. Any other book answers `404`, exactly like one that doesn't exist.
 
@@ -83,6 +83,38 @@ GET /device-sync/books/<abs_id>/word-map?locator=xpath
 A reader built on crengine, such as KOReader, addresses text by XPath and can't resolve a CFI. With `locator=xpath` each point is `[seconds, chapter, xpath]`, where `xpath` is the word-level position BookBridge writes to KOSync, for example `/body/DocFragment[25]/body/p[205]/text().122`. A KOReader plugin can hand it straight to the document. A word inside inline markup is addressed through it (`…/p[169]/em/text().0`), so a sentence set in italics has its own position; the positions BookBridge writes to KOSync still stop at the paragraph for such text. A word that can only be placed at the start of its paragraph, such as ruby text, is left out and counted in `skipped`, so the points never step back up the page. The body carries `"locator": "xpath"`; everything else is the same as above, and `chapters` still names each chapter's file.
 
 This map is built and kept separately from the CFI one and has its own `ETag`. It takes longer to build: about a minute for a 26-hour book with 90,000 matched words on a small server, and the response for that book is about 6 MB. So it is built off the request: until it is ready the answer is `202` with `status: "building"` and a `Retry-After` header (the same number of seconds is in the body as `retry_after`); ask again and the finished map is served from memory. An unknown `locator` answers `400`.
+
+## Sentence positions for a stretch of audio
+
+```
+GET /device-sync/books/<abs_id>/sentences?from=<seconds>&to=<seconds>
+```
+
+For a reader that marks the sentence being narrated, such as KOReader on an e-ink screen, where a mark per word would mean a screen update several times a second. It answers with the KOReader position of each sentence narrated in that stretch of the audiobook:
+
+```json
+{
+  "format": 1,
+  "abs_id": "ab331e4e-…",
+  "status": "ready",
+  "map_version": "2026-11-02T16:05:11",
+  "epub": { "filename": "book.epub", "sha256": "…" },
+  "locator": "xpath",
+  "from": 3600.0,
+  "to": 3900.0,
+  "sentences": 21199,
+  "points": [
+    [3598.41, "/body/DocFragment[14]/body/p[212]/text().87"],
+    [3603.9, "/body/DocFragment[14]/body/p[213]/text().0"]
+  ]
+}
+```
+
+Each point is `[seconds, xpath]`: when the narrator starts the sentence, and where it starts in the text, in the same form as the word map's `locator=xpath`. The first point is the sentence being narrated at `from` and the last is the first one after `to`, so the points cover the whole stretch. `to` defaults to five minutes after `from` and is cut to fifteen. `sentences` is the number in the whole book. `format`, `map_version` and `epub` mean what they do in the word map: check `epub.sha256` against the file on the device before trusting the positions.
+
+A reader asks for the next few minutes, marks from one point to the next as the audio reaches each, and asks again as it nears the end. Unlike the word map this needs no long first build: the sentence starts are found in about a second for a long novel, once, and only the positions asked for are worked out (77 sentences for five minutes of a 26-hour book took 0.05 s on a small server; that answer is under 5 kB).
+
+The sentences are the same ones the read-along uses: every paragraph, heading or other block starts one, and inside a block they are split on closing punctuation, with the usual exceptions for abbreviations and initials. So a mark on the device covers the same words as a read-along clip. A sentence the map cannot give a time for is left out. Where the narration is out of reading order, the points follow the narration. The answers for not-ready and unsupported books are the same `202` and `409` as the word map; a `from` after `to`, or a value that isn't a finite number, answers `400` (`bad_range`).
 
 ## Follow the audiobook live
 

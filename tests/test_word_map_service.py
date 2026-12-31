@@ -6,8 +6,11 @@ resolve every exported CFI against the chapter parsed as XML with lxml (the way
 a browser parses XHTML, not the html.parser BookBridge uses internally) and
 compare the text found there with the word at the point's character offset.
 """
+import os
+import re
 import tempfile
 import zipfile
+from bisect import bisect_right
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Dict, List
@@ -17,6 +20,8 @@ from bs4 import BeautifulSoup
 from lxml import etree
 
 from src.services.word_map_service import (
+    WORD_MAP_FORMAT_VERSION,
+    SentenceIndex,
     WordMapService,
     build_word_map,
     build_xpath_word_map,
@@ -521,3 +526,158 @@ def test_service_builds_the_xpath_map_in_the_background_when_asked():
                 break
             _time.sleep(0.05)
         assert status == 200 and body["locator"] == "xpath"
+
+
+# ---- sentence positions
+
+_SENTENCE_CHAPTERS = {
+    "ch1": _xhtml(
+        "<h1>One</h1>\n<p>It was a bright cold day in April. The clocks were striking thirteen. "
+        "<em>Winston Smith slipped quickly through the glass doors.</em> Nobody saw him go in at all.</p>"
+    ),
+    "ch2": _xhtml("<p>The hallway smelt of boiled cabbage. At one end a poster had been tacked up.</p>"),
+}
+
+
+def _sentence_fixture(tmp: Path):
+    parser = _parser(tmp)
+    epub_path = tmp / "books" / "book.epub"
+    _write_epub(epub_path, _SENTENCE_CHAPTERS)
+    text, _ = parser.extract_text_and_map(str(epub_path))
+    # one map point per word, a quarter of a second apart
+    points = [{"char": m.start(), "ts": round(0.25 * i, 2)} for i, m in enumerate(re.finditer(r"\S+", text))]
+    return parser, epub_path, text, points
+
+
+def _time_lookup(points):
+    """char -> seconds, the way a word-level map answers: the word at or before it."""
+    chars = [p["char"] for p in points]
+
+    def lookup(char):
+        i = max(0, bisect_right(chars, char) - 1)
+        return points[i]["ts"]
+    return lookup
+
+
+def test_sentence_index_uses_the_read_along_sentences():
+    from src.services.readalong_segments import split_sentences
+    from src.utils.ebook_dom_map import block_break_offsets
+
+    with tempfile.TemporaryDirectory() as tmp_str:
+        parser, epub_path, text, points = _sentence_fixture(Path(tmp_str))
+        index = SentenceIndex(parser, str(epub_path), _time_lookup(points))
+
+        _text, spine_map = parser.extract_text_and_map(str(epub_path))
+        expected = []
+        for entry in spine_map:
+            item = text[entry["start"]:entry["end"]]
+            expected += [entry["start"] + a for a, _b in split_sentences(item, block_break_offsets(entry["content"], item))]
+        assert [char for _ts, char in index._narrated] == expected
+
+        starts = [text[c:c + 12] for c in expected]
+        assert starts[0].startswith("One")                 # the heading is a sentence of its own
+        assert any(s.startswith("The clocks") for s in starts)
+        assert any(s.startswith("Winston Smit") for s in starts)
+        assert any(s.startswith("At one end") for s in starts)
+        # a sentence starts on a word, so its time is that word's
+        by_char = {p["char"]: p["ts"] for p in points}
+        assert all(ts == by_char[char] for ts, char in index._narrated if char in by_char)
+
+
+def test_sentence_window_gives_word_positions_in_reading_order():
+    with tempfile.TemporaryDirectory() as tmp_str:
+        parser, epub_path, text, points = _sentence_fixture(Path(tmp_str))
+        index = SentenceIndex(parser, str(epub_path), _time_lookup(points))
+
+        whole = index.window(parser, 0.0, 1000.0)
+        assert len(whole) == len(index) >= 6
+        assert [ts for ts, _ in whole] == sorted(ts for ts, _ in whole)
+        assert all(xpath.startswith("/body/DocFragment[") for _, xpath in whole)
+        # the italic sentence has a position of its own, inside the inline element
+        assert any("/em/" in xpath for _, xpath in whole)
+        # and so has the one after it, in the paragraph's second text node
+        assert any("/text()[2]." in xpath for _, xpath in whole)
+        # each is what a single uncached call gives
+        chars = {ts: char for ts, char in index._narrated}
+        for ts, xpath in whole:
+            assert xpath == parser._compute_xpath_at_position(
+                str(epub_path), chars[ts], word_level=True, inline_words=True)
+
+        # a stretch in the middle: the sentence being narrated at its start, through the first after its end
+        t = whole[2][0]
+        part = index.window(parser, t + 0.1, t + 0.2)
+        assert part[0] == whole[2]
+        assert part[-1] == whole[3]
+
+
+def test_sentence_after_inline_markup_is_not_dropped():
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = Path(tmp_str)
+        parser = _parser(tmp)
+        epub_path = tmp / "books" / "book.epub"
+        _write_epub(epub_path, {"ch1": _xhtml("<p>One two. Three <em>x</em> four. Eight nine.</p>")})
+        text, _ = parser.extract_text_and_map(str(epub_path))
+        points = [{"char": m.start(), "ts": float(i)} for i, m in enumerate(re.finditer(r"\S+", text))]
+        index = SentenceIndex(parser, str(epub_path), _time_lookup(points))
+
+        whole = index.window(parser, 0.0, 100.0)
+        # "Eight" is at offset 7 of the paragraph's second text node: later on the page than
+        # offset 9 of the first, where the sentence before it starts
+        assert [xpath.rsplit("/body/", 1)[1] for _ts, xpath in whole] == [
+            "p/text().0", "p/text().9", "p/text()[2].7"]
+
+
+def test_sentences_follow_the_narration_when_it_is_out_of_reading_order():
+    """A segmented map: the second chapter is narrated before the first."""
+    with tempfile.TemporaryDirectory() as tmp_str:
+        parser, epub_path, text, points = _sentence_fixture(Path(tmp_str))
+        _text, spine_map = parser.extract_text_and_map(str(epub_path))
+        second = spine_map[1]["start"]
+        lookup = _time_lookup(points)
+        index = SentenceIndex(parser, str(epub_path),
+                              lambda char: lookup(char) + (0.0 if char >= second else 1000.0))
+
+        whole = index.window(parser, 0.0, 5000.0)
+        assert len(whole) == len(index)
+        assert [ts for ts, _ in whole] == sorted(ts for ts, _ in whole)
+        assert "DocFragment[2]" in whole[0][1] and "DocFragment[1]" in whole[-1][1]
+        # a sentence the map cannot time is left out, not guessed
+        index = SentenceIndex(parser, str(epub_path), lambda char: None if char >= second else lookup(char))
+        assert all("DocFragment[1]" in xpath for _ts, xpath in index.window(parser, 0.0, 5000.0))
+
+
+def test_service_sentences_answers_like_the_word_map():
+    book = SimpleNamespace(abs_id="abs-1", status="active", audio_duration=120.0)
+    db = MagicMock()
+    db.get_alignment_meta.return_value = {"last_updated": None, "align_method": "lexical", "quality_score": 0.9}
+    with tempfile.TemporaryDirectory() as tmp_str:
+        parser, epub_path, _text, points = _sentence_fixture(Path(tmp_str))
+        alignment = MagicMock()
+        lookup = _time_lookup(points)
+        alignment.get_time_for_char.side_effect = lambda abs_id, char: lookup(char)
+        service = WordMapService(db, alignment, parser)
+
+        status, body = service.get_sentences(book, str(epub_path), 0.0, 5.0)
+        assert status == 200
+        assert body["locator"] == "xpath" and body["points"]
+        assert body["points"][0][0] == 0.0
+        assert body["format"] == WORD_MAP_FORMAT_VERSION
+        assert body["epub"]["filename"] == "book.epub" and len(body["epub"]["sha256"]) == 64
+
+        timed = alignment.get_time_for_char.call_count
+        service.get_sentences(book, str(epub_path), 5.0, 10.0)
+        assert alignment.get_time_for_char.call_count == timed   # the index is kept
+
+        # the EPUB rewritten in place (a metadata edit): indexed afresh
+        os.utime(epub_path, ns=(1, 1))
+        service.get_sentences(book, str(epub_path), 5.0, 10.0)
+        assert alignment.get_time_for_char.call_count == 2 * timed
+
+        status, body = service.get_sentences(book, str(epub_path), 10.0, 5.0)
+        assert status == 400 and body["status"] == "bad_range"
+        status, body = service.get_sentences(book, None, 0.0, 5.0)
+        assert status == 409 and body["status"] == "no_ebook"
+        db.get_alignment_meta.return_value = None
+        db.get_latest_job.return_value = None
+        status, body = service.get_sentences(book, str(epub_path), 0.0, 5.0)
+        assert status == 202 and body["status"] == "not_ready"
