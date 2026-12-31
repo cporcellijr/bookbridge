@@ -87,6 +87,24 @@ class TestABSSocketListenerDebounce(unittest.TestCase):
 
         self.assertIn("book-1", self.listener._pending)
 
+    def test_feeds_live_playback_and_names_bookbridge_writes(self):
+        """The audio position goes to the playback service; BookBridge's own write is marked."""
+        book = self._make_active_book("book-1")
+        self.mock_db.get_book.return_value = book
+
+        with patch("src.services.abs_socket_listener.get_playback_service") as get_service:
+            self.listener._handle_progress_event(
+                {"deviceDescription": "iPhone18,1 / v1.16.0",
+                 "data": {"libraryItemId": "book-1", "currentTime": 905.0, "progress": 0.1}})
+            self.listener._handle_progress_event(
+                {"deviceDescription": "BookBridge SDK 1.0 / v1.0",
+                 "data": {"libraryItemId": "book-1", "currentTime": 990.5, "progress": 0.11}})
+            self.listener._handle_progress_event({"data": {"libraryItemId": "book-1"}})
+
+        calls = get_service.return_value.on_progress_event.call_args_list
+        self.assertEqual([c.args for c in calls],
+                         [(None, "book-1", "book-1", 905.0, False), (None, "book-1", "book-1", 990.5, True)])
+
     def test_debounce_does_not_fire_before_window(self):
         """Sync should NOT fire if debounce window hasn't elapsed."""
         book = self._make_active_book("book-2")

@@ -19,7 +19,8 @@ import requests
 import socketio
 
 from src.services import observation_trail
-from src.services.write_tracker import get_recent_write
+from src.services.playback_service import get_playback_service
+from src.services.write_tracker import get_recent_write, is_own_write
 from src.utils.logging_utils import get_persistent_condition_logger
 
 logger = logging.getLogger(__name__)
@@ -265,6 +266,8 @@ class ABSSocketListener:
                     # ABS 2.x sends only userId/username at the top level, without mediaProgress.
                     user_obj = user or {"id": data.get("userId")}
             self._seed_user_progress_snapshots(user_obj)
+            # Devices following the narration read live playback through this account.
+            get_playback_service().register_source(self._user_id, self._fetch_item_progress)
             logger.info(f"🔌 ABS Socket.IO: Authenticated as '{username}'")
             get_persistent_condition_logger().resolve(
                 logger,
@@ -535,7 +538,41 @@ class ABSSocketListener:
                 if len(snapshots) < self._MAX_PROGRESS_SNAPSHOTS or str(library_item_id) in snapshots:
                     snapshots[str(library_item_id)] = self._progress_entry_signature(snapshot_source)
 
+        self._feed_playback(book, library_item_id, data, snapshot_source)
         self._record_active_progress(book, library_item_id, event_progress)
+
+    def _feed_playback(self, book, library_item_id: str, data: dict, progress: dict) -> None:
+        """Pass the reported audio position on for devices that follow the narration."""
+        if not isinstance(progress, dict) or progress.get("episodeId") or "currentTime" not in progress:
+            return
+        # A position BookBridge wrote itself comes back here like any other; it is named.
+        own_write = "bookbridge" in str(data.get("deviceDescription") or "").lower()
+        try:
+            # Not every write of ours is named (ebook progress, the finished flag), and
+            # those leave the audio position where it was. The write tracker knows.
+            users = [self._user_id] if self._user_id is not None else self._resolve_claimant_user_ids(book)
+            recent_own_write = any(is_own_write("ABS", book.abs_id, user_id=uid) for uid in users)
+            get_playback_service().on_progress_event(
+                self._user_id, book.abs_id, library_item_id, progress.get("currentTime"), own_write,
+                recent_own_write=recent_own_write,
+            )
+        except Exception as e:
+            logger.debug(f"ABS Socket.IO: Playback feed failed: {e}")
+
+    def _fetch_item_progress(self, library_item_id: str):
+        """(currentTime, lastUpdate in epoch seconds) of one item's stored progress, or None."""
+        session = self.__dict__.get("_playback_http")
+        if session is None:
+            session = self.__dict__["_playback_http"] = requests.Session()
+        resp = session.get(
+            f"{self._server_url}/api/me/progress/{library_item_id}",
+            headers={"Authorization": f"Bearer {self._api_token}"},
+            timeout=5,
+        )
+        if resp.status_code != 200:
+            return None
+        body = resp.json()
+        return float(body.get("currentTime") or 0.0), float(body.get("lastUpdate") or 0.0) / 1000.0
 
     # ------------------------------------------------------------------
     # Debounce loop
@@ -769,6 +806,7 @@ class ABSSocketListener:
     def stop(self) -> None:
         """Disconnect cleanly and abort any background reconnect loop."""
         self._debounce_stop_event.set()
+        get_playback_service().unregister_source(self._user_id, self._fetch_item_progress)
         with self._lock:
             sio = self._sio
         try:

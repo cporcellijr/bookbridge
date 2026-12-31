@@ -1,6 +1,6 @@
 # Device API for Reader Apps
 
-Reader apps that pair an ebook with its audiobook can use three extra routes on the KOSync server: find a book, download its word map, and ask for a sync right away. The word map lets an app highlight each word as the narrator reads it, and jump from the audiobook to the same word in the ebook (and back) without waiting for the next sync.
+Reader apps that pair an ebook with its audiobook can use a few extra routes on the KOSync server: find a book, download its word map, follow the audiobook live, and ask for a sync right away. The word map lets an app highlight each word as the narrator reads it, and jump from the audiobook to the same word in the ebook (and back) without waiting for the next sync.
 
 The routes live beside KOReader's own device-sync routes, so they are served on the KOSync port in split-port mode and use the same sign-in: the `x-auth-user` and `x-auth-key` headers with the reader's KOSync username and password (or its MD5 hash, as KOReader sends it). A device only sees books its reader has matched. Any other book answers `404`, exactly like one that doesn't exist.
 
@@ -83,6 +83,54 @@ GET /device-sync/books/<abs_id>/word-map?locator=xpath
 A reader built on crengine, such as KOReader, addresses text by XPath and can't resolve a CFI. With `locator=xpath` each point is `[seconds, chapter, xpath]`, where `xpath` is the word-level position BookBridge writes to KOSync, for example `/body/DocFragment[25]/body/p[205]/text().122`. A KOReader plugin can hand it straight to the document. A word inside inline markup is addressed through it (`…/p[169]/em/text().0`), so a sentence set in italics has its own position; the positions BookBridge writes to KOSync still stop at the paragraph for such text. A word that can only be placed at the start of its paragraph, such as ruby text, is left out and counted in `skipped`, so the points never step back up the page. The body carries `"locator": "xpath"`; everything else is the same as above, and `chapters` still names each chapter's file.
 
 This map is built and kept separately from the CFI one and has its own `ETag`. It takes longer to build: about a minute for a 26-hour book with 90,000 matched words on a small server, and the response for that book is about 6 MB. So it is built off the request: until it is ready the answer is `202` with `status: "building"` and a `Retry-After` header (the same number of seconds is in the body as `retry_after`); ask again and the finished map is served from memory. An unknown `locator` answers `400`.
+
+## Follow the audiobook live
+
+```
+GET /device-sync/books/<abs_id>/playback
+GET /device-sync/books/<abs_id>/playback?rev=<rev>&wait=<seconds>
+```
+
+Says whether the audiobook is playing in Audiobookshelf right now, where, and how fast, for an app that keeps a page in step with the narration.
+
+```json
+{
+  "abs_id": "ab331e4e-…",
+  "rev": "5f0c2a9e-12",
+  "playing": true,
+  "position": 3612.48,
+  "rate": 1.25,
+  "rate_known": true,
+  "report_interval": 20.0,
+  "server_time": 1798675692.944
+}
+```
+
+`position` is the audio position in seconds at the moment of the answer, or `null` when BookBridge has not been able to read where the book stands yet (it tries again on the next request). While `playing` is true the app runs its own clock from there: `position + elapsed × rate`. `rate` is a guess of 1 until the speed has been seen in this book's reports. `rate_known` (whether it has) and `report_interval` (how often the player is reporting) are there for diagnosis; an app doesn't need them. `server_time` is BookBridge's clock, in case the app wants to allow for the time the answer took to arrive.
+
+A player app does not tell Audiobookshelf "playing" or "paused", only where it is, every 20 seconds or so. BookBridge works the rest out from those reports, so the answer is an estimate:
+
+- A pause shows within a second or two.
+- Play shows at the player's next report: up to 20 seconds after it was pressed, or 60 on mobile data.
+- A skip or a change of speed shows at the next report too.
+- The rules for telling a pause from a timed report are those of the Absorb app (1.16 on iOS, with Audiobookshelf 3.0.1). Another player's position is still followed, but its pauses may be read late or wrongly until rules for it are added.
+
+**Waiting for a change.** `rev` is a string that changes whenever the answer changes in a way the app can't work out for itself: play, pause, a skip, a new speed, a correction. Send the last `rev` with `wait` (up to 25 seconds) and the request stays open until `rev` changes or the wait runs out, then answers as usual. Treat `rev` as opaque: it also changes when BookBridge restarts, so an app that sends an old one is simply answered at once. An app that asks again as soon as each answer arrives hears of a pause straight away and makes about three requests a minute while nothing changes. Each waiting request holds one server thread, so at most four are held per Audiobookshelf account; a fifth is answered at once and should wait a few seconds before asking again.
+
+While at least one app is asking about a book that is playing, BookBridge looks at that book's stored progress in Audiobookshelf every second or two, because Audiobookshelf doesn't announce a pause. It stops about 90 seconds after the last request.
+
+| Response | Meaning |
+| --- | --- |
+| `200` | The estimate, above. |
+| `400` | `wait` isn't a number of seconds (`bad_request`). |
+| `409` | The book has no audiobook in BookBridge (`no_audio`), or its audio isn't an Audiobookshelf item (`unsupported_source`). |
+| `503` | BookBridge has no live connection to Audiobookshelf for this reader right now (`no_live_source`): instant sync is off, or the connection is down. Ask again later. |
+
+Errors have the same shape as the word map's: `{"status": "<code>", "error": "<text>"}`.
+
+BookBridge's own writes to Audiobookshelf, such as a position synced from the ebook, are never taken for the player's position.
+
+A reader is only ever told about their own listening: the answer comes from the Audiobookshelf account BookBridge syncs for that reader, and a reader whose connection is down gets `503`, not someone else's position.
 
 ## Sync a book now
 

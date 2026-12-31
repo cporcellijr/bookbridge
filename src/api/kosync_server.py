@@ -3301,6 +3301,75 @@ def device_sync_word_map(abs_id: str) -> ResponseReturnValue:
     return response.make_conditional(request)
 
 
+@kosync_sync_bp.route('/device-sync/books/<path:abs_id>/playback', methods=['GET'])
+@kosync_sync_bp.route('/koreader/device-sync/books/<path:abs_id>/playback', methods=['GET'])
+@kosync_auth_required
+def device_sync_playback(abs_id: str) -> ResponseReturnValue:
+    """Where the audiobook is playing right now, for a device that follows the narration.
+
+    200 with playing / position / rate, estimated from the player's reports to
+    Audiobookshelf. With ``?rev=<last rev>&wait=<seconds>`` the request is held
+    until the answer changes (play, pause, skip, new speed) or the wait runs out.
+    409 when the book's audio is not an Audiobookshelf item; 503 when BookBridge
+    has no live connection to Audiobookshelf for this reader right now.
+    """
+    book = _device_claimed_book(abs_id)
+    if book is None:
+        return jsonify({"error": "Book not available"}), 404
+
+    if getattr(book, "sync_mode", None) == "ebook_only":
+        return jsonify({"status": "no_audio", "error": "This book has no audiobook in BookBridge"}), 409
+    item_id = _playback_item_id(book)
+    if item_id is None:
+        return jsonify({"status": "unsupported_source",
+                        "error": "Live playback needs the audiobook to be in Audiobookshelf"}), 409
+
+    from src.services.playback_service import MAX_WAIT_SECONDS, get_playback_service
+    service = get_playback_service()
+    rev = request.args.get("rev")
+    try:
+        wait = float(request.args.get("wait", 0))
+    except ValueError:
+        wait = float("nan")
+    if not 0.0 <= wait < float("inf"):
+        return jsonify({"status": "bad_request", "error": "wait must be a number of seconds, 0 or more"}), 400
+
+    state = service.get(_playback_scope(getattr(g, "kosync_user_id", None)), book.abs_id,
+                        item_id=item_id, rev=rev, wait=min(wait, MAX_WAIT_SECONDS))
+    if state is None:
+        return jsonify({"status": "no_live_source",
+                        "error": "No live Audiobookshelf connection for this reader"}), 503
+    state["abs_id"] = book.abs_id
+    response = jsonify(state)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+def _playback_scope(user_id):
+    """Whose Audiobookshelf listener answers for this reader.
+
+    A reader's own listener, always. The shared listener (``None``) is the
+    primary admin's account (see ``global_fallback_allowed``), so only that
+    admin, or a single-user install with no accounts, is served from it:
+    anyone else would be shown another person's listening. A reader whose own
+    listener is down gets "no live source", never the shared one.
+    """
+    if user_id is None:
+        return None
+    from src.services.playback_service import get_playback_service
+    if get_playback_service().has_source(user_id):
+        return user_id
+    return None if _manifest_fallback_policy(user_id) else user_id
+
+
+def _playback_item_id(book):
+    """The Audiobookshelf library item whose progress is this book's audio position."""
+    if str(getattr(book, "audio_source", "") or "").upper() == "ABS" and getattr(book, "audio_source_id", None):
+        return str(book.audio_source_id)
+    abs_id = str(getattr(book, "abs_id", "") or "")
+    return abs_id if abs_id and ":" not in abs_id else None
+
+
 @kosync_sync_bp.route('/device-sync/books/<path:abs_id>/sync-now', methods=['POST'])
 @kosync_sync_bp.route('/koreader/device-sync/books/<path:abs_id>/sync-now', methods=['POST'])
 @kosync_auth_required

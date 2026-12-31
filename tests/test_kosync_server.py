@@ -2409,6 +2409,74 @@ class TestKosyncEndpoints(unittest.TestCase):
         self.assertEqual(xpath.get_json()["locator"], "xpath")
         self.assertEqual(bad.status_code, 400)
 
+    def test_device_playback_reports_the_live_estimate(self):
+        from src.services import playback_service
+        self._save_claimed_book("abs-live")
+        service = playback_service.PlaybackService()
+        service._ensure_worker = lambda: None
+        service.register_source(None, lambda item_id: (321.0, 1700000000.0))
+
+        with patch.object(playback_service, '_service', service):
+            ok = self.client.get('/koreader/device-sync/books/abs-live/playback', headers=self.auth_headers)
+            bad = self.client.get('/koreader/device-sync/books/abs-live/playback?wait=soon', headers=self.auth_headers)
+            missing = self.client.get('/koreader/device-sync/books/nope/playback', headers=self.auth_headers)
+
+        self.assertEqual(ok.status_code, 200)
+        body = ok.get_json()
+        self.assertEqual(body["abs_id"], "abs-live")
+        self.assertEqual(body["position"], 321.0)
+        self.assertFalse(body["playing"])
+        self.assertIn("rev", body)
+        self.assertEqual(ok.headers.get("Cache-Control"), "no-store")
+        self.assertEqual(bad.status_code, 400)
+        self.assertEqual(bad.get_json()["status"], "bad_request")
+        self.assertEqual(missing.status_code, 404)
+
+    def test_device_playback_without_a_live_connection(self):
+        from src.services import playback_service
+        self._save_claimed_book("abs-dark")
+
+        with patch.object(playback_service, '_service', playback_service.PlaybackService()):
+            response = self.client.get('/koreader/device-sync/books/abs-dark/playback', headers=self.auth_headers)
+
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.get_json()["status"], "no_live_source")
+
+    def test_device_playback_needs_an_audiobookshelf_audiobook(self):
+        from src.services import playback_service
+        self._save_claimed_book("abs-text", sync_mode="ebook_only")
+        self._save_claimed_book("grimmory:17")
+        service = playback_service.PlaybackService()
+        service.register_source(None, lambda item_id: (1.0, 1.0))
+
+        with patch.object(playback_service, '_service', service):
+            no_audio = self.client.get('/koreader/device-sync/books/abs-text/playback', headers=self.auth_headers)
+            elsewhere = self.client.get('/koreader/device-sync/books/grimmory:17/playback',
+                                        headers=self.auth_headers)
+
+        self.assertEqual((no_audio.status_code, no_audio.get_json()["status"]), (409, "no_audio"))
+        self.assertEqual((elsewhere.status_code, elsewhere.get_json()["status"]), (409, "unsupported_source"))
+
+    def test_device_playback_never_serves_the_shared_listener_to_another_reader(self):
+        from src.api import kosync_server
+        from src.services import playback_service
+        service = playback_service.PlaybackService()
+        service.register_source(None, lambda item_id: (1.0, 1.0))      # the primary admin's account
+
+        with patch.object(playback_service, '_service', service):
+            # no accounts at all, and the primary admin: the shared listener is theirs
+            self.assertIsNone(kosync_server._playback_scope(None))
+            with patch.object(kosync_server, '_manifest_fallback_policy', return_value=True):
+                self.assertIsNone(kosync_server._playback_scope(7))
+            # any other reader: their own listener or nothing, also while it reconnects
+            for policy in (False, None):
+                with patch.object(kosync_server, '_manifest_fallback_policy', return_value=policy):
+                    self.assertEqual(kosync_server._playback_scope(8), 8)
+                    self.assertIsNone(service.get(kosync_server._playback_scope(8), "book"))
+            service.register_source(8, lambda item_id: (2.0, 2.0))
+            with patch.object(kosync_server, '_manifest_fallback_policy', return_value=False):
+                self.assertEqual(kosync_server._playback_scope(8), 8)
+
     def test_device_word_map_reports_matching_still_running(self):
         from src.api import kosync_server
         self._save_claimed_book("abs-pending", ebook_filename="p.epub")
