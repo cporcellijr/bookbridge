@@ -1751,6 +1751,29 @@ class BookOrbitClient:
         items = data.get("items") if isinstance(data, dict) else None
         return items if isinstance(items, list) else None
 
+    def get_finished_book_ids(self) -> Optional[list]:
+        """Ids of the books this account has marked read, or None when the read failed."""
+        ids: list = []
+        seen = page = 0
+        while True:
+            resp = self._make_request("POST", "/api/v1/books/query", {
+                "pagination": {"page": page, "size": 200},
+                "filter": {"type": "group", "join": "AND", "rules": [
+                    {"type": "rule", "field": "readStatus", "operator": "includesAny", "value": ["read"]},
+                ]},
+            })
+            data = self._parse_json(resp) if resp is not None and resp.status_code in (200, 201) else None
+            items = data.get("items") if isinstance(data, dict) else None
+            total = data.get("total") if isinstance(data, dict) else None
+            if not isinstance(items, list) or not isinstance(total, int):
+                return None
+            # The status is checked again: a server that ignored the filter would list every book.
+            ids.extend(row["id"] for row in items if (row.get("readStatus") or {}).get("status") == "read")
+            seen += len(items)
+            if not items or seen >= total:
+                return ids
+            page += 1
+
     def get_book_by_id(self, book_id, allow_refresh: bool = True) -> Optional[dict]:
         if book_id is None:
             return None

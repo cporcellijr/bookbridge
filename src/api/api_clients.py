@@ -1320,6 +1320,16 @@ class ABSClient:
             logger.error(f"❌ Error fetching all ABS progress: {e}", exc_info=True)
             return None
 
+    def get_finished_book_ids(self) -> Optional[list]:
+        """Library item ids this account has finished, or None when the read failed."""
+        progress = self.get_all_progress_raw()
+        if progress is None:
+            return None
+        return [
+            item_id for item_id, item in progress.items()
+            if item.get("isFinished") and not item.get("episodeId")
+        ]
+
     def _fetch_library_catalog(self) -> Optional[list[dict]]:
         """Fetch all library items with their complete raw metadata."""
         self._update_session_headers()

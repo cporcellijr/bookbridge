@@ -4184,6 +4184,12 @@ msgstr "一致度順"
 msgid "Group by series"
 msgstr "シリーズでまとめる"
 
+msgid "Hide finished"
+msgstr "読み終えた本を隠す"
+
+msgid "Books you finished in Audiobookshelf, BookOrbit or Grimmory, as of the last scan"
+msgstr "前回のスキャン時点で、Audiobookshelf・BookOrbit・Grimmoryで読み終えた本"
+
 #: templates/next/suggestions.html:113 templates/suggestions.html:324
 msgid "Search by title, author, or filename..."
 msgstr "タイトル、著者、またはファイル名で検索…"

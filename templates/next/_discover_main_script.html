@@ -1006,8 +1006,8 @@
     // Regular users get only the Search tab; the scan-based tabs and their APIs are admin-only.
     const TABS = {{ tabs_shown|tojson }};
     const DEFAULTS = {
-        pairs: { q: '', source: '', series_key: '', status: 'all', sort: 'series', group: true },
-        ebook_only: { q: '', source: '', series_key: '', ignored: 'exclude', sort: 'series', group: true },
+        pairs: { q: '', source: '', series_key: '', status: 'all', sort: 'series', group: true, hide_finished: false },
+        ebook_only: { q: '', source: '', series_key: '', ignored: 'exclude', sort: 'series', group: true, hide_finished: false },
         search: { q: '' },
     };
     const VALID = {
@@ -1061,6 +1061,7 @@
         if (tab === 'ebook_only' && !VALID.ignored.includes(st.ignored)) st.ignored = 'exclude';
         if (!VALID.sort[tab].includes(st.sort)) st.sort = 'series';
         st.group = st.group !== false;
+        st.hide_finished = st.hide_finished === true;
         return st;
     }
 
@@ -1069,7 +1070,7 @@
         const params = new URLSearchParams(window.location.search);
         const urlTab = params.get('tab');
         activeTab = TABS.includes(urlTab) ? urlTab : (TABS.includes(saved.active) ? saved.active : TABS[0]);
-        // Sort and series grouping outlive the browser session, as Library's do.
+        // Sort, series grouping and Hide finished outlive the browser session, as Library's do.
         const view = readJson(localStore, 'suggestions_view') || {};
         TABS.forEach((tab) => { tabState[tab] = cleanState(tab, { ...(view[tab] || {}), ...((saved.tabs || {})[tab] || {}) }); });
         if (activeTab === 'search') {
@@ -1087,6 +1088,7 @@
                 ignored: params.get('ignored') || 'exclude',
                 sort: params.get('sort') || tabState[activeTab].sort,
                 group: params.has('group') ? params.get('group') !== 'flat' : tabState[activeTab].group,
+                hide_finished: tabState[activeTab].hide_finished,
             });
         }
         // Back from Match All: the matched books are already queued, so don't re-run the old search.
@@ -1102,7 +1104,7 @@
     function saveState() {
         writeJson(sessionStore, 'suggestions_tab_state', { active: activeTab, tabs: tabState });
         writeJson(localStore, 'suggestions_view', Object.fromEntries(['pairs', 'ebook_only'].map(
-            (tab) => [tab, { sort: tabState[tab].sort, group: tabState[tab].group }])));
+            (tab) => [tab, { sort: tabState[tab].sort, group: tabState[tab].group, hide_finished: tabState[tab].hide_finished }])));
         const st = tabState[activeTab];
         const params = new URLSearchParams({ tab: activeTab });
         if (st.q) params.set('q', st.q);
@@ -1130,14 +1132,14 @@
 
     function filtersFor(tab) {
         const st = tabState[tab];
-        const filters = { q: st.q, source: st.source, series_key: st.series_key };
+        const filters = { q: st.q, source: st.source, series_key: st.series_key, finished: st.hide_finished ? 'hide' : 'include' };
         if (tab === 'pairs') filters.status = st.status; else filters.ignored = st.ignored;
         return filters;
     }
 
     function hasActiveFilters(tab) {
         const st = tabState[tab];
-        return !!(st.q || st.source || st.series_key || (tab === 'pairs' ? st.status !== 'all' : st.ignored !== 'exclude'));
+        return !!(st.q || st.source || st.series_key || st.hide_finished || (tab === 'pairs' ? st.status !== 'all' : st.ignored !== 'exclude'));
     }
 
     function searchErrorText(code) {
@@ -1357,6 +1359,7 @@
         $('ignoredFilter').value = st.ignored || 'exclude';
         $('sortMode').value = st.sort;
         $('groupToggle').checked = st.group;
+        $('hideFinishedToggle').checked = st.hide_finished;
     }
 
     function setTab(tab, focus) {
@@ -2096,6 +2099,7 @@
         $('statusFilter').addEventListener('change', (event) => updateFilter({ status: event.target.value }));
         $('ignoredFilter').addEventListener('change', (event) => updateFilter({ ignored: event.target.value }));
         $('sortMode').addEventListener('change', (event) => updateFilter({ sort: event.target.value }));
+        $('hideFinishedToggle').addEventListener('change', (event) => updateFilter({ hide_finished: event.target.checked }));
         $('groupToggle').addEventListener('change', (event) => {
             tabState[activeTab].group = event.target.checked;
             saveState();

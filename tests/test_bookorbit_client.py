@@ -1355,3 +1355,22 @@ def test_reset_reading_state_failure_returns_false(client, caplog):
     with patch.object(client, '_make_request', return_value=_Resp(status_code=404)), caplog.at_level("WARNING"):
         assert client.reset_reading_state(5180) is False
     assert "could not reset reading state for book 5180: status=404" in caplog.text
+
+
+def test_finished_book_ids_reads_every_page_and_only_books_marked_read(client):
+    def row(book_id, status):
+        return {"id": book_id, "readStatus": {"status": status} if status else None}
+    pages = [
+        _Resp({"total": 4, "items": [row(1, "read"), row(2, "reading")]}, status_code=201),
+        _Resp({"total": 4, "items": [row(3, None), row(4, "read")]}, status_code=201),
+    ]
+    with patch.object(client, '_make_request', side_effect=pages) as request:
+        assert client.get_finished_book_ids() == [1, 4]
+    assert [call.args[2]["pagination"]["page"] for call in request.call_args_list] == [0, 1]
+
+
+@pytest.mark.parametrize("failure", [None, _Resp({"message": "Bad Request"}, status_code=400), _Resp({}, status_code=201)])
+def test_finished_book_ids_is_none_when_a_page_fails(client, failure):
+    first = _Resp({"total": 2, "items": [{"id": 1, "readStatus": {"status": "read"}}]}, status_code=201)
+    with patch.object(client, '_make_request', side_effect=[first, failure]):
+        assert client.get_finished_book_ids() is None

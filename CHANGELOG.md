@@ -12,6 +12,8 @@ All notable changes to BookBridge will be documented in this file.
 
 - **Word map with KOReader positions.** For KOReader plugins that follow an audiobook: `GET /device-sync/books/<abs_id>/word-map?locator=xpath` returns each matched word's audio time with its KOReader XPath in place of an EPUB CFI. The default response and the positions written to KOSync are unchanged. Contributed by [@ratherDashing](https://github.com/ratherDashing) in #731.
 
+- **Hide finished books in Discover.** Tick **Hide finished** next to **Group by series** and the Pairs and Ebook Only tabs leave out books you have already finished in Audiobookshelf, BookOrbit or Grimmory. Run **Scan Library** once after updating so BookBridge knows which ones those are. Each tab remembers its own choice.
+
 ### Changed
 
 - **BookBridge checks for BookOrbit changes sooner.** With Instant Sync on, BookBridge usually checks within 2 to 4 seconds when KOReader or Kobo sends BookOrbit a position or the rounded audiobook percentage changes. The regular 10-second check still covers web reading and most listening. **Wait for Position to Settle** still applies. The Instant sync setting now names every app it covers.

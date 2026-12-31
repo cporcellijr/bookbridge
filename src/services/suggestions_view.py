@@ -12,6 +12,7 @@ from src.services.ebook_discovery import (
     _legacy_basename,
     _mapped_identity_index,
     ebook_identity_keys,
+    ebook_key,
 )
 from src.utils.ebook_sources import normalize_ebook_source
 from src.utils.series_metadata import _coerce_sequence, normalize_series_key
@@ -66,8 +67,8 @@ def _validate_filters(tab: str, filters: Optional[dict], sort: str) -> dict:
     if not isinstance(filters, (dict, type(None))):
         raise ValueError("invalid_filters")
     filters = filters or {}
-    valid = {"q", "source", "series_key", "status"} if tab == "pairs" else {
-        "q", "source", "series_key", "ignored"
+    valid = {"q", "source", "series_key", "status", "finished"} if tab == "pairs" else {
+        "q", "source", "series_key", "ignored", "finished"
     }
     if set(filters) - valid:
         raise ValueError("unsupported_filter")
@@ -89,12 +90,30 @@ def _validate_filters(tab: str, filters: Optional[dict], sort: str) -> dict:
         if not isinstance(ignored, str) or ignored not in {"exclude", "include", "only"}:
             raise ValueError("invalid_ignored_filter")
         values["ignored"] = ignored
+    finished = filters.get("finished", "include")
+    if not isinstance(finished, str) or finished not in {"include", "hide"}:
+        raise ValueError("invalid_finished_filter")
+    values["finished"] = finished
     if not isinstance(sort, str) or sort not in {"series", "title", "confidence"}:
         raise ValueError("invalid_sort")
     if sort == "confidence" and tab != "pairs":
         raise ValueError("unsupported_sort")
     values["series_key"] = normalize_series_key(values["series_key"]) if values["series_key"] else ""
     return values
+
+
+def _is_finished(entry: dict, finished_keys: set[str]) -> bool:
+    """Whether the reader finished this book, as the audiobook or as the ebook."""
+    if entry["kind"] == "ebook_only":
+        return bool(ebook_identity_keys(entry) & finished_keys)
+    audio_id = entry.get("audio_provider_book_id") or entry["bridge_key"].split(":", 1)[-1]
+    if ebook_key(entry["audio_source"], audio_id) in finished_keys:
+        return True
+    # A pair that still needs review may show the wrong ebook, so only an exact one counts.
+    return (
+        entry["bulk_block_reason"] in (None, "already_queued") and bool(entry.get("matches"))
+        and bool(ebook_identity_keys(entry["matches"][0]) & finished_keys)
+    )
 
 
 def _matches_common(entry: dict, filters: dict, tab: str) -> bool:
@@ -385,6 +404,11 @@ def project_suggestions(
         ]
         generation = snapshot.get("generation") if snapshot else None
         scan = _ebook_scan(snapshot)
+
+    if normalized_filters["finished"] == "hide":
+        by_source = (ebook_snapshot or {}).get("finished_keys") or {}
+        finished_keys = {key for keys in by_source.values() for key in keys}
+        entries = [entry for entry in entries if not _is_finished(entry, finished_keys)]
 
     for entry in entries:
         key, sequence = _series_fields(entry)

@@ -2460,3 +2460,11 @@ def test_get_shelf_book_ids_falls_back_to_magic_shelves(booklore_client):
 
     client = _shelf_requests(booklore_client, {"/api/v1/shelves": shelves, "/api/magic-shelves": MockResponse([])})
     assert client.get_shelf_book_ids(["Kobbo"]) == {}
+
+
+def test_finished_book_ids_are_the_books_marked_read(booklore_client):
+    books = [{"id": 1, "readStatus": "READ"}, {"id": 2, "readStatus": "READING"}, {"id": 3}]
+    with patch.object(booklore_client, "_make_request", return_value=MockResponse(books)):
+        assert booklore_client.get_finished_book_ids() == [1]
+    with patch.object(booklore_client, "_make_request", return_value=MockResponse([], status_code=500)):
+        assert booklore_client.get_finished_book_ids() is None

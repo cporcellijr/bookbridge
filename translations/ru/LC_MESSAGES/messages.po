@@ -4246,6 +4246,12 @@ msgstr "Лучшее совпадение"
 msgid "Group by series"
 msgstr "Группировать по сериям"
 
+msgid "Hide finished"
+msgstr "Скрыть прочитанные"
+
+msgid "Books you finished in Audiobookshelf, BookOrbit or Grimmory, as of the last scan"
+msgstr "Книги, законченные в Audiobookshelf, BookOrbit или Grimmory, по данным последнего сканирования"
+
 #: templates/next/suggestions.html:113 templates/suggestions.html:324
 msgid "Search by title, author, or filename..."
 msgstr "Поиск по названию, автору или имени файла..."

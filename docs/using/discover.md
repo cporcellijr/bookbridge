@@ -27,7 +27,7 @@ Whichever tab you use, picks go into one **queue** on the right, and nothing is 
 
 Once you pair an ebook with an audiobook, Pairs does not offer that same ebook for other audiobooks. Ebook-only entries and other editions of the book stay available, and **Select all exact matches** queues the edition each card shows. Pairing one file of a multi-file BookOrbit or Grimmory book does not remove your ebook-only entry for its other file.
 
-Books group by series; untick **Group by series** for a flat list. Each tab remembers its own filters.
+Books group by series; untick **Group by series** for a flat list. Tick **Hide finished** to leave out books you have already finished in Audiobookshelf, BookOrbit or Grimmory; a book you finish later goes after the next scan. Each tab remembers its own filters.
 
 ## Ebook Only
 

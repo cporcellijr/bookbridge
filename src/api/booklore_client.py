@@ -3387,6 +3387,13 @@ class BookloreClient:
         logger.warning("Grimmory: Unexpected book list for magic shelf evaluation")
         return None
 
+    def get_finished_book_ids(self) -> Optional[list]:
+        """Ids of the books this account has marked read, or None when the read failed."""
+        books = self._fetch_all_books_for_filter()
+        if books is None:
+            return None
+        return [book["id"] for book in books if book.get("readStatus") == "READ"]
+
     @staticmethod
     def _resolve_filter_field(book: dict, field: str):
         """Resolve a filterJson field name to its value on a book dict.

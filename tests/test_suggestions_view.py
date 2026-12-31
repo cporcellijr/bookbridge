@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from src.services.ebook_discovery import ebook_key
 from src.services.suggestions_view import (
     project_suggestions,
     resolve_pair_selection,
@@ -368,3 +369,49 @@ def test_group_selection_obeys_filter_and_skips_queued_and_manual_children():
     }, current_generation=view["generation"])
     assert result["selected_bridge_keys"] == ["include"]
     assert {row["reason"] for row in result["skipped"]} == {"tie", "already_queued"}
+
+
+def test_hide_finished_drops_pairs_finished_as_audiobook_or_as_their_exact_ebook():
+    review = _pair("bookorbit:4", "Unsure Match", source="BookOrbit", matches=[
+        _match("read-ebook"), _match("other.epub"),
+    ])
+    pairs = [
+        _pair("bookorbit:1", "Heard", source="BookOrbit"),
+        _pair("bookorbit:2", "Read", source="BookOrbit", matches=[_match("read-ebook")]),
+        _pair("bookorbit:3", "Unread", source="BookOrbit"),
+        review,
+        # Same id in another library: not the finished BookOrbit book.
+        _pair("booklore:1", "Other Library", source="BookLore"),
+    ]
+    snapshot = {"finished_keys": {
+        "BookOrbit": [ebook_key("BookOrbit", 1)], "Kavita": [ebook_key("Kavita", "read-ebook")],
+    }}
+    shown = _project_pairs(pairs, ebook_snapshot=snapshot)
+    assert len(shown["entries"]) == 5
+    hidden = _project_pairs(pairs, ebook_snapshot=snapshot, filters={"finished": "hide"})
+    assert {entry["title"] for entry in hidden["entries"]} == {"Unread", "Unsure Match", "Other Library"}
+    # A queued exact pair is judged like any other exact pair.
+    queued = _project_pairs(
+        pairs, ebook_snapshot=snapshot, filters={"finished": "hide"}, queue=[{"bridge_key": "bookorbit:2"}],
+    )
+    assert "Read" not in {entry["title"] for entry in queued["entries"]}
+    # A cache from before finished books were read hides nothing.
+    assert len(_project_pairs(pairs, filters={"finished": "hide"})["entries"]) == 5
+    with pytest.raises(ValueError, match="invalid_finished_filter"):
+        _project_pairs(pairs, filters={"finished": True})
+
+
+def test_hide_finished_drops_ebook_only_rows_finished_in_any_of_their_libraries():
+    def row(source_id, **extra):
+        key = ebook_key("BookOrbit", source_id)
+        return key, {"key": key, "title": f"Book {source_id}", "source": "BookOrbit",
+                     "source_id": source_id, "classification": "no_audio", **extra}
+    snapshot = {
+        "generation": "g",
+        "entries": dict([
+            row("1"), row("2", aliases=[{"source": "Grimmory", "source_id": "9"}]), row("3"),
+        ]),
+        "finished_keys": {"BookOrbit": [ebook_key("BookOrbit", 1)], "BookLore": [ebook_key("BookLore", 9)]},
+    }
+    result = project_suggestions(tab="ebook_only", ebook_snapshot=snapshot, filters={"finished": "hide"})
+    assert [entry["title"] for entry in result["entries"]] == ["Book 3"]

@@ -66,7 +66,7 @@ class TestNewDiscover(unittest.TestCase):
             page = response.get_data(as_text=True)
             for feature in ('tab-pairs', 'tab-ebook_only', 'tab-search', 'searchInput',
                             'seriesFilter', 'sourceFilter', 'statusFilter', 'ignoredFilter',
-                            'sortMode', 'groupToggle', 'scanForm', 'scanFullForm',
+                            'sortMode', 'groupToggle', 'hideFinishedToggle', 'scanForm', 'scanFullForm',
                             'scanProgressBar', 'searchTabForm', 'queuePanel', 'queueList',
                             'ebookSelectAllBtn', 'ebookAddSelectedBtn', 'addAllExactBtn',
                             'addToQueueForm', 'ebookCardGrid', 'storytellerCardGrid',

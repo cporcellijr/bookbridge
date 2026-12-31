@@ -175,6 +175,19 @@ class TestABSLeadsSync(BaseSyncCycleTestCase):
         client.session.get.return_value.status_code = 500
         self.assertIsNone(client.get_all_progress_raw())
 
+    def test_finished_book_ids_skip_unfinished_books_and_podcast_episodes(self):
+        client = ABSClient()
+        client.session = Mock()
+        client.session.get.return_value.status_code = 200
+        client.session.get.return_value.json.return_value = {"mediaProgress": [
+            {"libraryItemId": "done", "isFinished": True},
+            {"libraryItemId": "started", "isFinished": False},
+            {"libraryItemId": "podcast", "episodeId": "ep-1", "isFinished": True},
+        ]}
+        self.assertEqual(client.get_finished_book_ids(), ["done"])
+        client.session.get.return_value.status_code = 500
+        self.assertIsNone(client.get_finished_book_ids())
+
     def test_all_item_ids_lists_every_library(self):
         client = ABSClient()
         client.session = Mock()

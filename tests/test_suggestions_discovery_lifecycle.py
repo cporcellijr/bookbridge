@@ -9,8 +9,9 @@ from flask import Flask
 
 from src import web_server as web
 from src.api.suggestions_redesign import init_suggestions_redesign_routes
-from src.services.ebook_discovery import build_ebook_inventory
+from src.services.ebook_discovery import build_ebook_inventory, ebook_key
 from src.services.suggestions_service import SuggestionsService
+from src.web.suggestions_scan_workflow import _finished_book_keys
 
 
 def _service():
@@ -280,3 +281,25 @@ def test_search_tab_preselects_saved_identity_and_uses_only_targeted_audio_searc
     selected = ebooks[0]
     assert (selected.source, selected.source_id) == ("Kavita", "selected")
     audio.assert_called_once_with("A Singular Title")
+
+
+def test_scan_records_finished_books_and_keeps_the_last_list_when_a_library_fails():
+    def client(**kwargs):
+        return SimpleNamespace(is_configured=lambda: True, get_finished_book_ids=MagicMock(**kwargs))
+
+    clients = SimpleNamespace(
+        abs_client=client(side_effect=RuntimeError("down")),
+        booklore_client=client(return_value=None),
+        bookorbit_client=client(return_value=[7]),
+    )
+    previous = {"ABS": ["old-abs"], "BookLore": ["old-grimmory"], "BookOrbit": ["old-bookorbit"]}
+    assert _finished_book_keys(clients, previous) == {
+        "ABS": ["old-abs"], "BookLore": ["old-grimmory"], "BookOrbit": [ebook_key("BookOrbit", 7)],
+    }
+
+    with patch("src.web.suggestions_scan_workflow._finished_book_keys", return_value={"BookOrbit": ["k"]}) as read:
+        result, _ = _run_scan([_ebook("one")], previous={
+            "ebook_discovery": {"state": "complete", "entries": {}, "finished_keys": previous},
+        })
+    assert read.call_args.args[1] == previous
+    assert result["ebook_discovery"]["finished_keys"] == {"BookOrbit": ["k"]}

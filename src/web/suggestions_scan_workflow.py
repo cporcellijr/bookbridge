@@ -11,6 +11,36 @@ def _web_server():
     return import_module("src.web_server")
 
 
+def _finished_book_keys(clients: object, previous: dict) -> dict[str, list[str]]:
+    """Keys of the books the acting reader finished, per library.
+
+    A library that cannot answer keeps the list from the ``previous`` scan.
+    """
+    web = _web_server()
+    from src.services.ebook_discovery import ebook_key
+
+    finished = {}
+    for source, attribute in (
+        ("ABS", "abs_client"), ("BookLore", "booklore_client"), ("BookOrbit", "bookorbit_client"),
+    ):
+        client = getattr(clients, attribute, None)
+        if not client or not client.is_configured():
+            continue
+        book_ids = None
+        try:
+            book_ids = client.get_finished_book_ids()
+        except Exception as exc:
+            web.logger.warning(
+                "Reading finished books from %s failed (%s)", source, type(exc).__name__, exc_info=True,
+            )
+        if book_ids is None:
+            web.logger.warning("Discover keeps its last list of finished books for %s", source)
+            finished[source] = previous.get(source, [])
+        else:
+            finished[source] = [ebook_key(source, book_id) for book_id in book_ids]
+    return finished
+
+
 def scan_library_suggestions(
     cached_suggestions_by_abs=None, cached_no_match_abs_ids=None,
     progress_callback=None, full_refresh=False,
@@ -133,6 +163,7 @@ def scan_library_suggestions(
     )
     snapshot["source_states"] = source_states
     snapshot["paired_ebook_keys"] = paired_ebooks.cache_keys()
+    snapshot["finished_keys"] = _finished_book_keys(clients, previous.get("finished_keys") or {})
     cached_suggestions = deepcopy(cached_suggestions_by_abs or {})
     cached_no_match = list(cached_no_match_abs_ids or [])
     cached_suggestions, cached_no_match, invalidated = web._invalidate_suggestions_pair_cache(
