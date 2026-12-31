@@ -51,6 +51,8 @@ BookOrbit usually stays silent for web-reader page turns and short audio jumps w
 
 **Wait for Position to Settle** still applies. When enabled, BookBridge waits for about 90 seconds without movement before syncing a change detected by the recently read check. Repeated announcements of the same position do not restart that wait.
 
+All of this is about syncing your saved position. [Follow audiobook](../using/koreader-devices.md#follow-an-audiobook) on KOReader is separate: while it runs it looks at your player about once a second, whether **Instant Sync** is on or off, and what it shows is never saved as progress.
+
 ## Resetting a book
 
 Under **My Integrations → BookOrbit → Advanced**, each reader can choose **Clear progress (default)** or **Clear state**. Clear progress sends zero progress for the ebook and returns audio to the start, without requesting deletion of BookOrbit reading history. Clear state also invokes BookOrbit's native reset, returning the entry to unread and clearing its positions, reading sessions, page statistics and reading history. BookOrbit determines the effects of ordinary position updates. The confirmation explains the saved choice; if it changes, review the confirmation again. Successful position resets are retained if a full reset fails.

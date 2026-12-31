@@ -1131,13 +1131,13 @@
                     <div class="form-group">
                         <label>{{ _('Sync every (minutes)') }}</label>
                         <input type="number" name="SYNC_PERIOD_MINS" value="{{ get_val('SYNC_PERIOD_MINS') }}">
-                        <div class="help-text">{{ _('How often BookBridge checks all your apps and lines them up. Instant sync below reacts sooner for Audiobookshelf and KOReader.') }}</div>
+                        <div class="help-text">{{ _('How often BookBridge checks all your apps and lines them up. Instant sync below reacts sooner for Audiobookshelf, KOReader, BookOrbit and Kindle.') }}</div>
                     </div>
                     <div class="checkbox-wrapper full-width">
                         <input type="checkbox" id="toggle_instant_sync" name="INSTANT_SYNC_ENABLED"
                             {% if get_bool('INSTANT_SYNC_ENABLED') %}checked{% endif %}>
                         <label for="toggle_instant_sync">{{ _('Instant sync') }}</label>
-                        <div class="help-text">{{ _('Sync as soon as you play in Audiobookshelf or turn pages in KOReader, instead of waiting for the next scheduled sync. The per-app checks below run either way.') }}</div>
+                        <div class="help-text">{{ _('Sync soon after you play in Audiobookshelf, turn pages in KOReader, read or listen in BookOrbit, or read on a linked Kindle, instead of waiting for the next scheduled sync. The per-app checks below run either way. Follow audiobook on KOReader tracks playback by itself and does not need this.') }}</div>
                     </div>
                     <div class="form-group full-width">
                         <label>{{ _('KOReader: wait after the last page turn (seconds)') }}</label>

@@ -15,7 +15,9 @@ local PluginShare = {}
 stub("pluginshare", PluginShare)
 stub("ui/event", { new = function(_, name, arg1) return { name = name, arg = arg1 } end })
 stub("ffi/util", {
-    template = function(text, first) return (text:gsub("%%1", tostring(first))) end,
+    template = function(text, first, second)
+        return (text:gsub("%%1", tostring(first)):gsub("%%2", tostring(second)))
+    end,
     runInSubProcess = function()
         children[#children + 1] = { terminated = false }
         return #children, #children
@@ -71,7 +73,12 @@ stub("logger", { warn = function() end, info = function() end, dbg = function() 
 stub("ui/time", { boottime_or_monotonic = function() return now end, to_s = function(t) return t end })
 stub("gettext", function(text) return text end)
 
+for _, name in ipairs({ "bridge_api_client", "bridge_sweep", "bridge_sync_coordinator", "ui/network/manager" }) do
+    stub(name, {})
+end
+
 local BridgeFollow = require("bridge_follow")
+local BridgeMenu = require("bridge_menu")
 
 -- Runs everything due within `seconds`, in time order.
 local function advance(seconds)
@@ -235,6 +242,33 @@ local function said(pattern)
         if widget.text:find(pattern, 1, true) then return true end
     end
     return false
+end
+
+local function countSaid(text)
+    local count = 0
+    for _, widget in ipairs(shown) do
+        if widget.text == text then count = count + 1 end
+    end
+    return count
+end
+
+-- The "Follow audiobook" menu as KOReader would draw it now: { { text, item }, ... }.
+local function followMenu(w)
+    w.plugin.ui, w.plugin.follow = w.ui, w.follow
+    w.plugin._refreshMenu = function() w.refreshed = (w.refreshed or 0) + 1 end
+    w.plugin._promptForSetting = function(_, _, _, _, setter) w.enter = setter end
+    for _, item in ipairs(BridgeMenu.build(w.plugin).sub_item_table) do
+        if item.text == "Follow audiobook" then
+            local rows, by_text = {}, {}
+            for i, row in ipairs(item.sub_item_table) do
+                rows[i] = row.text or row.text_func()
+                by_text[rows[i]] = row
+                assert(row.help_text, "menu item without help: " .. rows[i])
+            end
+            return rows, by_text
+        end
+    end
+    error("Follow audiobook is not in the menu")
 end
 
 local function marked(w) return w.follow.boxes ~= nil and #w.follow.boxes > 0 end
@@ -700,6 +734,291 @@ test("a gesture goes to the narration, and says so when nothing is followed", fu
     readerTurns(w, 7)
     w.follow:onBridgeSyncGoToNarration()
     assert(w.document.page == 7 and said("Not following an audiobook"), "moved although not following")
+end)
+
+test("the menu says what following is doing", function()
+    local w = new()
+    local function status() return (followMenu(w))[1] end
+    assert(table.concat(followMenu(w), "|") == "Not following an audiobook|Start following|Go to the narration|"
+        .. "Sentence mark: Underline|Turn pages automatically|Timing: 0 s early", table.concat(followMenu(w), "|"))
+    w.follow:onReaderReady()
+    local _, items = followMenu(w)
+    items["Start following"].callback()
+    assert(status() == "Connecting to BookBridge", status())
+    send(w, playing({ onPage(2) }, 1, "waiting"))
+    assert(status() == "Waiting for BookOrbit to report playback", status())
+    local message = playing({ onPage(2) })
+    message.rate = 1.25
+    send(w, message)
+    local rows = followMenu(w)
+    assert(rows[1] == "Following BookOrbit · 1.25×" and rows[2] == "Stop following", rows[1])
+    send(w, playing({ onPage(2) }, 1, "paused"))
+    assert(status() == "BookOrbit is paused", status())
+    send(w, playing({}))
+    assert(status() == "No matching text for this part", status())
+    send(w, playing({ onPage(2) }))
+    readerTurns(w, 9)
+    assert(status() == "Page turns paused while you look around", status())
+    advance(60)
+    assert(status() == "No connection to BookBridge", status())
+end)
+
+test("a standstill is explained once it has lasted, and once only", function()
+    local w = following(2)
+    send(w, playing({ onPage(2) }, 1, "paused"))
+    advance(5)
+    send(w, playing({ onPage(2) }))
+    assert(#shown == 0, "a short pause was announced")
+    for round = 1, 2 do
+        send(w, playing({ onPage(2) }, 1, "paused"))
+        advance(30)
+        assert(countSaid("BookOrbit is paused") == round and #shown == round, "a pause was not announced once")
+        send(w, playing({ onPage(2) }))
+    end
+
+    shown = {}
+    send(w, playing({}))
+    advance(20)
+    send(w, playing({ onPage(2) }))
+    send(w, playing({}))
+    advance(20)
+    assert(countSaid("No matching text for this part") == 1 and #shown == 1, "a part without text was not announced once")
+
+    shown = {}
+    advance(60)
+    assert(countSaid("No connection to BookBridge") == 1 and #shown == 1, "the lost connection was not announced once")
+end)
+
+test("waiting at the start is announced once, and nothing disturbs a reader who looks around", function()
+    local w = new()
+    w.follow:onReaderReady()
+    w.follow:start()
+    send(w, playing({ onPage(2) }, 1, "waiting"))
+    advance(30)
+    assert(countSaid("Waiting for BookOrbit to report playback") == 1 and #shown == 1, "waiting was not announced once")
+    send(w, playing({ onPage(2) }))
+    readerTurns(w, 7)
+    shown = {}
+    send(w, playing({ onPage(2) }, 1, "paused"))
+    advance(30)
+    assert(#shown == 0, "announced a pause to somebody reading elsewhere")
+
+    w = new()
+    w.follow:onReaderReady()
+    w.follow:start()
+    advance(12)
+    assert(countSaid("Connecting to BookBridge") == 1, "a server that doesn't answer was not mentioned")
+end)
+
+test("going to the narration where no text matches says so and goes there later", function()
+    local w = following(2)
+    readerTurns(w, 7)
+    send(w, playing({}))
+    shown = {}
+    w.follow:onBridgeSyncGoToNarration()
+    advance(20)
+    assert(w.document.page == 7 and countSaid("No matching text yet: the page will follow") == 1 and #shown == 1,
+        "the tap was not answered once")
+    send(w, playing({ onPage(3) }))
+    assert(w.document.page == 3, "did not go to the next matched sentence")
+
+    advance(60)
+    shown = {}
+    w.follow:onBridgeSyncGoToNarration()
+    assert(countSaid("No connection to BookBridge") == 1, "the tap without a connection was not answered")
+end)
+
+-- Codex, 2026-12-31: the tap said "no connection", and the page jumped long after.
+test("a request that can't be answered does not turn a page later", function()
+    local w = following(1, { follow_turn_pages = false })
+    advance(60)
+    w.follow:onBridgeSyncGoToNarration()
+    assert(countSaid("No connection to BookBridge") >= 1, "the tap was not answered")
+    send(w, playing({ onPage(42) }, 1, "waiting"))
+    assert(w.document.page == 1, "jumped after the connection came back")
+    w = following(2)
+    readerTurns(w, 7)
+    advance(60)
+    w.follow:onBridgeSyncGoToNarration()
+    send(w, playing({ onPage(42) }))
+    assert(w.document.page == 7 and w.follow.away, "took a reader who looks around away from their page")
+
+    -- Asked where no text matches: only as long as the audiobook plays on.
+    w = following(1, { follow_turn_pages = false })
+    send(w, playing({}))
+    w.follow:onBridgeSyncGoToNarration()
+    send(w, playing({ onPage(3) }))
+    assert(w.document.page == 3, "did not go to the next sentence")
+    send(w, playing({}))
+    w.follow:onBridgeSyncGoToNarration()
+    send(w, playing({}, 1, "paused"))
+    advance(20)
+    send(w, playing({ onPage(42) }))
+    assert(w.document.page == 3, "jumped after a pause")
+    send(w, playing({}, 1, "paused"))
+    shown = {}
+    w.follow:onBridgeSyncGoToNarration()
+    assert(countSaid("No matching text for this part") == 1, "promised a page while nothing plays")
+
+    -- Switching the page turns off takes back what was still to come.
+    w = following(2)
+    send(w, playing({}))
+    w.follow:onBridgeSyncGoToNarration()
+    advance(1)
+    w.follow:onBridgeSyncFollowToggle("follow_turn_pages")
+    send(w, playing({ onPage(42) }))
+    assert(w.document.page == 2, "turned although switched off")
+end)
+
+test("without a connection the one gesture for everything still stops", function()
+    local w = following(2)
+    readerTurns(w, 7)
+    advance(60)
+    assert(w.follow.away and w.follow.state == "lost", "not the case to test")
+    w.follow:onBridgeSyncFollowAudiobook()
+    assert(not w.follow.active, "could not be stopped")
+end)
+
+test("what a tap has explained is not explained again", function()
+    local w = following(2)
+    readerTurns(w, 7)
+    advance(60)
+    shown = {}
+    w.follow:onBridgeSyncGoToNarration()
+    advance(30)
+    assert(countSaid("No connection to BookBridge") == 1 and #shown == 1, "the lost connection was announced twice")
+
+    -- Relinked to other audio: nobody knows the place any more.
+    w = following(2)
+    local message = playing({}, 1, "waiting")
+    message.position, shown = nil, {}
+    send(w, message)
+    w.follow:onBridgeSyncGoToNarration()
+    advance(30)
+    assert(countSaid("Waiting for BookOrbit to report playback") == 1 and #shown == 1, "waiting was announced twice")
+end)
+
+test("a pause that turns into silence is explained as such", function()
+    local w = following(2)
+    send(w, playing({ onPage(2) }, 1, "paused"))
+    advance(15)
+    send(w, playing({ onPage(2) }, 1, "waiting"))
+    advance(15)
+    assert(countSaid("BookOrbit is paused") == 1 and countSaid("Waiting for BookOrbit to report playback") == 1
+        and #shown == 2, "the change was not explained")
+end)
+
+test("missing text is explained once per start, also across a nap and KOReader's reload", function()
+    local text = "No matching text for this part"
+    local w = following(2)
+    send(w, playing({}))
+    advance(15)
+    assert(countSaid(text) == 1, "not explained")
+    w.follow:onSuspend()
+    w.follow:onResume()
+    advance(3)
+    assert(w.follow.active, "did not resume")
+    send(w, playing({}))
+    advance(15)
+    assert(countSaid(text) == 1, "explained again after a nap")
+    w.follow:onPreserveCurrentSession()
+    w.follow:onSaveSettings()
+    w.follow:onCloseDocument()
+    local next_w = new({ keep_world = true })
+    next_w.saved, next_w.document.page, next_w.ui.rolling.xpointer = w.saved, 2, xp(2, 0)
+    next_w.follow:onReaderReady()
+    assert(next_w.follow.active, "did not carry on")
+    send(next_w, playing({}))
+    advance(15)
+    assert(countSaid(text) == 1, "explained again after a reload")
+    next_w.follow:stop()
+    next_w.follow:start()
+    send(next_w, playing({}))
+    advance(15)
+    assert(countSaid(text) == 2, "not explained after a new start")
+end)
+
+test("following with everything switched off says so", function()
+    local text = "Sentence mark and page turns are both off"
+    local w = following(2)
+    w.follow:onBridgeSyncFollowToggle("follow_highlight")
+    advance(1)
+    assert(countSaid(text) == 0, "the pages still turn")
+    w.follow:onBridgeSyncFollowToggle("follow_turn_pages")
+    advance(5)
+    assert(countSaid(text) == 1 and (followMenu(w))[1] == text, "not explained once")
+
+    -- Also to a reader who had turned a page: there are no page turns left to pause.
+    w = following(2)
+    readerTurns(w, 7)
+    local _, items = followMenu(w)
+    items["Turn pages automatically"].callback()
+    items["Sentence mark: Underline"].sub_item_table[1].callback()
+    advance(5)
+    assert(countSaid(text) == 1, "not explained after looking around")
+
+    w = following(2, { follow_highlight = false, follow_turn_pages = false })
+    advance(5)
+    assert(countSaid(text) == 1, "not explained at the start")
+end)
+
+test("the reader who stops hears how to read on from the narrated page", function()
+    for _, stop in ipairs({ "menu", "gesture" }) do
+        local w = following(2)
+        if stop == "menu" then
+            local _, items = followMenu(w)
+            items["Stop following"].callback()
+        else
+            w.follow:onBridgeSyncFollowAudiobook()
+        end
+        assert(not w.follow.active and countSaid("Stopped. Turn a page to continue reading from here.") == 1, "not explained: " .. stop)
+    end
+    -- Nothing was turned, so the page is the reader's own already.
+    local w = following(1)
+    w.follow:onBridgeSyncFollowAudiobook()
+    assert(countSaid("Stopped following the audiobook") == 1 and #shown == 1, "explained without a reason")
+
+    w = following(2)
+    send(w, { refused = 401 })
+    assert(#shown == 1 and said("refused this device's login") and said("until you turn a page"), "an unasked stop was not explained")
+end)
+
+test("the sentence mark is one choice of three", function()
+    local w = following(1)
+    local function choose(name)
+        local rows, items = followMenu(w)
+        for _, choice in ipairs(items[rows[4]].sub_item_table) do
+            if choice.text == name then choice.callback() end
+        end
+        local checked = {}
+        for _, choice in ipairs(items[rows[4]].sub_item_table) do
+            assert(choice.radio and choice.help_text, "not a choice with help: " .. choice.text)
+            if choice.checked_func() then checked[#checked + 1] = choice.text end
+        end
+        assert(#checked == 1 and checked[1] == name, "chose " .. name .. ", got " .. table.concat(checked, ","))
+        assert((followMenu(w))[4] == "Sentence mark: " .. name, (followMenu(w))[4])
+        advance(1)
+    end
+    choose("Shading")
+    assert(marked(w) and w.follow.boxes.shaded and w.settings_saved == 1 and w.refreshed == 1, "not shaded")
+    choose("Off")
+    assert(not marked(w), "still marked")
+    -- The gesture that switches the mark brings back the one chosen last.
+    w.follow:onBridgeSyncFollowToggle("follow_highlight")
+    advance(1)
+    assert(marked(w) and w.follow.boxes.shaded, "the chosen mark was forgotten")
+    choose("Underline")
+    assert(marked(w) and not w.follow.boxes.shaded, "not underlined")
+end)
+
+test("timing reads early or late", function()
+    local w = following(1)
+    w.follow:onBridgeSyncFollowLead(-0.5)
+    assert(said("Timing: 0.5 s late") and (followMenu(w))[6] == "Timing: 0.5 s late", (followMenu(w))[6])
+    local _, items = followMenu(w)
+    items["Timing: 0.5 s late"].callback()
+    w.enter("0.3")
+    assert(w.plugin.follow_lead == 0.3 and (followMenu(w))[6] == "Timing: 0.3 s early", (followMenu(w))[6])
 end)
 
 test("ten start/stop cycles leave nothing behind", function()

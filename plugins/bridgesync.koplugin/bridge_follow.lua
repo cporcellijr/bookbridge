@@ -45,6 +45,8 @@ local GAP_SECONDS = 5
 local MAX_MISMATCHES = 3
 -- Pages turned by hand after which the reader is reading, not looking around.
 local OWN_PAGES = 5
+-- How long the mark stands still before the reader is told why.
+local STANDSTILL_SECONDS = 10
 -- A nap longer than this ends following.
 local LONGEST_NAP_SECONDS = 1800
 
@@ -56,6 +58,7 @@ local REFUSALS = {
     no_player = _("BookBridge has no audiobook app connected for this book."),
 }
 local WRONG_COPY = _("This copy of the book differs from the one BookBridge matched to the audiobook, so it can't be followed. Get the book again with Sync books.")
+local NO_TEXT = _("No matching text for this part")
 
 local function clock()
     return time.to_s(time.boottime_or_monotonic())
@@ -65,7 +68,7 @@ local BridgeFollow = WidgetContainer:extend{
     name = "bridgesync_follow",
     plugin = nil,
     ui = nil,
-    -- Named the same in the menu and in KOReader's gesture list.
+    -- The gestures that switch something; their names in KOReader's gesture list.
     toggles = {
         follow_highlight = _("Mark the sentence being read"),
         follow_shading = _("Shade the sentence instead of underlining it"),
@@ -183,6 +186,7 @@ function BridgeFollow:start()
         end
         self.abs_id = book.abs_id
     end
+    self.gap_told = false
     self:_begin()
 end
 
@@ -193,7 +197,8 @@ function BridgeFollow:_begin()
     end
     self.active, self.away, self.own_pages, self.mismatches, self.mismatch_at = true, false, 0, 0, nil
     self.state, self.position, self.sentences, self.greeted = "waiting", nil, {}, false
-    self.heard_playing, self.asked = false, false
+    self.heard_playing, self.asked, self.unmatched = false, false, false
+    self.standstill, self.still_since = nil, nil
     self:_noteWhere()
     if not self.view then
         self.ui.view:registerViewModule(self.name, self)
@@ -213,15 +218,24 @@ function BridgeFollow:stop(reason)
     self:_keepAwake(false)
     self:_mark(nil)
     self.plugin:logInfo("Follow audiobook stopped:", reason or "by the reader")
-    if reason then self:_say(reason) end
+    if reason then
+        self:_say(self.anchor and reason .. "\n\n" .. _("Your place from before following stays saved until you turn a page.") or reason)
+    end
+end
+
+--- The reader stops it. The page on screen is the narrator's until they turn one, so say so.
+function BridgeFollow:stopByReader()
+    self:stop()
+    self:_whisper(self.anchor and _("Stopped. Turn a page to continue reading from here.") or _("Stopped following the audiobook"))
 end
 
 function BridgeFollow:_say(text)
     UIManager:show(InfoMessage:new{ text = text })
 end
 
+-- KOReader cuts this off at the edge of the screen: about 55 characters fit.
 function BridgeFollow:_whisper(text)
-    UIManager:show(Notification:new{ text = text })
+    UIManager:show(Notification:new{ text = text, timeout = 4 })
 end
 
 function BridgeFollow:onBridgeSyncGoToNarration()
@@ -243,28 +257,45 @@ end
 function BridgeFollow:onBridgeSyncFollowLead(seconds)
     self.plugin.follow_lead = seconds
     self.plugin:_saveSettings()
-    self:_whisper(T(_("Timing: %1 s early"), seconds))
+    self:_whisper(self.timingText(seconds))
     return true
+end
+
+function BridgeFollow.timingText(seconds)
+    if seconds < 0 then return T(_("Timing: %1 s late"), -seconds) end
+    return T(_("Timing: %1 s early"), seconds)
 end
 
 --- For a gesture: start, or return to the narration, or stop.
 function BridgeFollow:onBridgeSyncFollowAudiobook()
     if not self.active then
         Trapper:wrap(function() self:start() end)
-    elseif self.away then
+    elseif self.away and self:hasNarration() then
         self:returnToNarration()
     else
-        self:stop()
-        self:_whisper(_("Stopped following the audiobook"))
+        self:stopByReader()
     end
     return true
 end
 
+--- Whether anybody knows where the narration is.
+function BridgeFollow:hasNarration()
+    return self.active and self.state ~= "lost" and self.position ~= nil
+end
+
 --- The reader asks for the narrated page, so this goes there whether or not anything plays.
 function BridgeFollow:returnToNarration()
+    if not self:hasNarration() then
+        self:_tellStatus()
+        return
+    end
     self.away, self.own_pages, self.asked = false, 0, true
     self:_keepAwake(self.state == "playing")
     self:_step()
+    if self.active and self.unmatched then
+        self.gap_told = true
+        self:_whisper(self.state == "playing" and _("No matching text yet: the page will follow") or NO_TEXT)
+    end
 end
 
 -- Following
@@ -288,6 +319,7 @@ function BridgeFollow:_tick()
     end
     self:_step()
     if self.active then
+        self:_explainStandstill()
         UIManager:scheduleIn(self.state == "playing" and TICK_SECONDS or IDLE_TICK_SECONDS, self.tick_action)
     end
 end
@@ -312,8 +344,28 @@ function BridgeFollow:_take(message)
     if not self.greeted then
         self.greeted = true
         if self.state ~= "playing" then
-            self:_whisper(T(_("Waiting for %1 to play"), self.source or _("the audiobook")))
+            self.standstill = self:_status()
+            self:_tellStatus()
         end
+    end
+end
+
+function BridgeFollow:_tellStatus()
+    self.still_since = nil
+    self:_whisper(self:statusText())
+end
+
+-- Every standstill looks the same on the page, so each is explained once it has lasted. Some
+-- books lack text often: that one only the first time.
+function BridgeFollow:_explainStandstill()
+    local cause = self:_status()
+    if cause == "gap" and self.gap_told then cause = nil end
+    if cause ~= self.standstill then
+        self.standstill, self.still_since = cause, clock()
+    elseif cause and self.still_since and (cause == "all_off" or not self.away
+            and (cause == "lost" or clock() - self.still_since >= STANDSTILL_SECONDS)) then
+        self.gap_told = self.gap_told or cause == "gap"
+        self:_tellStatus()
     end
 end
 
@@ -345,6 +397,12 @@ function BridgeFollow:_step()
             return
         end
         sentence = nil
+    end
+    self.unmatched = position and not sentence
+    -- Where there is no text a request waits for the next sentence, but only while the audiobook plays
+    -- on towards it, and only if the pages don't turn by themselves anyway.
+    if not position or self.unmatched and (self.state ~= "playing" or self.plugin.follow_turn_pages) then
+        self.asked = false
     end
     if sentence then
         local target = self:_placeToShow(sentence, position)
@@ -656,7 +714,7 @@ function BridgeFollow:onReaderReady()
         self:_guard(anchor)
     end
     if before and before.file == self.ui.document.file and clock() - before.at < 60 then
-        self.abs_id = before.abs_id
+        self.abs_id, self.gap_told = before.abs_id, before.gap_told
         self:_begin()
     end
 end
@@ -678,7 +736,7 @@ end
 
 function BridgeFollow:onCloseDocument()
     if self.reloading and self.active then
-        reopening = { file = self.ui.document.file, abs_id = self.abs_id, at = clock() }
+        reopening = { file = self.ui.document.file, abs_id = self.abs_id, at = clock(), gap_told = self.gap_told }
     end
     self:stop()
 end
@@ -687,14 +745,27 @@ function BridgeFollow:onCloseWidget()
     self:stop()
 end
 
---- One line about what is going on, for the menu.
+-- What keeps the page still, if anything does, and a line about what is going on.
+function BridgeFollow:_status()
+    if not self.active then return "stopped", _("Not following an audiobook") end
+    if self.state == "lost" then return "lost", _("No connection to BookBridge") end
+    if not self.greeted then return "connecting", _("Connecting to BookBridge") end
+    if not (self.plugin.follow_highlight or self.plugin.follow_turn_pages) then
+        return "all_off", _("Sentence mark and page turns are both off")
+    end
+    if self.state == "paused" then return "paused", T(_("%1 is paused"), self.source or _("The audiobook")) end
+    if self.state ~= "playing" then
+        -- The player may well be playing: some report only every minute or two.
+        return "waiting", T(_("Waiting for %1 to report playback"), self.source or _("the audiobook app"))
+    end
+    if self.away then return nil, _("Page turns paused while you look around") end
+    if self.unmatched then return "gap", NO_TEXT end
+    return nil, T(_("Following %1 · %2×"), self.source or _("the audiobook"), string.format("%.3g", self.rate))
+end
+
+--- One line about what is going on, for the menu and the messages.
 function BridgeFollow:statusText()
-    if not self.active then return _("Off") end
-    if self.state == "lost" then return _("No connection to BookBridge") end
-    if self.state == "paused" then return T(_("%1 is paused"), self.source or _("The audiobook")) end
-    if self.state ~= "playing" then return T(_("Waiting for %1"), self.source or _("the audiobook")) end
-    if self.away then return _("Page turns paused") end
-    return T(_("Following %1 at %2x"), self.source or _("the audiobook"), string.format("%.2g", self.rate))
+    return (select(2, self:_status()))
 end
 
 return BridgeFollow

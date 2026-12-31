@@ -207,6 +207,13 @@ fault: at the first page turn the plugin sent the reader's place from before fol
 for a move and put the audiobook back about 20 s. The app kept playing and saved over it. Since 0.9.38 that place
 is only kept on the device.
 
+Usability review, 2026-12-31, changed in 0.9.39: a standstill is explained by a short message once it has lasted 10 s (a lost
+connection at once, missing text once per start) and by the first line of the menu; stopping says how to read on from the
+narrated page; **Go to the narration** answers when no text matches; one choice for the mark; "late" instead of negative
+"early". KOReader cuts a notification off at the edge of the screen, at about 60 characters, so the texts are shorter than that. Codex's review of it: a request that can't be answered is dropped
+instead of turning a page later, the text for silence no longer claims that nothing plays, and having the mark and the page
+turns both off is pointed out.
+
 ## Known limits
 
 - Accuracy is the alignment's. A CTC map follows well; a sparse lexical map marks only parts.
@@ -224,7 +231,7 @@ no stored data.
 
 ## Device checklist
 
-1. Mark and page turns on e-ink: no flash with 0.9.38 on a colour Kobo, no line left behind, also after
+1. Mark and page turns on e-ink: no flash with 0.9.39 on a colour Kobo, no line left behind, also after
    scrolling.
 2. A gesture set to **Follow audiobook**, and one to an option (General, next to the syncs).
 3. Wi-Fi off and on while following; sleep cover closed and opened.
@@ -232,6 +239,7 @@ no stored data.
 5. Close the book while following, open it again: it opens where it was before following.
 6. Start following while nothing plays: the page stays, and turns once the audiobook plays.
 7. Listening position in BookOrbit / Audiobookshelf unchanged by any of this.
+8. The short messages (pause for 10 s, stop following) are readable, not cut off, and don't disturb.
 
 ## Phase 6, later
 

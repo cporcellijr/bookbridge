@@ -7059,16 +7059,16 @@ msgid "Sync every (minutes)"
 msgstr "Синхронизировать каждые (минуты)"
 
 #: templates/next/_settings_form.html:1123
-msgid "How often BookBridge checks all your apps and lines them up. Instant sync below reacts sooner for Audiobookshelf and KOReader."
-msgstr "Как часто BookBridge проверяет все ваши приложения и выравнивает позиции. Мгновенная синхронизация ниже реагирует быстрее для Audiobookshelf и KOReader."
+msgid "How often BookBridge checks all your apps and lines them up. Instant sync below reacts sooner for Audiobookshelf, KOReader, BookOrbit and Kindle."
+msgstr "Как часто BookBridge проверяет все ваши приложения и выравнивает позиции. Мгновенная синхронизация ниже реагирует быстрее для Audiobookshelf, KOReader, BookOrbit и Kindle."
 
 #: templates/next/_settings_form.html:1128
 msgid "Instant sync"
 msgstr "Мгновенная синхронизация"
 
 #: templates/next/_settings_form.html:1129
-msgid "Sync as soon as you play in Audiobookshelf or turn pages in KOReader, instead of waiting for the next scheduled sync. The per-app checks below run either way."
-msgstr "Синхронизировать сразу, как только вы слушаете в Audiobookshelf или листаете страницы в KOReader, а не ждать следующей плановой синхронизации. Проверки по приложениям ниже работают в любом случае."
+msgid "Sync soon after you play in Audiobookshelf, turn pages in KOReader, read or listen in BookOrbit, or read on a linked Kindle, instead of waiting for the next scheduled sync. The per-app checks below run either way. Follow audiobook on KOReader tracks playback by itself and does not need this."
+msgstr "Синхронизировать вскоре после того, как вы слушаете в Audiobookshelf, листаете страницы в KOReader, читаете или слушаете в BookOrbit либо читаете на привязанном Kindle, а не ждать следующей плановой синхронизации. Проверки по приложениям ниже работают в любом случае. Функция «Follow audiobook» в KOReader сама отслеживает воспроизведение и не зависит от этой настройки."
 
 #: templates/next/_settings_form.html:1132
 msgid "KOReader: wait after the last page turn (seconds)"

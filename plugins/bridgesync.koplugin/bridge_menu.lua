@@ -325,35 +325,67 @@ end
 
 local function followItems(plugin)
     local follow = plugin.follow
+    -- `shading` is nil for no mark at all.
+    local function mark(text, help_text, shading)
+        return {
+            text = text,
+            help_text = help_text,
+            radio = true,
+            keep_menu_open = true,
+            checked_func = function()
+                return plugin.follow_highlight == (shading ~= nil) and (shading == nil or plugin.follow_shading == shading)
+            end,
+            callback = function(touchmenu_instance)
+                plugin.follow_highlight = shading ~= nil
+                if shading ~= nil then plugin.follow_shading = shading end
+                plugin:_saveSettings()
+                plugin:_refreshMenu(touchmenu_instance)
+            end,
+        }
+    end
+    local marks = {
+        mark(_("Off"), _("Only the pages turn.")),
+        mark(_("Underline"), _("A line under the sentence. Best for most e-ink screens."), false),
+        mark(_("Shading"), _("A grey background. A colour screen may flash at every sentence."), true),
+    }
     return {
         {
-            text_func = function()
-                return follow.active and T(_("Stop following (%1)"), follow:statusText()) or _("Start following")
-            end,
+            text_func = function() return follow:statusText() end,
+            help_text = _("What following is doing right now. Tap to update it."),
+            keep_menu_open = true,
+            callback = function(touchmenu_instance) plugin:_refreshMenu(touchmenu_instance) end,
+            separator = true,
+        },
+        {
+            text_func = function() return follow.active and _("Stop following") or _("Start following") end,
             help_text = _("Marks the sentence the audiobook is reading and turns the pages with it, while your audiobook app plays. Needs a book BookBridge has matched to its audiobook, and Wi-Fi. The pages turned this way are not saved or sent as your reading position."),
             callback = function()
-                if follow.active then follow:stop() else Trapper:wrap(function() follow:start() end) end
+                if follow.active then follow:stopByReader() else Trapper:wrap(function() follow:start() end) end
             end,
         },
         {
             text = _("Go to the narration"),
-            help_text = _("Opens the page the audiobook is at, also while it isn't playing. Turning pages yourself pauses the automatic page turns; this continues them."),
-            enabled_func = function() return follow.active and follow.position ~= nil and follow.state ~= "lost" end,
+            help_text = _("Opens the page the audiobook is at, also while it isn't playing. Turning pages yourself pauses the automatic page turns; this continues them. Where no text matches, the page opens at the next sentence that does, if the audiobook plays on."),
+            enabled_func = function() return follow:hasNarration() end,
             callback = function() follow:returnToNarration() end,
             separator = true,
         },
-        toggle(plugin, "follow_highlight", follow.toggles.follow_highlight,
-            _("Off: only the pages turn.")),
-        toggle(plugin, "follow_shading", follow.toggles.follow_shading,
-            _("A colour screen may flash at every sentence when it is shaded. The marks are not saved as highlights."),
-            function() return plugin.follow_highlight end),
+        {
+            text_func = function()
+                for _i, choice in ipairs(marks) do
+                    if choice.checked_func() then return T(_("Sentence mark: %1"), choice.text) end
+                end
+            end,
+            help_text = _("How the sentence being read is marked. The marks are not saved as highlights."),
+            sub_item_table = marks,
+        },
         toggle(plugin, "follow_turn_pages", follow.toggles.follow_turn_pages,
             _("Off: the sentence is marked while it is on the page you have open.")),
         {
-            text_func = function() return T(_("Timing: %1 s early"), plugin.follow_lead) end,
+            text_func = function() return follow.timingText(plugin.follow_lead) end,
             help_text = _("How far ahead of the audiobook the mark and the page turns run. Raise it if they come late, for example with a slow screen; a negative number makes them later, for example for headphones with a delay."),
             keep_menu_open = true,
-            callback = prompt(plugin, _("Seconds early"), function() return tostring(plugin.follow_lead) end,
+            callback = prompt(plugin, _("Seconds early (below 0: late)"), function() return tostring(plugin.follow_lead) end,
                 _("Between -5 and 5"),
                 function(value) plugin.follow_lead = math.max(-5, math.min(5, tonumber(value) or 0.3)) end),
         },

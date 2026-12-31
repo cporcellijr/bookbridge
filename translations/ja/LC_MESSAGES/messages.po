@@ -6817,16 +6817,16 @@ msgid "Sync every (minutes)"
 msgstr "同期間隔（分）"
 
 #: templates/next/_settings_form.html:1110
-msgid "How often BookBridge checks all your apps and lines them up. Instant sync below reacts sooner for Audiobookshelf and KOReader."
-msgstr "BookBridgeが全アプリを確認して位置を揃える頻度です。下の即時同期を有効にするとAudiobookshelfとKOReaderにはさらに速く反応します。"
+msgid "How often BookBridge checks all your apps and lines them up. Instant sync below reacts sooner for Audiobookshelf, KOReader, BookOrbit and Kindle."
+msgstr "BookBridgeが全アプリを確認して位置を揃える頻度です。下の即時同期を有効にするとAudiobookshelf、KOReader、BookOrbit、Kindleにはさらに速く反応します。"
 
 #: templates/next/_settings_form.html:1115
 msgid "Instant sync"
 msgstr "即時同期"
 
 #: templates/next/_settings_form.html:1116
-msgid "Sync as soon as you play in Audiobookshelf or turn pages in KOReader, instead of waiting for the next scheduled sync. The per-app checks below run either way."
-msgstr "次の定期同期を待たず、Audiobookshelfで再生したりKOReaderでページをめくったりした直後に同期します。下のアプリ別確認はいずれにせよ実行されます。"
+msgid "Sync soon after you play in Audiobookshelf, turn pages in KOReader, read or listen in BookOrbit, or read on a linked Kindle, instead of waiting for the next scheduled sync. The per-app checks below run either way. Follow audiobook on KOReader tracks playback by itself and does not need this."
+msgstr "次の定期同期を待たず、Audiobookshelfでの再生、KOReaderでのページめくり、BookOrbitでの読書や再生、リンク済みKindleでの読書の後、まもなく同期します。下のアプリ別確認はいずれにせよ実行されます。KOReaderの「Follow audiobook」は再生を独自に追跡するため、この設定は不要です。"
 
 #: templates/next/_settings_form.html:1119
 msgid "KOReader: wait after the last page turn (seconds)"
