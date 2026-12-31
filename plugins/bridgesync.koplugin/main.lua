@@ -115,12 +115,20 @@ function BridgeSync:onDispatcherRegisterActions()
         reader = true,
     })
     if BridgeFollow then
-        Dispatcher:registerAction("bridgesync_follow_audiobook", {
-            category = "none",
-            event = "BridgeSyncFollowAudiobook",
-            title = _("Bridge Sync: Follow audiobook"),
-            reader = true,
-        })
+        -- Listed under General with the other Bridge Sync actions too; "reader" is what
+        -- keeps KOReader from running them in the file browser.
+        local function register(id, title, action)
+            action.category = action.category or "none"
+            action.title, action.general, action.reader = T(_("Bridge Sync: %1"), title), true, true
+            Dispatcher:registerAction("bridgesync_" .. id, action)
+        end
+        register("follow_audiobook", _("Follow audiobook"), { event = "BridgeSyncFollowAudiobook" })
+        register("follow_go_to_narration", _("Go to the narration"), { event = "BridgeSyncGoToNarration" })
+        for _i, key in ipairs({ "follow_highlight", "follow_shading", "follow_turn_pages" }) do
+            register(key, T(_("%1 (on/off)"), BridgeFollow.toggles[key]), { event = "BridgeSyncFollowToggle", arg = key })
+        end
+        register("follow_lead", _("Follow audiobook, seconds early"), { event = "BridgeSyncFollowLead",
+            category = "absolutenumber", min = -5, max = 5, step = 0.1, default = 0.3, unit = "s" })
     end
     Dispatcher:registerAction("bridgesync_sync_books", {
         category = "none",

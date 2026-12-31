@@ -210,7 +210,7 @@ no stored data.
 ## Device checklist
 
 1. Mark and page turns on e-ink: no flash with 0.9.36 on a colour Kobo, no line left behind.
-2. A gesture set to **Follow audiobook**.
+2. A gesture set to **Follow audiobook**, and one to an option (General, next to the syncs).
 3. Wi-Fi off and on while following; sleep cover closed and opened.
 4. One hour of following: battery use, no sleep in between.
 5. Close the book while following, open it again: it opens where it was before following.

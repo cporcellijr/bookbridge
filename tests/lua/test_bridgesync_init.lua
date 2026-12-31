@@ -281,6 +281,8 @@ preload("docsettings", function()
     }
 end)
 
+local follow_toggles = { follow_highlight = "Mark", follow_shading = "Shade", follow_turn_pages = "Turn" }
+preload("bridge_follow", function() return { toggles = follow_toggles, new = function() return nil end } end)
 local BridgeSync = require("main")
 do
     local existing_paths = {
@@ -2207,12 +2209,19 @@ do
     local Dispatcher = require("dispatcher")
     local registered = {}
     local register = Dispatcher.registerAction
-    Dispatcher.registerAction = function(_, id) registered[id] = true end
+    Dispatcher.registerAction = function(_, id, action) registered[id] = action end
     BridgeSync:new{}:onDispatcherRegisterActions()
     Dispatcher.registerAction = register
     for _, id in ipairs({ "bridgesync_sync_all", "bridgesync_this_book", "bridgesync_story_so_far", "bridgesync_sync_books", "bridgesync_sync_stats",
             "bridgesync_sync_annotations", "bridgesync_sweep_annotations" }) do
         assert(registered[id], "gesture action missing: " .. id)
+    end
+    -- Following is listed where the syncs are, and every option of its menu is there.
+    for _, id in ipairs({ "follow_audiobook", "follow_go_to_narration", "follow_highlight", "follow_shading",
+            "follow_turn_pages", "follow_lead" }) do
+        local action = registered["bridgesync_" .. id]
+        assert(action and action.general and action.reader and action.title:find("^Bridge Sync: "), "gesture action missing: " .. id)
+        assert(action.arg == (follow_toggles[id] and id or nil), "wrong option: " .. id)
     end
 
     -- The menu: grouped Settings, help on every item, toggles save.

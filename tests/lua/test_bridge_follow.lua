@@ -173,6 +173,7 @@ local function new(opts)
         follow_shading = opts.follow_shading == true,
         follow_lead = 0,
         logInfo = function() end,
+        _saveSettings = function() w.settings_saved = (w.settings_saved or 0) + 1 end,
         _lookUpThisBook = function() return { abs_id = "a1" } end,
         endSession = function() w.ended = w.ended + 1 end,
         startSession = function() w.started = w.started + 1 end,
@@ -661,6 +662,29 @@ test("page turning and highlighting can each be switched off", function()
     assert(#w.turns == 0 and not w.follow:ownsPage(), "turned although switched off")
     w = following(2, { follow_highlight = false })
     assert(w.document.page == 2 and not marked(w), "highlight switch ignored")
+end)
+
+test("gestures flip each option, save it and say so", function()
+    local w = following(2)
+    w.follow:onBridgeSyncFollowToggle("follow_highlight")
+    advance(1)
+    assert(not marked(w) and w.settings_saved == 1 and said("Mark the sentence being read: off"), "marking stayed on")
+    w.follow:onBridgeSyncFollowToggle("follow_highlight")
+    advance(1)
+    assert(marked(w) and w.settings_saved == 2 and said("Mark the sentence being read: on"), "marking stayed off")
+    w.follow:onBridgeSyncFollowLead(1.5)
+    assert(w.plugin.follow_lead == 1.5 and w.settings_saved == 3 and said("Timing: 1.5 s early"), "timing not set")
+end)
+
+test("a gesture goes to the narration, and says so when nothing is followed", function()
+    local w = following(2)
+    readerTurns(w, 7)
+    w.follow:onBridgeSyncGoToNarration()
+    assert(w.document.page == 2, "did not go to the narration")
+    w.follow:stop()
+    readerTurns(w, 7)
+    w.follow:onBridgeSyncGoToNarration()
+    assert(w.document.page == 7 and said("Not following an audiobook"), "moved although not following")
 end)
 
 test("ten start/stop cycles leave nothing behind", function()

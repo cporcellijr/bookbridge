@@ -65,6 +65,12 @@ local BridgeFollow = WidgetContainer:extend{
     name = "bridgesync_follow",
     plugin = nil,
     ui = nil,
+    -- Named the same in the menu and in KOReader's gesture list.
+    toggles = {
+        follow_highlight = _("Mark the sentence being read"),
+        follow_shading = _("Shade the sentence instead of underlining it"),
+        follow_turn_pages = _("Turn pages automatically"),
+    },
 }
 
 -- The book to go on following in the reader that opens next: KOReader reloads a book to
@@ -216,6 +222,29 @@ end
 
 function BridgeFollow:_whisper(text)
     UIManager:show(Notification:new{ text = text })
+end
+
+function BridgeFollow:onBridgeSyncGoToNarration()
+    if self.active then
+        self:returnToNarration()
+    else
+        self:_whisper(_("Not following an audiobook"))
+    end
+    return true
+end
+
+function BridgeFollow:onBridgeSyncFollowToggle(key)
+    self.plugin[key] = not self.plugin[key]
+    self.plugin:_saveSettings()
+    self:_whisper(T(self.plugin[key] and _("%1: on") or _("%1: off"), self.toggles[key]))
+    return true
+end
+
+function BridgeFollow:onBridgeSyncFollowLead(seconds)
+    self.plugin.follow_lead = seconds
+    self.plugin:_saveSettings()
+    self:_whisper(T(_("Timing: %1 s early"), seconds))
+    return true
 end
 
 --- For a gesture: start, or return to the narration, or stop.
