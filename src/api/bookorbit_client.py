@@ -2640,11 +2640,14 @@ class BookOrbitClient:
     def update_audiobook_progress(
         self, book_id, position_seconds: float, percentage: float,
         current_file_id: Optional[object] = None, base_revision: Optional[int] = None,
+        captured_at: Optional[str] = None,
     ) -> bool:
         """Push track-local audiobook progress through the server's supported API.
 
         ``base_revision``: the revision this write was decided on; BookOrbit refuses it when
         the position has moved since. Default: the last one this client read.
+        ``captured_at``: ISO time of this position. BookOrbit with revisions gives it back
+        unchanged until the next save. Default: now.
         """
         safe_book_id = self._safe_path_segment(book_id)
         if not safe_book_id:
@@ -2689,7 +2692,7 @@ class BookOrbitClient:
             payload = {
                 "assetId": playback_id,
                 "positionMs": max(0, round(float(position_seconds) * 1000)),
-                "capturedAt": datetime.now(timezone.utc)
+                "capturedAt": captured_at or datetime.now(timezone.utc)
                 .isoformat(timespec="milliseconds")
                 .replace("+00:00", "Z"),
                 "operationId": str(uuid.uuid4()),

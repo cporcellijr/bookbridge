@@ -86,9 +86,13 @@ Decisions worth knowing:
   `waiting` the reader stays where they are. A pause counts once playback has been heard, so a jump made
   while paused is followed. **Go to the narration** is the reader's own request and works in any state.
 - **Own writes.** When a sync moves the player, that position is recognised through the write
-  tracker. It moves the book, but it is no news of the player: the state is `waiting` until that reports again.
+  tracker: by the moment BookOrbit stores with it, by percentage and time for Audiobookshelf. It moves
+  the book, but it is no news of the player: the state is `waiting` until that reports again.
 - **Silence ends playback for the next report too.** A report that comes after the patience has run out
-  is judged like the first one, not like the next step of the old run.
+  is judged like the first one, not like the next step of the old run. If the player is known to report
+  every few seconds, a move it could only have made by playing unheard is a seek, not playback.
+- **Rhythm is learned only from close looks.** Looks more than about 5 s apart can miss a report, and a
+  doubled gap would make the next regular report look like an early one, which means a pause.
 - **Zero is a position** when the service says since when. BookOrbit and ABS answer an unstarted book
   with 0 and no time.
 - **A source is forgotten** when it is switched off, when the book is linked to another item of it, or when
@@ -192,6 +196,12 @@ minutes. Following worked; two faults, both changed in 0.9.36 and the server:
   replayed: 99.6% of the time within 1 s. One pause in three still falls too close to the regular
   report to be told from it and runs on for up to 11 s.
 
+Second Codex review, 2026-12-30, of `9fb2082b`: eight findings, seven fixed in 0.9.37 and the server (reused
+BookOrbit revision, own writes by percentage, a skip while paused, no accounts, the mark after
+scrolling, missed reports, the first answer after a relink). Apogee's recorded reports still give 99.6% within 1 s.
+Left as it is: the first start in a book looks it up while the screen shows "Asking BookBridge…", for at most
+10 s, like every other lookup in the plugin.
+
 ## Known limits
 
 - Accuracy is the alignment's. A CTC map follows well; a sparse lexical map marks only parts.
@@ -209,7 +219,8 @@ no stored data.
 
 ## Device checklist
 
-1. Mark and page turns on e-ink: no flash with 0.9.36 on a colour Kobo, no line left behind.
+1. Mark and page turns on e-ink: no flash with 0.9.37 on a colour Kobo, no line left behind, also after
+   scrolling.
 2. A gesture set to **Follow audiobook**, and one to an option (General, next to the syncs).
 3. Wi-Fi off and on while following; sleep cover closed and opened.
 4. One hour of following: battery use, no sleep in between.

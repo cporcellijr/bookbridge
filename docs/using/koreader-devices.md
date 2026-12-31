@@ -50,7 +50,7 @@ Players don't tell anyone that you pressed play or changed the speed, so BookBri
 | Audiobookshelf's phone apps | 15 seconds | Usually at once, at most 25 seconds |
 | BookOrbit's phone app | 35 seconds to 2 minutes | Up to a few minutes |
 
-The device stays awake and on Wi-Fi while it follows, which uses more battery than reading. Needs Bridge Sync 0.9.36.
+The device stays awake and on Wi-Fi while it follows, which uses more battery than reading. Needs Bridge Sync 0.9.37.
 
 ## Switching between devices and apps
 

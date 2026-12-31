@@ -1,6 +1,7 @@
 import math
 import os
 import logging
+from datetime import datetime, timezone
 from typing import Optional
 
 from src.api.bookorbit_client import BookOrbitClient
@@ -236,7 +237,10 @@ class BookOrbitAudioSyncClient(SyncClient):
         if service_updated_at is not None:
             current["service_updated_at"] = service_updated_at
         if progress.get("revision") is not None:
-            current["playback_revision"] = current["_position_marker"] = progress["revision"]
+            current["playback_revision"] = progress["revision"]
+            # With revisions BookOrbit keeps the moment the saving client gave, so it tells whose save
+            # this is. The revision doesn't: it starts at 1 again once the progress was reset there.
+            current["_position_marker"] = service_updated_at
 
         return ServiceState(
             current=current,
@@ -303,12 +307,14 @@ class BookOrbitAudioSyncClient(SyncClient):
         else:
             # Mark complete or a reset: the reader's own choice, wherever the book is by now.
             base_revision = (self.client.get_audiobook_progress(book_id) or {}).get("revision")
+        captured_at = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
         success = self.client.update_audiobook_progress(
             book_id=book_id,
             position_seconds=resume["position_seconds"],
             percentage=percentage,
             current_file_id=resume["file_id"],
             base_revision=base_revision,
+            captured_at=captured_at,
         )
         # Store and record the audio's own percentage, the scale get_service_state reads back;
         # the ebook leader's percentage would read as a move on the next cycle.
@@ -316,10 +322,7 @@ class BookOrbitAudioSyncClient(SyncClient):
         audio_pct = min(max(target_ts / duration, 0.0), 1.0) if duration else percentage
         updated_state = {"pct": audio_pct, "ts": target_ts}
         if success:
-            # BookOrbit numbers every save, and takes this one only on top of the revision read.
-            marker = base_revision + 1 if base_revision is not None else None
-            if marker is not None:
-                updated_state["_position_marker"] = marker
+            marker = updated_state["_position_marker"] = parse_service_timestamp(captured_at)
             try:
                 from src.services.write_tracker import record_write
                 record_write("BookOrbitAudio", book.abs_id, audio_pct, marker=marker)

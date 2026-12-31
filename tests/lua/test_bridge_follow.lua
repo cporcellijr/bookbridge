@@ -429,6 +429,23 @@ test("nothing is turned or judged while the reader is scrolling", function()
     assert(w.follow.away and w.follow.own_pages == 0, "scroll within the page was not noticed, or counted as a page")
 end)
 
+test("the mark is where the sentence is once scrolling ends", function()
+    local w = following(2)
+    local y = 50
+    function w.document:getScreenBoxesFromPositions()
+        return { require("ui/geometry"):new({ x = 0, y = y, w = 100, h = 20 }) }
+    end
+    UIManager.currently_scrolling = true
+    w.follow:onPosUpdate()
+    advance(0.6)
+    assert(#(w.follow.boxes or {}) == 0, "marked while the page is moving")
+    y = 130
+    w.follow:onPosUpdate()
+    UIManager.currently_scrolling = nil
+    advance(1)
+    assert(w.follow.boxes[1].y == 130, "the mark stayed at " .. w.follow.boxes[1].y)
+end)
+
 test("nothing moves before the audiobook is heard playing", function()
     local w = new()
     w.follow:onReaderReady()

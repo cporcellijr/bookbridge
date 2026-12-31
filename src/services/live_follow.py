@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 from src.services.follow_timeline import FollowTimeline, build_timeline
 from src.services.playback_tracker import PLAYING, WAITING, Estimate, PlaybackTracker
-from src.services.write_tracker import get_recent_write
+from src.services.write_tracker import get_recent_write, marker_echo_verdict
 from src.utils.service_names import SERVICE_DISPLAY_NAMES
 from src.utils.user_context import (
     reset_current_user_credentials,
@@ -75,7 +75,7 @@ class _Follow:
 
     def use(self, bundle) -> None:
         """Take the user's current clients, at the start and when their settings change."""
-        logins = {key: value for key, value in bundle.credentials.items() if key.startswith(("ABS_", "BOOKORBIT_"))}
+        logins = {key: value for key, value in (bundle.credentials or {}).items() if key.startswith(("ABS_", "BOOKORBIT_"))}
         with self.changed:
             self.credentials = bundle.credentials
             self._clients = {name: bundle.sync_clients[name] for name in _PLAYERS if name in bundle.sync_clients}
@@ -91,16 +91,21 @@ class _Follow:
         return {name: client for name, client in self._clients.items()
                 if client.is_configured() and client.supports_book(self.book)}
 
+    def forget_replaced(self, book: "Book", clients: dict) -> Dict[str, object]:
+        """The item each source plays ``book`` from. Playback of any other item, or of a source the
+        book no longer plays from, says nothing about it now and is dropped."""
+        items = {name: self._item_id(name, client, book) for name, client in clients.items()}
+        with self.changed:
+            for name in [name for name in self.trackers if items.get(name) != self._items.get(name)]:
+                del self.trackers[name]
+            self._items = items
+        return items
+
     def look(self) -> None:
         """Read every source once and wake the readers if something changed."""
         # A request may replace the book by one linked to other audio at any moment.
         book, clients = self.book, self.clients
-        items = {name: self._item_id(name, client, book) for name, client in clients.items()}
-        with self.changed:
-            # Playback of a source this book no longer plays from says nothing about it now.
-            for name in [name for name in self.trackers if items.get(name) != self._items.get(name)]:
-                del self.trackers[name]
-            self._items = items
+        items = self.forget_replaced(book, clients)
         for name, client in clients.items():
             now = time.time()
             if now < self._skip_until.get(name, 0.0):
@@ -119,7 +124,7 @@ class _Follow:
                 continue
             ours = self._is_our_write(name, items[name], current)
             with self.changed:
-                if self._clients.get(name) is not client:
+                if self._clients.get(name) is not client or self._items.get(name) != items[name]:
                     continue
                 if self.trackers.setdefault(name, PlaybackTracker()).observe(float(position), sampled_at, now, ours=ours):
                     self.reports += 1
@@ -160,6 +165,9 @@ class _Follow:
         """Whether the service only holds what a sync cycle just put there."""
         # Writes to an Audiobookshelf copy of another service's book are noted under its own id.
         recent = get_recent_write(name, item_id if name == "ABS" else self.book.abs_id, 120, user_id=self.user_id)
+        verdict = marker_echo_verdict(recent, current.get("_position_marker"))
+        if verdict is not None:
+            return verdict
         if not recent or recent["pct"] is None or current.get("pct") is None:
             return False
         sampled_at = current.get("service_updated_at")
@@ -195,8 +203,10 @@ class LiveFollowService:
         follow = self._join(book, user_id)
         if follow is None:
             return 503, {"status": "busy"}
-        if not follow.clients:
+        clients = follow.clients
+        if not clients:
             return 409, {"status": "unsupported", "reason": "no_player"}
+        follow.forget_replaced(book, clients)
         deadline = time.monotonic() + min(max(hold, 0.0), _MAX_HOLD_SECONDS)
         with follow.changed:
             while version == follow.version and time.monotonic() < deadline:

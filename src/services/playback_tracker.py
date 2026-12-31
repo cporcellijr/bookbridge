@@ -35,6 +35,8 @@ _MAX_PATIENCE = 240.0
 # Two gaps (seconds) no longer than this are enough to know a rhythm. An app that reports
 # less often does so irregularly, and two alike are chance.
 _QUICK_RHYTHM = 30.0
+# No player reports more often than this (seconds), so looks closer together miss nothing.
+_SHORTEST_RHYTHM = 5.2
 # Reports in a row that fit neither the line nor each other before giving up: two
 # devices playing the same book take turns like that.
 _MAX_CONFLICTS = 3
@@ -74,6 +76,8 @@ class PlaybackTracker:
         self._run: Deque[_Report] = deque(maxlen=12)
         # Seconds between reports while playing.
         self._intervals: Deque[float] = deque(maxlen=5)
+        # The longest time nobody looked since the last report.
+        self._blind = 0.0
         self._clock_low: Deque[float] = deque(maxlen=20)
         self._clock_high: Deque[float] = deque(maxlen=20)
         self._clock_offset = 0.0
@@ -89,6 +93,7 @@ class PlaybackTracker:
         key = (position, sampled_at)
         seen_before, self._last_key = self._last_key, key
         previous_look, self._previous_look = self._previous_look, now
+        self._blind = max(self._blind, now - previous_look if previous_look is not None else 0.0)
         if key == seen_before:
             return False
         # Our own write was stamped by our clock, not the player's.
@@ -105,6 +110,7 @@ class PlaybackTracker:
             self._while_playing(last, report)
         else:
             self._while_still(last, report)
+        self._blind = 0.0
         return True
 
     def estimate(self, now: float) -> Estimate:
@@ -146,7 +152,7 @@ class PlaybackTracker:
             if early:
                 self._pause(report)
             else:
-                self._intervals.append(elapsed)
+                self._learn(elapsed)
             return
         self._off_line += 1
         plausible = elapsed >= 3.0 and _MIN_RATE <= slope <= _MAX_RATE
@@ -156,7 +162,7 @@ class PlaybackTracker:
             self._run.clear()
             self._run.extend((last, report))
             self.rate, self._rate_known = slope, True
-            self._intervals.append(elapsed)
+            self._learn(elapsed)
             return
         self._restart_run(report)
         if self._off_line >= _MAX_CONFLICTS:
@@ -173,6 +179,11 @@ class PlaybackTracker:
             return
         if elapsed <= 0 or moved < 0:
             return
+        if self._steady_rhythm() and elapsed > self._patience() and moved > self.rate * self._unheard():
+            # A seek: playing this far would have been heard on the way. A player that reports
+            # less often from now on is known by its next report.
+            self._intervals.clear()
+            return
         slope = moved / elapsed
         # Playing all along since the last report, or only resumed just now. A longer step
         # is a seek, which a paused player reports too.
@@ -184,6 +195,11 @@ class PlaybackTracker:
             self.rate = slope
             self._run.appendleft(last)
         if abs(slope - self.rate) <= 0.1 * self.rate:
+            self._learn(elapsed)
+
+    def _learn(self, elapsed: float) -> None:
+        """Add to the rhythm, unless a report in between may have been missed."""
+        if self._blind < _SHORTEST_RHYTHM:
             self._intervals.append(elapsed)
 
     def _pause(self, report: _Report) -> None:
@@ -223,6 +239,14 @@ class PlaybackTracker:
         if self._steady_rhythm():
             return max(self._intervals) * 1.25 + 1.5
         return min(max(self._intervals) * 1.5 + 2.0, _MAX_PATIENCE)
+
+    def _unheard(self) -> float:
+        """How long a player with a steady rhythm can have played since its last report."""
+        if self.state == PAUSED:
+            return self._patience()
+        # The pause itself went unreported, so it came up to one report later, and Audiobookshelf's
+        # web player takes twice as long as usual for its first report.
+        return 3 * max(self._intervals) + _ON_LINE
 
     def _steady_rhythm(self) -> bool:
         return len(self._intervals) >= 2 and max(self._intervals) <= min(_QUICK_RHYTHM, min(self._intervals) * 1.3)

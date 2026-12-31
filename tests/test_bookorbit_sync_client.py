@@ -322,28 +322,38 @@ def test_marking_complete_right_after_listening_is_not_refused(fill, expected, c
     assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
 
-def test_audio_write_is_marked_with_the_revision_bookorbit_gives_it():
-    """BookOrbit numbers every save, so the next number is ours and any later one is the listener's."""
+def test_audio_write_is_marked_with_the_moment_bookorbit_stores_with_it():
+    """BookOrbit keeps the moment a client gives with a position until the next save. Its revision would
+    not do: resetting a book's progress there starts the numbers again."""
     client = MagicMock()
     client.get_audiobook_info.return_value = dict(_MULTI_TRACK_INFO)
-    client.get_audiobook_progress.return_value = {
-        "pct": 0.1, "position_seconds": 5.0, "current_file_id": 9380, "revision": 321}
+    held = {"pct": 0.1, "position_seconds": 5.0, "current_file_id": 9380, "revision": 1,
+            "updated_at": "2026-12-30T20:58:09.123Z"}
+    client.get_audiobook_progress.side_effect = lambda book_id: dict(held)
     client.update_audiobook_progress.return_value = True
     sync, book = BookOrbitAudioSyncClient(client, ebook_parser=None), _multi_track_book()
+
+    def verdict():
+        return write_tracker.marker_echo_verdict(
+            write_tracker.get_recent_write("BookOrbitAudio", book.abs_id),
+            sync.get_service_state(book, prev_state=None).current.get("_position_marker"))
+
     write_tracker._recent_writes.clear()
     try:
-        read = sync.get_service_state(book, prev_state=None)
-        assert read.current["_position_marker"] == 321
         result = sync.update_progress(book, UpdateProgressRequest(
-            locator_result=LocatorResult(percentage=0.5), current_state=read))
-        assert result.updated_state["_position_marker"] == 322
-        assert write_tracker.get_recent_write("BookOrbitAudio", book.abs_id)["marker"] == 322
-        # A BookOrbit before 3.2 has no revisions: compared by percentage, as before.
-        client.get_audiobook_progress.return_value = {"pct": 0.1, "position_seconds": 5.0, "current_file_id": 9380}
-        read = sync.get_service_state(book, prev_state=None)
-        result = sync.update_progress(book, UpdateProgressRequest(
-            locator_result=LocatorResult(percentage=0.5), current_state=read))
-        assert "_position_marker" not in result.updated_state
+            locator_result=LocatorResult(percentage=0.5), current_state=sync.get_service_state(book, prev_state=None)))
+        sent = client.update_audiobook_progress.call_args.kwargs["captured_at"]
+        assert verdict() is False
+        held.update(revision=2, updated_at=sent)
+        assert verdict() is True
+        assert result.updated_state["_position_marker"] == sync.get_service_state(
+            book, prev_state=None).current["_position_marker"]
+        # Reset in BookOrbit and played again from elsewhere: the same number, another save.
+        held.update(updated_at="2026-12-30T21:00:11.000Z")
+        assert verdict() is False
+        # A BookOrbit before 3.2 stamps saves with its own clock: compared by percentage, as before.
+        del held["revision"]
+        assert verdict() is None
     finally:
         write_tracker._recent_writes.clear()
 

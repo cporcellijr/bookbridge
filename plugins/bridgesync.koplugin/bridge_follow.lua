@@ -450,6 +450,8 @@ end
 -- The mark
 
 function BridgeFollow:_mark(sentence)
+    -- The boxes are no longer true, and will not be again until the page stops moving.
+    if self.checking then return end
     if not (self.plugin.follow_highlight and self.ui.document) then sentence = nil end
     -- Asking for the boxes is slow; they stay right until the sentence or the page changes.
     local shaded = self.plugin.follow_shading

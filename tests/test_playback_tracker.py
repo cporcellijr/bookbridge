@@ -56,11 +56,11 @@ def test_a_reported_pause_stops_the_estimate_at_once(name, missed):
 def test_a_pause_half_a_minute_after_pressing_play_stops_the_estimate_at_once():
     """Apogee on 2026-12-30: reports after 7, 7 and 3 seconds, the last one the pause. Only two
     gaps were known by then, and the mark ran on for another 13 seconds."""
-    tracker, position = PlaybackTracker(), 7461.55
-    tracker.observe(position, START, START)
-    for at, step in ((7.33, 11.0), (14.66, 11.0), (17.7, 4.5)):
-        position += step
-        tracker.observe(position, START + at, START + at + 0.5)
+    tracker, position = PlaybackTracker(), 7488.05
+    reports = [(0.0, 7461.55), (7.33, 7472.55), (14.66, 7483.55), (17.7, position)]
+    for second in range(19):
+        at, held = [report for report in reports if report[0] <= second][-1]
+        tracker.observe(held, START + at, START + second)
     assert tracker.estimate(START + 18.5) == Estimate(PAUSED, position, pytest.approx(1.5, abs=0.02))
 
 
@@ -195,3 +195,38 @@ def test_a_player_without_timestamps_is_followed_from_when_its_reports_were_seen
     estimate = tracker.estimate(START + 60)
     assert estimate.state == PLAYING
     assert abs(estimate.position - 1060.0) <= 1.0
+
+
+@pytest.mark.parametrize("paused_first, skip", [(False, 30), (True, 30), (True, 15)])
+@pytest.mark.parametrize("silence", [15, 30, 60])
+def test_a_skip_while_paused_is_not_playing_for_a_player_heard_every_few_seconds(paused_first, skip, silence):
+    """30 seconds further after 30 seconds of silence: playing would have been heard in between."""
+    tracker = _played()
+    at = START + 15
+    if paused_first:
+        at += 2
+        tracker.observe(115.0, at, at + 0.2)
+        assert tracker.estimate(at + 1).state == PAUSED
+    at += silence
+    tracker.observe(115.0 + skip, at, at + 0.2)
+    still = tracker.estimate(at + 1)
+    assert still.state != PLAYING and still.position == 115.0 + skip
+    tracker.observe(120.0 + skip, at + 5, at + 5.2)
+    assert tracker.estimate(at + 6).state == PLAYING
+
+
+def test_a_player_that_starts_reporting_less_often_is_followed_again():
+    tracker = _played()
+    for at in (75, 135, 195):
+        tracker.observe(100.0 + at, START + at, START + at + 0.2)
+    assert tracker.estimate(START + 200).state == PLAYING
+
+
+def test_reports_missed_by_slow_looks_do_not_teach_a_rhythm():
+    """A player that reports every 5.25 s, looked at every 10.5 s and then every second again."""
+    tracker = PlaybackTracker()
+    for at in (0.0, 10.5, 21.0, 26.25, 31.5):
+        if at > 21:
+            tracker.observe(994.75 + at, START + at - 5.25, START + at - 1)  # nothing new yet
+        tracker.observe(1000.0 + at, START + at, START + at)
+        assert at == 0 or tracker.estimate(START + at).state == PLAYING, at

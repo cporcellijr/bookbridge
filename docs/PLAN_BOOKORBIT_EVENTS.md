@@ -142,6 +142,10 @@ over the newer one. Reproduced against a real BookOrbit, then fixed: the sync's 
 its revision (`playback_revision`) through to its write, and BookOrbit turns the write down. Ebook
 writes already did this with a timestamp.
 
+**Whose save is it?** BookBridge recognises its own write by `capturedAt`, the moment the saving client
+gives. Every BookOrbit with revisions (3.2 on) stores it unchanged until the next save. The revision itself
+will not do: resetting a book in BookOrbit starts it at 1 again.
+
 A refused write (HTTP 409) is the protection at work and is logged at INFO; the next check finds the
 listener's position. **Mark complete** and a progress reset have no read of their own, so the audio
 client reads the current revision first. Before, they used the remembered one and were refused when the
