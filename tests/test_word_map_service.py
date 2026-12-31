@@ -475,3 +475,19 @@ def test_xpath_locator_leaves_out_and_counts_what_has_no_place():
             exported = build_xpath_word_map(parser, str(epub_path), _word_points(text))
         assert (len(exported["points"]), exported["skipped"]) == (1, 2)
         assert [c["spine_index"] for c in exported["chapters"]] == [2]
+
+
+def test_xpath_locator_keeps_a_word_that_starts_a_later_text_node():
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = Path(tmp_str)
+        parser = _parser(tmp)
+        epub_path = tmp / "books" / "book.epub"
+        # "delta" opens the paragraph's second text node: offset 0, but not the block start.
+        _write_epub(epub_path, {"ch1": _xhtml("<p>alpha beta<br/>delta epsilon</p>")})
+        text, _ = parser.extract_text_and_map(str(epub_path))
+        points = _word_points(text)
+        exported = build_xpath_word_map(parser, str(epub_path), points)
+
+        assert exported["skipped"] == 0
+        assert len(exported["points"]) == len(points)
+        assert exported["points"][2][2].endswith("/p/text()[2].0")
