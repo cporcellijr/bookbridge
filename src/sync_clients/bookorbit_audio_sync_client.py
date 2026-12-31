@@ -232,7 +232,7 @@ class BookOrbitAudioSyncClient(SyncClient):
         prev_pct = prev_state.percentage if prev_state and prev_state.percentage is not None else 0.0
         delta = abs((current_ts or 0.0) - prev_ts)
 
-        current = {"pct": current_pct, "ts": current_ts}
+        current = {"pct": current_pct, "ts": current_ts, "_audio_id": book_id}
         service_updated_at = parse_service_timestamp(progress.get("updated_at"))
         if service_updated_at is not None:
             current["service_updated_at"] = service_updated_at

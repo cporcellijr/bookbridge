@@ -51,6 +51,8 @@ BookOrbit usually stays silent for web-reader page turns and short audio jumps w
 
 **Wait for Position to Settle** still applies. When enabled, BookBridge waits for about 90 seconds without movement before syncing a change detected by the recently read check. Repeated announcements of the same position do not restart that wait.
 
+Some players save your place every few seconds while an audiobook plays. BookBridge adds up these small steps instead of syncing each one, and brings your other apps along each time you have listened far enough: 60 seconds of audio by default, less in books shorter than about 3 hours 20 minutes. About 10 to 20 seconds after you pause, or when you open the book in KOReader, your other apps get your exact place. Going back past the last synced place or jumping ahead is checked right away. If you turn a page in one app after listening, the audiobook's last seconds go only to your other apps, and that page stays until the audiobook plays on. The limit is **Smallest audio move that counts** in [Sync tuning](../configuration.md#sync-tuning).
+
 All of this is about syncing your saved position. [Follow audiobook](../using/koreader-devices.md#follow-an-audiobook) on KOReader is separate: while it runs it looks at your player about once a second, whether **Instant Sync** is on or off, and what it shows is never saved as progress.
 
 ## Resetting a book

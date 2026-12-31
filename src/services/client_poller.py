@@ -220,9 +220,10 @@ class ClientPoller:
 
     def _trigger_or_defer_sync(self, client_name: str, book, last_pct: float, current_pct: float,
                                wait_for_settle: bool, during_suppression: bool = False,
-                               user_id=None) -> None:
+                               user_id=None, small_step: bool = False) -> None:
         """Run the sync cycle for a detected change, or hold it until the
-        position stops moving when settle-wait is enabled for this client."""
+        position stops moving when settle-wait is enabled for this client or
+        the change is a ``small_step`` of a playing audiobook."""
         jump_note = (
             " during suppression window; treating as external jump"
             if during_suppression else ""
@@ -237,15 +238,24 @@ class ClientPoller:
             )
         except Exception as trail_err:
             logger.debug(f"Could not record observation for '{client_name}': {trail_err}", exc_info=True)
-        if wait_for_settle:
+        if wait_for_settle or small_step:
+            held = (user_id, client_name, book.abs_id) in self._pending_sync
             self._pending_sync[(user_id, client_name, book.abs_id)] = current_pct
             if client_name in self._RECENT_WATCH_CLIENTS:
                 self._recent_moved_at[(user_id, book.abs_id)] = time.time()
+            if small_step:
+                logger.log(
+                    logging.DEBUG if held else logging.INFO,
+                    f"📡 {client_name} poll: '{book.abs_title}' moved "
+                    f"{last_pct:.2%} → {current_pct:.2%}{jump_note}; too little for a sync yet"
+                )
+                return
             logger.info(
                 f"📡 {client_name} poll: '{book.abs_title}' moved "
                 f"{last_pct:.1%} → {current_pct:.1%}{jump_note}; waiting for position to settle"
             )
             return
+        self._pending_sync.pop((user_id, client_name, book.abs_id), None)
         logger.info(
             f"📡 {client_name} poll: '{book.abs_title}' moved "
             f"{last_pct:.1%} → {current_pct:.1%}{jump_note}"
@@ -328,6 +338,10 @@ class ClientPoller:
     _RECENT_WATCH_SIZE = 20
     _RECENT_RETRY_TICKS = 3
     _RECENT_SETTLE_SECONDS = 90
+    # An audiobook is playing, and its small steps may wait, while each check finds it moved again.
+    # A held step is synced at the first regular check that finds playback stopped.
+    _PLAYING_GAP_SECONDS = 15
+    _SMALL_STEP_SETTLE_SECONDS = 9
     # An announced change waits this long, so a burst is one check and our own write is on record.
     _ANNOUNCED_DELAY_SECONDS = 1
     # Announcements never make a reader's list be read more often than this.
@@ -469,18 +483,22 @@ class ClientPoller:
         for bid in announced - touched:
             touched_abs_ids |= self._books_for_bookorbit_id(user_id, str(bid))
         now = time.time()
+        playing = {abs_id for abs_id in row_touched_abs_ids
+                   if now - self._recent_moved_at.get((user_id, abs_id), 0) <= self._PLAYING_GAP_SECONDS}
         for abs_id in row_touched_abs_ids:
             self._recent_moved_at[(user_id, abs_id)] = now
 
         active_books = None
         for client_name, sync_client in clients:
             retry = self._recent_retry.setdefault((user_id, client_name), {})
+            settle = self._is_settle_wait_enabled(client_name)
             # A held book is released only after its row stayed still for the whole
             # settle window; BookOrbit saves a playing book only every 30-60 s.
+            still_for = self._RECENT_SETTLE_SECONDS if settle else self._SMALL_STEP_SETTLE_SECONDS
             settled = {
                 abs_id for (uid, name, abs_id) in self._pending_sync
                 if uid == user_id and name == client_name
-                and now - self._recent_moved_at.get((user_id, abs_id), 0) >= self._RECENT_SETTLE_SECONDS
+                and now - self._recent_moved_at.get((user_id, abs_id), 0) >= still_for
             }
             wanted = touched_abs_ids | set(retry) | settled
             if not wanted and not overflow:
@@ -493,11 +511,10 @@ class ClientPoller:
                 abs_id for abs_id in wanted
                 if not any(self._recent_self_write(name, abs_id, user_id) for name in self._RECENT_WATCH_CLIENTS)
             }
-            settle = self._is_settle_wait_enabled(client_name)
             failed: set = set()
             self._poll_client_for_user(
                 client_name, sync_client, user_id, [b for b in active_books if b.abs_id in wanted],
-                settle, sync_unseen=unseen_ok, failed=failed, settle_ready=settled,
+                settle, sync_unseen=unseen_ok, failed=failed, settle_ready=settled, playing=playing,
             )
             if overflow:
                 logger.info(f"📡 {client_name}: recently-read list turned over — checking every book once")
@@ -652,7 +669,8 @@ class ClientPoller:
         return recent
 
     def _poll_client_for_user(self, client_name, sync_client, user_id, active_books, wait_for_settle,
-                              sync_unseen=(), failed=None, settle_ready=None, moved: set[str] | None = None) -> int:
+                              sync_unseen=(), failed=None, settle_ready=None, moved: set[str] | None = None,
+                              playing: set[str] = frozenset()) -> int:
         """Fetch current position for each active book for one user and trigger
         sync on change. Returns the number of books checked.
 
@@ -661,6 +679,7 @@ class ClientPoller:
         abs_ids whose position could not be read. ``settle_ready``: when given, only
         these held books may be released as settled; the rest stay held.
         ``moved``: when supplied, collects accepted movements after echo suppression.
+        ``playing``: books that keep moving from check to check, whose small audio steps may wait.
         """
         if not sync_client or not sync_client.is_configured():
             return 0
@@ -740,6 +759,10 @@ class ClientPoller:
                         f"📡 {client_name} poll: '{book.abs_title}' initial position cached ({current_pct:.1%})"
                     )
                 elif marker_changed or last_marker is None:
+                    small_step = (
+                        client_name == "BookOrbitAudio" and book.abs_id in playing and not wait_for_settle
+                        and self._sync_manager.hold_audio_step(user_id, book, current_state) is True
+                    )
                     # Check write-suppression before acting.
                     recent = self._recent_self_write(client_name, book.abs_id, user_id)
                     # A client-supplied position marker (#447) is judged by identity
@@ -755,7 +778,7 @@ class ClientPoller:
                             moved.add(book.abs_id)
                         self._trigger_or_defer_sync(
                             client_name, book, last_pct, current_pct,
-                            wait_for_settle, during_suppression=True, user_id=user_id,
+                            wait_for_settle, during_suppression=True, user_id=user_id, small_step=small_step,
                         )
                     elif recent is not None:
                         recent_pct = recent.get("pct")
@@ -767,7 +790,7 @@ class ClientPoller:
                                 moved.add(book.abs_id)
                             self._trigger_or_defer_sync(
                                 client_name, book, last_pct, current_pct,
-                                wait_for_settle, during_suppression=True, user_id=user_id,
+                                wait_for_settle, during_suppression=True, user_id=user_id, small_step=small_step,
                             )
                         else:
                             logger.debug(
@@ -777,7 +800,8 @@ class ClientPoller:
                         if moved is not None and last_marker is not None:
                             moved.add(book.abs_id)
                         self._trigger_or_defer_sync(
-                            client_name, book, last_pct, current_pct, wait_for_settle, user_id=user_id
+                            client_name, book, last_pct, current_pct, wait_for_settle, user_id=user_id,
+                            small_step=small_step,
                         )
                 elif (settle_ready is None or book.abs_id in settle_ready) and self._pending_sync.pop(
                         (user_id, client_name, book.abs_id), None) is not None:
@@ -802,6 +826,9 @@ class ClientPoller:
                             f"{current_pct:.1%} but still self-write — skipping"
                         )
                     else:
+                        if client_name == "BookOrbitAudio" and not wait_for_settle:
+                            # A sync that read the position before this step may have ended since.
+                            self._sync_manager.hold_audio_step(user_id, book, current_state)
                         logger.info(
                             f"📡 {client_name} poll: '{book.abs_title}' position settled at "
                             f"{current_pct:.1%} — triggering sync"

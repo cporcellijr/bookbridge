@@ -122,6 +122,8 @@ BookOrbit ── /scan ──> BookOrbitRequestWatcher (one supervised connectio
 - **Settling.** With **Wait for Position to Settle** on, an announced move is held like any other
   and syncs after 90 s without movement. A changed row or a newly detected position restarts the
   wait. A repeated notification with unchanged details does not.
+- **Small audio steps.** While a player saves every few seconds, steps too small to sync are held and add
+  up; see [What it costs](#what-it-costs).
 - **Reconnecting.** The supervisor of the request watcher, unchanged: 5 s, doubling to 5 minutes, back
   to 5 s after a connection that lasted a minute. Nothing has to be caught up afterwards, because
   the 10-second check never stopped.
@@ -190,6 +192,99 @@ watcher, clients and poller. A recorder stood in for the downstream sync cycle.
 - Pausing the test server for 54 s without closing the sockets interrupted both connections.
   Both rejoined after the server resumed. The next audio notice reached only the correct user.
 
+## What it costs
+
+Counted on 2026-12-31 on the owner's installation (two readers, 42 and 13 books linked to BookOrbit)
+by passively watching the container's traffic; no request was added.
+
+| Per hour, both readers | Idle | Listening, player saves every 6–7 s |
+|---|---|---|
+| Recently read lists | 720 | 740 |
+| Five-minute sync, about 2 reads per linked book and reader, and other upkeep | 1,260 | about 1,300 |
+| Position reads after a movement, by the check and again by its sync | 0 | about 1,100 |
+| Writes | 0 | 50–360 |
+| **All** | **1,980** (6.5 MB) | **3,600** (9.4 MB) |
+
+One list takes BookOrbit about 20 ms and 5–6 kB, one position 5–13 ms and 1.5 kB. All of BookOrbit used
+1.6% of one processor core while idle and 2.0% while listening, BookBridge 0.7% and 3.7%. The cost was in the syncs: 337 in one hour of
+listening, of which 252 found too little movement and saved nothing. In the parts of a book where text and audio
+percentages differ by 0.5% or more at the same place (46% of listening time over 37 aligned books), every
+one of them wrote to BookOrbit and KOReader instead.
+
+**Now small steps add up.** After a sync that brought every other app to the audiobook's place,
+`SyncManager` remembers that place. While each check finds the book moved again,
+`hold_audio_step` lets the poller hold a step that is ahead of it by less than the limits a sync
+applies itself: `SYNC_DELTA_ABS_SECONDS`, or `SYNC_DELTA_BETWEEN_CLIENTS_PERCENT` of the book if that is
+less.
+
+- The step is measured from that sync, not from the last check, so any listening adds up.
+- The first check that finds playback stopped runs the sync for a held step.
+- **Holding only puts a step off.** The next sync of the book, whatever starts it (that check, KOReader opening
+  the book, the five-minute sync), finishes a held step however small it is. Without
+  this rule a step was lost when the text's percentage is 0.5 to 0.7% above the audio's: the audiobook had caught
+  up with it, the apps looked in step, and KOReader stayed up to a minute behind (found by Codex's review). As
+  before, a step that was never held has to pass the usual limits.
+- **The app used last is left alone.** A sync also remembers the place of every other app, and each later sync
+  looks who moved. An app used after the audiobook last moved is where the reader is now, however small the page. The
+  audiobook then neither counts as moved nor overwrites that app, and brings its last seconds only to the others.
+  This ends when the audiobook plays on. BookOrbit's ebook place and KOReader's come back unrounded (measured:
+  within 0.0001%), so one page is enough there; other apps have to move by the usual 0.05% or 30 s. An app more than
+  30 s back is left to the usual rewind rules, which may put it back.
+- **Tied to the linked copies.** Another audiobook, ebook file or KOReader document, or an app that joins, ends it.
+- **Only listening that is outstanding is held.** At the synced place itself nothing is, so a finished hold does not
+  come back.
+- Never held: a step back past the last sync, a jump, the end of the book, a book whose progress anything
+  wrote since, or one whose last sync did not reach every app.
+- Unchanged: ebooks, `custom` polling, **Wait for Position to Settle**, the five-minute sync, players that save
+  less often than every check (BookOrbit's phone app, every 60–70 s), Follow.
+- Nothing is stored. After a restart the first movement syncs as before.
+
+One simulated hour: real poller, clients, sync engine and database, an in-memory BookOrbit, one reader, one book.
+
+| | Requests | Syncs | Saving nothing | Ebook writes | Other apps behind, mean (worst) |
+|---|---|---|---|---|---|
+| Same percentages, before | 1,914 | 366 | 312 | 54 | 32 s (72) |
+| Same percentages, now | 1,281 | 49 | 1 | 60 | 30 s (72) |
+| Different percentages, before | 2,217 | 364 | 0 | 364 | 4 s (16) |
+| Different percentages, now | 1,285 | 49 | 0 | 61 | 29 s (71) |
+| Page in the web reader every 45 s, before | 711 | 66 | 57 | 0 | 0 s |
+| Page in the web reader every 45 s, now | 726 | 73 | 62 | 0 | 0 s |
+| Saves every 30 or 60 s, idle | the same before and now | | | | |
+
+The few extra syncs while reading in the web reader come from no longer writing over its pages: BookBridge's own write
+used to hide the pages after it.
+
+After a pause KOReader was exact in every case tried: text percentages from 0.8% below to 0.8% above the audio's,
+paused after 50, 100 and 130 s, on opening the book and by waiting. In 650 random sessions (pauses, rewinds,
+jumps, speeds, 1 to 25 hour books) it was off after 24, before after 43: moves below the usual limits that were never
+held (one small jump, a player that saves every 15 or 30 s, the first steps after KOReader led).
+
+**Pages after listening.** Before this change, a page turned in the web reader after listening was often put back
+where the percentages differ: the web reader has no mark that tells its save from BookBridge's own, so a move below
+0.5% passed for our own write and the audiobook led. In 360 random sessions that mix listening, pages in both readers,
+opening KOReader and waiting, that rule undid 123 pages; now 8, in no session more than before. What is left: a page more than 30 s back, and
+pages of the web reader and KOReader competing with each other after KOReader, not the audiobook, had led.
+
+The last column is the price: where percentages differ, other apps used to follow at every check, and now
+follow about once a minute, as they already did everywhere else.
+
+### Not done
+
+| Idea | Why not |
+|---|---|
+| Ask for the list less often while nobody reads | Saves at most 240 of an idle reader's requests an hour at 30 s, about 5 s of BookOrbit's time, and an unannounced first movement is then found after up to 30 s instead of 10 |
+| Give the check's position to the sync it starts | After the change above only about 100 reads an hour. The sync's own read carries the revision its write depends on |
+| Leave unchanged books out of the five-minute sync | The largest share while idle, but it needs remembered positions, and it is the net under everything else. It takes 1.3 s every five minutes |
+| Share Follow's reads | Its estimate must never reach a sync, and its client must not share a revision with one |
+| A lighter request | BookOrbit 3.14.0 has no positions-in-bulk and no changed-since request |
+
+More readers: each adds 360 lists an hour and about 24 reads an hour per linked book (calculated).
+
+| Readers with 40 books each, idle | 2 | 5 | 10 | 20 |
+|---|---|---|---|---|
+| Requests an hour | 2,600 | 6,600 | 13,200 | 26,400 |
+| Of these, lists | 720 | 1,800 | 3,600 | 7,200 |
+
 ## Follow audiobook
 
 Left as it is. It reads the position once a second while a device follows, which finds every save
@@ -232,6 +327,7 @@ additional event after every accepted save, to the owner's room only:
   `book:progress-changed`: web views reload on it.
 - BookOrbit's own web player would gain too: it asks every 15 s whether another device took over.
 - The same for ebooks (`source: "web_reader"`, already in the type) would let clients stop polling.
+- A request for the positions of all books changed since a time would replace the reads of the five-minute sync.
 - Speed and play/pause would need new fields in the save itself.
 
 ## Limits
@@ -245,4 +341,5 @@ additional event after every accepted save, to the owner's room only:
 ## Rollback
 
 `INSTANT_SYNC_ENABLED` off stops this and the 10-second check. To remove only the announcements, drop
-`on_reading=` in `src/web_server.py`. No migration, no setting, no stored data.
+`on_reading=` in `src/web_server.py`. To remove only the holding of small audio steps, make
+`SyncManager.hold_audio_step` return `False`. No migration, no setting, no stored data.

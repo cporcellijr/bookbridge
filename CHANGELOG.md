@@ -18,8 +18,11 @@ All notable changes to BookBridge will be documented in this file.
 
 - **Bridge Sync offers plugin updates sooner.** With **About & updates → Tell me about updates on wake** on, it now asks BookBridge up to once an hour when the device wakes or Wi-Fi connects, instead of once a day. Each version is still offered once. Update the Bridge Sync plugin on each device (0.9.40) to get this.
 
+- **Less work while you listen in BookOrbit.** Some players, such as Apogee and BookOrbit's web player, save your place every few seconds, and BookBridge ran a sync at every 10-second check. Small steps now add up to one sync each time you have listened far enough, 60 seconds by default. In some parts of a book your other apps used to follow every 10 seconds; there they now follow about once a minute too. About 10 to 20 seconds after you pause, or when you open the book in KOReader, they get your exact place, where they could stay up to a minute behind before. Going back past the last synced place or jumping ahead is still checked right away.
+
 ### Fixed
 
+- **A page turned in BookOrbit's web reader right after listening stays.** In parts of a book where the text's and the audiobook's percentages differ, BookBridge could mistake the new page for its own last write and put the web reader back to where you stopped listening. It now leaves the web reader alone until the audiobook plays on. A page turned back by more than about half a minute of listening can still be put back there.
 - **CTC rejects incomplete audiobook decodes.** BookBridge checks the decoded duration of each track and reports decoder errors before saving a CTC map. If an xHE-AAC track fails, use a decoder that supports xHE-AAC to make an AAC-LC copy, then re-align the affected book. (#729)
 
 - **Whisper transcription and read-along no longer use damaged xHE-AAC audio.** FFmpeg can drop parts of an xHE-AAC file and still report success. Both now stop on such a file and the log says to convert it to AAC-LC. Other formats decode as before. (#729)

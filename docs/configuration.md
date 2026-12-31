@@ -858,7 +858,7 @@ Found under **Settings → Reading & Sync**, except the two job-retry rows, whic
 | Setting | Env Var | Default | Notes |
 | --- | --- | --- | --- |
 | Sync every (minutes) | `SYNC_PERIOD_MINS` | `5` | Main background sync interval. |
-| Smallest audio move that counts (seconds) | `SYNC_DELTA_ABS_SECONDS` | `60` | Minimum ABS timestamp change before it counts as real movement. |
+| Smallest audio move that counts (seconds) | `SYNC_DELTA_ABS_SECONDS` | `60` | Minimum audio move before it counts as real movement. While a BookOrbit audiobook plays, smaller steps add up to one sync; see [How soon a change syncs](apps/bookorbit.md#how-soon-a-change-syncs). |
 | Smallest ebook move that counts (%) | `SYNC_DELTA_KOSYNC_PERCENT` | `0.5` | Minimum ebook percentage change before it counts as real movement. |
 | Treat apps this close as already in step (%) | `SYNC_DELTA_BETWEEN_CLIENTS_PERCENT` | `0.5` | Minimum gap between clients before propagation begins. |
 | Text matching strictness (0–100) | `FUZZY_MATCH_THRESHOLD` | `80` | Matching threshold used by several book and text lookups. |

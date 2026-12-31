@@ -7,6 +7,7 @@ import threading
 import time
 import traceback
 from contextlib import ExitStack, contextmanager, nullcontext
+from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -358,6 +359,96 @@ class SyncManager:
         if not hasattr(self, "_write_retries"):
             self._write_retries = {}
         return self._write_retries
+
+    def _note_audio_caught_up(self, book: Book, leader: str, config: dict[str, ServiceState],
+                              results: dict[str, SyncResult], kept: set[str]) -> None:
+        """Remember the audio position the other apps were just brought to, for `hold_audio_step`.
+
+        ``kept``: the apps this sync left alone because they were used after the listening.
+        """
+        if not hasattr(self, "_audio_caught_up"):
+            self._audio_caught_up = {}
+        key = (get_current_user_id(), book.abs_id)
+        if leader != "BookOrbitAudio" or not all(self._sync_result_was_applied(result) for result in results.values()):
+            self._audio_caught_up.pop(key, None)
+            return
+        audio = config[leader].current
+        places = {name: state.current for name, state in config.items() if name != leader}
+        for name, result in results.items():
+            places[name] = {**places.get(name, {}), **(result.updated_state or {"pct": result.location})}
+        self._audio_caught_up[key] = {
+            "audio_id": audio.get("_audio_id"), "doc": book.kosync_doc_id, "ts": audio["ts"],
+            "places": places, "held": False, "seq": self.database_service.progress_write_seq(),
+            # Apps used since the audiobook last moved, and where it stood when a sync last looked.
+            "newer": dict.fromkeys(kept, 0.0), "seen_ts": audio["ts"],
+        }
+
+    def hold_audio_step(self, user_id: int | None, book: Book, state: ServiceState) -> bool:
+        """Hold the step of a playing BookOrbit audiobook that moved too little for a sync since the last one.
+
+        True only while it is ahead of the place that sync gave every other app by less than the
+        thresholds a sync applies itself, and nothing was written for the book since. The step is
+        measured from that sync, not from the last look, so small steps add up. A step back or one
+        near the end of the book is never held. The next sync of the book finishes a held step.
+        """
+        synced = getattr(self, "_audio_caught_up", {}).get((user_id, book.abs_id))
+        if (not synced or synced["audio_id"] != state.current["_audio_id"]
+                or state.current["pct"] >= min(0.99, self._completion_threshold())):
+            return False
+        # Percentages of text and audio differ at the same place, so apps are compared on the audio timeline.
+        limit = min(state.threshold, self.sync_delta_between_clients * (book.duration or 0))
+        ts = state.current["ts"]
+        if (not 0 <= ts - synced["ts"] < limit
+                or self.database_service.progress_written_since(book.abs_id, synced["seq"])):
+            return False
+        synced["held"] = ts > synced["ts"]  # at the synced place itself nothing is left to finish
+        return True
+
+    def _place_change(self, name: str, before: dict, now: dict, book: Book) -> float:
+        """How far an app moved between two looks, 0-1; 0 for rounding."""
+        change = (now.get("pct") or 0.0) - (before.get("pct") or 0.0)
+        # These two return a saved place unrounded; others, like Grimmory, up to 20 s off.
+        moved = abs(change) >= 1e-5 if name in ("BookOrbit", "KoSync") else self._is_significant_pct_delta(abs(change), book)
+        return change if moved else 0.0
+
+    def _held_audio_step(self, book: Book, config: dict[str, ServiceState]) -> tuple[float, set[str]]:
+        """(seconds of listening this sync has to bring to the others, apps the audiobook must leave alone).
+
+        An app used after the audiobook last moved is where the reader is now, however small the
+        move. Until the audiobook plays on, it is not overwritten and a held step does not count as
+        movement; ``config`` gets the audiobook's state without it. An app that went far back is left
+        to the usual rewind rules.
+        """
+        key = (get_current_user_id(), book.abs_id)
+        synced = getattr(self, "_audio_caught_up", {}).get(key)
+        audio = config.get("BookOrbitAudio") if synced else None
+        if audio is None:
+            return 0.0, set()
+        places, ts = synced["places"], audio.current["ts"]
+        others = {name: state.current for name, state in config.items() if name != "BookOrbitAudio"}
+        if (synced["audio_id"] != audio.current["_audio_id"] or synced["doc"] != book.kosync_doc_id
+                or any(name not in places or places[name].get("file_id") != current.get("file_id")
+                       for name, current in others.items())):
+            # Another audiobook or ebook was linked, or an app joined: what was remembered is not about it.
+            del self._audio_caught_up[key]
+            return 0.0, set()
+        changes = {name: self._place_change(name, places[name], current, book) for name, current in others.items()}
+        if any(changes.values()):
+            synced["newer"].update((name, change) for name, change in changes.items() if change)
+            places.update(others)
+        elif ts != synced["seen_ts"]:
+            synced["newer"].clear()
+        synced["seen_ts"] = ts
+        seconds = ts - synced["ts"]
+        synced["held"] = synced["held"] and seconds > 0
+        if seconds < 0 or (seconds >= audio.threshold and not synced["held"]):
+            return 0.0, set()  # a step back or a jump
+        if not synced["newer"]:
+            return (seconds if synced["held"] else 0.0), set()
+        config["BookOrbitAudio"] = replace(audio, previous_pct=audio.current.get("pct"), delta=0.0)
+        far = -MATERIAL_ROLLBACK_SECONDS / (book.duration or 1)
+        kept = {name for name, change in synced["newer"].items() if change >= far}
+        return (seconds if kept else 0.0), kept
 
     def _get_cached_ebook_text(self, ebook_filename: str):
         """Return (full_text, total_len) cached for current sync cycle."""
@@ -6508,6 +6599,8 @@ class SyncManager:
 
 
 
+                held_seconds, kept = self._held_audio_step(book, decision_config)
+
                 # Check for sync delta threshold between clients
                 progress_values = [cfg.current.get('pct', 0) for cfg in decision_config.values() if cfg.current.get('pct') is not None]
                 significant_diff = False
@@ -6587,6 +6680,12 @@ class SyncManager:
                                          break
                              except Exception as e:
                                  logger.warning(f"⚠️ Failed to check char delta for '{client_name_key}': {e}", exc_info=True)
+
+                # Holding a step only puts it off: the percentages may hide it from the checks above.
+                only_held = held_seconds > 0 and not significant_diff
+                if only_held:
+                    significant_diff = True
+                    logger.info(f"'{abs_id}' '{title_snip}' Finishing {held_seconds:.1f}s of listening that was held for this sync")
 
                 # Check if all 'delta' fields in config are zero
                 # We typically skip if nothing changed, BUT if there is a significant discrepancy
@@ -6683,7 +6782,7 @@ class SyncManager:
                             self._write_retry_state()[retry_key].get("failed") or "unknown",
                         )
                 if (significant_diff and not any_significant_delta and not char_delta_triggered and not page_delta_triggered
-                        and not new_client_in_config and not is_instant_target and not force_write_retry
+                        and not new_client_in_config and not is_instant_target and not held_seconds and not force_write_retry
                         and not kindle_fill_only and not init_followers_only):
                     logger.debug(f"'{abs_id}' '{title_snip}' Discrepancy exists ({max_progress*100:.1f}% vs {min_progress*100:.1f}%) but no recent client activity detected. Waiting for a new read event to determine true leader")
                     continue
@@ -6743,6 +6842,14 @@ class SyncManager:
                 )
                 if not leader:
                     continue
+                if leader != "BookOrbitAudio":
+                    if kept and only_held:
+                        continue  # a page this small moves nobody else, and it is all this sync found
+                    kept = set()
+                if kept:
+                    logger.info(f"'{abs_id}' '{title_snip}' '{leader}' leaves {sorted(kept)} alone: used after its last listening")
+                    if not held_seconds:
+                        continue
                 retry_leader = (self._write_retry_state().get(retry_key, {}).get("leader")
                                 if force_write_retry and not kindle_fill_only else None)
                 if (retry_leader and leader != retry_leader
@@ -7017,6 +7124,8 @@ class SyncManager:
                             # re-detected as a fresh change every cycle.
                             self._persist_state_snapshot(book, client_name, client_state.current, time.time())
                             continue
+                        if client_name in kept:
+                            continue
                         if client_state and client_state.current.get('_readalong_mirror'):
                             # BookOrbit mirrors this format from the one we do write;
                             # writing it too would race its own derived position.
@@ -7270,6 +7379,8 @@ class SyncManager:
                 # The card glow names the leader only once a follower really took the position.
                 if any(self._sync_result_was_applied(result) for result in results.values()):
                     self.database_service.record_sync_marker(book.abs_id, leader, current_time)
+
+                self._note_audio_caught_up(book, leader, config, results, kept)
 
                 # Debugging crash: Flush logs to ensure we see this before any potential hard crash
                 for handler in logger.handlers:
