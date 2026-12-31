@@ -406,6 +406,8 @@ class SyncManager:
 
     def _place_change(self, name: str, before: dict, now: dict, book: Book) -> float:
         """How far an app moved between two looks, 0-1; 0 for rounding."""
+        if name == "KoSync" and now.get("xpath") and now["xpath"] == before.get("xpath"):
+            return 0.0  # a device that opens the book saves the place it was given under its own percentage
         change = (now.get("pct") or 0.0) - (before.get("pct") or 0.0)
         # These two return a saved place unrounded; others, like Grimmory, up to 20 s off.
         moved = abs(change) >= 1e-5 if name in ("BookOrbit", "KoSync") else self._is_significant_pct_delta(abs(change), book)

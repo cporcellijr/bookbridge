@@ -116,13 +116,14 @@ class Reader(SyncClient):
     def __init__(self, pct, clock):
         super().__init__(None)
         self.pct, self.clock, self.fails, self.device_saved_at = pct, clock, False, None
+        self.xpath = None
 
     def is_configured(self):
         return True
 
     def get_service_state(self, book, prev_state, title_snip="", bulk_context=None):
         prev = prev_state.percentage if prev_state else 0.0
-        current = {"pct": self.pct}
+        current = {"pct": self.pct, "xpath": self.xpath}
         if self.device_saved_at is not None:  # as the built-in server tells a device's save from BookBridge's
             current.update(_kosync_recent_external_put=True,
                            _kosync_last_put_age_seconds=self.clock[0] - self.device_saved_at)
@@ -136,7 +137,8 @@ class Reader(SyncClient):
         if self.fails:
             return SyncResult(None, False)
         self.pct, self.device_saved_at = request.locator_result.percentage, None
-        return SyncResult(self.pct, True, {"pct": self.pct})
+        self.xpath = request.locator_result.xpath
+        return SyncResult(self.pct, True, {"pct": self.pct, "xpath": self.xpath})
 
 
 class World:
@@ -188,7 +190,8 @@ class World:
         manager._completion_propagation_enabled = lambda: False
         manager._normalize_for_cross_format_comparison = self._on_audio_timeline
         manager._resolve_alignment_locator_from_abs_timestamp = lambda book, ts: (
-            LocatorResult(percentage=min(1.0, ts / duration + offset), cfi="epubcfi(/6/2!/4/2)", match_index=1), "text")
+            LocatorResult(percentage=min(1.0, ts / duration + offset), cfi="epubcfi(/6/2!/4/2)",
+                          xpath=f"/body/p[{ts:.0f}]", match_index=1), "text")
         if not hold:
             manager.hold_audio_step = lambda *args: False
             manager._held_audio_step = lambda *args: (0.0, set())
@@ -222,7 +225,9 @@ class World:
     def _on_audio_timeline(self, book, config):
         placed = {}
         for name, state in config.items():
-            ts = state.current.get("ts")
+            ts, xpath = state.current.get("ts"), state.current.get("xpath")
+            if ts is None and xpath:
+                ts = float(xpath[len("/body/p["):-1])
             placed[name] = ts if ts is not None else (state.current["pct"] - self.offset) * self.duration
             state.current.update(_normalized_ts=placed[name], _normalization_source="cfi", _normalization_confidence="high")
         return placed
@@ -261,11 +266,12 @@ class World:
         """The sync BookBridge runs before it answers a device that opens the book."""
         self.manager.sync_cycle(target_abs_id="bookorbit:1", user_id=self.user)
 
-    def read_on_koreader(self, seconds, user=None):
-        """A device saves its place, as the KoSync server stores it."""
-        pct = seconds / self.duration + self.offset
+    def read_on_koreader(self, seconds, user=None, percent_off=0.0):
+        """A device saves its place, as the KoSync server stores it; its percentage may be its own."""
+        pct = seconds / self.duration + self.offset + percent_off
         if user is None:
             self.reader.pct, self.reader.device_saved_at = pct, self.clock[0]
+            self.reader.xpath = f"/body/p[{seconds:.0f}]"
         self.db.save_state(State(abs_id="bookorbit:1", client_name="kosync", percentage=pct,
                                  last_updated=int(self.clock[0]), user_id=user or self.user))
 
@@ -540,7 +546,7 @@ def test_custom_polling_syncs_every_step_as_before(world):
 def test_listening_right_after_our_own_write_is_kept(world):
     """KOReader moves the audiobook, then the listener plays on: their place is not mistaken for ours."""
     w = world(offset=OTHER_SCALE)
-    w.reader.pct = 9000 / DURATION + OTHER_SCALE
+    w.reader.pct, w.reader.xpath = 9000 / DURATION + OTHER_SCALE, "/body/p[9000]"
     w.manager.sync_cycle(target_abs_id="bookorbit:1", user_id=w.user)
     assert w.server.audio[1]["positionMs"] == pytest.approx(9000_000, abs=1000)
     w.run(20)
@@ -626,6 +632,25 @@ def test_a_page_saved_by_koreader_over_a_held_step_stays(world, offset):
     assert w.reader_at() == pytest.approx(place + 25, abs=0.1)
     follows = abs(offset) >= 0.0055  # as usual, a move this small is passed on only where the percentages differ
     assert w.audio_at() == pytest.approx(place + 25 if follows else place, abs=0.1)
+
+
+@pytest.mark.parametrize("offset", [o for o in OFFSETS if o != SAME_SCALE])
+def test_a_device_saving_the_place_it_was_given_is_not_a_page(world, offset):
+    """KOReader opened at 72.7230% and saved the very same location as 72.8600%, its own count of the book.
+
+    'BookOrbitAudio' leaves ['KoSync'] alone: when playback stopped there, KOReader stayed behind.
+    Where the percentages agree, one small step by itself moves nobody, as without a hold.
+    """
+    w = world(offset=offset)
+    place, _ = w.play(80)
+    w.open_koreader()
+    w.read_on_koreader(place, percent_off=0.0014)
+    end, _ = w.play(7, start=place)
+    w.run(25)
+    assert end > place
+    assert w.reader_at() == pytest.approx(end, abs=0.1)
+    assert w.web_at() == pytest.approx(end, abs=0.1)
+    assert w.audio_at() == end
 
 
 @pytest.mark.parametrize("offset", OFFSETS)

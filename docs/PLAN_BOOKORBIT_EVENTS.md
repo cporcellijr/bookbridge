@@ -228,7 +228,9 @@ less.
   looks who moved. An app used after the audiobook last moved is where the reader is now, however small the page. The
   audiobook then neither counts as moved nor overwrites that app, and brings its last seconds only to the others.
   This ends when the audiobook plays on. BookOrbit's ebook place and KOReader's come back unrounded (measured:
-  within 0.0001%), so one page is enough there; other apps have to move by the usual 0.05% or 30 s. An app more than
+  within 0.0001%), so one page is enough there; other apps have to move by the usual 0.05% or 30 s. A Kobo that opens
+  the book saves the place it was given under its own percentage (seen live: 72.7230% came back as 72.8600%); the
+  same KOReader location is the same place, whatever the percentage. An app more than
   30 s back is left to the usual rewind rules, which may put it back.
 - **Tied to the linked copies.** Another audiobook, ebook file or KOReader document, or an app that joins, ends it.
 - **Only listening that is outstanding is held.** At the synced place itself nothing is, so a finished hold does not
