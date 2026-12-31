@@ -21,7 +21,6 @@ local FFIUtil = require("ffi/util")
 local Geom = require("ui/geometry")
 local InfoMessage = require("ui/widget/infomessage")
 local Notification = require("ui/widget/notification")
-local PluginShare = require("pluginshare")
 local Size = require("ui/size")
 local Trapper = require("ui/trapper")
 local UIManager = require("ui/uimanager")
@@ -40,6 +39,7 @@ local SILENCE_SECONDS = 45
 local TICK_SECONDS = 0.25
 local IDLE_TICK_SECONDS = 1
 -- A pause between two sentences keeps the first one marked; a longer stretch has no text.
+local AWAKE_POKE_SECONDS = 60
 local GAP_SECONDS = 5
 -- Sentences in a row that are not in this EPUB as BookBridge knows it.
 local MAX_MISMATCHES = 3
@@ -318,6 +318,7 @@ function BridgeFollow:_tick()
         self:_keepAwake(false)
     end
     self:_step()
+    self:_stayAwake()
     if self.active then
         self:_explainStandstill()
         UIManager:scheduleIn(self.state == "playing" and TICK_SECONDS or IDLE_TICK_SECONDS, self.tick_action)
@@ -694,11 +695,17 @@ function BridgeFollow:onSaveSettings()
     self.ui.doc_settings:saveSetting("percent_finished", self.anchor.percent_finished)
 end
 
+-- Not PluginShare.pause_auto_suspend: on a Kindle the autosuspend plugin then reschedules its own
+-- check for the same moment over and over once 15 minutes pass without a touch, and the reader
+-- freezes. Counting as a touch now and then, the way a page turn does, has no such trap.
 function BridgeFollow:_keepAwake(on)
-    if on and not self.kept_awake and not PluginShare.pause_auto_suspend then
-        self.kept_awake, PluginShare.pause_auto_suspend = true, true
-    elseif not on and self.kept_awake then
-        self.kept_awake, PluginShare.pause_auto_suspend = false, false
+    self.kept_awake = on and true or false
+end
+
+function BridgeFollow:_stayAwake()
+    if self.kept_awake and clock() - (self.poked_at or 0) >= AWAKE_POKE_SECONDS then
+        self.poked_at = clock()
+        UIManager.event_hook:execute("InputEvent")
     end
 end
 

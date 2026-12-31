@@ -8,6 +8,7 @@ from unittest.mock import patch
 import pytest
 
 from src.services import live_follow, write_tracker
+from src.utils.user_context import reset_current_user_id, set_current_user_id
 from src.services.follow_timeline import FollowSentence, FollowTimeline
 from src.services.live_follow import LiveFollowService
 from src.utils.user_context import get_current_user_id
@@ -491,3 +492,44 @@ def test_following_reads_through_clients_of_its_own():
     assert own.credentials == shared.credentials
     assert own.sync_clients["BookOrbitAudio"].client is not shared.sync_clients["BookOrbitAudio"].client
     assert own.sync_clients["ABS"].abs_client is not shared.sync_clients["ABS"].abs_client
+
+
+def test_absorb_is_known_by_name_and_the_last_speed_is_kept_for_the_next_follow(make):
+    player = Player(1000.0, rate=2.0)
+    sessions = {"sessions": [{"deviceInfo": {"clientName": "BookBridge"}}, {"deviceInfo": {"clientName": "Absorb"}}]}
+    asked = []
+    player.abs_client = SimpleNamespace(
+        get_item_listening_sessions=lambda item_id, items_per_page=100: asked.append(item_id) or sessions)
+    service = make({1: {"ABS": player}})
+    _until(service, 1, lambda b: b["status"] == "playing" and abs(b["rate"] - 2.0) < 0.05)
+    follow = service._follows[(1, BOOK.abs_id)]
+    assert follow.trackers["ABS"].marks == 5.0 and asked == [BOOK.abs_id]
+    follow.wanted_until = 0.0
+    _no_threads_left()
+
+    assert service.follow(BOOK, 1, "b.epub")[0] == 200
+    time.sleep(0.2)
+    assert service._follows[(1, BOOK.abs_id)].trackers["ABS"].rate == pytest.approx(2.0, abs=0.05)
+
+
+def test_saving_the_ebooks_place_in_audiobookshelf_is_not_taken_for_a_pause(make):
+    """2026-12-31 14:36: a sync cycle wrote the ebook position into the record the audio position
+    lives in. Same second of audio, new time on it: the reader stood still for 20 s."""
+    player = Player(1000.0, rate=1.0, every=20.0)
+    service = make({1: {"ABS": player}})
+    _until(service, 1, lambda b: b["status"] == "playing")
+    follow = service._follows[(1, BOOK.abs_id)]
+    state = player.get_service_state(BOOK, None).current
+    restamped = SimpleNamespace(current=dict(state, service_updated_at=CLOCK.time()))
+    token = set_current_user_id(1)
+    try:
+        write_tracker.record_write("ABS_Ebook", BOOK.abs_id)
+    finally:
+        reset_current_user_id(token)
+    with patch.object(player, "get_service_state", return_value=restamped):
+        time.sleep(3 / Clock.SPEED)
+        assert service.follow(BOOK, 1, "b.epub")[1]["status"] == "playing"
+        assert follow._not_the_player["ABS"] == (state["ts"], restamped.current["service_updated_at"])
+    # Without such a write, the same position at a new time is the player saying it stopped.
+    with patch.object(live_follow, "get_recent_write", return_value=None):
+        assert not follow._is_ebook_write("ABS", (state["ts"], CLOCK.time()))
