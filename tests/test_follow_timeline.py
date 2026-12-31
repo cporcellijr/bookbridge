@@ -4,7 +4,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from src.services.follow_timeline import FollowSentence, FollowTimeline, build_timeline, chapter_ranges
+from src.services.follow_timeline import FollowSentence, FollowTimeline, build_timeline, chapter_ranges, finer_clips
+from src.services.readalong_segments import SentenceClip
 from tests.test_word_map_service import _parser, _write_epub, _xhtml
 
 
@@ -86,12 +87,20 @@ def test_sentences_come_with_their_times_ranges_and_lengths(book):
     assert second.length == len("Sentencenumber20isrighthere.")
 
 
-def test_sentences_the_map_only_guesses_at_are_left_out(book):
-    """Between 15 and 20 no word was aligned for 40 seconds of audio."""
-    points = [{"char": book.at(n), "ts": float(n)} for n in range(10, 16)]
-    points += [{"char": book.at(n), "ts": 35.0 + n} for n in range(20, 30)] + [{"char": len(book.text), "ts": 65.0}]
-    timeline = build_timeline(book.parser, book.path, _alignment(points, len(book.text)), "b")
-    assert [s.start for s in timeline.window(0, 100)] == [10, 11, 12, 13, 14, *range(55, 65)]
+def test_sentences_between_far_apart_anchors_are_kept_and_those_with_none_to_speak_of_left_out(book):
+    """Between 15 and 20 no word was aligned: for 40 seconds of audio, then for seven minutes.
+
+    Gardens of the Moon, aligned from a Whisper transcript, has a stretch like the first every few
+    minutes: 3,161 of its 21,204 sentences. Left out, the reader stood still through each one."""
+    def timeline(silence):
+        points = [{"char": book.at(n), "ts": float(n)} for n in range(10, 16)]
+        points += [{"char": book.at(n), "ts": silence - 5.0 + n} for n in range(20, 30)]
+        points.append({"char": len(book.text), "ts": silence + 25.0})
+        return build_timeline(book.parser, book.path, _alignment(points, len(book.text)), "b")
+
+    starts = [s.start for s in timeline(40.0).window(0, 100)]
+    assert len(starts) == 20 and starts == sorted(starts) and starts[:5] == [10, 11, 12, 13, 14]
+    assert [s.start for s in timeline(420.0).window(0, 1000)] == [10, 11, 12, 13, 14, *range(435, 445)]
 
 
 def test_a_map_made_for_another_epub_gives_no_timeline(book):
@@ -115,3 +124,49 @@ def test_the_window_holds_the_sentence_under_way_and_nothing_outside():
     assert [s.start for s in timeline.window(10.5, 13.0)] == [10, 11, 12]
     assert [s.start for s in timeline.window(10.95, 12.0)] == [11]
     assert timeline.window(500, 800) == [] and FollowTimeline([]).window(0, 10) == []
+
+
+def _clips(text, *pieces):
+    """Clips for ``pieces`` of ``text`` in order, one second of audio per character."""
+    clips, at = [], 0
+    for index, piece in enumerate(pieces):
+        start = text.index(piece, at)
+        at = start + len(piece)
+        clips.append(SentenceClip(f"s{index}", 1, "c.xhtml", start, at, float(start), float(at)))
+    return clips
+
+
+def test_speech_that_is_cut_off_ends_its_sentence():
+    """Gardens of the Moon: no full stop, so the splitter took the speech and what followed as one."""
+    text = "“Not even Tayschrenn—” She stopped, pursing her lips. He nodded."
+    clips = _clips(text, "“Not even Tayschrenn—” She stopped, pursing her lips.", "He nodded.")
+
+    finer = finer_clips(clips, text, float)
+
+    assert [text[c.char_start:c.char_end].strip() for c in finer] == [
+        "“Not even Tayschrenn—”", "She stopped, pursing her lips.", "He nodded."]
+    assert [(c.ts_start, c.ts_end) for c in finer[:2]] == [(0.0, 23.0), (23.0, 53.0)]
+    # The stored numbering is the splitter's: both halves keep the sentence they came from.
+    assert [c.sentence_id for c in finer] == ["s0", "s0", "s1"]
+
+
+def test_a_dash_inside_speech_or_before_a_small_letter_cuts_nothing():
+    text = "“Wait—” he said. “I—I mean it—” and then nothing."
+    clips = _clips(text, "“Wait—” he said.", "“I—I mean it—” and then nothing.")
+    assert finer_clips(clips, text, float) == clips
+    # Without a time for the cut the sentence stays whole.
+    text = "“No—” She left."
+    assert finer_clips(_clips(text, text), text, lambda char: None) == _clips(text, text)
+
+
+def test_a_closing_quote_set_apart_by_a_space_stays_with_its_sentence():
+    text = "“He said ‘maybe.’ ” Dujek nodded."
+    clips = _clips(text, "“He said ‘maybe.’", "” Dujek nodded.")
+
+    finer = finer_clips(clips, text, float)
+
+    assert [text[c.char_start:c.char_end] for c in finer] == ["“He said ‘maybe.’ ”", "Dujek nodded."]
+    # A quote that opens a sentence in its own right is left where it is.
+    text = "He left. ’Twas late."
+    clips = _clips(text, "He left.", "’Twas late.")
+    assert finer_clips(clips, text, float) == clips

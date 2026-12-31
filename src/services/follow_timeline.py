@@ -12,7 +12,7 @@ the chapter several times per call, which a rolling window of sentences cannot a
 import logging
 import re
 from bisect import bisect_left, bisect_right
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import accumulate, chain, dropwhile, groupby
 from pathlib import Path
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, Union
@@ -32,7 +32,11 @@ logger = logging.getLogger(__name__)
 # A sentence is timed by the aligned words around it. Against a word-by-word map of the
 # same book, anchors within 10 s of each other put 98% of positions within 1 s, within
 # 20 s 80% (96% within 2 s), and further apart 69%: past this, the time is a guess.
-_MAX_ANCHOR_GAP_SECONDS = 20.0
+# Up to here they were left out, but a book aligned from a transcript has such stretches every
+# few minutes (15% of Gardens of the Moon's sentences), and the reader then stands still for a
+# minute at a time, page turns included. A mark a sentence off is the smaller harm, so only
+# the stretches with no real anchor to speak of stay out.
+_MAX_ANCHOR_GAP_SECONDS = 300.0
 
 # What crengine treats as space. A no-break space is a character to it.
 _SPACE = " \t\r\n"
@@ -128,6 +132,41 @@ def chapter_ranges(spine_index: int, content: bytes, item_text: str,
     return ranges
 
 
+# Speech that is cut off ends in a dash and the closing quote, with no full stop for the
+# sentence splitter to see. Its sentence numbers are stored, so the finer cut is made here.
+_CUT_OFF = re.compile(r"(?:[—–]|--)[’']?[”\"]\s+(?=[“\"‘'(\[]*[A-Z])")
+# A closing quote that a space keeps apart from the end of its own sentence: ".’ ”".
+_LATE_QUOTE = re.compile(r"[”’]+(?=\s)")
+_SENTENCE_END = re.compile(r"[.!?…][’'”\"]*\s*$")
+
+
+def finer_clips(clips: List[SentenceClip], text: str, time_for_char) -> List[SentenceClip]:
+    """One spine item's clips, cut where the reader sees a sentence end and the splitter does not.
+
+    ``time_for_char`` gives the audio second of an offset into ``text``, or None.
+    """
+    finer: List[SentenceClip] = []
+    for clip in clips:
+        start, ts_start = clip.char_start, clip.ts_start
+        late = _LATE_QUOTE.match(text, start, clip.char_end)
+        before = finer[-1] if finer else None
+        if (late and before and before.char_end <= start and not text[before.char_end:start].strip()
+                and _SENTENCE_END.search(text, before.char_start, start)):
+            # The quote belongs to the sentence before it.
+            finer[-1] = replace(before, char_end=late.end())
+            rest = text[late.end():clip.char_end]
+            start = clip.char_end - len(rest.lstrip())
+        for cut in _CUT_OFF.finditer(text, start, clip.char_end):
+            ts = time_for_char(cut.end())
+            if ts is None or not ts_start < ts < clip.ts_end:
+                continue
+            finer.append(replace(clip, char_start=start, char_end=cut.end(), ts_start=ts_start, ts_end=ts))
+            start, ts_start = cut.end(), ts
+        if start < clip.char_end:
+            finer.append(replace(clip, char_start=start, ts_start=ts_start))
+    return finer
+
+
 def _visible(char: str) -> bool:
     return not char.isspace() and char != INLINE_TEXT_JOINER
 
@@ -186,6 +225,7 @@ def build_timeline(parser: "EbookParser", epub: Union[str, Path], alignment_serv
         clips = by_item.get(item["spine_index"])
         if not clips:
             continue
+        clips = finer_clips(clips, text, lambda char: alignment_service.get_time_for_char(abs_id, char))
         spans = [(clip.char_start - item["start"], clip.char_end - item["start"]) for clip in clips]
         ranges = chapter_ranges(item["spine_index"], item["content"], text[item["start"]:item["end"]], spans)
         if ranges is None:
