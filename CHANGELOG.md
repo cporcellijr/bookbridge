@@ -12,11 +12,17 @@ All notable changes to BookBridge will be documented in this file.
 
 - **Word map with KOReader positions.** For KOReader plugins that follow an audiobook: `GET /device-sync/books/<abs_id>/word-map?locator=xpath` returns each matched word's audio time with its KOReader XPath in place of an EPUB CFI. The default response and the positions written to KOSync are unchanged. Contributed by [@ratherDashing](https://github.com/ratherDashing) in #731.
 
+### Changed
+
+- **BookBridge checks for BookOrbit changes sooner.** With Instant Sync on, BookBridge usually checks within 2 to 4 seconds when KOReader or Kobo sends BookOrbit a position or the rounded audiobook percentage changes. The regular 10-second check still covers web reading and most listening. **Wait for Position to Settle** still applies.
+
 ### Fixed
 
 - **CTC rejects incomplete audiobook decodes.** BookBridge checks the decoded duration of each track and reports decoder errors before saving a CTC map. If an xHE-AAC track fails, use a decoder that supports xHE-AAC to make an AAC-LC copy, then re-align the affected book. (#729)
 
 - **Whisper transcription and read-along no longer use damaged xHE-AAC audio.** FFmpeg can drop parts of an xHE-AAC file and still report success. Both now stop on such a file and the log says to convert it to AAC-LC. Other formats decode as before. (#729)
+
+- **BookBridge protects new audiobook progress during a sync.** On BookOrbit versions with playback revisions, a background check could let a sync overwrite a position you had just reached. BookBridge now sends the revision it used to decide the update, so BookOrbit can reject a stale write.
 
 ## [7.19.0] - 2026-12-29
 

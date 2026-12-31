@@ -125,15 +125,7 @@ class TestPollerHonoursTheNewSettings(unittest.TestCase):
                 os.environ[k] = v
 
     def _poller(self):
-        poller = ClientPoller.__new__(ClientPoller)
-        poller._last_poll = {}
-        poller._pending_sync = {}
-        poller._shelf_watch_services = {}
-        poller._registry = None
-        poller._db = MagicMock()
-        poller._sync_manager = MagicMock()
-        poller._sync_clients = {}
-        return poller
+        return ClientPoller(MagicMock(), MagicMock(), {})
 
     def test_bookorbitaudio_is_skipped_in_global_mode(self):
         poller = self._poller()

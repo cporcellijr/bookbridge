@@ -197,6 +197,54 @@ class BookOrbitRecentWatchTests(unittest.TestCase):
         self._tick([_row(101, pct)])
         self.assertEqual(self._synced(), ["abs-1"])
 
+    def test_repeated_named_announcements_do_not_restart_settle_wait(self):
+        os.environ["BOOKORBIT_POLL_WAIT_FOR_SETTLE"] = "true"
+        self._seed("abs-1")
+        details = {"abs-1": "position-a"}
+        self.sync_client.get_service_state.side_effect = lambda book, prev_state=None: SimpleNamespace(
+            current={"pct": self.positions[book.abs_id], "position": details[book.abs_id]}
+        )
+        rows = [_row(101, 10.0)]
+        self._tick(rows)
+        self.positions["abs-1"] = 0.15
+        self.poller.bookorbit_changed(1, 101)
+        self._announced(5, rows)
+        self.manager.sync_cycle.assert_not_called()
+
+        # Repeat the hint at 30 and 60 seconds after the first detail read.
+        for _ in range(2):
+            self.clock[0] += 29
+            self.poller.bookorbit_changed(1, 101)
+            self._announced(1, rows)
+            self.manager.sync_cycle.assert_not_called()
+
+        self.clock[0] += ClientPoller._RECENT_SETTLE_SECONDS - 60
+        self._tick(rows)
+        self.assertEqual(self._synced(), ["abs-1"])
+
+    def test_cold_detail_change_gets_settle_window_and_later_move_extends_it(self):
+        os.environ["BOOKORBIT_POLL_WAIT_FOR_SETTLE"] = "true"
+        details = {"abs-1": "first"}
+        self.sync_client.get_service_state.side_effect = lambda book, prev_state=None: SimpleNamespace(
+            current={"pct": self.positions[book.abs_id], "position": details[book.abs_id]}
+        )
+        rows = [_row(101, 10.0)]
+        self._tick(rows)
+        self.poller.bookorbit_changed(1, 101)
+        self._announced(5, rows)
+        self.manager.sync_cycle.assert_not_called()
+
+        self.clock[0] += 59
+        details["abs-1"] = "second"
+        self.poller.bookorbit_changed(1, 101)
+        self._announced(1, rows)
+        self.clock[0] += ClientPoller._RECENT_SETTLE_SECONDS - 1
+        self._tick(rows)
+        self.manager.sync_cycle.assert_not_called()
+        self.clock[0] += 1
+        self._tick(rows)
+        self.assertEqual(self._synced(), ["abs-1"])
+
     def test_list_turned_over_checks_every_book(self):
         with patch.object(ClientPoller, "_RECENT_WATCH_SIZE", 2):
             self._tick([_row(101, 10.0), _row(102, 20.0)])
@@ -254,6 +302,20 @@ class BookOrbitRecentWatchTests(unittest.TestCase):
             self._tick([_row(101, 20.0)])
         self.assertEqual(len(self._read_ids()), 3)  # first read + two retries, then left to the cycle
 
+    def test_announced_checks_do_not_use_up_the_retries(self):
+        self._seed("abs-1")
+        self._tick([_row(101, 10.0)])
+        self.positions["abs-1"] = 0.15
+        real = self.sync_client.get_service_state.side_effect
+        self.sync_client.get_service_state.side_effect = TimeoutError("detail read timed out")
+        self._tick([_row(101, 15.0)])
+        for _ in range(5):
+            self.poller.bookorbit_changed(1)
+            self._announced(6, [_row(101, 15.0)])
+        self.sync_client.get_service_state.side_effect = real
+        self._tick([_row(101, 15.0)])
+        self.assertEqual(self._synced(), ["abs-1"])
+
     def test_lookup_error_keeps_the_change_for_next_tick(self):
         self._seed("abs-1")
         self._tick([_row(101, 10.0)])
@@ -307,6 +369,252 @@ class BookOrbitRecentWatchTests(unittest.TestCase):
         os.environ["INSTANT_SYNC_ENABLED"] = "false"
         self.poller._watch_bookorbit_recent()
         self.sync_client.client.get_recently_read.assert_not_called()
+
+    # ---- changes BookOrbit announces over its socket ----
+
+    def _announced(self, seconds, *lists):
+        """Let ``seconds`` pass the way the poller's loop does between two ticks."""
+        self.lists.extend(lists)
+        for _ in range(seconds):
+            self.clock[0] += 1
+            self.poller._check_announced()
+
+    def _lists_read(self):
+        return self.sync_client.client.get_recently_read.call_count
+
+    def test_announced_change_is_checked_between_ticks(self):
+        self._seed("abs-1")
+        self._tick([_row(101, 10.0)])
+        self.clock[0] += 20
+        self.positions["abs-1"] = 0.15
+        self.poller.bookorbit_changed(1)
+        self.assertEqual(self._lists_read(), 1, "read on the socket's thread")
+        self.poller._check_announced()
+        self.assertEqual(self._lists_read(), 1, "our own write may not be on record yet")
+        self._announced(1, [_row(101, 15.0)])
+        self.assertEqual(self._synced(), ["abs-1"])
+        self._announced(9)
+        self.assertEqual(self._lists_read(), 2)
+
+    def test_a_burst_of_announcements_is_bounded(self):
+        self.lists = [[_row(101, 10.0)]] * 100
+        for _ in range(60):
+            self.poller.bookorbit_changed(1)
+            self.poller.bookorbit_changed(1)
+            self._announced(1)
+        self.assertLessEqual(self._lists_read(), 12)
+        self.assertGreaterEqual(self._lists_read(), 10)
+        self.sync_client.get_service_state.assert_not_called()
+        self.manager.sync_cycle.assert_not_called()
+
+    def test_a_named_book_is_read_though_its_row_did_not_change(self):
+        """The row shows the main file's progress; this position may belong to another file."""
+        self._seed("abs-1")
+        self._seed("abs-2")
+        rows = [_row(101, 10.0), _row(102, 20.0)]
+        self._tick(rows)
+        self.positions["abs-1"] = 0.15
+        self.poller.bookorbit_changed(1, 101)
+        self._announced(6, rows)
+        self.assertEqual(self._read_ids(), ["abs-1"])
+        self.assertEqual(self._synced(), ["abs-1"])
+        self._tick(rows)
+        self.assertEqual(self._read_ids(), ["abs-1"])
+
+    def test_a_named_book_without_a_link_or_without_a_move_syncs_nothing(self):
+        self._seed("abs-1")
+        self._tick([_row(101, 10.0)])
+        self.poller.bookorbit_changed(1, 999)
+        self.poller.bookorbit_changed(1, 101)
+        self._announced(6, [_row(101, 10.0)])
+        self.assertEqual(self._read_ids(), ["abs-1"])
+        self.manager.sync_cycle.assert_not_called()
+
+    def test_a_change_announced_during_a_check_gets_a_check_of_its_own(self):
+        self._seed("abs-1")
+        rows = [_row(101, 10.0)]
+        self._tick(rows)
+
+        def read(book, prev_state=None):
+            state = SimpleNamespace(current={"pct": self.positions[book.abs_id]})
+            if self.positions[book.abs_id] == 0.10:  # moves right after this read
+                self.positions[book.abs_id] = 0.15
+                self.poller.bookorbit_changed(1, 101)
+            return state
+
+        self.sync_client.get_service_state.side_effect = read
+        self.poller.bookorbit_changed(1, 101)
+        self._announced(6, rows)
+        self.assertEqual(self._synced(), [])
+        self._announced(6, rows)
+        self.assertEqual(self._synced(), ["abs-1"])
+
+    def test_a_failed_check_keeps_the_named_book_for_the_next_tick(self):
+        self._seed("abs-1")
+        rows = [_row(101, 10.0)]
+        self._tick(rows)
+        self.positions["abs-1"] = 0.15
+        self.poller.bookorbit_changed(1, 101)
+        with self.assertLogs("src.services.client_poller", level="WARNING"):
+            self._announced(9, None)
+        self.assertEqual(self._lists_read(), 2, "asked a failing server again before the next tick")
+        self._tick(rows)
+        self.assertEqual(self._synced(), ["abs-1"])
+
+    def test_the_regular_tick_takes_what_was_announced(self):
+        self._tick([_row(101, 10.0)])
+        self.poller.bookorbit_changed(1, 101)
+        self._tick([_row(101, 10.0)])
+        self._announced(9)
+        self.assertEqual(self._lists_read(), 2)
+
+    def test_announcement_due_at_scheduled_tick_is_consumed_by_that_tick(self):
+        self.lists.extend([[_row(101, 10.0)], [_row(101, 10.0)]])
+        sleeps = [0]
+
+        def sleep(seconds):
+            self.clock[0] += seconds
+            sleeps[0] += 1
+            if sleeps[0] == 9:
+                self.poller.bookorbit_changed(1, 101)
+
+        ticks = [0]
+
+        def poll_cycle():
+            ticks[0] += 1
+            if ticks[0] == 2:
+                self.poller.stop()
+
+        with patch("src.services.client_poller.time", SimpleNamespace(
+                time=lambda: self.clock[0], monotonic=lambda: self.clock[0], sleep=sleep)), \
+                patch.object(self.poller, "_poll_cycle", side_effect=poll_cycle), \
+                patch.object(self.poller, "_watch_kindle_account"):
+            self.poller.start()
+        self.assertEqual(self._lists_read(), 2)
+
+    def test_our_own_announced_write_is_ignored_and_a_move_right_after_it_is_not(self):
+        self._seed("abs-1")
+        self._tick([_row(101, 10.0)])
+        self.poller.bookorbit_changed(1, 101)  # may arrive before the write is on record
+        write_tracker.record_write("BookOrbit", "abs-1", pct=0.40, user_id=1)
+        self.positions["abs-1"] = 0.40
+        self._announced(6, [_row(101, 40.0)])
+        self.manager.sync_cycle.assert_not_called()
+
+        self.positions["abs-1"] = 0.43
+        self.poller.bookorbit_changed(1, 101)
+        self._announced(6, [_row(101, 43.0)])
+        self.assertEqual(self._synced(), ["abs-1"])
+
+    def test_a_book_going_back_to_the_start_is_synced(self):
+        self._seed("abs-1")
+        self._tick([_row(101, 10.0)])
+        self.positions["abs-1"] = 0.0
+        self.poller.bookorbit_changed(1, 101)
+        self._announced(6, [_row(101, 0.0)])
+        self.assertEqual(self._synced(), ["abs-1"])
+
+    def test_an_announced_change_waits_for_settling_like_any_other(self):
+        os.environ["BOOKORBIT_POLL_WAIT_FOR_SETTLE"] = "true"
+        self._seed("abs-1")
+        self._tick([_row(101, 10.0)])
+        self.positions["abs-1"] = 0.15
+        self.poller.bookorbit_changed(1, 101)
+        self._announced(6, [_row(101, 15.0)])
+        self.manager.sync_cycle.assert_not_called()
+        self.clock[0] += ClientPoller._RECENT_SETTLE_SECONDS
+        self._tick([_row(101, 15.0)])
+        self.assertEqual(self._synced(), ["abs-1"])
+
+    def test_an_announcement_just_before_the_readers_turn_is_not_a_second_check(self):
+        """Reader 1's slow answer keeps reader 2 waiting; what reader 2 announces meanwhile is covered."""
+        self.db.list_users.return_value = [SimpleNamespace(id=1, active=1), SimpleNamespace(id=2, active=1)]
+        slow, other = MagicMock(), MagicMock()
+
+        def slow_list(_limit):
+            self.clock[0] += 8
+            self.poller.bookorbit_changed(2, 101)
+            return []
+
+        slow.client.get_recently_read.side_effect = slow_list
+        other.client.get_recently_read.return_value = []
+        bundles = {1: _Bundle({"BookOrbit": slow}), 2: _Bundle({"BookOrbit": other})}
+        self.poller._registry = SimpleNamespace(get_clients=bundles.__getitem__)
+        self.poller._watch_bookorbit_recent()
+        self._announced(6)
+        self.assertEqual(other.client.get_recently_read.call_count, 1)
+
+    def test_only_the_announced_reader_is_checked_and_synced(self):
+        """Two readers, two BookOrbit servers, the same book id on both."""
+        self.db.list_users.return_value = [SimpleNamespace(id=1, active=1), SimpleNamespace(id=2, active=1)]
+        other = MagicMock()
+        other.is_configured.return_value = True
+        other.client.get_recently_read.return_value = [_row(101, 60.0)]
+        bundles = {1: _Bundle({"BookOrbit": self.sync_client}), 2: _Bundle({"BookOrbit": other})}
+        self.poller._registry = SimpleNamespace(get_clients=bundles.__getitem__)
+        self._seed("abs-1")
+        self._tick([_row(101, 10.0)])
+        self.positions["abs-1"] = 0.15
+        self.poller.bookorbit_changed(1, 101)
+        self._announced(6, [_row(101, 15.0)])
+        self.assertEqual(other.client.get_recently_read.call_count, 1)
+        other.get_service_state.assert_not_called()
+        self.assertEqual([c.kwargs for c in self.manager.sync_cycle.call_args_list],
+                         [{"target_abs_id": "abs-1", "user_id": 1}])
+
+    def test_a_reader_without_bookorbit_is_forgotten_not_looked_up_elsewhere(self):
+        self._tick([_row(101, 10.0)])
+        for gone in ("switched off", "disabled"):
+            self.sync_client.is_configured.return_value = gone != "switched off"
+            self.db.list_users.return_value = [SimpleNamespace(id=1, active=int(gone != "disabled"))] + (
+                [SimpleNamespace(id=2, active=0)])
+            self.poller.bookorbit_changed(1, 101)
+            self._announced(6)
+        self.assertEqual(self._lists_read(), 1)
+        self.sync_client.get_service_state.assert_not_called()
+        self.assertEqual((self.poller._announced_due, self.poller._announced_books), ({}, {}))
+
+    def test_instant_sync_off_ignores_announcements(self):
+        os.environ["INSTANT_SYNC_ENABLED"] = "false"
+        self.poller.bookorbit_changed(1, 101)
+        self._announced(6)
+        self.sync_client.client.get_recently_read.assert_not_called()
+        self.assertEqual((self.poller._announced_due, self.poller._announced_books), ({}, {}))
+
+    def test_the_loop_ticks_every_ten_seconds_and_hears_announcements_every_second(self):
+        events, now = [], [0.0]
+
+        def sleep(seconds):
+            now[0] += seconds
+            events.append(seconds)
+            if len(events) == 20 + 2:
+                self.poller.stop()
+
+        with patch("src.services.client_poller.time", SimpleNamespace(monotonic=lambda: now[0], sleep=sleep)), \
+                patch.object(self.poller, "_poll_cycle", side_effect=lambda: events.append("tick")), \
+                patch.object(self.poller, "_watch_bookorbit_recent"), \
+                patch.object(self.poller, "_check_announced", side_effect=RuntimeError("busy")) as check:
+            self.poller.start()
+        self.assertEqual(events, (["tick"] + [1] * 10) * 2)
+        self.assertEqual(check.call_count, 18)
+
+    def test_slow_announced_checks_do_not_push_the_tick_back(self):
+        now, ticks = [0.0], []
+
+        def sleep(seconds):
+            now[0] += seconds
+
+        def tick():
+            ticks.append(now[0])
+            if len(ticks) == 3:
+                self.poller.stop()
+
+        with patch("src.services.client_poller.time", SimpleNamespace(monotonic=lambda: now[0], sleep=sleep)), \
+                patch.object(self.poller, "_poll_cycle", side_effect=tick), \
+                patch.object(self.poller, "_watch_bookorbit_recent"), \
+                patch.object(self.poller, "_check_announced", side_effect=lambda: sleep(4)):
+            self.poller.start()
+        self.assertEqual(ticks, [0.0, 10.0, 20.0])
 
     def test_failed_list_reads_nothing_and_warns(self):
         with self.assertLogs("src.services.client_poller", level="WARNING") as logs:

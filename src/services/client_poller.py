@@ -70,8 +70,14 @@ class ClientPoller:
         self._recent_snapshot: dict = {}
         # Books whose read failed after their row changed: {(user_id, client_name): {abs_id: tries}}
         self._recent_retry: dict = {}
-        # When each book's recently-read row last moved: {(user_id, abs_id): time}
+        # Last list or confirmed detail movement for each book: {(user_id, abs_id): time}
         self._recent_moved_at: dict = {}
+        # When each reader's list was last asked for: {user_id: time}
+        self._recent_read_at: dict = {}
+        # What BookOrbit announced and no check has looked at yet. Written by socket threads.
+        self._announced_lock = threading.Lock()
+        self._announced_due: dict = {}    # {user_id: when to check}
+        self._announced_books: dict = {}  # {user_id: {bookorbit_id, ...}}
         self._kindle_last_check: dict[int, float] = {}
         self.kindle_annotation_trigger = None
         self._running = False
@@ -167,7 +173,17 @@ class ClientPoller:
                 self._watch_kindle_account()
             except Exception as e:
                 logger.debug(f"ClientPoller: Kindle account check error: {e}", exc_info=True)
-            time.sleep(10)
+            next_tick = time.monotonic() + 10
+            while self._running and time.monotonic() < next_tick:
+                time.sleep(1)
+                # Let the scheduled watch consume announcements due on the tick
+                # boundary. Checking them here first would read the list twice.
+                if not self._running or time.monotonic() >= next_tick:
+                    break
+                try:
+                    self._check_announced()
+                except Exception as e:
+                    logger.debug(f"ClientPoller: BookOrbit announced-change check error: {e}", exc_info=True)
 
     def stop(self) -> None:
         self._running = False
@@ -223,6 +239,8 @@ class ClientPoller:
             logger.debug(f"Could not record observation for '{client_name}': {trail_err}", exc_info=True)
         if wait_for_settle:
             self._pending_sync[(user_id, client_name, book.abs_id)] = current_pct
+            if client_name in self._RECENT_WATCH_CLIENTS:
+                self._recent_moved_at[(user_id, book.abs_id)] = time.time()
             logger.info(
                 f"📡 {client_name} poll: '{book.abs_title}' moved "
                 f"{last_pct:.1%} → {current_pct:.1%}{jump_note}; waiting for position to settle"
@@ -310,6 +328,34 @@ class ClientPoller:
     _RECENT_WATCH_SIZE = 20
     _RECENT_RETRY_TICKS = 3
     _RECENT_SETTLE_SECONDS = 90
+    # An announced change waits this long, so a burst is one check and our own write is on record.
+    _ANNOUNCED_DELAY_SECONDS = 1
+    # Announcements never make a reader's list be read more often than this.
+    _ANNOUNCED_GAP_SECONDS = 5
+
+    def bookorbit_changed(self, user_id: int, bookorbit_id: int | None = None) -> None:
+        """BookOrbit announced a change for this reader: check soon instead of at the next tick.
+
+        ``bookorbit_id`` is the book whose progress moved, when the announcement names one.
+        Called on socket threads; the poller thread does the reading.
+        """
+        if not env_truthy('INSTANT_SYNC_ENABLED'):
+            return
+        with self._announced_lock:
+            if bookorbit_id is not None:
+                self._announced_books.setdefault(user_id, set()).add(bookorbit_id)
+            self._announced_due.setdefault(user_id, max(
+                time.time() + self._ANNOUNCED_DELAY_SECONDS,
+                self._recent_read_at.get(user_id, 0) + self._ANNOUNCED_GAP_SECONDS,
+            ))
+
+    def _check_announced(self) -> None:
+        """Check the readers whose announced change is due."""
+        now = time.time()
+        with self._announced_lock:
+            due = {user_id for user_id, at in self._announced_due.items() if at <= now}
+        if due:
+            self._watch_bookorbit_recent(only=due)
 
     @staticmethod
     def _recent_row_signature(row: dict) -> tuple:
@@ -350,12 +396,13 @@ class ClientPoller:
             abs_ids.add(companion.abs_id)
         return abs_ids
 
-    def _watch_bookorbit_recent(self) -> None:
+    def _watch_bookorbit_recent(self, only: set | None = None) -> None:
         """Poll only the BookOrbit books whose recently-read row changed since last tick.
 
         One request per user instead of one per book, so it runs on every poller tick
         while instant sync is on, whatever the BookOrbit poll mode. Each reader is
-        checked on its own, so one failure never skips the others.
+        checked on its own, so one failure never skips the others. ``only``: check just
+        these readers, between ticks.
         """
         if not env_truthy('INSTANT_SYNC_ENABLED'):
             return
@@ -364,11 +411,23 @@ class ClientPoller:
             for user_id, sync_client in self._poll_targets(client_name):
                 by_user.setdefault(user_id, []).append((client_name, sync_client))
 
+        with self._announced_lock:
+            for uid in (set(self._announced_due) | set(self._announced_books)) - by_user.keys():
+                self._announced_due.pop(uid, None)
+                self._announced_books.pop(uid, None)
+
         conditions = get_persistent_condition_logger()
         for user_id, clients in by_user.items():
+            if only is not None and user_id not in only:
+                continue
             condition_key = f"bookorbit_recent_watch_failed:{user_id}"
+            with self._announced_lock:
+                # What is announced from here on is for the check after this one.
+                self._announced_due.pop(user_id, None)
+                announced = self._announced_books.pop(user_id, set())
+                self._recent_read_at[user_id] = time.time()
             try:
-                ok = self._watch_bookorbit_recent_for_user(user_id, clients)
+                ok = self._watch_bookorbit_recent_for_user(user_id, clients, announced, tick=only is None)
             except Exception as e:
                 logger.debug(f"ClientPoller: BookOrbit recently-read check for user {user_id} failed: {e}", exc_info=True)
                 ok = False
@@ -377,19 +436,25 @@ class ClientPoller:
                     logger, condition_key, "✅ BookOrbit recently-read check works again for user %s", user_id
                 )
             else:
+                if announced:
+                    with self._announced_lock:  # for the next tick
+                        self._announced_books.setdefault(user_id, set()).update(announced)
                 conditions.warn(
                     logger, condition_key,
                     "⚠️ BookOrbit recently-read check failed for user %s; BookOrbit changes "
                     "wait for the scheduled sync", user_id,
                 )
 
-    def _watch_bookorbit_recent_for_user(self, user_id, clients) -> bool:
+    def _watch_bookorbit_recent_for_user(self, user_id, clients, announced: set = frozenset(),
+                                         tick: bool = True) -> bool:
         """One reader's watch tick; False when the list could not be read.
 
         The new list is kept only once its changes were handed on, so an error
         part-way leaves them to be found again next tick. Books whose read failed
         are retried for a few ticks; books held for settling are re-checked once their
-        row has been still for ``_RECENT_SETTLE_SECONDS``.
+        row has been still for ``_RECENT_SETTLE_SECONDS``. ``announced``: books BookOrbit
+        named itself; their row need not show it (the list carries the main file's progress).
+        ``tick``: False for a look between ticks, which does not use up a retry.
         """
         rows = clients[0][1].client.get_recently_read(self._RECENT_WATCH_SIZE)
         if rows is None:
@@ -397,11 +462,14 @@ class ClientPoller:
         current = [(row['id'], self._recent_row_signature(row))
                    for row in rows if isinstance(row, dict) and row.get('id') is not None]
         touched, overflow = self._recent_touched(self._recent_snapshot.get(user_id), current)
-        touched_abs_ids: set = set()
+        row_touched_abs_ids: set = set()
         for bid in touched:
+            row_touched_abs_ids |= self._books_for_bookorbit_id(user_id, str(bid))
+        touched_abs_ids = set(row_touched_abs_ids)
+        for bid in announced - touched:
             touched_abs_ids |= self._books_for_bookorbit_id(user_id, str(bid))
         now = time.time()
-        for abs_id in touched_abs_ids:
+        for abs_id in row_touched_abs_ids:
             self._recent_moved_at[(user_id, abs_id)] = now
 
         active_books = None
@@ -437,7 +505,7 @@ class ClientPoller:
                     client_name, sync_client, user_id, [b for b in active_books if b.abs_id not in wanted], settle,
                 )
             for abs_id in wanted:
-                tries = retry.pop(abs_id, 0) + 1
+                tries = retry.pop(abs_id, 0) + int(tick)
                 if abs_id in failed and tries < self._RECENT_RETRY_TICKS:
                     retry[abs_id] = tries
         for key in [k for k, t in self._recent_moved_at.items()

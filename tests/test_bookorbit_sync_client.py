@@ -256,6 +256,38 @@ def test_audio_write_targets_containing_track_not_primary():
     assert kwargs["position_seconds"] == pytest.approx(10024.5 - 8093.0)
 
 
+@pytest.mark.parametrize("read, listener_moves_to, expected_base", [
+    ({"assetId": "aud_1", "positionMs": 60000, "percentage": 10.0, "revision": 4}, 5, 4),
+    (None, 1, 0),
+])
+def test_audio_write_is_based_on_the_cycles_own_read_not_the_pollers(read, listener_moves_to, expected_base):
+    """The poller shares this client. If it reads a move the running cycle has not seen, the
+    cycle's write must still be refused by BookOrbit instead of overwriting that move."""
+    client = BookOrbitClient(credentials={})
+    client.get_audiobook_info = MagicMock(return_value={
+        "duration_seconds": 600, "primary_playback_id": "aud_1",
+        "tracks": [{"id": 11, "duration_seconds": 600}], "playback_tracks": [{"id": "aud_1", "duration_seconds": 600}],
+    })
+    client._get_audiobook_manifest = MagicMock(return_value={
+        "revision": "m", "assets": [{"assetId": "aud_1", "sequence": 0}]})
+    sync = BookOrbitAudioSyncClient(client, ebook_parser=None)
+    book = _multi_track_book()
+    moved = {"assetId": "aud_1", "positionMs": 90000, "percentage": 15.0, "revision": listener_moves_to}
+
+    def response(payload):
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = payload
+        return resp
+
+    with patch.object(client, "_make_request", side_effect=[response(read), response(moved), response(None)]) as request:
+        cycle = sync.get_service_state(book, prev_state=None)
+        sync.get_service_state(book, prev_state=None)  # the poller, meanwhile
+        sync.update_progress(book, UpdateProgressRequest(
+            locator_result=LocatorResult(percentage=0.5), current_state=cycle))
+    assert request.call_args.args[0] == "PUT"
+    assert request.call_args.args[2]["baseRevision"] == expected_base
+
+
 def test_audio_write_past_end_clamps_to_last_track():
     client = MagicMock()
     client.get_audiobook_info.return_value = dict(_MULTI_TRACK_INFO)
