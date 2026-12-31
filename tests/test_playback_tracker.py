@@ -12,9 +12,9 @@ from src.services.playback_tracker import PAUSED, PLAYING, WAITING, Estimate, Pl
 from tests.playback_simulator import PROFILES, START, simulate
 
 SEEDS = range(1, 9)
-FAST = ["bookorbit_web", "abs_web", "abs_phone", "absorb"]
+FAST = ["bookorbit_web", "abs_web", "abs_phone", "absorb", "apogee"]
 # Longest wait for the player's next report, in seconds.
-REPORT_WAIT = {"bookorbit_web": 6, "abs_web": 21, "abs_phone": 17, "absorb": 27, "slow_app": 107}
+REPORT_WAIT = {"bookorbit_web": 6, "abs_web": 21, "abs_phone": 17, "absorb": 27, "apogee": 9, "slow_app": 107}
 
 
 @pytest.mark.parametrize("name", PROFILES)
@@ -44,15 +44,27 @@ def test_a_pause_stops_the_estimate_and_resuming_starts_it_again(name):
         assert run.settled_after(300) <= REPORT_WAIT[name]
 
 
-def test_a_reported_pause_stops_the_estimate_at_once():
-    quick = [simulate(PROFILES["bookorbit_web"], [(200, "pause", 0)], 230, seed=seed).settled_after(200, hold=5)
+@pytest.mark.parametrize("name, missed", [("bookorbit_web", 0.2), ("apogee", 0.35)])
+def test_a_reported_pause_stops_the_estimate_at_once(name, missed):
+    quick = [simulate(PROFILES[name], [(200, "pause", 0)], 230, seed=seed).settled_after(200, hold=5)
              for seed in range(60)]
     assert sorted(quick)[len(quick) // 2] <= 1.5
     # Only one that comes just before a regular report cannot be told from it.
-    assert sum(seconds > 3 for seconds in quick) / len(quick) <= 0.2
+    assert sum(seconds > 3 for seconds in quick) / len(quick) <= missed
 
 
-@pytest.mark.parametrize("name, longest", [("bookorbit_web", 11), ("abs_web", 18), ("abs_phone", 26), ("absorb", 41)])
+def test_a_pause_half_a_minute_after_pressing_play_stops_the_estimate_at_once():
+    """Apogee on 2026-12-30: reports after 7, 7 and 3 seconds, the last one the pause. Only two
+    gaps were known by then, and the mark ran on for another 13 seconds."""
+    tracker, position = PlaybackTracker(), 7461.55
+    tracker.observe(position, START, START)
+    for at, step in ((7.33, 11.0), (14.66, 11.0), (17.7, 4.5)):
+        position += step
+        tracker.observe(position, START + at, START + at + 0.5)
+    assert tracker.estimate(START + 18.5) == Estimate(PAUSED, position, pytest.approx(1.5, abs=0.02))
+
+
+@pytest.mark.parametrize("name, longest", [("bookorbit_web", 11), ("abs_web", 18), ("abs_phone", 23), ("absorb", 35), ("apogee", 12)])
 def test_a_pause_nobody_reported_is_noticed_from_the_silence(name, longest):
     for seed in SEEDS:
         run = simulate(PROFILES[name], [(200, "lost_pause", 0)], 400, seed=seed)

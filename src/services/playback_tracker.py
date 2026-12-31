@@ -32,6 +32,9 @@ _SLOW_UPLOAD = 1.0
 # How long to trust the estimate before a player's rhythm is known.
 _DEFAULT_PATIENCE = 25.0
 _MAX_PATIENCE = 240.0
+# Two gaps (seconds) no longer than this are enough to know a rhythm. An app that reports
+# less often does so irregularly, and two alike are chance.
+_QUICK_RHYTHM = 30.0
 # Reports in a row that fit neither the line nor each other before giving up: two
 # devices playing the same book take turns like that.
 _MAX_CONFLICTS = 3
@@ -217,15 +220,22 @@ class PlaybackTracker:
     def _patience(self) -> float:
         if not self._intervals:
             return _DEFAULT_PATIENCE
+        if self._steady_rhythm():
+            return max(self._intervals) * 1.25 + 1.5
         return min(max(self._intervals) * 1.5 + 2.0, _MAX_PATIENCE)
+
+    def _steady_rhythm(self) -> bool:
+        return len(self._intervals) >= 2 and max(self._intervals) <= min(_QUICK_RHYTHM, min(self._intervals) * 1.3)
 
     def _came_early(self, elapsed: float) -> bool:
         """A player with a steady rhythm only reports early to say it was paused."""
-        if len(self._intervals) < 3:
+        steady = self._steady_rhythm()
+        if len(self._intervals) < 3 and not steady:
             return False
         recent = list(self._intervals)[-3:]
         like_clockwork = len(self._intervals) == 5 and max(self._intervals) <= min(self._intervals) * 1.01
-        return max(recent) <= min(recent) * 1.3 and elapsed < min(recent) * (0.9 if like_clockwork else 0.7)
+        share = 0.9 if like_clockwork else 0.8 if steady else 0.7
+        return max(recent) <= min(recent) * 1.3 and elapsed < min(recent) * share
 
     def _sample_time(self, sampled_at: Optional[float], now: float, previous_look: Optional[float]) -> float:
         """When a report was made, on the player's clock, noting how far off that clock is.

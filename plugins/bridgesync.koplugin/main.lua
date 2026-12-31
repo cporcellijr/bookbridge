@@ -275,7 +275,7 @@ function BridgeSync:init()
 
     self.follow_highlight = get_setting("follow_highlight", true)
     self.follow_turn_pages = get_setting("follow_turn_pages", true)
-    self.follow_underline = get_setting("follow_underline", false)
+    self.follow_shading = get_setting("follow_shading", false)
     -- About what an e-ink screen takes to show a change.
     self.follow_lead = tonumber(get_setting("follow_lead", 0.3)) or 0.3
     if BridgeFollow and self.ui.document then
@@ -592,7 +592,7 @@ function BridgeSync:_saveSettings()
     self:_saveSetting("annotation_sync_enabled", self.annotation_sync_enabled)
     self:_saveSetting("follow_highlight", self.follow_highlight)
     self:_saveSetting("follow_turn_pages", self.follow_turn_pages)
-    self:_saveSetting("follow_underline", self.follow_underline)
+    self:_saveSetting("follow_shading", self.follow_shading)
     self:_saveSetting("follow_lead", self.follow_lead)
     
     -- If using LuaSettings, flush both settings and state files

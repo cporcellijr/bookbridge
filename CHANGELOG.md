@@ -8,7 +8,7 @@ All notable changes to BookBridge will be documented in this file.
 
 ### Added
 
-- **Follow an audiobook on your KOReader.** Play a book in BookOrbit or Audiobookshelf, open the matching EPUB in KOReader and choose **Tools → Bridge Sync → Follow audiobook → Start following**. The sentence being narrated is marked and the pages turn by themselves, at any playback speed. Pages turned this way don't change your reading position or statistics. Pages you turn yourself count again once the audiobook is paused or you stop following. It needs a book BookBridge has matched to its audiobook, and Bridge Sync 0.9.35 on the device. How quickly it notices a pause, a jump or a new speed depends on how often your player reports: seconds with BookOrbit's web player, up to a minute or two with its phone app. Inspired by [BookFollow](https://github.com/ratherDashing/bookfollow).
+- **Follow an audiobook on your KOReader.** Play a book in BookOrbit or Audiobookshelf, open the matching EPUB in KOReader and choose **Tools → Bridge Sync → Follow audiobook → Start following**. The sentence being narrated is underlined and the pages turn by themselves, at any playback speed. Pages turned this way don't change your reading position or statistics. Pages you turn yourself count again once the audiobook is paused or you stop following. It needs a book BookBridge has matched to its audiobook, and Bridge Sync 0.9.36 on the device. How quickly it notices a pause, a jump or a new speed depends on how often your player reports: seconds with BookOrbit's web player, up to a minute or two with its phone app. Inspired by [BookFollow](https://github.com/ratherDashing/bookfollow).
 
 - **Word map with KOReader positions.** For KOReader plugins that follow an audiobook: `GET /device-sync/books/<abs_id>/word-map?locator=xpath` returns each matched word's audio time with its KOReader XPath in place of an EPUB CFI. The default response and the positions written to KOSync are unchanged. Contributed by [@ratherDashing](https://github.com/ratherDashing) in #731.
 
@@ -23,6 +23,8 @@ All notable changes to BookBridge will be documented in this file.
 - **Whisper transcription and read-along no longer use damaged xHE-AAC audio.** FFmpeg can drop parts of an xHE-AAC file and still report success. Both now stop on such a file and the log says to convert it to AAC-LC. Other formats decode as before. (#729)
 
 - **BookBridge protects new audiobook progress during a sync.** On BookOrbit versions with playback revisions, a background check could let a sync overwrite a position you had just reached. BookBridge now sends the revision it used to decide the update, so BookOrbit can reject a stale write.
+
+- **Listening in BookOrbit right after a sync is no longer lost.** If you listened for a short while after BookBridge had moved your audiobook, the next sync could take that for its own update and put the audiobook back where it was. BookBridge now recognizes its own updates by BookOrbit's revision number. This needs a BookOrbit version with playback revisions.
 
 ## [7.19.0] - 2026-12-29
 

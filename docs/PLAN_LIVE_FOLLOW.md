@@ -181,6 +181,17 @@ the listening positions were put back.
 Not measured live: BookOrbit's phone app, Audiobookshelf's phone apps, Absorb, a real player
 instead of a script, and a physical reader.
 
+First try on a physical reader, 2026-12-30: Kobo Libra Colour, plugin 0.9.35, Apogee at 1.46x, 3.5
+minutes. Following worked; two faults, both changed in 0.9.36 and the server:
+
+- The screen flashed at every sentence. KOReader's `ui` refresh lets the screen choose how to change
+  a dot, and a colour Kobo flashes for a shade of grey. The mark is now a black line refreshed with
+  `fast`, which only knows black and white, and only the line is refreshed. Shading stays as a choice.
+- A pause ran on for 13 s. The reports came after 7, 7 and 3 s, and an early one counted as a pause only
+  once three gaps were known. Two are enough now when they are alike and under 30 s. Apogee's reports
+  replayed: 99.6% of the time within 1 s. One pause in three still falls too close to the regular
+  report to be told from it and runs on for up to 11 s.
+
 ## Known limits
 
 - Accuracy is the alignment's. A CTC map follows well; a sparse lexical map marks only parts.
@@ -196,9 +207,9 @@ Plugin: don't start following, or install 0.9.33. Server: remove the route; olde
 call it, and a plugin that gets `404` says the book can't be followed. No migration, no setting,
 no stored data.
 
-## Device checklist (not yet done on a physical reader)
+## Device checklist
 
-1. Mark and page turns on e-ink: ghosting, the shading's contrast, underline as the alternative.
+1. Mark and page turns on e-ink: no flash with 0.9.36 on a colour Kobo, no line left behind.
 2. A gesture set to **Follow audiobook**.
 3. Wi-Fi off and on while following; sleep cover closed and opened.
 4. One hour of following: battery use, no sleep in between.

@@ -15,12 +15,14 @@ painting through a view module come from BookFollow (MIT,
 https://github.com/ratherDashing/bookfollow).
 ]]
 
+local Blitbuffer = require("ffi/blitbuffer")
 local Event = require("ui/event")
 local FFIUtil = require("ffi/util")
 local Geom = require("ui/geometry")
 local InfoMessage = require("ui/widget/infomessage")
 local Notification = require("ui/widget/notification")
 local PluginShare = require("pluginshare")
+local Size = require("ui/size")
 local Trapper = require("ui/trapper")
 local UIManager = require("ui/uimanager")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
@@ -421,8 +423,9 @@ end
 function BridgeFollow:_mark(sentence)
     if not (self.plugin.follow_highlight and self.ui.document) then sentence = nil end
     -- Asking for the boxes is slow; they stay right until the sentence or the page changes.
-    if self.boxes and sentence and self.marked == sentence[3] then return end
-    local boxes = {}
+    local shaded = self.plugin.follow_shading
+    if self.boxes and sentence and self.marked == sentence[3] and self.boxes.shaded == shaded then return end
+    local boxes = { shaded = shaded }
     if sentence then
         for _i, box in ipairs(self.ui.document:getScreenBoxesFromPositions(sentence[3], sentence[4], true)) do
             if box.h > 0 and box.w > 0 and box.y >= 0 and box.y + box.h <= self.ui.dimen.h then
@@ -430,19 +433,29 @@ function BridgeFollow:_mark(sentence)
             end
         end
     end
-    local area
+    -- "fast" takes the screen's dots straight to black or white, so a line comes and goes without
+    -- the flash a colour screen gives a shade of grey. Only the lines are refreshed, not the text.
     for _i, list in ipairs({ self.boxes or {}, boxes }) do
-        for _j, box in ipairs(list) do area = area and area:combine(box) or box end
+        for _j, box in ipairs(list) do
+            UIManager:setDirty(self.ui.view.dialog, list.shaded and "ui" or "fast",
+                list.shaded and Geom:new{ x = box.x, y = box.y, w = box.w, h = box.h } or self:_line(box))
+        end
     end
     self.boxes, self.marked = boxes, sentence and sentence[3]
-    if area then
-        UIManager:setDirty(self.ui.view.dialog, "ui", Geom:new{ x = area.x, y = area.y, w = area.w, h = area.h + 4 })
-    end
+end
+
+function BridgeFollow:_line(box)
+    return Geom:new{ x = box.x, y = box.y + box.h - 1, w = box.w, h = Size.line.thick }
 end
 
 function BridgeFollow:paintTo(bb, x, y)
     for _i, box in ipairs(self.boxes or {}) do
-        self.view:drawHighlightRect(bb, x, y, box, self.plugin.follow_underline and "underscore" or "lighten")
+        if self.boxes.shaded then
+            self.view:drawHighlightRect(bb, x, y, box, "lighten")
+        else
+            local line = self:_line(box)
+            bb:paintRect(line.x, line.y, line.w, line.h, Blitbuffer.COLOR_BLACK)
+        end
     end
 end
 

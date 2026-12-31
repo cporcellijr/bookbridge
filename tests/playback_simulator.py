@@ -2,7 +2,8 @@
 
 The report rhythms are the ones read from the players' own source: BookOrbit's web
 player, Audiobookshelf's web and phone apps, Absorb, and a slow app that reports
-every 35 to 105 seconds, as BookOrbit's phone app does in practice.
+every 35 to 105 seconds, as BookOrbit's phone app does in practice. Apogee's was
+measured while it played.
 """
 import random
 from dataclasses import dataclass, field
@@ -29,9 +30,11 @@ BOOKORBIT_WEB = Profile(lambda rng, n: 5.25)
 ABS_WEB = Profile(lambda rng, n: 20.0 if n == 0 else 10.0, reports_pause=False)
 ABS_PHONE = Profile(lambda rng, n: 15.0)
 ABSORB = Profile(lambda rng, n: rng.uniform(20.0, 25.0))
+# Saves after every ten seconds of the book it has played, looking about every 0.7 s (at 1.5x).
+APOGEE = Profile(lambda rng, n: rng.choice((6.67, 7.33)))
 SLOW_APP = Profile(lambda rng, n: rng.uniform(35.0, 105.0))
 PROFILES = {"bookorbit_web": BOOKORBIT_WEB, "abs_web": ABS_WEB, "abs_phone": ABS_PHONE,
-            "absorb": ABSORB, "slow_app": SLOW_APP}
+            "absorb": ABSORB, "apogee": APOGEE, "slow_app": SLOW_APP}
 
 
 @dataclass

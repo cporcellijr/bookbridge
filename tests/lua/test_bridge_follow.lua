@@ -4,7 +4,7 @@
 local plugin_dir = assert(arg[1], "plugin directory argument required")
 package.path = plugin_dir .. "/?.lua;" .. package.path
 
-local now, queue, shown, top, children = 1000, {}, {}, nil, {}
+local now, queue, shown, top, children, refreshed = 1000, {}, {}, nil, {}, {}
 os.time = function() return math.floor(now) end
 
 local function stub(name, value)
@@ -32,6 +32,8 @@ function Geom:new(rect)
     return rect
 end
 stub("ui/geometry", Geom)
+stub("ui/size", { line = { thick = 3 } })
+stub("ffi/blitbuffer", { COLOR_BLACK = "black" })
 stub("ui/widget/infomessage", { new = function(_, o) o.kind = "info"; return o end })
 stub("ui/widget/notification", { new = function(_, o) o.kind, o.toast = "toast", true; return o end })
 stub("ui/trapper", { wrap = function(_, fn) fn() end })
@@ -47,7 +49,7 @@ function UIManager:unschedule(fn)
         if queue[i].fn == fn then table.remove(queue, i) end
     end
 end
-function UIManager:setDirty() end
+function UIManager:setDirty(_, mode, area) refreshed[#refreshed + 1] = { mode = mode, area = area } end
 function UIManager:getTopmostVisibleWidget() return top end
 stub("ui/uimanager", UIManager)
 
@@ -168,7 +170,7 @@ local function new(opts)
         api = {},
         follow_turn_pages = opts.follow_turn_pages ~= false,
         follow_highlight = opts.follow_highlight ~= false,
-        follow_underline = false,
+        follow_shading = opts.follow_shading == true,
         follow_lead = 0,
         logInfo = function() end,
         _lookUpThisBook = function() return { abs_id = "a1" } end,
@@ -243,13 +245,38 @@ test("turns to the narrated sentence, marks it and keeps the old place", functio
     local w = following(2)
     assert(w.document.page == 2, "page was not turned")
     assert(marked(w) and w.follow.marked == xp(2, 100), "sentence was not marked")
-    w.follow:paintTo({}, 0, 0)
-    assert(w.drawn == 1, "mark was not painted")
+    local lines = {}
+    w.follow:paintTo({ paintRect = function(_, ...) lines[#lines + 1] = table.concat({ ... }, " ") end }, 0, 0)
+    assert(#lines == 1 and lines[1] == "0 29 100 3 black", "the line was not painted")
     assert(w.follow.anchor.xpointer == xp(1, 0), "anchor is not the place before the first turn")
     assert(w.follow.anchor.percent_finished == 0.25, "anchor lost the percentage")
     assert(w.follow:ownsPage(), "ownsPage() must be true")
     send(w, playing({ onPage(3) }))
     assert(w.document.page == 3 and w.follow.anchor.xpointer == xp(1, 0), "a later turn moved the anchor")
+end)
+
+test("the line comes and goes without a flashing refresh, shading refreshes the whole sentence", function()
+    local w = following(1)
+    local function refreshes(next_sentence)
+        refreshed = {}
+        send(w, playing({ next_sentence }))
+        return refreshed
+    end
+    -- The old line and the new one, never the text above them.
+    local two = refreshes(sentence(0, 500, xp(1, 300), xp(1, 400)))
+    assert(#two == 2, "expected two refreshes, got " .. #two)
+    for _, refresh in ipairs(two) do
+        assert(refresh.mode == "fast" and refresh.area.y == 29 and refresh.area.h == 3, "refreshed more than the line")
+    end
+    assert(#refreshes(sentence(0, 500, xp(1, 300), xp(1, 400))) == 0, "refreshed an unchanged mark")
+
+    w.plugin.follow_shading = true
+    two = refreshes(sentence(0, 500, xp(1, 300), xp(1, 400)))
+    assert(#two == 2 and two[1].mode == "fast" and two[2].mode == "ui" and two[2].area.h == 20, "the style did not change")
+    w.follow:paintTo({}, 0, 0)
+    assert(w.drawn == 1, "the shading was not painted")
+    w.follow:stop()
+    assert(refreshed[#refreshed].mode == "ui" and refreshed[#refreshed].area.h == 20, "the shading was not removed")
 end)
 
 test("progress sync and statistics are held back while anchored", function()
