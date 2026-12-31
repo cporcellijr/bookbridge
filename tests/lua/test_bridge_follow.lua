@@ -401,6 +401,80 @@ test("nothing is turned or judged while the reader is scrolling", function()
     assert(w.follow.away and w.follow.own_pages == 0, "scroll within the page was not noticed, or counted as a page")
 end)
 
+test("nothing moves before the audiobook is heard playing", function()
+    local w = new()
+    w.follow:onReaderReady()
+    w.follow:start()
+    send(w, playing({ onPage(9) }, 1, "waiting"))
+    send(w, playing({ onPage(9) }, 1, "paused"))
+    assert(w.document.page == 1 and not w.follow:ownsPage() and w.ended == 0, "moved without playback")
+    readerTurns(w, 3)
+    assert(w.follow.active and not w.follow.away, "a page read while waiting is not looking around")
+    send(w, playing({ onPage(9) }))
+    assert(w.document.page == 9 and w.follow.anchor.xpointer == xp(3, 0), "did not go to the narration")
+end)
+
+test("reading on without the audiobook ends following", function()
+    local w = new()
+    w.follow:onReaderReady()
+    w.follow:start()
+    send(w, playing({ onPage(20) }, 1, "waiting"))
+    for page = 2, 6 do readerTurns(w, page) end
+    assert(not w.follow.active and said("reading on your own"), "still waiting after five pages")
+end)
+
+test("the reader can go to the narration before it plays, menu or not", function()
+    local w = new({ follow_turn_pages = false })
+    w.follow:onReaderReady()
+    w.follow:start()
+    send(w, playing({ onPage(9) }, 1, "waiting"))
+    top = {}
+    w.follow:returnToNarration()
+    assert(w.document.page == 1, "turned under the open menu")
+    top = w.ui
+    advance(2)
+    assert(w.document.page == 9 and w.follow:ownsPage(), "did not go to the narration")
+    send(w, playing({ onPage(12) }, 1, "waiting"))
+    assert(w.document.page == 9, "asked once, turned twice")
+
+    top = {}
+    w.follow:returnToNarration()
+    top = w.ui
+    readerTurns(w, 20)
+    advance(2)
+    assert(w.document.page == 20, "a page turned after asking was taken back")
+end)
+
+test("after playback a pause is followed, silence is not", function()
+    local w = following(5)
+    send(w, playing({ onPage(3) }, 1, "waiting"))
+    assert(w.document.page == 5, "turned back to the last confirmed place")
+    send(w, playing({ onPage(3) }, 1, "paused"))
+    assert(w.document.page == 3, "did not follow a jump made while paused")
+end)
+
+test("a second suspend cancels the resume that is under way", function()
+    local w = following(2)
+    w.follow:onSuspend()
+    w.follow:onResume()
+    advance(1)
+    w.follow:onSuspend()
+    advance(10)
+    assert(not w.follow.active and #children == 1 and #queue == 0, "resumed while asleep")
+    w.follow:onResume()
+    advance(2)
+    assert(w.follow.active and #children == 2, "the reader never stopped following")
+
+    for _, finish in ipairs({ "stop", "onCloseDocument", "onCloseWidget" }) do
+        w = following(2)
+        w.follow:onSuspend()
+        w.follow:onResume()
+        w.follow[finish](w.follow)
+        advance(10)
+        assert(not w.follow.active and #children == 1 and #queue == 0, finish .. " left the resume scheduled")
+    end
+end)
+
 test("the same wrong sentence sent again is still one wrong sentence", function()
     local w = following(2)
     for _i = 1, 5 do send(w, playing({ sentence(0, 500, xp(3, 100), xp(3, 200), 400) })) end

@@ -64,6 +64,9 @@ class _Follow:
         # Starts at the clock so a version from before a restart is never taken for a current one.
         self.version = int(time.time() * 1000)
         self.trackers: Dict[str, PlaybackTracker] = {}
+        # Which item each tracker has been watching.
+        self._items: Dict[str, object] = {}
+        self._logins: Dict[str, str] = {}
         self.source: Optional[str] = None
         self.reports = 0
         self._told: Tuple[Estimate, float] = (Estimate(WAITING, None, 1.0), 0.0)
@@ -72,9 +75,15 @@ class _Follow:
 
     def use(self, bundle) -> None:
         """Take the user's current clients, at the start and when their settings change."""
-        self.credentials = bundle.credentials
-        self._clients = {name: bundle.sync_clients[name] for name in _PLAYERS if name in bundle.sync_clients}
-        self._skip_until.clear()
+        logins = {key: value for key, value in bundle.credentials.items() if key.startswith(("ABS_", "BOOKORBIT_"))}
+        with self.changed:
+            self.credentials = bundle.credentials
+            self._clients = {name: bundle.sync_clients[name] for name in _PLAYERS if name in bundle.sync_clients}
+            if logins != self._logins:
+                # Another login may be another listener.
+                self.trackers.clear()
+            self._logins = logins
+            self._skip_until.clear()
 
     @property
     def clients(self) -> dict:
@@ -84,23 +93,34 @@ class _Follow:
 
     def look(self) -> None:
         """Read every source once and wake the readers if something changed."""
-        for name, client in self.clients.items():
+        # A request may replace the book by one linked to other audio at any moment.
+        book, clients = self.book, self.clients
+        items = {name: self._item_id(name, client, book) for name, client in clients.items()}
+        with self.changed:
+            # Playback of a source this book no longer plays from says nothing about it now.
+            for name in [name for name in self.trackers if items.get(name) != self._items.get(name)]:
+                del self.trackers[name]
+            self._items = items
+        for name, client in clients.items():
             now = time.time()
             if now < self._skip_until.get(name, 0.0):
                 continue
             try:
-                state = client.get_service_state(self.book, None)
+                state = client.get_service_state(book, None)
             except Exception as e:
-                logger.warning("Live follow could not read %s for '%s': %s", name, self.book.abs_id, e, exc_info=True)
+                logger.warning("Live follow could not read %s for '%s': %s", name, book.abs_id, e, exc_info=True)
                 state = None
             now = time.time()
             current = state.current if state else {}
             position, sampled_at = current.get("ts"), current.get("service_updated_at")
-            if not position:
+            # A book nobody started is at 0 as well, but not since any moment.
+            if position is None or (not position and sampled_at is None):
                 self._skip_until[name] = now + _IDLE_LOOK_SECONDS
                 continue
-            ours = self._is_our_write(name, client, current)
+            ours = self._is_our_write(name, items[name], current)
             with self.changed:
+                if self._clients.get(name) is not client:
+                    continue
                 if self.trackers.setdefault(name, PlaybackTracker()).observe(float(position), sampled_at, now, ours=ours):
                     self.reports += 1
         with self.changed:
@@ -114,7 +134,7 @@ class _Follow:
     def estimate(self, now: float) -> Estimate:
         """The player that is running, else the one heard from last. Call with ``changed`` held."""
         best: Tuple[bool, float] = (False, 0.0)
-        answer = Estimate(WAITING, None, 1.0)
+        answer, self.source = Estimate(WAITING, None, 1.0), None
         for name, tracker in self.trackers.items():
             estimate = tracker.estimate(now)
             rank = (estimate.state == PLAYING, tracker.last_report_at or 0.0)
@@ -131,11 +151,15 @@ class _Follow:
         expected = told.position + (told.rate * (now - told_at) if told.state == PLAYING else 0.0)
         return abs(estimate.position - expected) > _TOLD_TOLERANCE or abs(estimate.rate - told.rate) > 0.02
 
-    def _is_our_write(self, name: str, client, current: dict) -> bool:
+    @staticmethod
+    def _item_id(name: str, client, book: "Book") -> object:
+        """The service's own id for the audio ``book`` plays from."""
+        return client._audio_item_id(book) if name == "ABS" else client.resolve_bookorbit_book_id(book)
+
+    def _is_our_write(self, name: str, item_id: object, current: dict) -> bool:
         """Whether the service only holds what a sync cycle just put there."""
         # Writes to an Audiobookshelf copy of another service's book are noted under its own id.
-        item_id = client._audio_item_id(self.book) if name == "ABS" else self.book.abs_id
-        recent = get_recent_write(name, item_id, 120, user_id=self.user_id)
+        recent = get_recent_write(name, item_id if name == "ABS" else self.book.abs_id, 120, user_id=self.user_id)
         if not recent or recent["pct"] is None or current.get("pct") is None:
             return False
         sampled_at = current.get("service_updated_at")

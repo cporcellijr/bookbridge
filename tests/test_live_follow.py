@@ -50,6 +50,7 @@ class Player:
         self.began = CLOCK.time()
         self.configured = True
         self.item_id = None
+        self.stamped = True
         self.reads = 0
         self.read_as = set()
 
@@ -62,6 +63,8 @@ class Player:
     def _audio_item_id(self, book):
         return self.item_id or book.abs_id
 
+    resolve_bookorbit_book_id = _audio_item_id
+
     def get_service_state(self, book, prev_state):
         self.reads += 1
         self.read_as.add(get_current_user_id())
@@ -70,14 +73,14 @@ class Player:
         steps = int((CLOCK.time() - self.began) / self.every) if self.rate else 0
         return SimpleNamespace(current={
             "pct": 0.5, "ts": self.position + steps * self.every * self.rate,
-            "service_updated_at": self.began + steps * self.every,
+            "service_updated_at": self.began + steps * self.every if self.stamped else None,
         })
 
 
 class Registry:
     def __init__(self, players):
         self.players = players
-        self.credentials = {user: {"KEY": "1"} for user in players}
+        self.credentials = {user: {"BOOKORBIT_USER": "1"} for user in players}
         self.built = []
 
     def get_clients(self, user_id):
@@ -220,7 +223,7 @@ def test_changed_credentials_replace_the_clients_of_a_running_follow(make):
     old, new = Player(1000.0), Player(7000.0)
     service = make({1: {"BookOrbitAudio": old}})
     _until(service, 1, lambda b: b["position"] == 1000.0)
-    service._registry.credentials[1] = {"KEY": "2"}
+    service._registry.credentials[1] = {"BOOKORBIT_USER": "2"}
     service._registry.players[1] = {"BookOrbitAudio": new}
     assert _until(service, 1, lambda b: b["position"] == 7000.0)
     assert service._registry.built == [1, 1]
@@ -299,10 +302,11 @@ def test_our_own_write_is_not_taken_for_playing(make):
     player = Player(1000.0)
     service = make({1: {"BookOrbitAudio": player}})
     _until(service, 1, lambda b: b["position"] == 1000.0)
+    time.sleep(0.2)  # long enough for the next position to look like playing
     write_tracker.record_write("BookOrbitAudio", BOOK.abs_id, 0.5, user_id=1)
-    player.position, player.began = 1010.0, CLOCK.time()
-    body = _until(service, 1, lambda b: b["position"] == 1010.0)
-    assert body["status"] == "paused"
+    player.position, player.began = 1005.0, CLOCK.time()
+    body = _until(service, 1, lambda b: b["position"] >= 1005.0)
+    assert body["status"] == "waiting"
 
 
 def test_a_sync_write_to_the_audiobookshelf_copy_is_not_taken_for_playing(make):
@@ -310,9 +314,10 @@ def test_a_sync_write_to_the_audiobookshelf_copy_is_not_taken_for_playing(make):
     player.item_id = "abs-copy"
     service = make({1: {"ABS": player}})
     _until(service, 1, lambda b: b["position"] == 1000.0)
+    time.sleep(0.2)  # long enough for the next position to look like playing
     write_tracker.record_write("ABS", "abs-copy", 0.5, user_id=1)
-    player.position, player.began = 1010.0, CLOCK.time()
-    assert _until(service, 1, lambda b: b["position"] == 1010.0)["status"] == "paused"
+    player.position, player.began = 1005.0, CLOCK.time()
+    assert _until(service, 1, lambda b: b["position"] >= 1005.0)["status"] == "waiting"
 
 
 def test_a_running_follow_notices_that_the_book_was_linked_to_other_audio(make):
@@ -321,6 +326,93 @@ def test_a_running_follow_notices_that_the_book_was_linked_to_other_audio(make):
     assert service.follow(BOOK, 1, "b.epub")[0] == 200
     relinked = SimpleNamespace(abs_id=BOOK.abs_id, audio_source="Other")
     assert service.follow(relinked, 1, "b.epub") == (409, {"status": "unsupported", "reason": "no_player"})
+
+
+def test_a_rewind_to_the_very_start_is_followed(make):
+    player = Player(1000.0, rate=1.0)
+    service = make({1: {"BookOrbitAudio": player}})
+    _until(service, 1, lambda b: b["status"] == "playing")
+    vars(player).update(position=0.0, rate=0.0, began=CLOCK.time())
+    assert _until(service, 1, lambda b: b["position"] < 500)["position"] < 60
+    vars(player).update(rate=1.0, began=CLOCK.time())
+    assert _until(service, 1, lambda b: b["status"] == "playing" and b["position"] > 5)["position"] < 60
+
+
+def test_a_book_nobody_started_has_no_position(make):
+    player = Player(0.0)
+    player.stamped = False
+    service = make({1: {"BookOrbitAudio": player}})
+    service.follow(BOOK, 1, "b.epub")
+    time.sleep(0.2)
+    body = service.follow(BOOK, 1, "b.epub")[1]
+    assert player.reads and (body["status"], body["position"]) == ("waiting", None)
+
+
+@pytest.mark.parametrize("change", ["switched off", "other audio", "other account"])
+def test_playback_from_a_source_that_was_replaced_is_forgotten(make, change):
+    old, new = Player(1000.0, rate=1.0), Player(5000.0 if change == "switched off" else None)
+    service = make({1: {"BookOrbitAudio": old, "ABS": new}})
+    assert _until(service, 1, lambda b: b["status"] == "playing")["source"] == "BookOrbit"
+    if change == "switched off":
+        old.configured = False
+        enough = new.reads + 2
+        while new.reads < enough:
+            time.sleep(0.005)
+        assert service.follow(BOOK, 1, "b.epub")[1]["position"] == 5000.0, "still at the old source"
+    elif change == "other audio":
+        vars(old).update(position=5000.0, rate=0.0, began=CLOCK.time(), item_id="another recording")
+    else:
+        service._registry.credentials[1] = {"BOOKORBIT_USER": "2"}
+        service._registry.players[1] = {"BookOrbitAudio": Player(5000.0)}
+    body = _until(service, 1, lambda b: (b["position"] or 0) > 4000)
+    assert (body["status"], body["position"]) == ("waiting", 5000.0), "the old playback vouched for the new position"
+    assert body["source"] == ("Audiobookshelf" if change == "switched off" else "BookOrbit")
+
+    service._registry.credentials[1] = {"BOOKORBIT_USER": "3"}
+    service._registry.players[1] = {"BookOrbitAudio": Player(None)}
+    assert _until(service, 1, lambda b: b["position"] is None)["source"] is None
+
+
+def test_a_login_to_another_service_does_not_interrupt(make):
+    """Goodreads hands out new cookies by itself."""
+    player = Player(1000.0, rate=1.0)
+    service = make({1: {"BookOrbitAudio": player}})
+    _until(service, 1, lambda b: b["status"] == "playing")
+    service._registry.credentials[1] = {"BOOKORBIT_USER": "1", "GOODREADS_SESSION_COOKIE": "new"}
+    assert service.follow(BOOK, 1, "b.epub")[1]["status"] == "playing"
+    assert service._registry.built == [1, 1]
+
+
+def test_a_look_is_about_one_book_though_it_is_linked_to_other_audio_meanwhile():
+    player, read = Player(1000.0), []
+    follow = live_follow._Follow(BOOK, 1, SimpleNamespace(credentials={}, sync_clients={"BookOrbitAudio": player}))
+
+    def resolve(book):
+        follow.book = SimpleNamespace(abs_id="book-1", audio_source="BookOrbit")
+        return book.abs_id
+
+    player.resolve_bookorbit_book_id = resolve
+    player.get_service_state = lambda book, prev_state: read.append(book)
+    follow.look()
+    assert read == [BOOK] and read[0] is BOOK
+
+
+def test_an_answer_that_arrives_after_the_login_changed_is_dropped(make):
+    old, new = Player(1000.0, rate=1.0), Player(None)
+    service = make({1: {"BookOrbitAudio": old}})
+    _until(service, 1, lambda b: b["status"] == "playing")
+    follow, = service._follows.values()
+
+    def read(book, prev_state):
+        service._registry.credentials[1] = {"BOOKORBIT_USER": "2"}
+        service._registry.players[1] = {"BookOrbitAudio": new}
+        follow.use(service._registry.new_clients(1))
+        return Player.get_service_state(old, book, prev_state)
+
+    old.get_service_state = read
+    while not new.reads:
+        time.sleep(0.005)
+    assert service.follow(BOOK, 1, "b.epub")[1]["position"] is None
 
 
 def test_books_being_followed_keep_their_timelines(make, monkeypatch):

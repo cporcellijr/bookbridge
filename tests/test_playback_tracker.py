@@ -8,7 +8,7 @@ import dataclasses
 
 import pytest
 
-from src.services.playback_tracker import PAUSED, PLAYING, WAITING, PlaybackTracker
+from src.services.playback_tracker import PAUSED, PLAYING, WAITING, Estimate, PlaybackTracker
 from tests.playback_simulator import PROFILES, START, simulate
 
 SEEDS = range(1, 9)
@@ -119,8 +119,54 @@ def test_a_position_bookbridge_wrote_never_starts_the_estimate():
     tracker = PlaybackTracker()
     tracker.observe(1000.0, START, START + 0.5)
     tracker.observe(1012.0, START + 15, START + 15.5, ours=True)
-    assert tracker.estimate(START + 20).state == PAUSED
+    assert tracker.estimate(START + 20).state == WAITING
     assert tracker.estimate(START + 20).position == 1012.0
+
+
+def _played(seconds=115, every=5):
+    """A tracker that heard a player from 100 s on, up to START + ``seconds`` - 100."""
+    tracker = PlaybackTracker()
+    for t in range(0, seconds - 99, every):
+        tracker.observe(100.0 + t, START + t, START + t + 0.2)
+    assert tracker.estimate(START + seconds - 100 + 0.5).state == PLAYING
+    return tracker
+
+
+@pytest.mark.parametrize("after", [2, 60])
+def test_a_position_bookbridge_wrote_ends_playback_until_the_player_reports(after):
+    """Whether playback had expired (60 s) or not (2 s): the write says nothing about the player."""
+    tracker = _played()
+    at = START + 15 + after
+    tracker.observe(300.0, at, at + 0.5, ours=True)
+    assert tracker.estimate(at + 1.5) == Estimate(WAITING, 300.0, tracker.rate)
+    tracker.observe(305.0, at + 5, at + 5.2)
+    assert tracker.estimate(at + 5.5).state == PLAYING
+
+
+def test_a_position_bookbridge_wrote_during_a_pause_is_no_jump_by_the_listener():
+    tracker = _played()
+    tracker.observe(115.0, START + 17, START + 17.2)
+    assert tracker.estimate(START + 18).state == PAUSED
+    tracker.observe(900.0, START + 40, START + 40.5, ours=True)
+    assert tracker.estimate(START + 41) == Estimate(WAITING, 900.0, tracker.rate)
+
+
+def test_a_position_bookbridge_wrote_says_nothing_about_a_wrong_player_clock():
+    tracker, slow = PlaybackTracker(), 90.0
+    for t in range(0, 60, 5):
+        tracker.observe(100.0 + t, START + t - slow, START + t + 0.2)
+    tracker.observe(160.0, START + 60, START + 60.5, ours=True)
+    for t in range(65, 90, 5):
+        tracker.observe(100.0 + t, START + t - slow, START + t + 0.2)
+        estimate = tracker.estimate(START + t + 1)
+        assert estimate.state == PLAYING and abs(estimate.position - (101.0 + t)) < 5
+
+
+def test_a_rewind_after_playback_expired_does_not_look_like_playing():
+    tracker = _played()
+    assert tracker.estimate(START + 60).state == WAITING
+    tracker.observe(20.0, START + 60, START + 60.2)
+    assert tracker.estimate(START + 61).state != PLAYING
 
 
 def test_a_skip_forward_after_a_long_pause_does_not_look_like_playing():

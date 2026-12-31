@@ -337,8 +337,8 @@ local function followItems(plugin)
         },
         {
             text = _("Go to the narration"),
-            help_text = _("Turning pages yourself pauses the automatic page turns. This returns to the sentence being read and continues."),
-            enabled_func = function() return follow.active and follow.away end,
+            help_text = _("Opens the page the audiobook is at, also while it isn't playing. Turning pages yourself pauses the automatic page turns; this continues them."),
+            enabled_func = function() return follow.active and follow.position ~= nil and follow.state ~= "lost" end,
             callback = function() follow:returnToNarration() end,
             separator = true,
         },

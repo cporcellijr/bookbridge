@@ -80,22 +80,25 @@ class PlaybackTracker:
         """Take in what the service holds at ``now``. True when it is a new report.
 
         ``ours`` marks a position BookBridge itself wrote there: it moves the book
-        but says nothing about whether anybody is listening.
+        but says nothing about whether anybody is listening, so nothing is known
+        about the player until it reports again.
         """
         key = (position, sampled_at)
         seen_before, self._last_key = self._last_key, key
         previous_look, self._previous_look = self._previous_look, now
         if key == seen_before:
             return False
-        report = _Report(position, self._sample_time(sampled_at, now, previous_look))
+        # Our own write was stamped by our clock, not the player's.
+        at = now - self._clock_offset if ours else self._sample_time(sampled_at, now, previous_look)
+        report = _Report(position, at)
         last, self._last = self._last, report
+        if ours or self.state == PLAYING and report.at - last.at > self._patience():
+            self.state = WAITING
         if last is None:
             self._run.append(report)
         elif ours:
             self._restart_run(report)
-            if self.state != PLAYING:
-                self.state = PAUSED
-        elif self.state == PLAYING and report.at - last.at <= self._patience():
+        elif self.state == PLAYING:
             self._while_playing(last, report)
         else:
             self._while_still(last, report)

@@ -76,6 +76,10 @@ function BridgeFollow:init()
     self.state = "waiting"
     self.sentences = {}
     self.tick_action = function() self:_tick() end
+    self.resume_action = function()
+        self.resuming = false
+        if self.ui.document and not self.active then self:_begin() end
+    end
 end
 
 -- The connection: a child process that writes what BookBridge answers into a pipe
@@ -181,6 +185,7 @@ function BridgeFollow:_begin()
     end
     self.active, self.away, self.own_pages, self.mismatches, self.mismatch_at = true, false, 0, 0, nil
     self.state, self.position, self.sentences, self.greeted = "waiting", nil, {}, false
+    self.heard_playing, self.asked = false, false
     self:_noteWhere()
     if not self.view then
         self.ui.view:registerViewModule(self.name, self)
@@ -192,6 +197,8 @@ end
 --- Stops following and says why, unless there is nothing to say.
 function BridgeFollow:stop(reason)
     UIManager:unschedule(self.tick_action)
+    UIManager:unschedule(self.resume_action)
+    self.resuming = false
     if not self.active then return end
     self.active = false
     self:_disconnect()
@@ -222,8 +229,9 @@ function BridgeFollow:onBridgeSyncFollowAudiobook()
     return true
 end
 
+--- The reader asks for the narrated page, so this goes there whether or not anything plays.
 function BridgeFollow:returnToNarration()
-    self.away, self.own_pages = false, 0
+    self.away, self.own_pages, self.asked = false, 0, true
     self:_keepAwake(self.state == "playing")
     self:_step()
 end
@@ -266,6 +274,7 @@ function BridgeFollow:_take(message)
     end
     self.heard_at = clock()
     self.state, self.position, self.rate, self.at = message.status, message.position, message.rate, message.at
+    self.heard_playing = self.heard_playing or self.state == "playing"
     self.source = message.source or self.source
     self.sentences = message.sentences or {}
     self:_keepAwake(self.state == "playing" and not self.away)
@@ -294,8 +303,9 @@ function BridgeFollow:_sentenceAt(position)
     return nil
 end
 
--- Brings the screen up to date with the narration.
+-- Brings the screen up to date with the narration. True when the narrated page is on it.
 function BridgeFollow:_step()
+    local here = false
     local position = self.state ~= "lost" and self:_now()
     local sentence = position and self:_sentenceAt(position)
     if sentence and not self:_isInThisCopy(sentence) then
@@ -307,16 +317,28 @@ function BridgeFollow:_step()
     end
     if sentence then
         local target = self:_placeToShow(sentence, position)
-        if self:_isOnScreen(target) then
+        here = self:_isOnScreen(target)
+        if not here and (self.asked or self:_followsPages()) and self:_mayTurn() then
+            self:_turnTo(target)
+            here = true
+        end
+        if here then
+            self.asked, self.own_pages = false, 0
             if self.away then
-                self.away, self.own_pages = false, 0
+                self.away = false
                 self:_keepAwake(self.state == "playing")
             end
-        elseif self.plugin.follow_turn_pages and not self.away and self:_mayTurn() then
-            self:_turnTo(target)
         end
     end
     self:_mark(sentence)
+    return here
+end
+
+-- A position alone is only where the audiobook was left, and after a silence only where it
+-- was last heard. A pause after playing is confirmed, with any jump made during it.
+function BridgeFollow:_followsPages()
+    return self.plugin.follow_turn_pages and not self.away
+        and (self.state == "playing" or self.state == "paused" and self.heard_playing)
 end
 
 -- Compares lengths, not text: a copy with other text or markup is off at once.
@@ -462,16 +484,19 @@ function BridgeFollow:_pageChanged()
     if turned and not (following and self.state == "playing") then self:_release() end
     if not self.active then return end
     local was_away = self.away
-    self.away = was_away or turned and following
-    self:_step()
-    if turned and self.away and self.active then
+    if turned then
+        self.asked = false
+        self.away = was_away or following and self.heard_playing
+    end
+    local here = self:_step()
+    if turned and following and self.active and not here then
         self.own_pages = self.own_pages + (self.page ~= page and 1 or 0)
         if self.own_pages >= OWN_PAGES then
             self:stop()
             self:_release()
             self:_whisper(_("Stopped following: you are reading on your own"))
             return
-        elseif not was_away then
+        elseif self.away and not was_away then
             self:_whisper(_("Page turns paused while you look around"))
         end
     end
@@ -602,17 +627,17 @@ function BridgeFollow:onReaderReady()
 end
 
 function BridgeFollow:onSuspend()
-    self.asleep_since = self.active and not self.away and os.time() or nil
+    local following = self.active and not self.away or self.resuming
     self:stop()
+    self.asleep_since = following and os.time() or nil
 end
 
 function BridgeFollow:onResume()
     local since = self.asleep_since
     self.asleep_since = nil
     if since and os.time() - since <= LONGEST_NAP_SECONDS then
-        UIManager:scheduleIn(2, function()
-            if self.ui.document and not self.active then self:_begin() end
-        end)
+        self.resuming = true
+        UIManager:scheduleIn(2, self.resume_action)
     end
 end
 

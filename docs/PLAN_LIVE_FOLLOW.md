@@ -81,8 +81,17 @@ Decisions worth knowing:
 - **Private clients.** BookOrbit's client remembers the revision it last read and uses it to
   notice that somebody else moved the book before its next write. Reading every second through
   the shared client would refresh that memory and weaken the check, so Follow Mode has its own.
+- **Only confirmed playback turns pages.** A position alone is where the audiobook was left, so in
+  `waiting` the reader stays where they are. A pause counts once playback has been heard, so a jump made
+  while paused is followed. **Go to the narration** is the reader's own request and works in any state.
 - **Own writes.** When a sync moves the player, that position is recognised through the write
-  tracker and not taken for playback.
+  tracker. It moves the book, but it is no news of the player: the state is `waiting` until that reports again.
+- **Silence ends playback for the next report too.** A report that comes after the patience has run out
+  is judged like the first one, not like the next step of the old run.
+- **Zero is a position** when the service says since when. BookOrbit and ABS answer an unstarted book
+  with 0 and no time.
+- **A source is forgotten** when it is switched off, when the book is linked to another item of it, or when
+  the user's BookOrbit or ABS login changes. Its playback would otherwise vouch for a position from somewhere else.
 - **The version starts at the clock,** so a reader that kept a version from before a restart gets
   a fresh answer. Nothing about playback survives a restart.
 - **The timeline cache key** holds the map's version and the EPUB's path, time and size. A
@@ -153,7 +162,8 @@ sentence across a page break, chapter changes, looking around and returning, fiv
 dialog, font change with KOReader's reload, scroll and two-page mode, suspend and resume,
 server gone for 60 s, server restart, map removed while following, close, and a font change with
 following on and off. In all of them the only
-progress and statistics sent were for pages turned by hand.
+progress and statistics sent were for pages turned by hand. That was plugin 0.9.34; what 0.9.35
+changed (no page turn before playback, a second suspend during the resume) is covered by the Lua tests only.
 
 Live, 2026-12-30, one 200 s run each on the owner's own account and test book. A script sent the
 reports at each web player's rhythm to the real servers, and the real route was followed. After the test
@@ -192,7 +202,8 @@ no stored data.
 3. Wi-Fi off and on while following; sleep cover closed and opened.
 4. One hour of following: battery use, no sleep in between.
 5. Close the book while following, open it again: it opens where it was before following.
-6. Listening position in BookOrbit / Audiobookshelf unchanged by any of this.
+6. Start following while nothing plays: the page stays, and turns once the audiobook plays.
+7. Listening position in BookOrbit / Audiobookshelf unchanged by any of this.
 
 ## Phase 6, later
 
