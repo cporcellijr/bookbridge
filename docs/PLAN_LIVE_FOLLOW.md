@@ -155,6 +155,21 @@ server gone for 60 s, server restart, map removed while following, close, and a 
 following on and off. In all of them the only
 progress and statistics sent were for pages turned by hand.
 
+Live, 2026-12-30, one 200 s run each on the owner's own account and test book. A script sent the
+reports at each web player's rhythm to the real servers, and the real route was followed. After the test
+the listening positions were put back.
+
+| | BookOrbit 3.14.0 | Audiobookshelf 3.0.1 |
+|---|---|---|
+| Right after play | 6.5 s | 21.5 s |
+| 1x to 1.5x | 9.5 s | 17 s |
+| Seek back 60 s | 5 s | 9 s |
+| Pause | 1.1 s and 11.5 s | stops after 9–11 s, up to 15 s of audio behind (not reported) |
+| Error once right | at most 0.45 s, 0.01 s after a minute | at most 0.35 s |
+
+Not measured live: BookOrbit's phone app, Audiobookshelf's phone apps, Absorb, a real player
+instead of a script, and a physical reader.
+
 ## Known limits
 
 - Accuracy is the alignment's. A CTC map follows well; a sparse lexical map marks only parts.
