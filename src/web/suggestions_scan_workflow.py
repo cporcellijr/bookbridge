@@ -14,7 +14,7 @@ def _web_server():
 def _finished_book_keys(clients: object, previous: dict) -> dict[str, list[str]]:
     """Keys of the books the acting reader finished, per library.
 
-    A library that cannot answer keeps the list from the ``previous`` scan.
+    A library that cannot answer keeps its ``previous`` list, or is left out without one.
     """
     web = _web_server()
     from src.services.ebook_discovery import ebook_key
@@ -35,7 +35,8 @@ def _finished_book_keys(clients: object, previous: dict) -> dict[str, list[str]]
             )
         if book_ids is None:
             web.logger.warning("Discover keeps its last list of finished books for %s", source)
-            finished[source] = previous.get(source, [])
+            if source in previous:
+                finished[source] = previous[source]
         else:
             finished[source] = [ebook_key(source, book_id) for book_id in book_ids]
     return finished

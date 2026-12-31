@@ -231,6 +231,28 @@ def _current_inputs(web, user_id):
     return persisted, list(mapped_books), list(queue), list(ignored_pair_keys or [])
 
 
+def _ensure_finished_keys(web, persisted: dict) -> None:
+    """Read the finished books now when the last scan predates them, so Hide finished works at once."""
+    from src.web.suggestions_scan_workflow import _finished_book_keys
+
+    snapshot = persisted.get("ebook_discovery") or {}
+    if "finished_keys" in snapshot or not snapshot.get("generation"):
+        return
+    try:
+        finished = _finished_book_keys(web._scan_user_clients(), {})
+    except Exception as exc:
+        web.logger.warning("Could not read finished books for Discover (%s)", type(exc).__name__, exc_info=True)
+        return
+    if not finished:
+        return
+    snapshot["finished_keys"] = finished
+    with web.SUGGESTIONS_CACHE_LOCK:
+        # A scan may have finished meanwhile; its own list is newer.
+        current = web._load_persisted_suggestions_cache().get("ebook_discovery") or {}
+        if "finished_keys" not in current:
+            web._save_persisted_suggestions_cache({"ebook_discovery": {**current, "finished_keys": finished}})
+
+
 def _project(web, persisted, mapped_books, queue, ignored_pair_keys, *, tab, filters, sort):
     from src.services.suggestions_view import project_suggestions
 
@@ -269,6 +291,8 @@ def suggestions_redesign_discovery() -> Any:
     try:
         tab, filters, sort = _filters_from_query()
         persisted, mapped, queue, ignored_pair_keys = _current_inputs(web, user_id)
+        if filters.get("finished") == "hide":
+            _ensure_finished_keys(web, persisted)
         projection = _project(
             web, persisted, mapped, queue, ignored_pair_keys,
             tab=tab, filters=filters, sort=sort,
