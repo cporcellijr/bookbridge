@@ -2470,6 +2470,34 @@ class TestKosyncEndpoints(unittest.TestCase):
         self.assertEqual((foreign.status_code, anonymous.status_code), (404, 401))
         service.follow.assert_not_called()
 
+    def test_device_follow_sentences_answers_for_the_device_user_and_refuses_everybody_else(self):
+        from src.api import kosync_server
+        from src import web_server
+        svc = web_server.database_service
+        self._save_claimed_book("abs-sentences", ebook_filename="readalong.epub")
+        other = svc.create_user(f"sentences_other_user_{time.time_ns()}", "pw", role="user")
+        svc.save_book(Book(abs_id="theirs-sentences", abs_title="Theirs", ebook_filename="t.epub",
+                           status="active", user_id=other.id))
+        service, manager = MagicMock(), MagicMock()
+        service.sentences.return_value = (200, {"sentences": [], "chapters": []})
+        manager._get_alignment_epub_filename.return_value = "original.epub"
+        path = '/koreader/device-sync/books/%s/follow/sentences'
+
+        with patch.object(kosync_server, '_get_live_follow_service', return_value=service), \
+                patch.object(kosync_server, '_manager', manager):
+            foreign = self.client.get(path % 'theirs-sentences' + '?fragment=3', headers=self.auth_headers)
+            anonymous = self.client.get(path % 'abs-sentences' + '?fragment=3')
+            invalid = [self.client.get(path % 'abs-sentences' + query, headers=self.auth_headers).status_code
+                       for query in ('', '?fragment=0', '?fragment=junk')]
+            service.sentences.assert_not_called()
+            response = self.client.get(path % 'abs-sentences' + '?fragment=3', headers=self.auth_headers)
+
+        self.assertEqual((foreign.status_code, anonymous.status_code, invalid), (404, 401, [400, 400, 400]))
+        self.assertEqual((response.status_code, response.get_json()), (200, {"sentences": [], "chapters": []}))
+        self.assertEqual(response.headers["Cache-Control"], "private, no-store")
+        (book, *rest), _ = service.sentences.call_args
+        self.assertEqual((book.abs_id, rest), ("abs-sentences", [svc._default_user_id(), "original.epub", 3]))
+
     def test_device_sync_now_syncs_the_book_for_the_device_user(self):
         from src.api import kosync_server
         from src import web_server

@@ -54,7 +54,12 @@ Compared on a book that has both a lexical and a CTC map. Between two anchors:
 | 10–20 s | 80% | 96% |
 | over 20 s | 69% | |
 
-Sentences next to a gap over 20 s are therefore left out: nothing is marked there and the page
+Changed 2026-12-31 (#735): a gap of 20 to 300 s is trusted too where its text runs at 0.7 to 1.4 times the
+book's usual pace. Interpolated between CTC anchors of this install's books that far apart, 98% of positions are
+within 5 s at 60 s and 97% within 10 s at 300 s. At any other pace text is not narrated or audio is not in the
+book; that holds for most wide gaps here (17 of 60 between 60 and 120 s pass).
+
+Other sentences next to a gap over 20 s are left out: nothing is marked there and the page
 stays put. All 44 aligned books of this install give a timeline in 0.3–4.3 s that covers about
 94–98% of the audio (one lexical book only 33%, one 87%).
 
@@ -213,6 +218,13 @@ narrated page; **Go to the narration** answers when no text matches; one choice 
 "early". KOReader cuts a notification off at the edge of the screen, at about 60 characters, so the texts are shorter than that. Codex's review of it: a request that can't be answered is dropped
 instead of turning a page later, the text for silence no longer claims that nothing plays, and having the mark and the page
 turns both off is pointed out.
+
+PRs #735 and #736, 2026-12-31, plugin 0.9.41, from an afternoon with a Kindle and Absorb: a phone's times on an
+Audiobookshelf server that is not on UTC, our own ebook write no longer taken for a pause, the last speed kept, cut-off
+speech, **Audiobook time here**, and keeping the device awake by counting as a touch. `pause_auto_suspend` made KOReader's
+autosuspend plugin on a Kindle reschedule its check without a delay after 15 minutes without a touch (read in its source,
+v2026.07.1). Changed on top: a lower speed read as a pause at every other report for good; Absorb's 5-second marks hold on
+iOS only (Android looks once a second); wide gaps only at the book's pace; times shown plain and divided by the speed.
 
 ## Known limits
 

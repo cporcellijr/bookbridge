@@ -1067,10 +1067,11 @@ test("somebody else's auto-suspend pause is left alone", function()
     assert(PluginShare.pause_auto_suspend == true, "cleared another owner's pause")
 end)
 
-test("Audiobook time here names the chapter and the time as the player shows them", function()
+test("Audiobook time here names the chapter and the time, plain and divided by the speed", function()
     local w = following(2)
     w.follow.rate = 1.25
     local asked = {}
+    local function answered(text) return shown[#shown].text:find(text, 1, true) ~= nil end
     function w.document:compareXPointers(a, b)
         local page_a, offset_a = parse(a)
         local page_b, offset_b = parse(b)
@@ -1086,15 +1087,32 @@ test("Audiobook time here names the chapter and the time as the player shows the
         }
     end
     w.follow:showAudiobookTime(xp(7, 250))
-    -- 3990 s is 390 s into the second chapter; at 1.25x the player calls that 5:12, and the book 53:12.
-    assert(said("Two") and said("0:05:12 into the chapter"), "chapter time missing: " .. shown[#shown].text)
-    assert(said("0:53:12 from the start of the book") and said("1.25x"), "book time missing")
+    -- 3990 s is 390 s into the second chapter. BookOrbit shows that as 6:30 at any speed; a player that
+    -- divides by 1.25 shows 5:12, and 53:12 for the book.
+    assert(answered("Two") and answered("0:06:30 (0:05:12 at 1.25×) into the chapter"), "chapter time: " .. shown[#shown].text)
+    assert(answered("1:06:30 (0:53:12 at 1.25×) from the start of the book"), "book time missing")
+    w.follow.rate = 1
+    w.follow:showAudiobookTime(xp(7, 250))
+    assert(answered("0:06:30 into the chapter") and answered("1:06:30 from the start") and not answered("×"), "speed at 1x")
     w.follow:showAudiobookTime(xp(7, 350))
     assert(#asked == 1, "the chapter's sentences were fetched again")
     function w.plugin.api:followSentences() return false, 503, nil end
-    w.follow.fragments = nil
+    w.follow.fragments = {}
     w.follow:showAudiobookTime(xp(7, 250))
-    assert(said("no audiobook time"), "no word about a failure")
+    assert(answered("did not answer"), "no word about a failure")
+    w.follow:showAudiobookTime(nil)
+    assert(answered("no audiobook time"), "no word about a typed word")
+    function w.plugin.api:followSentences() return true, 200, { sentences = {}, chapters = {} } end
+    w.follow:showAudiobookTime(xp(7, 250))
+    assert(answered("no audiobook time"), "no word about a place without a time")
+    function w.plugin.api:followSentences()
+        return true, 200, { sentences = { sentence(60, 70, xp(7, 100), xp(7, 300)) }, chapters = {} }
+    end
+    -- The book may be matched again between two follows.
+    w.follow:stop()
+    w.follow:start()
+    w.follow:showAudiobookTime(xp(7, 250))
+    assert(answered("0:01:00 from the start"), "answered from before the last start")
     local messages = #shown
     w.follow:stop()
     w.follow:showAudiobookTime(xp(7, 250))

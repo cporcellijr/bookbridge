@@ -200,6 +200,8 @@ function BridgeFollow:_begin()
     self.state, self.position, self.sentences, self.greeted = "waiting", nil, {}, false
     self.heard_playing, self.asked, self.unmatched = false, false, false
     self.standstill, self.still_since = nil, nil
+    -- The match may have been made anew since the last time.
+    self.fragments = {}
     self:_noteWhere()
     if not self.view then
         self.ui.view:registerViewModule(self.name, self)
@@ -306,10 +308,10 @@ local function clockTime(seconds)
     return string.format("%d:%02d:%02d", math.floor(seconds / 3600), math.floor(seconds % 3600 / 60), seconds % 60)
 end
 
---- The narrated sentence at a place in the book, or the last one before it in its chapter.
+--- The narrated sentence at a place in the book, or the last one before it in its chapter, and the
+-- audiobook's chapters. Without chapters BookBridge gave no answer.
 function BridgeFollow:_sentenceIn(xpointer)
     local fragment = tonumber(xpointer:match("^/body/DocFragment%[(%d+)%]")) or 1
-    self.fragments = self.fragments or {}
     local known = self.fragments[fragment]
     if not known then
         local ok, _code, answer = self.plugin.api:followSentences(self.abs_id, fragment)
@@ -330,28 +332,41 @@ end
 
 --- Tells the reader when the sentence at a place is narrated, the way a player shows it.
 function BridgeFollow:showAudiobookTime(xpointer)
-    if not (self.active and type(xpointer) == "string") then return end
-    local sentence, chapters = self:_sentenceIn(xpointer)
+    if not self.active then return end
+    local sentence, chapters
+    -- A word typed into the dictionary has no place in the book.
+    if type(xpointer) == "string" then
+        sentence, chapters = self:_sentenceIn(xpointer)
+        if not chapters then
+            self:_say(_("BookBridge did not answer. Try again in a moment."))
+            return
+        end
+    end
     if not sentence then
         self:_say(_("BookBridge has no audiobook time for this place."))
         return
     end
-    -- Players show times divided by the speed they play at.
+    -- Some players show the plain time, as BookOrbit does, and some divide it by the speed.
     local rate = self.rate and self.rate >= 0.4 and self.rate <= 4 and self.rate or 1
+    local fast = math.abs(rate - 1) > 0.01
+    local function shown(seconds)
+        if not fast then return clockTime(seconds) end
+        return T(_("%1 (%2 at %3×)"), clockTime(seconds), clockTime(seconds / rate), string.format("%.3g", rate))
+    end
     local at, lines = sentence[1], {}
     for index, chapter in ipairs(chapters) do
         -- A sentence timed in a chapter's last moments opens the next one.
         if at < chapter[2] - 3 or index == #chapters then
             if at >= chapter[1] - 3 then
                 lines[#lines + 1] = T(_("%1\n%2 into the chapter"),
-                    chapter[3] ~= "" and chapter[3] or _("Chapter"), clockTime((at - chapter[1]) / rate))
+                    chapter[3] ~= "" and chapter[3] or _("Chapter"), shown(at - chapter[1]))
             end
             break
         end
     end
-    lines[#lines + 1] = T(_("%1 from the start of the book"), clockTime(at / rate))
-    if math.abs(rate - 1) > 0.01 then
-        lines[#lines + 1] = T(_("(as the player shows it at %1x)"), (string.format("%.2f", rate):gsub("0+$", ""):gsub("%.$", "")))
+    lines[#lines + 1] = T(_("%1 from the start of the book"), shown(at))
+    if fast then
+        lines[#lines + 1] = _("The time in brackets is for players that divide it by the speed.")
     end
     UIManager:show(InfoMessage:new{ text = table.concat(lines, "\n\n") })
 end

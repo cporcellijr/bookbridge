@@ -37,6 +37,7 @@ Play the audiobook in BookOrbit or Audiobookshelf, open the matching EPUB in KOR
 - **Turn a page yourself** to look around: the pages stop turning until you are back at the narration, or choose **Go to the narration**. After five pages of your own, following ends.
 - **Your reading position is safe.** Pages turned by following are not sent as progress and don't count in your statistics. If you close the book while following, it opens next time where you were before. To carry on reading from the narrated page, pause the audiobook or stop following, and turn a page: from there it is your own reading again.
 - **When nothing moves,** the first line of the menu says why: waiting for the player to report, paused, no connection, a part of the audiobook without matching text, or both the mark and the page turns switched off. A short message says so too, about 10 seconds after it stopped (up to a minute when the connection is lost); the one about missing text comes once each time you start following.
+- **Audiobook time here** is in the dictionary window and the selection menu while following. It shows when that sentence is narrated, by chapter (Audiobookshelf only) and from the start of the book, so you can move the player there yourself. At another speed than 1× a second time in brackets is for players that divide the time by the speed; BookOrbit doesn't. Nothing is moved from the device.
 - **Sentence mark** (Off, Underline or Shading), **Turn pages automatically** and **Timing** are in the same menu. A colour screen may flash at every sentence when it is shaded.
 
 BookBridge must have matched the book's text to the audiobook, and the EPUB on the device must be the copy it was matched to. Parts where the match is too loose are not marked, and the page waits there; **Go to the narration** then opens the next sentence that does match, if the audiobook plays on. If a book can't be followed, the device says why.
@@ -49,9 +50,10 @@ Players don't tell anyone that you pressed play or changed the speed, so BookBri
 | Apogee with BookOrbit | 7 seconds | Usually at once, at most about 12 seconds |
 | Audiobookshelf in the browser | 10–20 seconds | Within about 15 seconds |
 | Audiobookshelf's phone apps | 15 seconds | Usually at once, at most 25 seconds |
+| Absorb with Audiobookshelf | 20 seconds on Wi-Fi, 60 on mobile data | Usually at once, at most about 40 seconds on Wi-Fi |
 | BookOrbit's phone app | 35 seconds to 2 minutes | Up to a few minutes |
 
-The device stays awake and on Wi-Fi while it follows, which uses more battery than reading. Needs Bridge Sync 0.9.39.
+The device stays awake and on Wi-Fi while it follows, which uses more battery than reading. Needs Bridge Sync 0.9.41.
 
 ## Switching between devices and apps
 
