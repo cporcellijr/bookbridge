@@ -28,7 +28,7 @@ In KOReader, **Tools → Bridge Sync** holds:
 - **Sync status** says whether everything is synced, what is waiting to send and when each part last ran.
 - **Settings**, grouped into Connection, Library, Reading stats & status, Highlights, Advanced and About & updates. Long-press an item to see what it does.
 
-**Settings → Library → Get books from BookBridge** turns off every book download, including from Sync now, for readers who get their books through another plugin or USB; sessions, stats and highlights keep syncing. **About & updates → Tell me about updates on wake** checks once a day and offers each new plugin version once.
+**Settings → Library → Get books from BookBridge** turns off every book download, including from Sync now, for readers who get their books through another plugin or USB; sessions, stats and highlights keep syncing. **About & updates → Tell me about updates on wake** checks when the device wakes or Wi-Fi connects, at most once an hour, and offers each new plugin version once.
 
 ## Follow an audiobook
 

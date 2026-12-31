@@ -2480,7 +2480,7 @@ do
     Pages.show = show
 end
 
--- "Tell me about updates on wake": a once-a-day check offers each newer plugin version once.
+-- "Tell me about updates on wake": a check at most once an hour offers each newer plugin version once.
 do
     require("bridge_version").isNewer = dofile(plugin_dir .. "/bridge_version.lua").isNewer
     local ConfirmBox = require("ui/widget/confirmbox")
@@ -2508,20 +2508,23 @@ do
         return action()
     end
 
-    local function next_day() store.plugin_update_checked_at = os.time() - 25 * 60 * 60 end
+    local function checked_ago(minutes) store.plugin_update_checked_at = os.time() - minutes * 60 end
+    local function next_day() checked_ago(25 * 60) end
 
     assert(updater:_hasWakeWork() == true, "with update notices on and no check yet, a wake has work")
     updater:_runScheduledWork(true)
     assert(submitted[1] == "plugin_update" and #offered == 1 and offered[1]:find("9.9.9", 1, true),
-        "the daily check must offer the newer version")
+        "the wake check must offer the newer version")
     submitted = {}
-    assert(updater:_hasWakeWork() == false, "checked today: a wake has no update work")
+    checked_ago(55)
+    assert(updater:_hasWakeWork() == false, "checked within the hour: a wake has no update work")
     updater:_runScheduledWork(true)
-    assert(#submitted == 0, "the check runs at most once a day")
+    assert(#submitted == 0, "the check runs at most once an hour")
 
-    next_day()
+    checked_ago(65)
+    assert(updater:_hasWakeWork() == true, "an hour after the last check, a wake asks again")
     updater:_runScheduledWork(true)
-    assert(#offered == 1, "the same version must be offered only once")
+    assert(#submitted == 1 and #offered == 1, "the same version must be offered only once")
     remote = "9.9.10"
     next_day()
     updater:_runScheduledWork(true)
@@ -2543,6 +2546,12 @@ do
     assert(updater:_hasWakeWork() == false, "with update notices off and nothing else due, a wake has no work")
     updater:_runScheduledWork(true)
     assert(#submitted == 0, "update notices off: a wake asks for no update")
+    checked_ago(65)
+    updater:_maybeCheckForPluginUpdate()
+    assert(#submitted == 0, "update notices off: the quiet check stays daily")
+    next_day()
+    updater:_maybeCheckForPluginUpdate()
+    assert(#submitted == 1 and #offered == 2, "update notices off: the daily check asks, without offering")
 end
 
 -- "Get books from BookBridge" on upgrade and on a new install.

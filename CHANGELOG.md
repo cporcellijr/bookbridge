@@ -16,6 +16,8 @@ All notable changes to BookBridge will be documented in this file.
 
 - **BookBridge checks for BookOrbit changes sooner.** With Instant Sync on, BookBridge usually checks within 2 to 4 seconds when KOReader or Kobo sends BookOrbit a position or the rounded audiobook percentage changes. The regular 10-second check still covers web reading and most listening. **Wait for Position to Settle** still applies. The Instant sync setting now names every app it covers.
 
+- **Bridge Sync offers plugin updates sooner.** With **About & updates → Tell me about updates on wake** on, it now asks BookBridge up to once an hour when the device wakes or Wi-Fi connects, instead of once a day. Each version is still offered once. Update the Bridge Sync plugin on each device (0.9.40) to get this.
+
 ### Fixed
 
 - **CTC rejects incomplete audiobook decodes.** BookBridge checks the decoded duration of each track and reports decoder errors before saving a CTC map. If an xHE-AAC track fails, use a decoder that supports xHE-AAC to make an AAC-LC copy, then re-align the affected book. (#729)

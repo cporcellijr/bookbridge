@@ -261,7 +261,7 @@ local function aboutItems(plugin)
             callback = function() end,
         },
         toggle(plugin, "notify_update_on_wake", _("Tell me about updates on wake"),
-            _("Once a day, when the device wakes or Wi-Fi connects, asks BookBridge for a newer Bridge Sync and offers to install it. Each new version is offered once; Check for update still works any time.")),
+            _("When the device wakes or Wi-Fi connects, at most once an hour, asks BookBridge for a newer Bridge Sync and offers to install it. Each new version is offered once; Check for update still works any time.")),
         {
             text_func = function()
                 local latest = plugin:_getStateScalar("plugin_update_latest_version")
@@ -270,7 +270,7 @@ local function aboutItems(plugin)
                 end
                 return _("Check for update")
             end,
-            help_text = _("Asks BookBridge for a newer Bridge Sync and offers to install it. It also checks once a day on its own, quietly."),
+            help_text = _("Asks BookBridge for a newer Bridge Sync and offers to install it. It also checks quietly on its own once a day, or hourly at most with Tell me about updates on wake."),
             callback = function()
                 plugin:_submitSyncJob(
                     "plugin_update", _("Plugin update check"), "manual",

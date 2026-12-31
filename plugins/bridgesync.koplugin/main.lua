@@ -4145,12 +4145,12 @@ end
 
 function BridgeSync:_pluginUpdateCheckDue()
     local last_check = tonumber(self:_getStateScalar("plugin_update_checked_at")) or 0
-    return os.time() - last_check >= 24 * 60 * 60
+    local hours = self.notify_update_on_wake and 1 or 24
+    return os.time() - last_check >= hours * 60 * 60
 end
 
--- The once-a-day check. Requests stay on the UI loop (a fork per request ran the
--- Kindle out of memory, 97af099a), so update notices ride this check instead of
--- asking on every wake.
+-- At most hourly with update notices on, daily without. Requests stay on the UI loop
+-- (a fork per request ran the Kindle out of memory, 97af099a), so not on every wake.
 function BridgeSync:_maybeCheckForPluginUpdate()
     if self.server_url == "" or self.username == "" or self.key == "" then return end
     if not self:_pluginUpdateCheckDue() then return end

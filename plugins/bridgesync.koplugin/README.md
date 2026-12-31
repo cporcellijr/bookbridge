@@ -87,8 +87,8 @@ Reading positions are not part of Bridge Sync: KOReader's own **Progress Sync** 
 | Highlights | Sync highlights & notes | On | Swaps highlights and notes with your other devices and BookOrbit's web reader; a book's highlights are sent when you close it |
 | Highlights | Sync highlights now / Sweep all highlights | — | Sync now, or go through every book on the device in the background |
 | Advanced | Wake sync delay | 30 s | Wait after a wake before syncing, so Wi-Fi can connect (minimum 5 s) |
-| About & updates | Version / Check for update | — | Compares versions and offers to install a newer plugin; a background check runs daily |
-| About & updates | Tell me about updates on wake | Off | Once a day, when the device wakes or Wi-Fi connects, checks for a newer plugin and offers to install it; each version is offered once |
+| About & updates | Version / Check for update | — | Compares versions and offers to install a newer plugin; a background check runs daily (hourly at most with update notices on) |
+| About & updates | Tell me about updates on wake | Off | When the device wakes or Wi-Fi connects, at most once an hour, checks for a newer plugin and offers to install it; each version is offered once |
 
 Sessions are stored locally and sent when Wi-Fi is available. Sessions shorter than 30 seconds or with no page progress are discarded.
 
