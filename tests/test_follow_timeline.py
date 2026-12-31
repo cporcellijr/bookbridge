@@ -170,3 +170,10 @@ def test_a_closing_quote_set_apart_by_a_space_stays_with_its_sentence():
     text = "He left. ’Twas late."
     clips = _clips(text, "He left.", "’Twas late.")
     assert finer_clips(clips, text, float) == clips
+
+
+def test_one_chapter_of_the_timeline_is_told_apart_by_its_number():
+    timeline = FollowTimeline([FollowSentence(float(n), n + 0.5, f"/body/DocFragment[{n}]/body/p/text().0", "", 1)
+                               for n in (1, 2, 12, 2)])
+    assert [s.start for s in timeline.in_fragment(2)] == [2.0, 2.0]
+    assert [s.start for s in timeline.in_fragment(1)] == [1.0]

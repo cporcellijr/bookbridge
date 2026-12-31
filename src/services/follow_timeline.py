@@ -197,6 +197,11 @@ class FollowTimeline:
         first = max(bisect_right(self._starts, begin) - 1, 0)
         return [s for s in self._sentences[first:bisect_left(self._starts, end)] if s.end > begin]
 
+    def in_fragment(self, index: int) -> List[FollowSentence]:
+        """The sentences of one of KOReader's DocFragments (a spine item, counted from 1)."""
+        prefix = f"/body/DocFragment[{index}]/"
+        return [s for s in self._sentences if s.pos0.startswith(prefix)]
+
 
 def build_timeline(parser: "EbookParser", epub: Union[str, Path], alignment_service: "AlignmentService",
                    abs_id: str) -> Optional[FollowTimeline]:

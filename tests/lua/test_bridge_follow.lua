@@ -15,7 +15,10 @@ local PluginShare = {}
 stub("pluginshare", PluginShare)
 stub("ui/event", { new = function(_, name, arg1) return { name = name, arg = arg1 } end })
 stub("ffi/util", {
-    template = function(text, first) return (text:gsub("%%1", tostring(first))) end,
+    template = function(text, ...)
+        local values = { ... }
+        return (text:gsub("%%(%d)", function(n) return tostring(values[tonumber(n)]) end))
+    end,
     runInSubProcess = function()
         children[#children + 1] = { terminated = false }
         return #children, #children
@@ -745,6 +748,40 @@ test("somebody else's auto-suspend pause is left alone", function()
     send(w, playing({ onPage(1) }))
     w.follow:stop()
     assert(PluginShare.pause_auto_suspend == true, "cleared another owner's pause")
+end)
+
+test("Audiobook time here names the chapter and the time as the player shows them", function()
+    local w = following(2)
+    w.follow.rate = 1.25
+    local asked = {}
+    function w.document:compareXPointers(a, b)
+        local page_a, offset_a = parse(a)
+        local page_b, offset_b = parse(b)
+        local first, second = page_a * 100000 + offset_a, page_b * 100000 + offset_b
+        return second > first and 1 or second < first and -1 or 0
+    end
+    function w.plugin.api:followSentences(abs_id, fragment)
+        asked[#asked + 1] = fragment
+        return true, 200, {
+            sentences = { sentence(4000, 4010, xp(7, 300), xp(7, 400)), sentence(3990, 4000, xp(7, 100), xp(7, 300)),
+                sentence(3980, 3990, xp(6, 0), xp(7, 100)) },
+            chapters = { { 0, 3600, "One" }, { 3600, 9000, "Two" } },
+        }
+    end
+    w.follow:showAudiobookTime(xp(7, 250))
+    -- 3990 s is 390 s into the second chapter; at 1.25x the player calls that 5:12, and the book 53:12.
+    assert(said("Two") and said("0:05:12 into the chapter"), "chapter time missing: " .. shown[#shown].text)
+    assert(said("0:53:12 from the start of the book") and said("1.25x"), "book time missing")
+    w.follow:showAudiobookTime(xp(7, 350))
+    assert(#asked == 1, "the chapter's sentences were fetched again")
+    function w.plugin.api:followSentences() return false, 503, nil end
+    w.follow.fragments = nil
+    w.follow:showAudiobookTime(xp(7, 250))
+    assert(said("no audiobook time"), "no word about a failure")
+    local messages = #shown
+    w.follow:stop()
+    w.follow:showAudiobookTime(xp(7, 250))
+    assert(#shown == messages, "answered while not following")
 end)
 
 for _, case in ipairs(tests) do

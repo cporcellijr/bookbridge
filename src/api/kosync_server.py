@@ -3342,6 +3342,30 @@ def device_sync_follow(abs_id: str) -> ResponseReturnValue:
     return jsonify(body), status, _NO_STORE
 
 
+@kosync_sync_bp.route('/device-sync/books/<path:abs_id>/follow/sentences', methods=['GET'])
+@kosync_sync_bp.route('/koreader/device-sync/books/<path:abs_id>/follow/sentences', methods=['GET'])
+@kosync_auth_required
+def device_sync_follow_sentences(abs_id: str) -> ResponseReturnValue:
+    """When each sentence of one KOReader DocFragment (``fragment``, from 1) is narrated.
+
+    For the plugin's "Audiobook time here": the reader looks up the sentence its user
+    pointed at and shows the moment, by the audiobook's ``chapters``, to move the player to.
+    Read-only. 409 with a ``reason`` when the book cannot be followed.
+    """
+    book = _device_claimed_book(abs_id)
+    if book is None:
+        return jsonify({"error": "Book not available"}), 404, _NO_STORE
+    fragment = request.args.get("fragment", type=int)
+    if fragment is None or fragment < 1:
+        return jsonify({"error": "fragment must be a number from 1"}), 400, _NO_STORE
+    service = _get_live_follow_service()
+    if service is None:
+        return jsonify({"error": "Follow Mode unavailable"}), 503, _NO_STORE
+    epub = (_manager and _manager._get_alignment_epub_filename(book)) or getattr(book, "ebook_filename", None)
+    status, body = service.sentences(book, getattr(g, "kosync_user_id", None), epub, fragment)
+    return jsonify(body), status, _NO_STORE
+
+
 @kosync_sync_bp.route('/device-sync/books/<path:abs_id>/sync-now', methods=['POST'])
 @kosync_sync_bp.route('/koreader/device-sync/books/<path:abs_id>/sync-now', methods=['POST'])
 @kosync_auth_required

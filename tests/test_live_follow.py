@@ -87,7 +87,7 @@ class Registry:
         self.built = []
 
     def get_clients(self, user_id):
-        return SimpleNamespace(credentials=self.credentials[user_id])
+        return SimpleNamespace(credentials=self.credentials[user_id], sync_clients=self.players[user_id])
 
     def new_clients(self, user_id):
         self.built.append(user_id)
@@ -492,6 +492,39 @@ def test_following_reads_through_clients_of_its_own():
     assert own.credentials == shared.credentials
     assert own.sync_clients["BookOrbitAudio"].client is not shared.sync_clients["BookOrbitAudio"].client
     assert own.sync_clients["ABS"].abs_client is not shared.sync_clients["ABS"].abs_client
+
+
+def test_a_chapter_of_the_book_is_answered_with_its_sentences_and_the_audio_chapters(make):
+    """For "Audiobook time here": the reader finds the sentence, and says where it is by chapter."""
+    timeline = FollowTimeline([
+        FollowSentence(10.0, 12.0, "/body/DocFragment[2]/body/p/text().0", "/body/DocFragment[2]/body/p/text().9", 9),
+        FollowSentence(12.0, 15.0, "/body/DocFragment[2]/body/p[2]/text().0", "/body/DocFragment[2]/body/p[2]/text().7", 7),
+        FollowSentence(700.0, 702.0, "/body/DocFragment[20]/body/p/text().0", "/body/DocFragment[20]/body/p/text().5", 5),
+    ])
+    player = Player(1000.0)
+    asked = []
+    details = {"media": {"chapters": [{"start": 0, "end": 600.5, "title": "One"}, {"start": 600.5, "end": 900, "title": None}]}}
+    player.abs_client = SimpleNamespace(get_item_details=lambda item_id: asked.append(item_id) or details)
+    service = make({1: {"ABS": player}}, timeline=timeline)
+
+    status, body = service.sentences(BOOK, 1, "b.epub", 2)
+
+    assert status == 200
+    assert body["sentences"] == [
+        [10.0, 12.0, "/body/DocFragment[2]/body/p/text().0", "/body/DocFragment[2]/body/p/text().9"],
+        [12.0, 15.0, "/body/DocFragment[2]/body/p[2]/text().0", "/body/DocFragment[2]/body/p[2]/text().7"],
+    ]
+    assert body["chapters"] == [[0.0, 600.5, "One"], [600.5, 900.0, ""]]
+    assert service.sentences(BOOK, 1, "b.epub", 20)[1]["sentences"][0][0] == 700.0
+    assert service.sentences(BOOK, 1, "b.epub", 3)[1]["sentences"] == []
+    assert asked == [BOOK.abs_id]
+    assert service._follows == {} and player.reads == 0
+
+
+def test_sentences_of_a_book_that_cannot_be_followed_are_refused_and_a_player_without_chapters_gives_none(make):
+    assert make({1: {"BookOrbitAudio": Player(5.0)}}, Database("linear")).sentences(BOOK, 1, "b.epub", 1) == (
+        409, {"status": "unsupported", "reason": "coarse_alignment"})
+    assert make({1: {"BookOrbitAudio": Player(5.0)}}).sentences(BOOK, 1, "b.epub", 1)[1]["chapters"] == []
 
 
 def test_absorb_is_known_by_name_and_the_last_speed_is_kept_for_the_next_follow(make):
