@@ -328,21 +328,19 @@ test("stopping keeps the anchor until the reader turns a page", function()
     assert(w.started == 1, "reading session not restarted")
 end)
 
-test("the reader's own progress is pushed once before the first turn", function()
+-- Live on a Kindle, 2026-12-31: the page read before following was sent again at the first turn, and
+-- ten seconds later the audiobook that was playing was put back there.
+test("the place from before following is not sent while the audiobook plays", function()
     local w = new()
     w.follow:onReaderReady()
     readerTurns(w, 3)
     w.follow:start()
     send(w, playing({ onPage(5) }))
     send(w, playing({ onPage(6) }))
-    assert(#w.pushes == 1, "expected one push, got " .. #w.pushes)
+    assert(#w.pushes == 0, "sent the place from before following")
     assert(w.ended == 1, "reading session not ended")
-end)
-
-test("a book that was only opened pushes nothing", function()
-    local w = following(2)
-    assert(#w.pushes == 0, "pushed the place the book was opened at")
-    assert(w.ended == 1, "reading session not ended")
+    w.follow:onSaveSettings()
+    assert(w.saved.last_xpointer == xp(3, 0), "the reader's place is not kept")
 end)
 
 test("a hand-turned page pauses turning, can be undone, and the fifth ends following", function()

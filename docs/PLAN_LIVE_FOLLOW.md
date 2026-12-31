@@ -202,6 +202,11 @@ scrolling, missed reports, the first answer after a relink). Apogee's recorded r
 Left as it is: the first start in a book looks it up while the screen shows "Asking BookBridge…", for at most
 10 s, like every other lookup in the plugin.
 
+First try on a Kindle, 2026-12-31: Paperwhite, BookOrbit at 1.5x, two minutes. Following worked. One
+fault: at the first page turn the plugin sent the reader's place from before following, and the next sync took it
+for a move and put the audiobook back about 20 s. The app kept playing and saved over it. Since 0.9.38 that place
+is only kept on the device.
+
 ## Known limits
 
 - Accuracy is the alignment's. A CTC map follows well; a sparse lexical map marks only parts.
@@ -219,7 +224,7 @@ no stored data.
 
 ## Device checklist
 
-1. Mark and page turns on e-ink: no flash with 0.9.37 on a colour Kobo, no line left behind, also after
+1. Mark and page turns on e-ink: no flash with 0.9.38 on a colour Kobo, no line left behind, also after
    scrolling.
 2. A gesture set to **Follow audiobook**, and one to an option (General, next to the syncs).
 3. Wi-Fi off and on while following; sleep cover closed and opened.

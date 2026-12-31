@@ -555,14 +555,8 @@ function BridgeFollow:ownsPage()
 end
 
 function BridgeFollow:_protect()
-    -- What was read up to here is the reader's own, so finish it before the first turn. A book
-    -- that was only opened has nothing to send: its old place could take the audiobook back.
-    local kosync = self.ui.kosync
-    if kosync and kosync.settings and kosync.settings.auto_sync and self.read_from
-            and self.read_from ~= self.ui.rolling:getLastProgress() then
-        kosync.push_timestamp = 0
-        pcall(kosync.updateProgress, kosync, false, false)
-    end
+    -- The reader's place is kept but not sent: the audiobook is playing, and a place that arrives
+    -- now would take it back there.
     self.plugin:endSession({ force_queue = true })
     self:_guard({
         xpointer = self.ui.rolling:getLastProgress(),
@@ -615,8 +609,6 @@ end
 function BridgeFollow:_release()
     if not self.anchor then return end
     self.anchor = nil
-    -- A single page may be a peek, and sending it could move the audiobook; more is reading.
-    self.read_from = self.place
     local statistics = self.ui.statistics
     if statistics and rawget(statistics, "onPageUpdate") then
         statistics.onPageUpdate = nil
@@ -658,7 +650,6 @@ function BridgeFollow:onReaderReady()
     local before, anchor = reopening, self.ui.doc_settings:readSetting(ANCHOR_KEY)
     reopening = nil
     if not self.ui.rolling then return end
-    self.read_from = self.ui.rolling:getLastProgress()
     if anchor then
         self.ui.doc_settings:delSetting(ANCHOR_KEY)
         self:_noteWhere()
