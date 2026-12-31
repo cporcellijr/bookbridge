@@ -248,6 +248,43 @@ class TestGuard4CrossFormatScaleArtifact(LeaderWritebackBase):
         self.assertNotIn("cross-format scale artifact", logs)
 
 
+class TestListeningAfterOurWriteIsUserMovement(LeaderWritebackBase):
+    """Live 2026-12-30: 35 seconds of listening were written over with the page the Kobo had
+    been opened at.
+
+        21:58:09  Writing 'BookOrbitAudio' at the leader's normalized timestamp 7461.55s (leader 'KoSync')
+        22:00:11  BookOrbitAudio: 68.2168% -> 68.5409%
+        22:00:11  Ignoring 'BookOrbitAudio' delta (68.54%): it holds BookBridge's own write-back, not user movement
+        22:00:11  Trusting recent external KoSync PUT from 'Kobo_monza' during zero-delta discrepancy resolution
+        22:00:11  BookOrbit audio: book_id=7448 -> 7461.55s (67.6%)
+
+    68.54% is within half a percent of the 68.22% BookBridge had written. BookOrbit's revision,
+    322 after that write, says who saved last.
+    """
+
+    def _run(self, revision):
+        write_tracker.record_write("BookOrbitAudio", ABS_ID, 0.6821680380325471, marker=322)
+        config = {
+            "KoSync": _state({"pct": 0.6799, "_normalization_source": "xpath", "_kosync_recent_external_put": True,
+                              "_kosync_last_put_device": "Kobo_monza", "_kosync_last_put_age_seconds": 120.6},
+                             previous_pct=0.6799),
+            "BookOrbitAudio": _state({"pct": 0.685409, "ts": 7497.0, "_position_marker": revision},
+                                     previous_pct=0.6821680380325471),
+        }
+        manager = _manager(delta_clients=("BookOrbitAudio",), client_names=("KoSync", "BookOrbitAudio"),
+                           normalized={"KoSync": 7461.55, "BookOrbitAudio": 7497.0})
+        return self._lead(manager, config)
+
+    def test_listening_a_little_further_leads(self):
+        leader, leader_pct, _ = self._run(revision=327)
+        self.assertEqual((leader, leader_pct), ("BookOrbitAudio", 0.685409))
+
+    def test_our_own_save_still_does_not(self):
+        leader, _, logs = self._run(revision=322)
+        self.assertEqual(leader, "KoSync")
+        self.assertIn("Ignoring 'BookOrbitAudio' delta", logs)
+
+
 class TestDevicePutAfterOurWriteIsUserMovement(LeaderWritebackBase):
     """Live 2026-10-27: a Kindle read three pages past BookBridge's KoSync write and
     the next cycle took that reading for our own echo and rewound it.

@@ -10,6 +10,7 @@ import pytest
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 from src.api.bookorbit_client import BookOrbitClient
+from src.services import write_tracker
 from src.sync_clients.bookorbit_sync_client import BookOrbitSyncClient
 from src.sync_clients.bookorbit_audio_sync_client import BookOrbitAudioSyncClient
 from src.sync_clients.sync_client_interface import LocatorResult, UpdateProgressRequest
@@ -286,6 +287,29 @@ def test_audio_write_is_based_on_the_cycles_own_read_not_the_pollers(read, liste
             locator_result=LocatorResult(percentage=0.5), current_state=cycle))
     assert request.call_args.args[0] == "PUT"
     assert request.call_args.args[2]["baseRevision"] == expected_base
+
+
+def test_audio_write_is_marked_with_the_revision_bookorbit_gives_it():
+    """BookOrbit numbers every save, so the next number is ours and any later one is the listener's."""
+    client = MagicMock()
+    client.get_audiobook_info.return_value = dict(_MULTI_TRACK_INFO)
+    client.get_audiobook_progress.return_value = {
+        "pct": 0.1, "position_seconds": 5.0, "current_file_id": 9380, "revision": 321}
+    client.update_audiobook_progress.return_value = True
+    sync, book = BookOrbitAudioSyncClient(client, ebook_parser=None), _multi_track_book()
+    write_tracker._recent_writes.clear()
+    try:
+        read = sync.get_service_state(book, prev_state=None)
+        assert read.current["_position_marker"] == 321
+        result = sync.update_progress(book, UpdateProgressRequest(
+            locator_result=LocatorResult(percentage=0.5), current_state=read))
+        assert result.updated_state["_position_marker"] == 322
+        assert write_tracker.get_recent_write("BookOrbitAudio", book.abs_id)["marker"] == 322
+        # A BookOrbit before 3.2 has no revisions: compared by percentage, as before.
+        result = sync.update_progress(book, UpdateProgressRequest(locator_result=LocatorResult(percentage=0.5)))
+        assert "_position_marker" not in result.updated_state
+    finally:
+        write_tracker._recent_writes.clear()
 
 
 def test_audio_write_past_end_clamps_to_last_track():

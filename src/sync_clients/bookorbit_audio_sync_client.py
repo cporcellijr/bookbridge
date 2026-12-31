@@ -236,7 +236,7 @@ class BookOrbitAudioSyncClient(SyncClient):
         if service_updated_at is not None:
             current["service_updated_at"] = service_updated_at
         if progress.get("revision") is not None:
-            current["playback_revision"] = progress["revision"]
+            current["playback_revision"] = current["_position_marker"] = progress["revision"]
 
         return ServiceState(
             current=current,
@@ -297,21 +297,27 @@ class BookOrbitAudioSyncClient(SyncClient):
         # What this cycle decided on. The client's own memory may hold a newer read by the
         # poller, and writing on that revision would overwrite a move this cycle never saw.
         read = request.current_state.current if request.current_state else {}
+        base_revision = read.get("playback_revision")
         success = self.client.update_audiobook_progress(
             book_id=book_id,
             position_seconds=resume["position_seconds"],
             percentage=percentage,
             current_file_id=resume["file_id"],
-            base_revision=read.get("playback_revision"),
+            base_revision=base_revision,
         )
         # Store and record the audio's own percentage, the scale get_service_state reads back;
         # the ebook leader's percentage would read as a move on the next cycle.
         duration = self._get_duration_seconds(book, info)
         audio_pct = min(max(target_ts / duration, 0.0), 1.0) if duration else percentage
+        updated_state = {"pct": audio_pct, "ts": target_ts}
         if success:
+            # BookOrbit numbers every save, and takes this one only on top of the revision read.
+            marker = base_revision + 1 if base_revision is not None else None
+            if marker is not None:
+                updated_state["_position_marker"] = marker
             try:
                 from src.services.write_tracker import record_write
-                record_write("BookOrbitAudio", book.abs_id, audio_pct)
+                record_write("BookOrbitAudio", book.abs_id, audio_pct, marker=marker)
             except ImportError:
                 pass
-        return SyncResult(target_ts, success, {"pct": audio_pct, "ts": target_ts})
+        return SyncResult(target_ts, success, updated_state)
