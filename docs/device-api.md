@@ -117,6 +117,25 @@ Says where the reader's own audio player (BookOrbit or Audiobookshelf) is and wh
 
 The position is an estimate for showing on screen. Don't send it back as reading progress.
 
+### When a sentence is narrated
+
+```
+GET /device-sync/books/<abs_id>/follow/sentences?fragment=43
+```
+
+Every narrated sentence of one KOReader DocFragment (a spine item, counted from 1), for an app that tells its user where in the audiobook a sentence on the page is, so they can move the player there.
+
+```json
+{
+  "sentences": [
+    [91258.3, 91261.2, "/body/DocFragment[43]/body/p[31]/text().0", "/body/DocFragment[43]/body/p[31]/text().34"]
+  ],
+  "chapters": [[90211.4, 91920.0, "Chapter 24"]]
+}
+```
+
+Each sentence is `[start, end, from, to]` as above. `chapters` are the audiobook's own, as `[start, end, title]`, and empty when the player has none; players show a position by chapter, and divided by the playback speed. `400` without a `fragment` from 1, `409` with a `reason` as above. Nothing is moved.
+
 ## Sync a book now
 
 ```

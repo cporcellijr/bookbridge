@@ -247,6 +247,7 @@ class LiveFollowService:
         self._follows: Dict[Tuple[Optional[int], str], _Follow] = {}
         self._timelines: "OrderedDict[tuple, Optional[FollowTimeline]]" = OrderedDict()
         self._timeline_lock = threading.Lock()
+        self._chapter_lists: "OrderedDict[object, List[list]]" = OrderedDict()
         # Listeners keep their speed, so the next follow of a book starts at the last one's.
         self._rates: "OrderedDict[tuple, Dict[str, float]]" = OrderedDict()
 
@@ -289,6 +290,54 @@ class LiveFollowService:
                 for s in timeline.window(estimate.position - _WINDOW_BACK, until)
             ]
         return 200, body
+
+    def sentences(self, book: "Book", user_id: Optional[int], epub: Optional[str], fragment: int) -> Tuple[int, dict]:
+        """``(http_status, body)``: when each sentence of one KOReader DocFragment is narrated.
+
+        For a reader that wants to tell its user where in the audiobook a sentence on the
+        page is, so they can move the player there. With the audiobook's chapters, which
+        is how players show a position. Nothing is moved from here.
+        """
+        timeline, reason = self._timeline(book, epub)
+        if timeline is None:
+            return 409, {"status": "unsupported", "reason": reason}
+        return 200, {
+            "sentences": [[round(s.start, 2), round(s.end, 2), s.pos0, s.pos1] for s in timeline.in_fragment(fragment)],
+            "chapters": self._chapters(book, user_id),
+        }
+
+    def _chapters(self, book: "Book", user_id: Optional[int]) -> List[list]:
+        """The audiobook's chapters as ``[start, end, title]``, or none when the player has none to give."""
+        with self._lock:
+            follow = self._follows.get((user_id, book.abs_id))
+        try:
+            bundle = None if follow else self._registry.get_clients(user_id) if user_id is not None else self._registry.new_clients(user_id)
+            client = follow.clients.get("ABS") if follow else bundle.sync_clients.get("ABS")
+            item_id = client._audio_item_id(book) if client and client.is_configured() else None
+            if not item_id:
+                return []
+            with self._lock:
+                if item_id in self._chapter_lists:
+                    return self._chapter_lists[item_id]
+            user_token = set_current_user_id(user_id)
+            credentials_token = set_current_user_credentials(follow.credentials if follow else bundle.credentials)
+            try:
+                details = client.abs_client.get_item_details(item_id)
+            finally:
+                reset_current_user_credentials(credentials_token)
+                reset_current_user_id(user_token)
+            if details is None:
+                return []
+            chapters = [[float(c.get("start") or 0.0), float(c.get("end") or 0.0), str(c.get("title") or "")]
+                        for c in (details.get("media") or {}).get("chapters") or []]
+        except Exception as e:
+            logger.warning("Live follow could not read the chapters of '%s': %s", book.abs_id, e, exc_info=True)
+            return []
+        with self._lock:
+            self._chapter_lists[item_id] = chapters
+            while len(self._chapter_lists) > _MAX_FOLLOWS:
+                self._chapter_lists.popitem(last=False)
+        return chapters
 
     def _join(self, book: "Book", user_id: Optional[int]) -> Optional[_Follow]:
         """The running follow for this user and book, started if there is none."""

@@ -629,6 +629,19 @@ function APIClient:followBook(abs_id, version, hold)
     return ok, code, scrubJsonNulls(result)
 end
 
+--- When each sentence of one of the book's DocFragments is narrated, with the audiobook's chapters.
+-- Returns ok, http_code and the answer.
+function APIClient:followSentences(abs_id, fragment)
+    local path = "/koreader/device-sync/books/" .. _urlencode(abs_id) .. "/follow/sentences?fragment=" .. tostring(fragment)
+    local ok, code, body = self:_request("GET", path, nil, nil,
+        { block_timeout = 6, total_timeout = 10, attempts = 1 })
+    local parsed, result = pcall(json.decode, body or "")
+    if not parsed or type(result) ~= "table" then
+        return false, code, nil
+    end
+    return ok, code, scrubJsonNulls(result)
+end
+
 function APIClient:getMergedStatistics(device, device_id, since)
     local path = "/koreader/device-sync/statistics/merged"
         .. "?device=" .. _urlencode(device)

@@ -299,6 +299,94 @@ function BridgeFollow:returnToNarration()
     end
 end
 
+-- Where a sentence on the page is in the audiobook, to move the player there by hand
+
+local function clockTime(seconds)
+    seconds = math.floor(math.max(seconds, 0) + 0.5)
+    return string.format("%d:%02d:%02d", math.floor(seconds / 3600), math.floor(seconds % 3600 / 60), seconds % 60)
+end
+
+--- The narrated sentence at a place in the book, or the last one before it in its chapter.
+function BridgeFollow:_sentenceIn(xpointer)
+    local fragment = tonumber(xpointer:match("^/body/DocFragment%[(%d+)%]")) or 1
+    self.fragments = self.fragments or {}
+    local known = self.fragments[fragment]
+    if not known then
+        local ok, _code, answer = self.plugin.api:followSentences(self.abs_id, fragment)
+        if not ok or type(answer.sentences) ~= "table" then return nil end
+        known = answer
+        self.fragments[fragment] = known
+    end
+    local document, found = self.ui.document, nil
+    for _i, sentence in ipairs(known.sentences) do
+        -- 1 when the second place comes after the first.
+        local starts_before = (document:compareXPointers(sentence[3], xpointer) or -1) >= 0
+        if starts_before and (not found or (document:compareXPointers(found[3], sentence[3]) or -1) > 0) then
+            found = sentence
+        end
+    end
+    return found, known.chapters or {}
+end
+
+--- Tells the reader when the sentence at a place is narrated, the way a player shows it.
+function BridgeFollow:showAudiobookTime(xpointer)
+    if not (self.active and type(xpointer) == "string") then return end
+    local sentence, chapters = self:_sentenceIn(xpointer)
+    if not sentence then
+        self:_say(_("BookBridge has no audiobook time for this place."))
+        return
+    end
+    -- Players show times divided by the speed they play at.
+    local rate = self.rate and self.rate >= 0.4 and self.rate <= 4 and self.rate or 1
+    local at, lines = sentence[1], {}
+    for index, chapter in ipairs(chapters) do
+        -- A sentence timed in a chapter's last moments opens the next one.
+        if at < chapter[2] - 3 or index == #chapters then
+            if at >= chapter[1] - 3 then
+                lines[#lines + 1] = T(_("%1\n%2 into the chapter"),
+                    chapter[3] ~= "" and chapter[3] or _("Chapter"), clockTime((at - chapter[1]) / rate))
+            end
+            break
+        end
+    end
+    lines[#lines + 1] = T(_("%1 from the start of the book"), clockTime(at / rate))
+    if math.abs(rate - 1) > 0.01 then
+        lines[#lines + 1] = T(_("(as the player shows it at %1x)"), (string.format("%.2f", rate):gsub("0+$", ""):gsub("%.$", "")))
+    end
+    UIManager:show(InfoMessage:new{ text = table.concat(lines, "\n\n") })
+end
+
+--- "Audiobook time here" in the dictionary window and the selection menu, while following.
+function BridgeFollow:_addTimeButtons()
+    local label = _("Audiobook time here")
+    local dictionary, highlight = self.ui.dictionary, self.ui.highlight
+    if dictionary and dictionary.addToDictButtons then
+        dictionary:addToDictButtons({
+            id = "bridgesync_follow_time",
+            text = label,
+            show_func = function() return self.active end,
+            callback = function(window)
+                local selected = highlight and highlight.selected_text
+                if window and window.onClose then window:onClose() end
+                self:showAudiobookTime(selected and selected.pos0)
+            end,
+        })
+    end
+    if highlight and highlight.addToHighlightDialog then
+        highlight:addToHighlightDialog("00_bridgesync_follow_time", function(this)
+            return {
+                text = label,
+                show_in_highlight_dialog_func = function() return self.active end,
+                callback = function()
+                    local selected = this.selected_text
+                    this:onClose()
+                    self:showAudiobookTime(selected and selected.pos0)
+                end,
+            }
+        end)
+    end
+end
+
 -- Following
 
 function BridgeFollow:_tick()
@@ -716,6 +804,7 @@ function BridgeFollow:onReaderReady()
     local before, anchor = reopening, self.ui.doc_settings:readSetting(ANCHOR_KEY)
     reopening = nil
     if not self.ui.rolling then return end
+    pcall(self._addTimeButtons, self)
     if anchor then
         self.ui.doc_settings:delSetting(ANCHOR_KEY)
         self:_noteWhere()
