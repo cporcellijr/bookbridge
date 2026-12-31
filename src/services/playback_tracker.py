@@ -37,6 +37,16 @@ _MAX_PATIENCE = 240.0
 _QUICK_RHYTHM = 30.0
 # No player reports more often than this (seconds), so looks closer together miss nothing.
 _SHORTEST_RHYTHM = 5.2
+# A report no older than this (seconds) when it is first seen was made just now.
+_FRESH = 4.0
+# How near (seconds of audio) a position must be to one of a player's marks to count as on it.
+_MARK_SLACK = 0.05
+# Audiobookshelf stores a phone's own timestamp shifted by the server's UTC offset, and its
+# own clock for everything else, so one player's reports can come on two clocks hours apart.
+# A fresh report that is whole quarter hours from the clock, an hour or more, is one of those.
+_ZONE_STEP = 900.0
+_ZONE_LEAST = 3600.0
+_ZONE_SLACK = (-10.0, 60.0)
 # Reports in a row that fit neither the line nor each other before giving up: two
 # devices playing the same book take turns like that.
 _MAX_CONFLICTS = 3
@@ -82,6 +92,17 @@ class PlaybackTracker:
         self._clock_high: Deque[float] = deque(maxlen=20)
         self._clock_offset = 0.0
         self._off_line = 0
+        # Seconds of audio the player's regular reports are whole multiples of, when its habits
+        # are known (Absorb: 5). Such a player sends a position between the marks only to say it
+        # was paused, which settles at the first report what the rhythm takes two or three to show.
+        self.marks: Optional[float] = None
+
+    def is_news(self, position: float, sampled_at: Optional[float]) -> bool:
+        """Whether this is another report than the one last taken in."""
+        return (position, sampled_at) != self._last_key
+
+    def _on_mark(self, position: float) -> bool:
+        return bool(self.marks) and abs(position / self.marks - round(position / self.marks)) * self.marks < _MARK_SLACK
 
     def observe(self, position: float, sampled_at: Optional[float], now: float, *, ours: bool = False) -> bool:
         """Take in what the service holds at ``now``. True when it is a new report.
@@ -104,12 +125,14 @@ class PlaybackTracker:
             self.state = WAITING
         if last is None:
             self._run.append(report)
+            if self._on_mark(position) and now - self._clock_offset - report.at < _FRESH:
+                self.state = PLAYING
         elif ours:
             self._restart_run(report)
         elif self.state == PLAYING:
             self._while_playing(last, report)
         else:
-            self._while_still(last, report)
+            self._while_still(last, report, fresh=now - self._clock_offset - report.at < _FRESH)
         self._blind = 0.0
         return True
 
@@ -123,6 +146,11 @@ class PlaybackTracker:
         if now - self._last.at > self._patience():
             return Estimate(WAITING, self._last.position, self.rate)
         return Estimate(PLAYING, self._expected(now), self.rate)
+
+    @property
+    def rate_known(self) -> bool:
+        """Whether the speed was given or measured, and is not just the guess of 1.0."""
+        return self._rate_known
 
     @property
     def last_report_at(self) -> Optional[float]:
@@ -140,19 +168,27 @@ class PlaybackTracker:
         if abs(moved) < _STILL and elapsed > 1.0:
             self._pause(report)
             return
+        if self.marks and not self._on_mark(report.position):
+            self._pause(report)
+            return
         expected = self._expected(report.at)
         slope = moved / elapsed if elapsed > 0 else 0.0
         # Until a speed has been seen, any plausible one is as good as 1.0.
         first_speed = not self._rate_known and elapsed >= 3.0 and _MIN_RATE <= slope <= _MAX_RATE
         if abs(report.position - expected) <= _ON_LINE or first_speed:
             self._off_line = 0
-            early = self._came_early(elapsed)
+            if self._came_early(elapsed):
+                # Where it stopped is not a point on the line: it would bend the speed.
+                self._pause(report)
+                return
             self._run.append(report)
             self._fit()
-            if early:
-                self._pause(report)
-            else:
-                self._learn(elapsed)
+            self._learn(elapsed)
+            return
+        behind = -_STILL < moved and report.position < expected - _ON_LINE
+        if behind and (len(self._intervals) < 3 or self._came_early(elapsed)):
+            # It stopped on the way here, and this is not its regular report: it says so.
+            self._pause(report)
             return
         self._off_line += 1
         plausible = elapsed >= 3.0 and _MIN_RATE <= slope <= _MAX_RATE
@@ -168,14 +204,19 @@ class PlaybackTracker:
         if self._off_line >= _MAX_CONFLICTS:
             self.state = WAITING
 
-    def _while_still(self, last: _Report, report: _Report) -> None:
+    def _while_still(self, last: _Report, report: _Report, fresh: bool = False) -> None:
         """The first news after a pause, a silence or the start."""
         elapsed = report.at - last.at
         moved = report.position - last.position
+        was_paused = self.state == PAUSED
         self._off_line = 0
         self._restart_run(report)
         if abs(moved) < _STILL:
             self.state = PAUSED
+            return
+        if self.marks and fresh:
+            # A regular report: it plays, wherever it was before. Any other is where it stopped.
+            self.state = PLAYING if self._on_mark(report.position) else PAUSED
             return
         if elapsed <= 0 or moved < 0:
             return
@@ -191,10 +232,11 @@ class PlaybackTracker:
         if not playing_since and moved > _MAX_RATE * min(elapsed, _DEFAULT_PATIENCE) + _ON_LINE:
             return
         self.state = PLAYING
-        if slope >= _MIN_RATE and elapsed >= 3.0 and not self._rate_known:
+        # After a pause nobody knows when play was pressed, so the stretch tells no speed.
+        if slope >= _MIN_RATE and elapsed >= 3.0 and not self._rate_known and not was_paused:
             self.rate = slope
             self._run.appendleft(last)
-        if abs(slope - self.rate) <= 0.1 * self.rate:
+        if abs(slope - self.rate) <= 0.1 * self.rate and not was_paused:
             self._learn(elapsed)
 
     def _learn(self, elapsed: float) -> None:
@@ -261,6 +303,14 @@ class PlaybackTracker:
         share = 0.9 if like_clockwork else 0.8 if steady else 0.7
         return max(recent) <= min(recent) * 1.3 and elapsed < min(recent) * share
 
+    @staticmethod
+    def _zone_shift(late: float) -> float:
+        """The whole quarter hours in how late a report claims to be, when it is otherwise fresh."""
+        zones = round(late / _ZONE_STEP) * _ZONE_STEP
+        if abs(zones) >= _ZONE_LEAST and _ZONE_SLACK[0] <= late - zones <= _ZONE_SLACK[1]:
+            return zones
+        return 0.0
+
     def _sample_time(self, sampled_at: Optional[float], now: float, previous_look: Optional[float]) -> float:
         """When a report was made, on the player's clock, noting how far off that clock is.
 
@@ -271,6 +321,7 @@ class PlaybackTracker:
         """
         if sampled_at is None:
             return now if previous_look is None else (now + previous_look) / 2
+        sampled_at += self._zone_shift(now - sampled_at)
         self._clock_high.append(now - sampled_at)
         if previous_look is not None:
             self._clock_low.append(previous_look - sampled_at)
