@@ -2708,6 +2708,13 @@ class BookOrbitClient:
                 )
                 return True
             status = resp.status_code if resp is not None else "no response"
+            if status == 409:
+                # Someone is listening: their newer position stays, and the next sync starts from it.
+                logger.info(
+                    "BookOrbit audio: book_id=%s not moved to %.2fs, its position changed since it was read",
+                    book_id, position_seconds,
+                )
+                return False
             if status == 412:
                 # Track layout changed: drop it so the next cycle places the position
                 # on the new layout; resending this one could land in the wrong track.

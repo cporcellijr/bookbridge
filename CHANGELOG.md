@@ -26,6 +26,8 @@ All notable changes to BookBridge will be documented in this file.
 
 - **Listening in BookOrbit right after a sync is no longer lost.** If you listened for a short while after BookBridge had moved your audiobook, the next sync could take that for its own update and put the audiobook back where it was. BookBridge now recognizes its own updates by BookOrbit's revision number. This needs a BookOrbit version with playback revisions.
 
+- **Marking a book complete or resetting its progress reaches BookOrbit right after listening.** If your audiobook app had saved a position since BookBridge last looked, BookOrbit refused the change and the audiobook stayed where it was.
+
 ## [7.19.0] - 2026-12-29
 
 ### Added

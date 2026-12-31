@@ -296,8 +296,13 @@ class BookOrbitAudioSyncClient(SyncClient):
         resume = self._resolve_resume_fields(info, target_ts)
         # What this cycle decided on. The client's own memory may hold a newer read by the
         # poller, and writing on that revision would overwrite a move this cycle never saw.
-        read = request.current_state.current if request.current_state else {}
-        base_revision = read.get("playback_revision")
+        if request.current_state:
+            base_revision = request.current_state.current.get("playback_revision")
+        elif request.fill_if_absent:
+            base_revision = None  # A new follower: the client still knows this cycle's own read.
+        else:
+            # Mark complete or a reset: the reader's own choice, wherever the book is by now.
+            base_revision = (self.client.get_audiobook_progress(book_id) or {}).get("revision")
         success = self.client.update_audiobook_progress(
             book_id=book_id,
             position_seconds=resume["position_seconds"],

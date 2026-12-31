@@ -139,7 +139,11 @@ class BookOrbitRequestWatcher:
         with self._lock:
             logins = dict(self._logins)
         for user_id, login in logins.items():
-            active, client = self._bookorbit_client(user_id)
+            try:
+                active, client = self._bookorbit_client(user_id)
+            except Exception:
+                logger.warning("BookOrbit requests: could not check user %s's BookOrbit login", user_id, exc_info=True)
+                continue
             if not active or client is None:
                 self._disconnect(user_id)
             elif client.login_identity() != login:

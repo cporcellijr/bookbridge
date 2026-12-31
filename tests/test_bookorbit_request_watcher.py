@@ -310,6 +310,16 @@ class TestBookOrbitRequestWatcher(unittest.TestCase):
         self.assertEqual(len(self._run(session)), 1)
         self.assertEqual(closed, [True])
 
+    def test_one_unreadable_account_does_not_keep_anothers_old_login_open(self):
+        broken, changed = FakeSocket(), FakeSocket()
+        self.watcher._sockets.update({1: broken, 2: changed})
+        self.watcher._logins.update({1: ("old",), 2: ("old",)})
+        self.client.login_identity.return_value = ("new",)
+        clients = self.registry.get_clients.return_value
+        self.registry.get_clients.side_effect = lambda uid: clients if uid == 2 else 1 / 0
+        self.watcher._drop_outdated()
+        self.assertEqual((broken.disconnected, changed.disconnected), (False, True))
+
     def test_stop_closes_open_connections(self):
         sock = FakeSocket()
         self.watcher._sockets[2] = sock

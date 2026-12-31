@@ -142,6 +142,11 @@ over the newer one. Reproduced against a real BookOrbit, then fixed: the sync's 
 its revision (`playback_revision`) through to its write, and BookOrbit turns the write down. Ebook
 writes already did this with a timestamp.
 
+A refused write (HTTP 409) is the protection at work and is logged at INFO; the next check finds the
+listener's position. **Mark complete** and a progress reset have no read of their own, so the audio
+client reads the current revision first. Before, they used the remembered one and were refused when the
+listener's app had saved since (reproduced live 2026-12-30).
+
 ## Measurements
 
 Isolated BookOrbit 3.14.0 with two accounts; BookBridge's real watcher, poller, clients and

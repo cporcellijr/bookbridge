@@ -289,6 +289,39 @@ def test_audio_write_is_based_on_the_cycles_own_read_not_the_pollers(read, liste
     assert request.call_args.args[2]["baseRevision"] == expected_base
 
 
+@pytest.mark.parametrize("fill, expected", [(False, True), (True, False)])
+def test_marking_complete_right_after_listening_is_not_refused(fill, expected, caplog):
+    """The listener's app saved again since BookBridge last looked. Mark complete and a reset are
+    the reader's own choice and still go through; filling in a new follower does not overwrite it."""
+    client = BookOrbitClient(credentials={})
+    client.get_audiobook_info = MagicMock(return_value={
+        "duration_seconds": 600, "primary_playback_id": "aud_1",
+        "tracks": [{"id": 11, "duration_seconds": 600}], "playback_tracks": [{"id": "aud_1", "duration_seconds": 600}],
+    })
+    client._get_audiobook_manifest = MagicMock(return_value={
+        "revision": "m", "assets": [{"assetId": "aud_1", "sequence": 0}]})
+    stored = {"assetId": "aud_1", "positionMs": 570000, "percentage": 95.0, "revision": 7}
+
+    def server(method, _endpoint, payload=None):
+        if method == "PUT":
+            if payload["baseRevision"] != stored["revision"]:
+                return MagicMock(status_code=409)
+            stored.update(positionMs=payload["positionMs"], revision=stored["revision"] + 1)
+        return MagicMock(status_code=200, json=lambda: dict(stored))
+
+    sync, book = BookOrbitAudioSyncClient(client, ebook_parser=None), _multi_track_book()
+    book.audio_duration = book.duration = 600
+    with patch.object(client, "_make_request", side_effect=server), caplog.at_level(logging.INFO):
+        sync.get_service_state(book, prev_state=None)
+        stored["revision"] = 8  # the app, meanwhile
+        result = sync.update_progress(book, UpdateProgressRequest(
+            locator_result=LocatorResult(percentage=1.0), fill_if_absent=fill))
+    assert result.success is expected
+    assert stored["positionMs"] == (600000 if expected else 570000)
+    # A refusal is the protection at work, not a fault to report.
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
 def test_audio_write_is_marked_with_the_revision_bookorbit_gives_it():
     """BookOrbit numbers every save, so the next number is ours and any later one is the listener's."""
     client = MagicMock()
@@ -306,7 +339,10 @@ def test_audio_write_is_marked_with_the_revision_bookorbit_gives_it():
         assert result.updated_state["_position_marker"] == 322
         assert write_tracker.get_recent_write("BookOrbitAudio", book.abs_id)["marker"] == 322
         # A BookOrbit before 3.2 has no revisions: compared by percentage, as before.
-        result = sync.update_progress(book, UpdateProgressRequest(locator_result=LocatorResult(percentage=0.5)))
+        client.get_audiobook_progress.return_value = {"pct": 0.1, "position_seconds": 5.0, "current_file_id": 9380}
+        read = sync.get_service_state(book, prev_state=None)
+        result = sync.update_progress(book, UpdateProgressRequest(
+            locator_result=LocatorResult(percentage=0.5), current_state=read))
         assert "_position_marker" not in result.updated_state
     finally:
         write_tracker._recent_writes.clear()
