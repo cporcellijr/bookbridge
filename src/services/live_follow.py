@@ -51,9 +51,13 @@ _MAX_FOLLOWS = 20
 _TIMELINES_KEPT = 3
 # How far playback may leave the line a reader was given before it is told.
 _TOLD_TOLERANCE = 0.3
-# Players known to send their regular reports at whole multiples of so many seconds of audio,
-# by the name they give Audiobookshelf. See ``PlaybackTracker.marks``.
-_REPORT_MARKS = {"absorb": 5.0}
+# Players known to send their regular reports at whole multiples of so many seconds of audio, by the
+# name and device maker they give Audiobookshelf. See ``PlaybackTracker.marks``. Not Absorb on
+# Android: it looks only once a second there, so its reports land anywhere in the second after a mark.
+_REPORT_MARKS = {("absorb", "apple"): 5.0}
+# Sessions that say nothing about the audio player: BookBridge's own, from writing a position, and
+# the time Absorb spent showing the ebook.
+_NOT_PLAYERS = frozenset({"", "bookbridge", "absorb (ebook)"})
 # How often to ask which player it is, while nothing plays.
 _PLAYER_CHECK_SECONDS = 30.0
 
@@ -196,10 +200,10 @@ class _Follow:
             logger.warning("Live follow could not read which player plays '%s': %s", item_id, e, exc_info=True)
             return None
         for session in sessions:
-            player = str((session.get("deviceInfo") or {}).get("clientName") or "").strip().lower()
-            # BookBridge's own sessions, from writing a position, say nothing about the player.
-            if player and player != "bookbridge":
-                return _REPORT_MARKS.get(player)
+            device = session.get("deviceInfo") or {}
+            player, maker = (str(device.get(key) or "").strip().lower() for key in ("clientName", "manufacturer"))
+            if player not in _NOT_PLAYERS:
+                return _REPORT_MARKS.get((player, maker))
         return None
 
     @staticmethod

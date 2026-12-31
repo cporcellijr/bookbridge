@@ -38,8 +38,9 @@ local HOLD_SECONDS = 25
 local SILENCE_SECONDS = 45
 local TICK_SECONDS = 0.25
 local IDLE_TICK_SECONDS = 1
+-- Often enough for KOReader's shortest auto-suspend, one minute.
+local AWAKE_POKE_SECONDS = 30
 -- A pause between two sentences keeps the first one marked; a longer stretch has no text.
-local AWAKE_POKE_SECONDS = 60
 local GAP_SECONDS = 5
 -- Sentences in a row that are not in this EPUB as BookBridge knows it.
 local MAX_MISMATCHES = 3

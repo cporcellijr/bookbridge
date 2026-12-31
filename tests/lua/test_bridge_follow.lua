@@ -634,7 +634,7 @@ test("the device is kept awake by counting as touched, never by pausing its auto
     advance(20)
     send(w, playing({ onPage(2, 0, 100000) }))
     advance(25)
-    assert(touches >= 1, "nothing counted as a touch in a minute of playing")
+    assert(touches >= 3, "KOReader's shortest auto-suspend, one minute, would run out")
     assert(PluginShare.pause_auto_suspend == nil, "auto-suspend was paused")
     local before = touches
     send(w, playing({ onPage(2, 0, 100000) }, 10, "paused"))

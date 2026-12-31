@@ -32,11 +32,14 @@ logger = logging.getLogger(__name__)
 # A sentence is timed by the aligned words around it. Against a word-by-word map of the
 # same book, anchors within 10 s of each other put 98% of positions within 1 s, within
 # 20 s 80% (96% within 2 s), and further apart 69%: past this, the time is a guess.
-# Up to here they were left out, but a book aligned from a transcript has such stretches every
-# few minutes (15% of Gardens of the Moon's sentences), and the reader then stands still for a
-# minute at a time, page turns included. A mark a sentence off is the smaller harm, so only
-# the stretches with no real anchor to speak of stay out.
-_MAX_ANCHOR_GAP_SECONDS = 300.0
+_MAX_ANCHOR_GAP_SECONDS = 20.0
+# A book aligned from a transcript has wider stretches every few minutes (15% of Gardens of the
+# Moon's sentences), and the reader would stand still through each, page turns included. Where the
+# text is read out at the book's usual pace, a time in between is at most about a sentence off
+# (98% within 5 s at 60 s apart, 97% within 10 s at 300 s), which is the smaller harm. At any other
+# pace some of the text is not narrated or some of the audio is not in the book: no guess there.
+_MAX_WIDE_GAP_SECONDS = 300.0
+_USUAL_PACE = (0.7, 1.4)
 
 # What crengine treats as space. A no-break space is a character to it.
 _SPACE = " \t\r\n"
@@ -210,10 +213,11 @@ def build_timeline(parser: "EbookParser", epub: Union[str, Path], alignment_serv
     anchors = sorted((alignment_service._point_char(point), float(point["ts"]))
                      for point in alignment_service._get_alignment(abs_id) or [])
     anchor_chars = [char for char, _ in anchors]
+    pace = _pace(anchors)
     by_item: Dict[int, List[SentenceClip]] = {}
     guessed = 0
     for clip in built.clips:
-        if clip.ts_end > clip.ts_start and _anchored(clip, anchors, anchor_chars):
+        if clip.ts_end > clip.ts_start and _anchored(clip, anchors, anchor_chars, pace):
             by_item.setdefault(clip.spine_index, []).append(clip)
         else:
             guessed += 1
@@ -242,7 +246,13 @@ def build_timeline(parser: "EbookParser", epub: Union[str, Path], alignment_serv
     return FollowTimeline(sentences)
 
 
-def _anchored(clip: SentenceClip, anchors: List[Tuple[int, float]], anchor_chars: List[int]) -> bool:
+def _pace(anchors: List[Tuple[int, float]]) -> float:
+    """Characters of text per second of audio where the anchors are close, or 0 when none are."""
+    close = [(b[0] - a[0], b[1] - a[1]) for a, b in zip(anchors, anchors[1:]) if 0 < b[1] - a[1] <= _MAX_ANCHOR_GAP_SECONDS]
+    return sum(chars for chars, _ in close) / sum(seconds for _, seconds in close) if close else 0.0
+
+
+def _anchored(clip: SentenceClip, anchors: List[Tuple[int, float]], anchor_chars: List[int], pace: float) -> bool:
     """Whether aligned words on both sides of the sentence pin its time down."""
     before = bisect_right(anchor_chars, clip.char_start) - 1
     after = bisect_left(anchor_chars, clip.char_end)
@@ -251,6 +261,9 @@ def _anchored(clip: SentenceClip, anchors: List[Tuple[int, float]], anchor_chars
     # Only the unanchored stretches at its two ends are guesswork, not a long sentence itself.
     for left in {before, after - 1}:
         gap = anchors[left + 1][1] - anchors[left][1]
-        if not 0 <= gap <= _MAX_ANCHOR_GAP_SECONDS:
+        if 0 <= gap <= _MAX_ANCHOR_GAP_SECONDS:
+            continue
+        chars = anchors[left + 1][0] - anchors[left][0]
+        if not 0 < gap <= _MAX_WIDE_GAP_SECONDS or not _USUAL_PACE[0] * pace <= chars / gap <= _USUAL_PACE[1] * pace:
             return False
     return True

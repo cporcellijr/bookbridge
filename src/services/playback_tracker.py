@@ -39,8 +39,11 @@ _QUICK_RHYTHM = 30.0
 _SHORTEST_RHYTHM = 5.2
 # A report no older than this (seconds) when it is first seen was made just now.
 _FRESH = 4.0
-# How near (seconds of audio) a position must be to one of a player's marks to count as on it.
-_MARK_SLACK = 0.05
+# How far (seconds of audio) past one of a player's marks a position still counts as on it: the
+# player looks every 0.2 s, and the files of a book need not start on a mark.
+_MARK_SLACK = 0.25
+# Reports in a row off the marks before the player is taken not to keep to them after all.
+_MAX_OFF_MARKS = 3
 # Audiobookshelf stores a phone's own timestamp shifted by the server's UTC offset, and its
 # own clock for everything else, so one player's reports can come on two clocks hours apart.
 # A fresh report that is whole quarter hours from the clock, an hour or more, is one of those.
@@ -96,13 +99,19 @@ class PlaybackTracker:
         # are known (Absorb: 5). Such a player sends a position between the marks only to say it
         # was paused, which settles at the first report what the rhythm takes two or three to show.
         self.marks: Optional[float] = None
+        self._off_marks = 0
+        # The speed of the last stretch that fell short of the line and was taken for a pause.
+        self._short_slope: Optional[float] = None
 
     def is_news(self, position: float, sampled_at: Optional[float]) -> bool:
         """Whether this is another report than the one last taken in."""
         return (position, sampled_at) != self._last_key
 
+    def _keeps_marks(self) -> bool:
+        return bool(self.marks) and self._off_marks < _MAX_OFF_MARKS
+
     def _on_mark(self, position: float) -> bool:
-        return bool(self.marks) and abs(position / self.marks - round(position / self.marks)) * self.marks < _MARK_SLACK
+        return self._keeps_marks() and (position + 0.01) % self.marks < _MARK_SLACK
 
     def observe(self, position: float, sampled_at: Optional[float], now: float, *, ours: bool = False) -> bool:
         """Take in what the service holds at ``now``. True when it is a new report.
@@ -123,6 +132,11 @@ class PlaybackTracker:
         last, self._last = self._last, report
         if ours or self.state == PLAYING and report.at - last.at > self._patience():
             self.state = WAITING
+        if self._keeps_marks() and not ours:
+            if self._on_mark(position):
+                self._off_marks = 0
+            elif last is not None and abs(position - last.position) >= _STILL:
+                self._off_marks += 1
         if last is None:
             self._run.append(report)
             if self._on_mark(position) and now - self._clock_offset - report.at < _FRESH:
@@ -168,7 +182,7 @@ class PlaybackTracker:
         if abs(moved) < _STILL and elapsed > 1.0:
             self._pause(report)
             return
-        if self.marks and not self._on_mark(report.position):
+        if self._keeps_marks() and not self._on_mark(report.position):
             self._pause(report)
             return
         expected = self._expected(report.at)
@@ -185,13 +199,14 @@ class PlaybackTracker:
             self._fit()
             self._learn(elapsed)
             return
+        plausible = elapsed >= 3.0 and _MIN_RATE <= slope <= _MAX_RATE
         behind = -_STILL < moved and report.position < expected - _ON_LINE
-        if behind and (len(self._intervals) < 3 or self._came_early(elapsed)):
+        if behind and not self._keeps_marks() and (len(self._intervals) < 3 or self._came_early(elapsed)):
             # It stopped on the way here, and this is not its regular report: it says so.
             self._pause(report)
+            self._short_slope = slope if plausible else None
             return
         self._off_line += 1
-        plausible = elapsed >= 3.0 and _MIN_RATE <= slope <= _MAX_RATE
         if self._off_line >= 2 and plausible:
             # The second report in a row off the old line, and in step with the first.
             self._off_line = 0
@@ -209,12 +224,13 @@ class PlaybackTracker:
         elapsed = report.at - last.at
         moved = report.position - last.position
         was_paused = self.state == PAUSED
+        short_slope, self._short_slope = self._short_slope, None
         self._off_line = 0
         self._restart_run(report)
         if abs(moved) < _STILL:
             self.state = PAUSED
             return
-        if self.marks and fresh:
+        if self._keeps_marks() and fresh:
             # A regular report: it plays, wherever it was before. Any other is where it stopped.
             self.state = PLAYING if self._on_mark(report.position) else PAUSED
             return
@@ -226,6 +242,13 @@ class PlaybackTracker:
             self._intervals.clear()
             return
         slope = moved / elapsed
+        if was_paused and short_slope and elapsed >= 3.0 and abs(slope - short_slope) <= 0.1 * short_slope:
+            # As far short of the line as the stretch before: it never stopped, it plays slower.
+            self.state = PLAYING
+            self.rate, self._rate_known = slope, True
+            self._run.appendleft(last)
+            self._learn(elapsed)
+            return
         # Playing all along since the last report, or only resumed just now. A longer step
         # is a seek, which a paused player reports too.
         playing_since = _MIN_RATE <= slope <= _MAX_RATE and elapsed <= _MAX_PATIENCE

@@ -87,20 +87,31 @@ def test_sentences_come_with_their_times_ranges_and_lengths(book):
     assert second.length == len("Sentencenumber20isrighthere.")
 
 
-def test_sentences_between_far_apart_anchors_are_kept_and_those_with_none_to_speak_of_left_out(book):
-    """Between 15 and 20 no word was aligned: for 40 seconds of audio, then for seven minutes.
+@pytest.mark.parametrize("silence, kept", [
+    (40.0, True),    # read out at the book's pace, as in a transcript that missed some words
+    (100.0, False),  # audio that is not in the book
+    (22.0, False),   # text that is not narrated
+])
+def test_sentences_between_far_apart_anchors_are_kept_where_the_text_is_read_at_the_books_pace(book, silence, kept):
+    """Every sentence takes 8 seconds, and between 15 and 20 no word was aligned.
 
     Gardens of the Moon, aligned from a Whisper transcript, has a stretch like the first every few
     minutes: 3,161 of its 21,204 sentences. Left out, the reader stood still through each one."""
-    def timeline(silence):
-        points = [{"char": book.at(n), "ts": float(n)} for n in range(10, 16)]
-        points += [{"char": book.at(n), "ts": silence - 5.0 + n} for n in range(20, 30)]
-        points.append({"char": len(book.text), "ts": silence + 25.0})
-        return build_timeline(book.parser, book.path, _alignment(points, len(book.text)), "b")
+    points = [{"char": book.at(n), "ts": 8.0 * n} for n in range(10, 16)]
+    points += [{"char": book.at(n), "ts": 120.0 + silence + 8.0 * (n - 20)} for n in range(20, 30)]
+    points.append({"char": len(book.text), "ts": 200.0 + silence})
+    starts = [s.start for s in build_timeline(book.parser, book.path, _alignment(points, len(book.text)), "b").window(0, 1000)]
+    between = [start for start in starts if 120.0 <= start < 120.0 + silence]
+    assert len(starts) - len(between) == 15 and len(between) == (5 if kept else 0)
 
-    starts = [s.start for s in timeline(40.0).window(0, 100)]
-    assert len(starts) == 20 and starts == sorted(starts) and starts[:5] == [10, 11, 12, 13, 14]
-    assert [s.start for s in timeline(420.0).window(0, 1000)] == [10, 11, 12, 13, 14, *range(435, 445)]
+
+@pytest.mark.parametrize("last_before, kept", [(12, True), (11, False)])
+def test_no_pace_makes_up_for_anchors_more_than_five_minutes_apart(book, last_before, kept):
+    """20 seconds a sentence: 300 seconds without an anchor, or 320."""
+    points = [{"char": book.at(n), "ts": 20.0 * n} for n in (*range(10, last_before + 1), 27, 28, 29)]
+    points.append({"char": len(book.text), "ts": 600.0})
+    starts = [s.start for s in build_timeline(book.parser, book.path, _alignment(points, len(book.text)), "b").window(0, 1000)]
+    assert any(20.0 * last_before < start < 540.0 for start in starts) == kept
 
 
 def test_a_map_made_for_another_epub_gives_no_timeline(book):

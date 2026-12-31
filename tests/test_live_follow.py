@@ -494,9 +494,26 @@ def test_following_reads_through_clients_of_its_own():
     assert own.sync_clients["ABS"].abs_client is not shared.sync_clients["ABS"].abs_client
 
 
+def _sessions(*devices):
+    return {"sessions": [{"deviceInfo": {"clientName": name, "manufacturer": maker}} for name, maker in devices]}
+
+
+@pytest.mark.parametrize("devices, marks", [
+    ([("BookBridge", "BookBridge"), ("Absorb (ebook)", "Apple"), ("Absorb", "Apple"), ("Abs Web", None)], 5.0),
+    # just_audio on Android is asked once a second, so its reports lie up to a second past the mark.
+    ([("Absorb", "samsung"), ("Absorb", "Apple")], None),
+    ([("Abs Web", None), ("Absorb", "Apple")], None),
+    ([], None),
+])
+def test_only_the_player_heard_last_decides_about_the_marks(devices, marks):
+    client = SimpleNamespace(abs_client=SimpleNamespace(
+        get_item_listening_sessions=lambda item_id, items_per_page: _sessions(*devices)))
+    assert live_follow._Follow._report_marks("ABS", client, "item") == marks
+
+
 def test_absorb_is_known_by_name_and_the_last_speed_is_kept_for_the_next_follow(make):
     player = Player(1000.0, rate=2.0)
-    sessions = {"sessions": [{"deviceInfo": {"clientName": "BookBridge"}}, {"deviceInfo": {"clientName": "Absorb"}}]}
+    sessions = _sessions(("BookBridge", "BookBridge"), ("Absorb", "Apple"))
     asked = []
     player.abs_client = SimpleNamespace(
         get_item_listening_sessions=lambda item_id, items_per_page=100: asked.append(item_id) or sessions)

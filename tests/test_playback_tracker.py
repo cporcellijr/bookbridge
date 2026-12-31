@@ -315,3 +315,39 @@ def test_a_player_known_by_its_marks_reports_between_them_only_to_say_it_stopped
     assert _absorb([(0, 7000.0, START - 0.3)], 3, tracker=PlaybackTracker()).estimate(START + 3).state == PLAYING
     # One made long ago says nothing about now.
     assert _absorb([(0, 7000.0, START - 900.0)], 3, tracker=PlaybackTracker()).estimate(START + 3).state == WAITING
+
+
+@pytest.mark.parametrize("known, marks", [(2.0, None), (2.0, 5.0), (None, None)])
+def test_a_lower_speed_is_not_taken_for_a_pause_at_every_other_report(known, marks):
+    """Followed at 2x last time and at 1x now, or slowed down before a rhythm is known: every report
+    falls short of the line, and none of them is a pause."""
+    tracker = PlaybackTracker(known)
+    tracker.marks = marks
+    first = [] if known else [(second, 5000.0 + 2.0 * second, START + second - 0.3) for second in (0, 20, 40)]
+    since, position = (40, 5080.0) if first else (0, 5000.0)
+    slower = [(since + n * 20, position + n * 20.0, START + since + n * 20 - 0.3) for n in range(1 if first else 0, 12)]
+    _watch(tracker, first + slower, since + 61)
+    for second in range(since + 62, since + 220):
+        _watch(tracker, first + slower, second, start=second)
+        assert tracker.estimate(START + second) == Estimate(
+            PLAYING, pytest.approx(position + second - since, abs=0.6), pytest.approx(1.0, abs=0.02)), second
+
+
+def test_a_book_of_several_files_reports_a_little_past_the_marks():
+    """A file that starts at 1234.17 s: Absorb's 0.2 s steps through it never land on a whole second."""
+    reports = [(second, 5000.17 + 1.25 * second, START + second - 0.3) for second in range(0, 101, 20)]
+    tracker = _absorb(reports, 0)
+    for second in range(1, 101):
+        _watch(tracker, reports, second, start=second)
+        assert tracker.estimate(START + second).state == PLAYING, second
+    _watch(tracker, reports + [(110, 5137.4, START + 109.9)], 111, start=101)
+    assert tracker.estimate(START + 111) == Estimate(PAUSED, 5137.4, pytest.approx(1.25, abs=0.02))
+
+
+def test_a_player_that_does_not_keep_to_its_marks_is_followed_by_its_rhythm():
+    """Another version of the app may report anywhere: it must not read as paused for good."""
+    reports = [(second, 5000.7 + 1.23 * second, START + second - 0.3) for second in range(0, 301, 20)]
+    tracker = _absorb(reports, 80)
+    for second in range(81, 300):
+        _watch(tracker, reports, second, start=second)
+        assert tracker.estimate(START + second).state == PLAYING, second
