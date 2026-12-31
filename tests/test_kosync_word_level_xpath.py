@@ -56,30 +56,6 @@ class TestBuildWordOffsetXPath(unittest.TestCase):
         self.assertIsNone(
             self.parser._build_word_offset_xpath(span, span, False, span.text, 7, 4))
 
-    def test_through_inline_names_the_inline_elements(self):
-        p = _paragraphs("<p>Before <span>inside the span text</span> after</p>")[0]
-        span = p.find("span")
-        xp = self.parser._build_word_offset_xpath(span, span, False, span.text, 7, 4, through_inline=True)
-        self.assertEqual(xp, "/body/DocFragment[4]/body/p/span/text().7")
-        # The first word of the inline element is its own position, not the block's.
-        start = self.parser._build_word_offset_xpath(span, span, False, span.text, 0, 4, through_inline=True)
-        self.assertEqual(start, "/body/DocFragment[4]/body/p/span/text().0")
-
-    def test_through_inline_indexes_repeated_and_nested_elements(self):
-        p = _paragraphs("<p>a <em>one</em> b <em>two words</em> c <span>x <i>deep</i></span></p>")[0]
-        second = p.findall("em")[1]
-        xp = self.parser._build_word_offset_xpath(second, second, False, second.text, 4, 4, through_inline=True)
-        self.assertEqual(xp, "/body/DocFragment[4]/body/p/em[2]/text().4")
-        deep = p.find("span").find("i")
-        xp = self.parser._build_word_offset_xpath(deep, deep, False, deep.text, 0, 4, through_inline=True)
-        self.assertEqual(xp, "/body/DocFragment[4]/body/p/span/i/text().0")
-
-    def test_through_inline_does_not_enter_ruby(self):
-        p = _paragraphs("<p>Before <ruby>base<rt>note</rt></ruby> after</p>")[0]
-        ruby = p.find("ruby")
-        self.assertIsNone(
-            self.parser._build_word_offset_xpath(ruby, ruby, False, ruby.text, 0, 4, through_inline=True))
-
 
 class TestKoSyncWordLevelRefinement(unittest.TestCase):
     BLOCK = "/body/DocFragment[11]/body/div/p[10].0"

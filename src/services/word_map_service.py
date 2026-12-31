@@ -18,15 +18,15 @@ on where a character offset lives in the XHTML.
 import hashlib
 import json
 import logging
-import re
 import threading
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import OrderedDict
 from pathlib import Path
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 from bs4 import BeautifulSoup, CData, NavigableString, Tag
 
+from src.services.follow_timeline import chapter_ranges
 from src.utils.ebook_dom_map import build_dom_anchor_map, content_string_nodes
 
 if TYPE_CHECKING:
@@ -173,80 +173,48 @@ def _file_sha256(path: Path) -> Optional[str]:
         return None
 
 
-_BLOCK_START_RE = re.compile(r"^(?P<block>.*?)(?:/text\(\)(?:\[\d+\])?)?\.(?P<offset>\d+)$")
-
-
-def _xpath_block_and_offset(xpath: str) -> Tuple[str, int]:
-    """``(element path, character offset)`` of a KOReader XPath.
-
-    ``.../p[3]/text().0`` and ``.../p[3].0`` are both ``(".../p[3]", 0)``: the
-    start of that block. A path into an inline child (``.../p[3]/em/text().0``)
-    keeps the child in the element path, so it is not mistaken for the block start.
-    """
-    match = _BLOCK_START_RE.match(xpath)
-    if not match:
-        return xpath, -1
-    return match.group("block"), int(match.group("offset"))
-
-
 def build_xpath_word_map(parser: "EbookParser", epub_filename: str, map_points: List[Dict]) -> Dict:
     """Like :func:`build_word_map`, with KOReader XPaths in place of CFI paths.
 
-    Each point is ``[ts, chapter, xpath]`` where ``xpath`` is the word-level
-    position the KoSync writer produces (``/body/DocFragment[n]/body/.../text().off``),
-    so a KOReader plugin can use it directly. The XPaths come from
-    ``EbookParser._compute_xpath_at_position``; nothing about how they are
-    formed is repeated here.
+    Each point is ``[ts, chapter, xpath]``. The XPaths come from the same code as
+    Follow Mode's (:func:`chapter_ranges`): it places all words of a chapter in one
+    pass, and none of them when the chapter's text is not what the map was made for.
     """
-    book_path = parser.resolve_book_path(epub_filename)
-    full_text, spine_map = parser.extract_text_and_map(book_path)
-    starts = [entry["start"] for entry in spine_map]
+    text, spine_map = parser.extract_text_and_map(epub_filename)
+    ordered = []
+    for point in sorted(map_points, key=lambda p: float(p.get("ts", 0.0))):
+        char = point.get("global_char", point.get("char"))
+        ordered.append((round(float(point.get("ts", 0.0)), 3), -1 if char is None else int(char)))
+    chars = sorted({char for _ts, char in ordered})
+
+    placed: Dict[int, Tuple[Dict, str]] = {}
+    for entry in spine_map:
+        start, end = entry["start"], entry["end"]
+        here = chars[bisect_left(chars, start):bisect_left(chars, end)]
+        if not here:
+            continue
+        ranges = chapter_ranges(entry["spine_index"], entry["content"], text[start:end],
+                                [(char - start, char - start + 1) for char in here])
+        placed.update((char, (entry, found[0])) for char, found in zip(here, ranges or []) if found)
 
     chapters: List[Dict] = []
     chapter_number: Dict[int, int] = {}
     points: List[list] = []
     skipped = 0
-    previous: Optional[Tuple[int, str]] = None
-    last_in_block: Optional[Tuple[Tuple[int, str], str]] = None
-
-    ordered = sorted(map_points, key=lambda p: float(p.get("ts", 0.0)))
-    with parser.xpath_batch():
-        for point in ordered:
-            char = point.get("global_char", point.get("char"))
-            if char is None or not spine_map or not 0 <= int(char) < len(full_text):
-                skipped += 1
-                continue
-            entry = spine_map[max(0, bisect_right(starts, int(char)) - 1)]
-            xpath = parser._compute_xpath_at_position(
-                epub_filename, int(char),
-                book_path=book_path, full_text=full_text, spine_map=spine_map,
-                word_level=True, inline_words=True,
-            )
-            if not xpath:
-                skipped += 1
-                continue
-            spine_index = entry["spine_index"]
-            # A word that could only be placed at the start of its block (ruby text,
-            # say) while an earlier word was placed further into the same block
-            # would send a follower back up the page. Leave it out.
-            block, offset = _xpath_block_and_offset(xpath)
-            if last_in_block is not None and last_in_block[0] == (spine_index, block) and offset == 0 \
-                    and last_in_block[1] != xpath:
-                skipped += 1
-                continue
-            last_in_block = ((spine_index, block), xpath)
-            if spine_index not in chapter_number:
-                chapter_number[spine_index] = len(chapters)
-                chapters.append({
-                    "href": entry.get("href"),
-                    "spine_index": spine_index,
-                    "spine_step": spine_index * 2,
-                })
-            number = chapter_number[spine_index]
-            if previous == (number, xpath):
-                continue
-            previous = (number, xpath)
-            points.append([round(float(point.get("ts", 0.0)), 3), number, xpath])
+    previous: Optional[str] = None
+    for ts, char in ordered:
+        if char not in placed:
+            skipped += 1
+            continue
+        entry, xpath = placed[char]
+        if xpath == previous:
+            continue
+        previous = xpath
+        spine_index = entry["spine_index"]
+        if spine_index not in chapter_number:
+            chapter_number[spine_index] = len(chapters)
+            chapters.append({"href": entry.get("href"), "spine_index": spine_index, "spine_step": spine_index * 2})
+        points.append([ts, chapter_number[spine_index], xpath])
 
     return {"chapters": chapters, "points": points, "skipped": skipped}
 

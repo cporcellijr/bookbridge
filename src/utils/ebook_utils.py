@@ -18,7 +18,6 @@ import glob
 import posixpath
 import threading
 import urllib.parse
-from contextlib import contextmanager
 
 from src.utils.config_loader import env_truthy
 import rapidfuzz
@@ -1877,30 +1876,8 @@ class EbookParser:
 
         return f"/body/DocFragment[{spine_index}]/{xpath_base}{suffix}.0"
 
-    # Inline elements whose text crengine lays out apart from the base text; a
-    # path through them is not attempted.
-    _INLINE_WORD_EXCLUDED_TAGS = frozenset({"ruby", "rb", "rt", "rp", "rtc"})
-
-    def _inline_steps_below_anchor(self, anchor, owner) -> Optional[str]:
-        """``/em`` or ``/span[2]/i``: the element steps from ``anchor`` down to ``owner``.
-
-        None when ``owner`` is not below ``anchor`` or the way down passes ruby markup.
-        """
-        steps = []
-        current = owner
-        while current is not None and current is not anchor:
-            parent = current.getparent()
-            if parent is None or self._local_tag_name(current) in self._INLINE_WORD_EXCLUDED_TAGS:
-                return None
-            step = self._build_inline_step(parent, current)
-            if not step:
-                return None
-            steps.insert(0, step)
-            current = parent
-        return "".join(steps) if current is anchor else None
-
     def _build_word_offset_xpath(self, owner, carrier, is_tail, raw_text, offset_in_string,
-                                 spine_index, through_inline: bool = False) -> Optional[str]:
+                                 spine_index) -> Optional[str]:
         """Word-level KOReader XPointer into one of ``owner``'s direct text nodes.
 
         ``raw_text`` is ``carrier.text`` (``is_tail`` False, carrier is owner) or
@@ -1910,24 +1887,12 @@ class EbookParser:
         caller keeps the element-start pointer. The offset is snapped back to the
         start of its word and counted with whitespace runs collapsed, the way
         crengine stores text.
-
-        ``through_inline`` also accepts text inside inline markup below the anchor
-        (``<p>.. <em>word</em></p>``) and names the inline elements in the path
-        (``p/em/text().0``). The KoSync writer leaves it off and keeps the block
-        start for such text; the device word map turns it on, because one block
-        start for every italic sentence sends a follower back up the page.
         """
         try:
             if owner is None or not raw_text or not raw_text.strip():
                 return None
-            anchor = self._nearest_crengine_anchor(owner)
-            inline_steps = ""
-            if anchor is not owner:
-                if not through_inline:
-                    return None
-                inline_steps = self._inline_steps_below_anchor(anchor, owner)
-                if not inline_steps:
-                    return None
+            if self._nearest_crengine_anchor(owner) is not owner:
+                return None
             index = None
             for i, node in enumerate(owner.xpath("text()"), start=1):
                 if bool(node.is_tail) == is_tail and node.getparent() is carrier:
@@ -1939,16 +1904,16 @@ class EbookParser:
             offset = min(max(0, int(offset_in_string)), len(stripped))
             while offset > 0 and not stripped[offset - 1].isspace():
                 offset -= 1
-            if offset == 0 and index == 1 and not inline_steps:
+            if offset == 0 and index == 1:
                 return None  # element start: the existing builder already says this
             cre_offset = len(re.sub(r"\s+", " ", stripped[:offset]))
-            if (is_tail or inline_steps) and raw_text[:1].isspace():
-                cre_offset += 1  # text after other inline content keeps its (collapsed) leading space
+            if is_tail and raw_text[:1].isspace():
+                cre_offset += 1  # a tail keeps its (collapsed) leading space inline
             suffix = "/text()" if index == 1 else f"/text()[{index}]"
-            xpath_base = self._build_xpath(anchor)
+            xpath_base = self._build_xpath(owner)
             if not xpath_base:
                 return None
-            return f"/body/DocFragment[{spine_index}]/{xpath_base}{inline_steps}{suffix}.{cre_offset}"
+            return f"/body/DocFragment[{spine_index}]/{xpath_base}{suffix}.{cre_offset}"
         except Exception as e:
             logger.debug(f"Word-offset XPath fell back to element start: {e}")
             return None
@@ -2065,51 +2030,6 @@ class EbookParser:
             logger.error(f"Error generating sentence-level KOReader XPath: {e}", exc_info=True)
             return None
 
-    # Parses kept for the length of one ``xpath_batch()``; None outside a batch.
-    _xpath_batch_local = threading.local()
-
-    @contextmanager
-    def xpath_batch(self):
-        """Reuse each chapter's parse while many positions are turned into XPaths.
-
-        ``_compute_xpath_at_position`` parses the chapter twice per call
-        (html.parser for the offset, lxml for the path). For one position that
-        is fine; for an export with a position per word it is most of the time
-        spent. Inside this block the parses are kept per chapter, for this
-        thread only, and dropped on exit. The results are the same either way.
-        """
-        previous = getattr(self._xpath_batch_local, "cache", None)
-        self._xpath_batch_local.cache = {}
-        try:
-            yield
-        finally:
-            self._xpath_batch_local.cache = previous
-
-    def _xpath_item_soup(self, target_item):
-        """``(soup, string nodes)`` for a spine item, shared within an ``xpath_batch()``."""
-        cache = getattr(self._xpath_batch_local, "cache", None)
-        content = target_item['content']
-        key = ("soup", id(content))
-        if cache is not None and key in cache:
-            return cache[key][1]
-        soup = BeautifulSoup(content, 'html.parser')
-        parsed = (soup, content_string_nodes(soup))
-        if cache is not None:
-            cache[key] = (content, parsed)       # holding content keeps its id() from being reused
-        return parsed
-
-    def _xpath_item_tree(self, target_item):
-        """The lxml tree for a spine item, shared within an ``xpath_batch()``."""
-        cache = getattr(self._xpath_batch_local, "cache", None)
-        content = target_item['content']
-        key = ("tree", id(content))
-        if cache is not None and key in cache:
-            return cache[key][1]
-        tree = html.fromstring(content)
-        if cache is not None:
-            cache[key] = (content, tree)
-        return tree
-
     def get_perfect_ko_xpath(self, filename, position=0, word_level: bool = False) -> Optional[str]:
         """
         Generate KOReader XPath for a specific character position in the book.
@@ -2138,8 +2058,7 @@ class EbookParser:
 
     def _compute_xpath_at_position(self, filename, position,
                                     book_path=None, full_text=None, spine_map=None,
-                                    word_level: bool = False,
-                                    inline_words: bool = False) -> Optional[str]:
+                                    word_level: bool = False) -> Optional[str]:
         """Core xpath computation shared by get_perfect_ko_xpath and
         get_locator_from_char_offset.
 
@@ -2168,7 +2087,7 @@ class EbookParser:
             local_pos = clamped_pos - target_item['start']
 
             # Parse HTML content with BeautifulSoup
-            soup, elements = self._xpath_item_soup(target_item)
+            soup = BeautifulSoup(target_item['content'], 'html.parser')
             
             # Find the exact text element matching the character count
             current_char_count = 0
@@ -2179,6 +2098,7 @@ class EbookParser:
             # Only the strings extract_text_and_map counts: soup.find_all(string=True)
             # also returns the <?xml?> declaration and doctype (~40 chars), which
             # put positions near a paragraph start in the previous paragraph.
+            elements = content_string_nodes(soup)
             for string in elements:
                 # Count lengths exactly like extract_text_and_map's get_text(strip=True)
                 clean_text = string.strip()
@@ -2240,7 +2160,7 @@ class EbookParser:
                 if str(string) == search_text:
                     occurrence_index += 1
                     
-            tree = self._xpath_item_tree(target_item)
+            tree = html.fromstring(target_item['content'])
             current_occurrence = 0
             matched_el = None
             matched_text = None  # (owner, carrier, is_tail) of the matched text node
@@ -2271,7 +2191,7 @@ class EbookParser:
                     owner, carrier, is_tail = matched_text
                     word_xpath = self._build_word_offset_xpath(
                         owner, carrier, is_tail, search_text, offset_in_string,
-                        target_item['spine_index'], through_inline=inline_words)
+                        target_item['spine_index'])
                     if word_xpath:
                         return word_xpath
                 return self._build_crengine_safe_text_xpath(

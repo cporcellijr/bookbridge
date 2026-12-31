@@ -13,9 +13,11 @@ import logging
 import re
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
-from itertools import accumulate
+from itertools import accumulate, chain, dropwhile, groupby
 from pathlib import Path
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, Union
+
+from lxml import etree
 
 from src.services.readalong_segments import SentenceClip, build_sentence_clips
 from src.utils.bookfusion_offsets import BookFusionOffsetMapper
@@ -35,6 +37,9 @@ _MAX_ANCHOR_GAP_SECONDS = 20.0
 # What crengine treats as space. A no-break space is a character to it.
 _SPACE = " \t\r\n"
 _SPACE_RUN = re.compile(f"[{_SPACE}]+")
+# In a chapter saved as Windows-1252 but labelled UTF-8, the text extraction reads byte 0x97 as
+# a dash, as meant, and lxml as a control character.
+_WINDOWS_CHARS = {code: char for code in range(0x80, 0xA0) if (char := bytes([code]).decode("cp1252", "ignore"))}
 _UNREAD_TAGS = frozenset({"script", "style", "template", "head", "rt", "rp"})
 
 
@@ -53,34 +58,44 @@ class _TextNode:
 def _text_nodes(mapper: BookFusionOffsetMapper) -> List[_TextNode]:
     """The chapter's text nodes in reading order, numbered the way crengine numbers them.
 
-    crengine drops a node of nothing but spaces when it opens a block or sits
-    between two blocks, and keeps (and counts) it next to inline markup.
+    crengine drops a node of nothing but spaces when it opens a block. Where text and
+    blocks share a parent it also drops the ones before each stretch of text, and one
+    after it. A comment is gone but the text on its two sides stays two nodes; a
+    processing instruction counts as inline markup.
     """
     nodes: List[_TextNode] = []
 
-    def is_block(element) -> bool:
-        return element is not None and mapper._tag_name(element).lower() in _BLOCK_TAGS
+    def is_block(part) -> bool:
+        return not isinstance(part, str) and mapper._tag_name(part).lower() in _BLOCK_TAGS
+
+    def is_space(part) -> bool:
+        return isinstance(part, str) and not part.strip(_SPACE)
 
     def walk(element) -> None:
         if mapper._tag_name(element).lower() in _UNREAD_TAGS:
             return
-        children = [child for child in element if isinstance(child.tag, str)]
+        parts: list = []
+        for part in (element.text, *chain.from_iterable((child, child.tail) for child in element)):
+            if part in (None, "") or getattr(part, "tag", None) is etree.Comment:
+                continue
+            if parts or not is_space(part) or not is_block(element):
+                parts.append(part)
+        if any(map(is_block, parts)):
+            stretches = [list(group) for _, group in groupby(parts, is_block)]
+            parts = []
+            for stretch in stretches:
+                stretch = list(dropwhile(is_space, stretch))
+                parts += stretch[:-1] if stretch and is_space(stretch[-1]) else stretch
         path = None
         ordinal = 0
-        for position, text in enumerate([element.text, *(child.tail for child in children)]):
-            if position:
-                walk(children[position - 1])
-            if not text:
-                continue
-            if not text.strip(_SPACE):
-                before = children[position - 1] if position else None
-                after = children[position] if position < len(children) else None
-                beside_inline = any(near is not None and not is_block(near) for near in (before, after))
-                if (position == 0 and is_block(element)) or not beside_inline:
-                    continue
-            ordinal += 1
-            path = path or f"/body/DocFragment[{mapper.docfragment_index}]/{mapper._element_path(element)}"
-            nodes.append(_TextNode(text, f"{path}/text()" + (f"[{ordinal}]" if ordinal > 1 else "")))
+        for part in parts:
+            if isinstance(part, str):
+                ordinal += 1
+                path = path or f"/body/DocFragment[{mapper.docfragment_index}]/{mapper._element_path(element)}"
+                nodes.append(_TextNode(part.translate(_WINDOWS_CHARS),
+                                       f"{path}/text()" + (f"[{ordinal}]" if ordinal > 1 else "")))
+            elif isinstance(part.tag, str):
+                walk(part)
 
     walk(mapper.body)
     return nodes
@@ -96,6 +111,7 @@ def chapter_ranges(spine_index: int, content: bytes, item_text: str,
     character of one is the n-th of the other. None when they do not, since every
     pointer would then be a guess.
     """
+    item_text = item_text.translate(_WINDOWS_CHARS)
     nodes = _text_nodes(BookFusionOffsetMapper(spine_index - 1, content))
     places = [(node, index) for node in nodes for index, char in enumerate(node.text) if _visible(char)]
     if "".join(node.text[index] for node, index in places) != "".join(filter(_visible, item_text)):

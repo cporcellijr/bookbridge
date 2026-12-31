@@ -25,9 +25,29 @@ def _ranges(body, *sentences):
     ("<p> One.</p>\n<p><i>  Two.</i></p>", "Two.", ("/body/p[2]/i/text().1", "/body/p[2]/i/text().5")),
     ("<p>Say <i>it</i> loud. Go.</p>", "Say it loud.", ("/body/p/text().0", "/body/p/text()[2].6")),
     ("<p><b>All</b> <i>of it</i>. End.</p>", "All of it .", ("/body/p/b/text().0", "/body/p/text()[2].1")),
+    ("<p>One <!-- a note --> two.</p>", "two.", ("/body/p/text()[2].1", "/body/p/text()[2].5")),
+    ("<p> <!-- a note --> One two.</p>", "One two.", ("/body/p/text().1", "/body/p/text().9")),
+    ("<p><!-- a note --> <i>One</i> two.</p>", "two.", ("/body/p/text().1", "/body/p/text().5")),
+    ("<p>One<!-- a note --> <!-- another -->two.</p>", "two.", ("/body/p/text()[3].0", "/body/p/text()[3].4")),
+    ('<p>One <?page n="1"?> <?page n="2"?> two.</p>', "two.", ("/body/p/text()[3].1", "/body/p/text()[3].5")),
+    ("<div><p>One</p> <i>two</i> three.</div>", "three.", ("/body/div/text().1", "/body/div/text().7")),
+    ("<div><i>One</i> <p>two</p> three.</div>", "three.", ("/body/div/text().1", "/body/div/text().7")),
+    ("<div><i>One</i> <!-- a note --> <p>two</p> three.</div>", "three.",
+     ("/body/div/text()[2].1", "/body/div/text()[2].7")),
+    ("<div>One<!-- a note --> <p>two</p> three.</div>", "three.", ("/body/div/text()[2].1", "/body/div/text()[2].7")),
 ])
 def test_ranges_are_the_ones_koreader_counts(body, sentence, expected):
     assert _ranges(body, sentence) == [expected]
+
+
+def test_a_chapter_saved_in_the_windows_encoding_gets_its_ranges(tmp_path):
+    epub = tmp_path / "books" / "old.epub"
+    parser = _parser(tmp_path)
+    _write_epub(epub, {"one": _xhtml("<p>One@two ~ three.</p>").replace(b"@", b"\x97").replace(b"~", b"\x85")})
+    text, (chapter,) = parser.extract_text_and_map(epub)
+    assert text == "One\u2014two \u2026 three."
+    assert chapter_ranges(1, chapter["content"], text, [(text.index("three"), len(text))]) == [
+        ("/body/DocFragment[1]/body/p/text().10", "/body/DocFragment[1]/body/p/text().16")]
 
 
 def test_a_chapter_whose_text_differs_gets_no_ranges():
