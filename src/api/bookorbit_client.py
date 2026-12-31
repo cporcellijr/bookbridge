@@ -1459,9 +1459,13 @@ class BookOrbitClient:
         data = self._request_json("GET", f"/api/v1/book-requests?{urlencode(params)}", ok=(200,))
         return data if isinstance(data, dict) else None
 
+    def login_identity(self) -> tuple:
+        """The server and account in use; a change means another reader or another library."""
+        return (self._get_base_url(), self._get_api_key(), self._get_username(), self._get_password())
+
     def current_user_id(self) -> Optional[int]:
         """BookOrbit's own id for the account in use (cached per login), or None when it cannot be read."""
-        identity = (self._get_base_url(), self._get_api_key(), self._get_username(), self._get_password())
+        identity = self.login_identity()
         if self._me_cache and self._me_cache[0] == identity:
             return self._me_cache[1]
         data = self._request_json("GET", "/api/v1/auth/me", ok=(200,))
@@ -2585,7 +2589,7 @@ class BookOrbitClient:
                 with self._cache_lock:
                     self._audiobook_playback_states[self._normalize_book_id(book_id)] = data
                 if data is None:
-                    return dict(self._AUDIO_UNSTARTED)
+                    return {**self._AUDIO_UNSTARTED, "revision": 0}
                 try:
                     position_seconds = float(data.get("positionMs") or 0.0) / 1000.0
                 except (TypeError, ValueError):
@@ -2595,6 +2599,7 @@ class BookOrbitClient:
                     "position_seconds": position_seconds,
                     "current_file_id": data.get("assetId"),
                     "updated_at": data.get("capturedAt"),
+                    "revision": data.get("revision"),
                 }
             if resp.status_code != 404:
                 return None
@@ -2634,9 +2639,13 @@ class BookOrbitClient:
 
     def update_audiobook_progress(
         self, book_id, position_seconds: float, percentage: float,
-        current_file_id: Optional[object] = None,
+        current_file_id: Optional[object] = None, base_revision: Optional[int] = None,
     ) -> bool:
-        """Push track-local audiobook progress through the server's supported API."""
+        """Push track-local audiobook progress through the server's supported API.
+
+        ``base_revision``: the revision this write was decided on; BookOrbit refuses it when
+        the position has moved since. Default: the last one this client read.
+        """
         safe_book_id = self._safe_path_segment(book_id)
         if not safe_book_id:
             return False
@@ -2684,7 +2693,7 @@ class BookOrbitClient:
                 .isoformat(timespec="milliseconds")
                 .replace("+00:00", "Z"),
                 "operationId": str(uuid.uuid4()),
-                "baseRevision": int((state or {}).get("revision") or 0),
+                "baseRevision": int(((state or {}).get("revision") if base_revision is None else base_revision) or 0),
                 "manifestRevision": manifest["revision"],
             }
             resp = self._make_request("PUT", f"/api/v1/audiobooks/{safe_book_id}/playback-state", payload)

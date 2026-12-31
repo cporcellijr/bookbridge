@@ -79,7 +79,7 @@ Each reader signs in with their own service accounts and their own progress, and
 - Syncs progress across Audiobookshelf, KOReader, BookFusion, Storyteller, Grimmory, BookOrbit, Kavita, Calibre-Web Automated (Kobo sync) and reading trackers.
 - Use Audiobookshelf, Grimmory or BookOrbit as the audio side; Audiobookshelf ebooks, BookFusion, Grimmory, BookOrbit, Kavita, Calibre-Web Automated or local files as the text side.
 - KOReader follows an audiobook playing in BookOrbit or Audiobookshelf: it marks the narrated sentence and turns the pages (Bridge Sync plugin).
-- Instant sync from Audiobookshelf playback and KOReader pushes, per-app polling, and a scheduled sweep as a safety net.
+- Instant sync from Audiobookshelf playback, KOReader pushes and the changes BookOrbit announces, per-app polling, and a scheduled sweep as a safety net.
 - Anti-regression guardrails, a deadband for tiny back-and-forth, and rewinds that stick once you continue from the new spot.
 - Highlight and note relay to Grimmory, BookOrbit, BookFusion, Readest and Hardcover.
 - KOReader collections from Calibre, Grimmory or Hardcover reach books on the device that Bridge Sync did not deliver, such as books Calibre sent over Wi-Fi.

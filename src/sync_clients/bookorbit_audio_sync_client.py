@@ -235,6 +235,8 @@ class BookOrbitAudioSyncClient(SyncClient):
         service_updated_at = parse_service_timestamp(progress.get("updated_at"))
         if service_updated_at is not None:
             current["service_updated_at"] = service_updated_at
+        if progress.get("revision") is not None:
+            current["playback_revision"] = progress["revision"]
 
         return ServiceState(
             current=current,
@@ -292,11 +294,15 @@ class BookOrbitAudioSyncClient(SyncClient):
 
         percentage = request.locator_result.percentage
         resume = self._resolve_resume_fields(info, target_ts)
+        # What this cycle decided on. The client's own memory may hold a newer read by the
+        # poller, and writing on that revision would overwrite a move this cycle never saw.
+        read = request.current_state.current if request.current_state else {}
         success = self.client.update_audiobook_progress(
             book_id=book_id,
             position_seconds=resume["position_seconds"],
             percentage=percentage,
             current_file_id=resume["file_id"],
+            base_revision=read.get("playback_revision"),
         )
         # Store and record the audio's own percentage, the scale get_service_state reads back;
         # the ebook leader's percentage would read as a move on the next cycle.

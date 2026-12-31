@@ -34,6 +34,7 @@ in this install.
 |---|---|---|---|
 | BookOrbit web | 5.25 s | at once | none |
 | BookOrbit phone app | about 35–105 s | unknown | none |
+| Apogee with BookOrbit | 6–7 s | at once, 2 of 3 | none |
 | ABS web | 20 s, then 10 s | nothing | none |
 | ABS Android / iOS | 15 s | at once | none |
 | Absorb | 20–25 s | at once | none |
@@ -183,7 +184,7 @@ instead of a script, and a physical reader.
 ## Known limits
 
 - Accuracy is the alignment's. A CTC map follows well; a sparse lexical map marks only parts.
-- A player that reports rarely reacts late: with BookOrbit's phone app a seek or speed change can take
+- A player that reports rarely reacts late (Apogee does not, see `PLAN_BOOKORBIT_EVENTS.md`): with BookOrbit's phone app a seek or speed change can take
   one or two minutes, and a pause it does not report goes unnoticed for up to about 2.5 minutes.
 - The first seconds after play can be up to 2 s off, until a second report has arrived.
 - EPUB in KOReader only. Audio from Storyteller, Grimmory and other services is not followed.

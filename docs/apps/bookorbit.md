@@ -39,6 +39,18 @@ Then **Save integrations**.
 
 **Web-reader highlights and KOReader reading statistics** need your BookOrbit **KOReader sync username** and **password** further down: the separate KOReader sync login from BookOrbit's own settings, not your web account. Keep your BookOrbit **Username** filled in when using an API key. **KOReader sync owner**, or the sync username when owner is blank, must match that BookOrbit username. See [BookOrbit reading statistics](../bookorbit-session-deduplication.md).
 
+## How soon a change syncs
+
+With **Instant Sync** on, BookBridge looks at your recently read list in BookOrbit every 10 seconds. BookOrbit also announces some changes itself, and BookBridge then usually looks within 2 to 4 seconds:
+
+- a position KOReader or a Kobo sends to BookOrbit;
+- another whole percent of an audiobook, or the first time you play it;
+- a book started, finished or given another reading status.
+
+BookOrbit usually stays silent for web-reader page turns and short audio jumps within the same rounded percent. The regular check still runs about every 10 seconds, even when a proxy blocks WebSockets.
+
+**Wait for Position to Settle** still applies. When enabled, BookBridge waits for about 90 seconds without movement before syncing a change detected by the recently read check. Repeated announcements of the same position do not restart that wait.
+
 ## Resetting a book
 
 Under **My Integrations → BookOrbit → Advanced**, each reader can choose **Clear progress (default)** or **Clear state**. Clear progress sends zero progress for the ebook and returns audio to the start, without requesting deletion of BookOrbit reading history. Clear state also invokes BookOrbit's native reset, returning the entry to unread and clearing its positions, reading sessions, page statistics and reading history. BookOrbit determines the effects of ordinary position updates. The confirmation explains the saved choice; if it changes, review the confirmation again. Successful position resets are retained if a full reset fails.

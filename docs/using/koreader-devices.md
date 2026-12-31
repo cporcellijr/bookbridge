@@ -45,6 +45,7 @@ Players don't tell anyone that you pressed play or changed the speed, so BookBri
 | Player | Reports about every | Pause noticed |
 | :--- | :--- | :--- |
 | BookOrbit in the browser | 5 seconds | Usually at once, at most 10 seconds |
+| Apogee with BookOrbit | 7 seconds | Usually at once, at most about 15 seconds |
 | Audiobookshelf in the browser | 10–20 seconds | Within about 15 seconds |
 | Audiobookshelf's phone apps | 15 seconds | Usually at once, at most 25 seconds |
 | BookOrbit's phone app | 35 seconds to 2 minutes | Up to a few minutes |

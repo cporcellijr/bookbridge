@@ -553,9 +553,7 @@ class TestIngestionHooks(unittest.TestCase):
     def test_a_poller_detected_change_is_recorded(self):
         from src.services.client_poller import ClientPoller
 
-        poller = ClientPoller.__new__(ClientPoller)
-        poller._pending_sync = {}
-        poller._sync_manager = MagicMock()
+        poller = ClientPoller(MagicMock(), MagicMock(), {})
         book = MagicMock()
         book.abs_id = "poll-book"
         book.abs_title = "Poll Book"
