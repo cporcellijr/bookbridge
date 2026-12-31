@@ -2370,6 +2370,28 @@ class TestKosyncEndpoints(unittest.TestCase):
         book_arg, epub_arg = service.get_word_map.call_args[0]
         self.assertEqual(book_arg.abs_id, "abs-map")
         self.assertEqual(epub_arg, "m.epub")
+        self.assertEqual(service.get_word_map.call_args[1], {"locator": "cfi"})
+
+    def test_device_word_map_passes_the_locator_and_rejects_an_unknown_one(self):
+        from src.api import kosync_server
+        self._save_claimed_book("abs-xp", ebook_filename="m.epub")
+        service = MagicMock()
+        service.get_word_map.side_effect = lambda book, epub, locator="cfi": (
+            (200, {"abs_id": "abs-xp", "status": "ready", "map_version": "v1", "locator": "xpath",
+                   "epub": {"sha256": "abc"}, "chapters": [], "points": []})
+            if locator == "xpath" else (400, {"status": "bad_locator", "error": "x"})
+        )
+
+        with patch.object(kosync_server, '_get_word_map_service', return_value=service), \
+                patch.object(kosync_server, '_manager', None):
+            xpath = self.client.get('/koreader/device-sync/books/abs-xp/word-map?locator=XPath',
+                                    headers=self.auth_headers)
+            bad = self.client.get('/koreader/device-sync/books/abs-xp/word-map?locator=smil',
+                                  headers=self.auth_headers)
+
+        self.assertEqual(xpath.status_code, 200)
+        self.assertEqual(xpath.get_json()["locator"], "xpath")
+        self.assertEqual(bad.status_code, 400)
 
     def test_device_word_map_reports_matching_still_running(self):
         from src.api import kosync_server

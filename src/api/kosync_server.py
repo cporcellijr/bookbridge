@@ -3291,6 +3291,9 @@ def device_sync_word_map(abs_id: str) -> ResponseReturnValue:
     409 when the book has no ebook or its text can't be placed in the EPUB.
     The map is built on first request after each re-match and then cached, so
     the first call for a long book can take several seconds.
+
+    ``?locator=xpath`` returns KOReader XPaths instead of CFI paths, for readers
+    built on crengine; that map is built and cached separately.
     """
     book = _device_claimed_book(abs_id)
     if book is None:
@@ -3301,7 +3304,8 @@ def device_sync_word_map(abs_id: str) -> ResponseReturnValue:
 
     # The EPUB whose text the alignment map was built against, when that is certain.
     epub = (_manager and _manager._get_alignment_epub_filename(book)) or getattr(book, "ebook_filename", None)
-    status, body = service.get_word_map(book, epub)
+    locator = (request.args.get("locator") or "cfi").strip().lower()
+    status, body = service.get_word_map(book, epub, locator=locator)
     if status != 200:
         return jsonify(body), status
 

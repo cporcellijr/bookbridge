@@ -18,6 +18,7 @@ on where a character offset lives in the XHTML.
 import hashlib
 import json
 import logging
+import re
 import threading
 from bisect import bisect_right
 from collections import OrderedDict
@@ -37,6 +38,10 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 WORD_MAP_FORMAT_VERSION = 1
+
+# What a point's third field holds. "cfi" is the default; "xpath" is for readers
+# built on crengine (KOReader), which address text by XPath and cannot resolve a CFI.
+WORD_MAP_LOCATORS = ("cfi", "xpath")
 
 _TEXT_TYPES = (NavigableString, CData)
 
@@ -168,6 +173,84 @@ def _file_sha256(path: Path) -> Optional[str]:
         return None
 
 
+_BLOCK_START_RE = re.compile(r"^(?P<block>.*?)(?:/text\(\)(?:\[\d+\])?)?\.(?P<offset>\d+)$")
+
+
+def _xpath_block_and_offset(xpath: str) -> Tuple[str, int]:
+    """``(element path, character offset)`` of a KOReader XPath.
+
+    ``.../p[3]/text().0`` and ``.../p[3].0`` are both ``(".../p[3]", 0)``: the
+    start of that block. A path into an inline child (``.../p[3]/em/text().0``)
+    keeps the child in the element path, so it is not mistaken for the block start.
+    """
+    match = _BLOCK_START_RE.match(xpath)
+    if not match:
+        return xpath, -1
+    return match.group("block"), int(match.group("offset"))
+
+
+def build_xpath_word_map(parser: "EbookParser", epub_filename: str, map_points: List[Dict]) -> Dict:
+    """Like :func:`build_word_map`, with KOReader XPaths in place of CFI paths.
+
+    Each point is ``[ts, chapter, xpath]`` where ``xpath`` is the word-level
+    position the KoSync writer produces (``/body/DocFragment[n]/body/.../text().off``),
+    so a KOReader plugin can use it directly. The XPaths come from
+    ``EbookParser._compute_xpath_at_position``; nothing about how they are
+    formed is repeated here.
+    """
+    book_path = parser.resolve_book_path(epub_filename)
+    full_text, spine_map = parser.extract_text_and_map(book_path)
+    starts = [entry["start"] for entry in spine_map]
+
+    chapters: List[Dict] = []
+    chapter_number: Dict[int, int] = {}
+    points: List[list] = []
+    skipped = 0
+    previous: Optional[Tuple[int, str]] = None
+    last_in_block: Optional[Tuple[Tuple[int, str], str]] = None
+
+    ordered = sorted(map_points, key=lambda p: float(p.get("ts", 0.0)))
+    with parser.xpath_batch():
+        for point in ordered:
+            char = point.get("global_char", point.get("char"))
+            if char is None or not spine_map or not 0 <= int(char) < len(full_text):
+                skipped += 1
+                continue
+            entry = spine_map[max(0, bisect_right(starts, int(char)) - 1)]
+            xpath = parser._compute_xpath_at_position(
+                epub_filename, int(char),
+                book_path=book_path, full_text=full_text, spine_map=spine_map,
+                word_level=True, inline_words=True,
+            )
+            if not xpath:
+                skipped += 1
+                continue
+            spine_index = entry["spine_index"]
+            # A word that could only be placed at the start of its block (ruby text,
+            # say) while an earlier word was placed further into the same block
+            # would send a follower back up the page. Leave it out.
+            block, offset = _xpath_block_and_offset(xpath)
+            if last_in_block is not None and last_in_block[0] == (spine_index, block) and offset == 0 \
+                    and last_in_block[1] != xpath:
+                skipped += 1
+                continue
+            last_in_block = ((spine_index, block), xpath)
+            if spine_index not in chapter_number:
+                chapter_number[spine_index] = len(chapters)
+                chapters.append({
+                    "href": entry.get("href"),
+                    "spine_index": spine_index,
+                    "spine_step": spine_index * 2,
+                })
+            number = chapter_number[spine_index]
+            if previous == (number, xpath):
+                continue
+            previous = (number, xpath)
+            points.append([round(float(point.get("ts", 0.0)), 3), number, xpath])
+
+    return {"chapters": chapters, "points": points, "skipped": skipped}
+
+
 def build_word_map(parser: "EbookParser", epub_filename: str, map_points: List[Dict]) -> Dict:
     """Translate alignment ``map_points`` into chapters and in-text CFI paths.
 
@@ -274,8 +357,13 @@ class WordMapService:
                 result["last_error"] = job.last_error
         return result
 
-    def get_word_map(self, book: "Book", epub_filename: Optional[str]) -> Tuple[int, Dict]:
-        """Return ``(http_status, body)`` for a device's word-map request."""
+    def get_word_map(self, book: "Book", epub_filename: Optional[str], locator: str = "cfi") -> Tuple[int, Dict]:
+        """Return ``(http_status, body)`` for a device's word-map request.
+
+        ``locator`` picks what each point carries: "cfi" (default) or "xpath".
+        """
+        if locator not in WORD_MAP_LOCATORS:
+            return 400, {"status": "bad_locator", "error": "locator must be one of: " + ", ".join(WORD_MAP_LOCATORS)}
         if getattr(book, "sync_mode", None) == "ebook_only":
             return 409, {"status": "no_audio", "error": "This book has no audiobook in BookBridge"}
         row = self.database_service.get_alignment_meta(book.abs_id)
@@ -285,7 +373,7 @@ class WordMapService:
             return 409, {"status": "no_ebook", "error": "This book has no ebook file in BookBridge"}
 
         map_version = row["last_updated"].isoformat() if row["last_updated"] else None
-        key = (book.abs_id, map_version, epub_filename)
+        key = (book.abs_id, map_version, epub_filename, locator)
         with self._lock:
             cached = self._cache.get(key)
             if cached is not None:
@@ -298,7 +386,7 @@ class WordMapService:
                     cached = self._cache.get(key)
                 if cached is not None:
                     return 200, cached
-                status, body = self._build(book, epub_filename, row, map_version)
+                status, body = self._build(book, epub_filename, row, map_version, locator)
                 if status == 200:
                     with self._lock:
                         self._cache[key] = body
@@ -310,12 +398,16 @@ class WordMapService:
                 if self._build_locks.get(key) is build_lock:
                     del self._build_locks[key]
 
-    def _build(self, book: "Book", epub_filename: str, row: Dict, map_version: Optional[str]) -> Tuple[int, Dict]:
+    def _build(self, book: "Book", epub_filename: str, row: Dict, map_version: Optional[str],
+               locator: str = "cfi") -> Tuple[int, Dict]:
         """Build one word-map response body; slow (EPUB parse, DOM walk, SHA-256)."""
         map_points = self.alignment_service._get_alignment(book.abs_id) or []
         unsupported = {"status": "unsupported", "error": "This book's text could not be mapped to its EPUB"}
         try:
-            exported = build_word_map(self.ebook_parser, epub_filename, map_points)
+            if locator == "xpath":
+                exported = build_xpath_word_map(self.ebook_parser, epub_filename, map_points)
+            else:
+                exported = build_word_map(self.ebook_parser, epub_filename, map_points)
             book_path = self.ebook_parser.resolve_book_path(epub_filename)
         except (ValueError, OSError) as e:
             # The EPUB is missing, or build_dom_anchor_map refused to guess
@@ -347,11 +439,16 @@ class WordMapService:
             },
             **exported,
         }
+        if locator != "cfi":
+            body["locator"] = locator            # absent means CFI, as before
         return 200, body
 
 
 def word_map_etag(body: Dict) -> str:
     """A stable validator for a word map: its map version plus the EPUB hash."""
-    basis = json.dumps([body.get("abs_id"), body.get("map_version"), (body.get("epub") or {}).get("sha256"),
-                        WORD_MAP_FORMAT_VERSION])
+    basis = [body.get("abs_id"), body.get("map_version"), (body.get("epub") or {}).get("sha256"),
+             WORD_MAP_FORMAT_VERSION]
+    if body.get("locator"):
+        basis.append(body["locator"])            # CFI maps keep the validator they had
+    basis = json.dumps(basis)
     return hashlib.sha256(basis.encode("utf-8")).hexdigest()[:32]
