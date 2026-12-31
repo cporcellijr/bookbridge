@@ -51,6 +51,8 @@ function UIManager:unschedule(fn)
 end
 function UIManager:setDirty(_, mode, area) refreshed[#refreshed + 1] = { mode = mode, area = area } end
 function UIManager:getTopmostVisibleWidget() return top end
+local touches = 0
+UIManager.event_hook = { execute = function(_, name) if name == "InputEvent" then touches = touches + 1 end end }
 stub("ui/uimanager", UIManager)
 
 local WidgetContainer = {}
@@ -117,6 +119,7 @@ local function new(opts)
     if not opts.keep_world then
         queue, shown, children = {}, {}, {}
         PluginShare.pause_auto_suspend = nil
+        touches = 0
     end
     local w = { turns = {}, pushes = {}, pulls = 0, closes = 0, stats = {}, saved = {},
         ended = 0, started = 0, registered = 0, drawn = 0 }
@@ -407,10 +410,10 @@ end)
 test("following goes on by itself once the narration reaches the reader's page", function()
     local w = following(2)
     readerTurns(w, 3)
-    assert(w.follow.away and not PluginShare.pause_auto_suspend, "not away")
+    assert(w.follow.away and not w.follow.kept_awake, "not away")
     send(w, playing({ onPage(3) }))
     assert(not w.follow.away and w.follow.own_pages == 0, "still away")
-    assert(PluginShare.pause_auto_suspend, "keep-awake not restored")
+    assert(w.follow.kept_awake, "keep-awake not restored")
     send(w, playing({ onPage(4) }))
     assert(w.document.page == 4, "did not go on")
 end)
@@ -587,21 +590,41 @@ test("each refusal stops with its own message", function()
     end
 end)
 
+test("the device is kept awake by counting as touched, never by pausing its auto-suspend", function()
+    -- On a Kindle, PluginShare.pause_auto_suspend left the autosuspend check rescheduling itself for
+    -- the same moment once 15 minutes had passed without a touch, and the reader froze.
+    local w = following(2)
+    w.follow.sentences = { onPage(2, 0, 100000) }
+    advance(20)
+    send(w, playing({ onPage(2, 0, 100000) }))
+    advance(20)
+    send(w, playing({ onPage(2, 0, 100000) }))
+    advance(25)
+    assert(touches >= 1, "nothing counted as a touch in a minute of playing")
+    assert(PluginShare.pause_auto_suspend == nil, "auto-suspend was paused")
+    local before = touches
+    send(w, playing({ onPage(2, 0, 100000) }, 10, "paused"))
+    advance(40)
+    send(w, playing({ onPage(2, 0, 100000) }, 10, "paused"))
+    advance(40)
+    assert(touches <= before + 1, "kept awake while nothing plays")
+end)
+
 test("silence loses the connection until a message arrives", function()
     local w = following(2)
-    assert(PluginShare.pause_auto_suspend == true, "device may sleep while playing")
+    assert(w.follow.kept_awake == true, "device may sleep while playing")
     advance(40)
     assert(w.follow.state == "playing", "lost too early")
     advance(7)
     assert(w.follow.state == "lost", "not lost after the silence")
-    assert(not marked(w) and not PluginShare.pause_auto_suspend, "mark or keep-awake left")
+    assert(not marked(w) and not w.follow.kept_awake, "mark or keep-awake left")
     local turns = #w.turns
     w.follow.sentences = { onPage(9) }
     advance(5)
     assert(#w.turns == turns, "turned while lost")
     send(w, playing({ onPage(3) }))
     assert(w.follow.state == "playing" and w.document.page == 3 and marked(w), "did not resume")
-    assert(PluginShare.pause_auto_suspend == true, "keep-awake not restored")
+    assert(w.follow.kept_awake == true, "keep-awake not restored")
 end)
 
 test("suspend disconnects and a short nap resumes", function()
