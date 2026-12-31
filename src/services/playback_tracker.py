@@ -13,7 +13,7 @@ whose rhythm is not known beforehand.
 """
 
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Deque, List, Optional
 
 PLAYING = "playing"
@@ -42,8 +42,8 @@ _FRESH = 4.0
 # How far (seconds of audio) past one of a player's marks a position still counts as on it: the
 # player looks every 0.2 s, and the files of a book need not start on a mark.
 _MARK_SLACK = 0.25
-# Reports in a row off the marks before the player is taken not to keep to them after all.
-_MAX_OFF_MARKS = 3
+# Pauses read from the marks that proved to be none, before the player is taken not to keep to them.
+_MAX_FALSE_MARKS = 2
 # Audiobookshelf stores a phone's own timestamp shifted by the server's UTC offset, and its
 # own clock for everything else, so one player's reports can come on two clocks hours apart.
 # A fresh report that is whole quarter hours from the clock, an hour or more, is one of those.
@@ -99,16 +99,19 @@ class PlaybackTracker:
         # are known (Absorb: 5). Such a player sends a position between the marks only to say it
         # was paused, which settles at the first report what the rhythm takes two or three to show.
         self.marks: Optional[float] = None
-        self._off_marks = 0
-        # The speed of the last stretch that fell short of the line and was taken for a pause.
-        self._short_slope: Optional[float] = None
+        self._false_marks = 0
+        # Where the last stretch began, when it ended in a pause that was only guessed at or ran at
+        # an unexpected speed. The next stretch tells: just as fast, and it played throughout.
+        self._doubted: Optional[_Report] = None
+        # What the last report's time is off by, if it is not as old as it says.
+        self._maybe_zone = 0.0
 
     def is_news(self, position: float, sampled_at: Optional[float]) -> bool:
         """Whether this is another report than the one last taken in."""
         return (position, sampled_at) != self._last_key
 
     def _keeps_marks(self) -> bool:
-        return bool(self.marks) and self._off_marks < _MAX_OFF_MARKS
+        return bool(self.marks) and self._false_marks < _MAX_FALSE_MARKS
 
     def _on_mark(self, position: float) -> bool:
         return self._keeps_marks() and (position + 0.01) % self.marks < _MARK_SLACK
@@ -132,16 +135,12 @@ class PlaybackTracker:
         last, self._last = self._last, report
         if ours or self.state == PLAYING and report.at - last.at > self._patience():
             self.state = WAITING
-        if self._keeps_marks() and not ours:
-            if self._on_mark(position):
-                self._off_marks = 0
-            elif last is not None and abs(position - last.position) >= _STILL:
-                self._off_marks += 1
         if last is None:
             self._run.append(report)
             if self._on_mark(position) and now - self._clock_offset - report.at < _FRESH:
                 self.state = PLAYING
         elif ours:
+            self._doubted, self._maybe_zone = None, 0.0
             self._restart_run(report)
         elif self.state == PLAYING:
             self._while_playing(last, report)
@@ -182,8 +181,10 @@ class PlaybackTracker:
         if abs(moved) < _STILL and elapsed > 1.0:
             self._pause(report)
             return
+        if self._played_throughout(last, report):
+            return
         if self._keeps_marks() and not self._on_mark(report.position):
-            self._pause(report)
+            self._pause(report, guessed_since=last)
             return
         expected = self._expected(report.at)
         slope = moved / elapsed if elapsed > 0 else 0.0
@@ -193,7 +194,7 @@ class PlaybackTracker:
             self._off_line = 0
             if self._came_early(elapsed):
                 # Where it stopped is not a point on the line: it would bend the speed.
-                self._pause(report)
+                self._pause(report, guessed_since=last)
                 return
             self._run.append(report)
             self._fit()
@@ -203,8 +204,7 @@ class PlaybackTracker:
         behind = -_STILL < moved and report.position < expected - _ON_LINE
         if behind and not self._keeps_marks() and (len(self._intervals) < 3 or self._came_early(elapsed)):
             # It stopped on the way here, and this is not its regular report: it says so.
-            self._pause(report)
-            self._short_slope = slope if plausible else None
+            self._pause(report, guessed_since=last)
             return
         self._off_line += 1
         if self._off_line >= 2 and plausible:
@@ -224,51 +224,76 @@ class PlaybackTracker:
         elapsed = report.at - last.at
         moved = report.position - last.position
         was_paused = self.state == PAUSED
-        short_slope, self._short_slope = self._short_slope, None
         self._off_line = 0
-        self._restart_run(report)
         if abs(moved) < _STILL:
-            self.state = PAUSED
+            self._pause(report)
             return
-        if self._keeps_marks() and fresh:
-            # A regular report: it plays, wherever it was before. Any other is where it stopped.
-            self.state = PLAYING if self._on_mark(report.position) else PAUSED
+        if self._played_throughout(last, report):
             return
-        if elapsed <= 0 or moved < 0:
+        self._restart_run(report)
+        regular = self._keeps_marks() and fresh
+        if regular and not self._on_mark(report.position):
+            # Between the marks is where it stopped; on one it plays, wherever it was before.
+            self._pause(report, guessed_since=last)
             return
-        if self._steady_rhythm() and elapsed > self._patience() and moved > self.rate * self._unheard():
+        if not regular and (elapsed <= 0 or moved < 0):
+            return
+        if not regular and self._steady_rhythm() and elapsed > self._patience() and moved > self.rate * self._unheard():
             # A seek: playing this far would have been heard on the way. A player that reports
             # less often from now on is known by its next report.
             self._intervals.clear()
             return
-        slope = moved / elapsed
-        if was_paused and short_slope and elapsed >= 3.0 and abs(slope - short_slope) <= 0.1 * short_slope:
-            # As far short of the line as the stretch before: it never stopped, it plays slower.
-            self.state = PLAYING
-            self.rate, self._rate_known = slope, True
-            self._run.appendleft(last)
-            self._learn(elapsed)
-            return
         # Playing all along since the last report, or only resumed just now. A longer step
         # is a seek, which a paused player reports too.
+        slope = moved / elapsed if elapsed > 0 else 0.0
         playing_since = _MIN_RATE <= slope <= _MAX_RATE and elapsed <= _MAX_PATIENCE
-        if not playing_since and moved > _MAX_RATE * min(elapsed, _DEFAULT_PATIENCE) + _ON_LINE:
+        if not regular and not playing_since and moved > _MAX_RATE * min(elapsed, _DEFAULT_PATIENCE) + _ON_LINE:
             return
         self.state = PLAYING
         # After a pause nobody knows when play was pressed, so the stretch tells no speed.
-        if slope >= _MIN_RATE and elapsed >= 3.0 and not self._rate_known and not was_paused:
+        if was_paused or not playing_since or elapsed < 3.0:
+            return
+        if not self._rate_known:
             self.rate = slope
             self._run.appendleft(last)
-        if abs(slope - self.rate) <= 0.1 * self.rate and not was_paused:
+        if abs(slope - self.rate) <= 0.1 * self.rate:
             self._learn(elapsed)
+        else:
+            self._doubted = last
+
+    def _played_throughout(self, last: _Report, report: _Report) -> bool:
+        """Settles a doubt about the last stretch. True when this one was just as fast: nobody
+        pauses or seeks twice for the same share of the time, so it never stopped."""
+        began, self._doubted = self._doubted, None
+        if began is None or last.at - began.at < 3.0 or not 3.0 <= report.at - last.at <= _MAX_PATIENCE:
+            return False
+        before = (last.position - began.position) / (last.at - began.at)
+        elapsed, moved = report.at - last.at, report.position - last.position
+        since = moved / elapsed
+        if not (_MIN_RATE <= before <= _MAX_RATE and _MIN_RATE <= since <= _MAX_RATE):
+            return False
+        # Two positions in whole seconds can be a second out.
+        if abs(moved - before * elapsed) > max(_ON_LINE + _STILL, 0.1 * before * elapsed):
+            return False
+        if self.state == PAUSED and self._keeps_marks() and not self._on_mark(last.position):
+            self._false_marks += 1
+        self.state = PLAYING
+        self._off_line = 0
+        self._restart_run(report)
+        if not self._rate_known or min(abs(before - self.rate), abs(since - self.rate)) > 0.1 * self.rate:
+            self._run.extendleft((last, began))
+            self._fit()
+        self._learn(elapsed)
+        return True
 
     def _learn(self, elapsed: float) -> None:
         """Add to the rhythm, unless a report in between may have been missed."""
         if self._blind < _SHORTEST_RHYTHM:
             self._intervals.append(elapsed)
 
-    def _pause(self, report: _Report) -> None:
+    def _pause(self, report: _Report, guessed_since: Optional[_Report] = None) -> None:
         self.state = PAUSED
+        self._doubted = guessed_since
         self._off_line = 0
         self._restart_run(report)
 
@@ -344,7 +369,15 @@ class PlaybackTracker:
         """
         if sampled_at is None:
             return now if previous_look is None else (now + previous_look) / 2
-        sampled_at += self._zone_shift(now - sampled_at)
+        late = now - sampled_at
+        zone, maybe = self._zone_shift(late), self._maybe_zone
+        self._maybe_zone = 0.0
+        if zone > 0 and (previous_look is None or late <= now - previous_look):
+            # Nobody saw it arrive, so it can be as old as it says. The next one tells.
+            self._maybe_zone, zone = zone, 0.0
+        elif zone and zone == maybe and self._last is not None:
+            self._last = replace(self._last, at=self._last.at + zone)
+        sampled_at += zone
         self._clock_high.append(now - sampled_at)
         if previous_look is not None:
             self._clock_low.append(previous_look - sampled_at)

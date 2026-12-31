@@ -224,7 +224,11 @@ Audiobookshelf server that is not on UTC, our own ebook write no longer taken fo
 speech, **Audiobook time here**, and keeping the device awake by counting as a touch. `pause_auto_suspend` made KOReader's
 autosuspend plugin on a Kindle reschedule its check without a delay after 15 minutes without a touch (read in its source,
 v2026.07.1). Changed on top: a lower speed read as a pause at every other report for good; Absorb's 5-second marks hold on
-iOS only (Android looks once a second); wide gaps only at the book's pace; times shown plain and divided by the speed.
+iOS only (Android looks once a second); wide gaps only at the book's pace; times shown plain and divided by the speed. Codex's review of that: a guessed pause is
+taken back when the next stretch runs just as fast (slow reports, a new rhythm, whole seconds and a wrong remembered speed
+all got stuck before); a report hours old starts nothing; everything learned about a player goes with its login and item;
+chapters are read with the reader's own login each time; a place without a time says so. Kept: the lookup for **Audiobook
+time here** runs in the reader's own process (up to 10 s, with a message), because each fork copies the reader's memory.
 
 ## Known limits
 

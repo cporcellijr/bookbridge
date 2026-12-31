@@ -248,7 +248,10 @@ STEADY = [(second, 93000.0 + 1.25 * second, START + second - 0.4 + ZONE) for sec
 
 def test_a_service_that_keeps_the_phones_time_in_another_zone_is_followed_all_the_same():
     tracker = PlaybackTracker()
-    _watch(tracker, STEADY, 100)
+    _watch(tracker, STEADY, 25)
+    # The first two reports already tell the speed, though the first came with an unknown clock.
+    assert tracker.estimate(START + 25) == Estimate(PLAYING, pytest.approx(93000 + 1.25 * 25.4, abs=0.2), pytest.approx(1.25, abs=0.01))
+    _watch(tracker, STEADY, 100, start=26)
     assert tracker.estimate(START + 110) == Estimate(PLAYING, pytest.approx(93000 + 1.25 * 110.4, abs=1.0), pytest.approx(1.25, abs=0.01))
     assert tracker.last_report_at == pytest.approx(START + 99.6, abs=0.1)
 
@@ -331,6 +334,80 @@ def test_a_lower_speed_is_not_taken_for_a_pause_at_every_other_report(known, mar
         _watch(tracker, first + slower, second, start=second)
         assert tracker.estimate(START + second) == Estimate(
             PLAYING, pytest.approx(position + second - since, abs=0.6), pytest.approx(1.0, abs=0.02)), second
+
+
+def _every(seconds, rate, rounded=lambda position: position):
+    return [(second, rounded(5000.0 + rate * second), START + second - 0.3) for second in seconds]
+
+
+@pytest.mark.parametrize("reports, rate, known, marks", [
+    # Absorb on mobile data: once a minute, longer than a player of unknown rhythm is trusted.
+    (_every(range(0, 901, 60), 1.25), 1.25, None, 5.0),
+    (_every(range(0, 901, 60), 1.25), 1.25, 2.0, 5.0),
+    (_every(range(0, 901, 60), 1.0), 1.0, 2.0, None),
+    # From a report every 20 s to one every 10 s: each second one looked early, so like a pause.
+    (_every([*range(0, 121, 20), *range(130, 901, 10)], 1.0), 1.0, None, None),
+    (_every([*range(0, 121, 20), *range(130, 901, 10)], 1.0), 1.0, None, 5.0),
+    # Whole seconds: 7 and 8 of them in turn, so no two stretches are alike.
+    (_every(range(0, 901, 10), 0.75, lambda position: float(int(position))), 0.75, 1.0, None),
+    # On the marks and just off them in turn.
+    ([(at, position + (0.3 if at % 40 else 0.1), stamp) for at, position, stamp in _every(range(0, 901, 20), 1.25)], 1.25, None, 5.0),
+])
+def test_what_looks_like_a_pause_and_is_none_does_not_go_on_looking_like_one(reports, rate, known, marks):
+    tracker = PlaybackTracker(known)
+    tracker.marks = marks
+    _watch(tracker, reports, 299)
+    for second in range(300, 900):
+        _watch(tracker, reports, second, start=second)
+        assert tracker.estimate(START + second) == Estimate(
+            PLAYING, pytest.approx(5000 + rate * second, abs=1.5), pytest.approx(rate, abs=0.05)), second
+
+
+@pytest.mark.parametrize("name", PROFILES)
+@pytest.mark.parametrize("rate", [0.75, 1.0, 1.5, 2.0])
+@pytest.mark.parametrize("last_time", [0.75, 1.0, 1.25, 2.0])
+def test_a_remembered_speed_gives_way_to_the_one_heard(name, rate, last_time):
+    for seed in SEEDS:
+        run = simulate(PROFILES[name], [], 1000, rate=rate, seed=seed, tracker=PlaybackTracker(last_time))
+        assert run.share_within(1.5, 400, 1000) >= (0.8 if name == "slow_app" else 1.0)
+
+
+def test_a_remembered_speed_is_given_up_at_the_third_report():
+    tracker = PlaybackTracker(2.0)
+    _watch(tracker, _every((0, 20, 40), 1.0), 41)
+    assert tracker.estimate(START + 41) == Estimate(PLAYING, pytest.approx(5041.3, abs=0.2), pytest.approx(1.0, abs=0.01))
+
+
+def test_a_regular_report_that_comes_early_says_nothing_against_the_marks():
+    """From every 20 s to every 10 s to every 5 s, always on a mark."""
+    reports = _every([*range(0, 101, 20), *range(110, 201, 10), *range(205, 301, 5)], 1.0)
+    tracker = _absorb(reports, 300, tracker=PlaybackTracker())
+    # Between two marks, and as late as a regular report: only the marks tell that it stopped.
+    _watch(tracker, reports + [(306, 5303.3, START + 305.9)], 306, start=301)
+    assert tracker.estimate(START + 306).state == PAUSED and tracker._keeps_marks()
+
+
+def test_real_pauses_do_not_make_a_player_lose_its_marks():
+    reports, at, position = [(0, 5000.0, START - 0.3)], 0, 5000.0
+    for _ in range(4):
+        reports.append((at + 8, position + 8.4, START + at + 7.9))      # paused between two marks
+        at, position = at + 60, position + 25
+        reports.append((at, position, START + at - 0.3))                # and playing again
+    tracker = _absorb(reports, at + 1)
+    assert tracker.estimate(START + at + 1).state == PLAYING
+    _watch(tracker, reports + [(at + 9, position + 9.4, START + at + 8.9)], at + 10, start=at + 2)
+    assert tracker.estimate(START + at + 10).state == PAUSED
+
+
+@pytest.mark.parametrize("age", [7201.0, 18001.0])
+def test_a_report_that_is_hours_old_does_not_start_playback(age):
+    """Whole hours old, it could be one of those on another clock; nobody saw it arrive."""
+    held = [(0, 5000.0, START - age)]
+    tracker = _absorb(held, 10, tracker=PlaybackTracker())
+    assert tracker.estimate(START + 10) == Estimate(WAITING, 5000.0, 1.0)
+    # The next report settles it: made now by the right clock, the old one really was old.
+    _watch(tracker, held + [(20, 5010.0, START + 19.7)], 21, start=11)
+    assert tracker.estimate(START + 21) == Estimate(PLAYING, pytest.approx(5011.3, abs=0.2), 1.0)
 
 
 def test_a_book_of_several_files_reports_a_little_past_the_marks():

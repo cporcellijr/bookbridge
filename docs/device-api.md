@@ -134,7 +134,7 @@ Every narrated sentence of one KOReader DocFragment (a spine item, counted from 
 }
 ```
 
-Each sentence is `[start, end, from, to]` as above. `chapters` are the audiobook's own, as `[start, end, title]`, and empty when the player has none; players show a position by chapter, and divided by the playback speed. `400` without a `fragment` from 1, `409` with a `reason` as above. Nothing is moved.
+Each sentence is `[start, end, from, to]` as above. `chapters` are the audiobook's own, as `[start, end, title]`, and empty when the player has none; players show a position by chapter, and some divide it by the playback speed. `400` without a `fragment` from 1, `409` with a `reason` as above. Nothing is moved.
 
 ## Sync a book now
 

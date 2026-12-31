@@ -309,34 +309,44 @@ local function clockTime(seconds)
 end
 
 --- The narrated sentence at a place in the book, or the last one before it in its chapter, and the
--- audiobook's chapters. Without chapters BookBridge gave no answer.
+-- audiobook's chapters. Without chapters BookBridge gave no answer. Also whether the place lies in a
+-- stretch without times that began after that sentence.
 function BridgeFollow:_sentenceIn(xpointer)
     local fragment = tonumber(xpointer:match("^/body/DocFragment%[(%d+)%]")) or 1
     local known = self.fragments[fragment]
     if not known then
+        -- Not in a child process: each one is a copy of the whole reader, and a Kindle has no room for many.
+        local asking = InfoMessage:new{ text = _("Asking BookBridge…"), timeout = 0 }
+        UIManager:show(asking)
+        UIManager:forceRePaint()
         local ok, _code, answer = self.plugin.api:followSentences(self.abs_id, fragment)
+        UIManager:close(asking)
         if not ok or type(answer.sentences) ~= "table" then return nil end
         known = answer
         self.fragments[fragment] = known
     end
-    local document, found = self.ui.document, nil
+    local document, found, following = self.ui.document, nil, nil
+    -- 1 when the second place comes after the first.
+    local function order(a, b) return document:compareXPointers(a, b) or -1 end
     for _i, sentence in ipairs(known.sentences) do
-        -- 1 when the second place comes after the first.
-        local starts_before = (document:compareXPointers(sentence[3], xpointer) or -1) >= 0
-        if starts_before and (not found or (document:compareXPointers(found[3], sentence[3]) or -1) > 0) then
-            found = sentence
+        if order(sentence[3], xpointer) >= 0 then
+            if not found or order(found[3], sentence[3]) > 0 then found = sentence end
+        elseif not following or order(sentence[3], following[3]) > 0 then
+            following = sentence
         end
     end
-    return found, known.chapters or {}
+    local untimed = found and order(found[4], xpointer) > 0
+        and not (following and math.abs(following[1] - found[2]) <= GAP_SECONDS)
+    return found, known.chapters or {}, untimed
 end
 
 --- Tells the reader when the sentence at a place is narrated, the way a player shows it.
 function BridgeFollow:showAudiobookTime(xpointer)
     if not self.active then return end
-    local sentence, chapters
+    local sentence, chapters, untimed
     -- A word typed into the dictionary has no place in the book.
     if type(xpointer) == "string" then
-        sentence, chapters = self:_sentenceIn(xpointer)
+        sentence, chapters, untimed = self:_sentenceIn(xpointer)
         if not chapters then
             self:_say(_("BookBridge did not answer. Try again in a moment."))
             return
@@ -354,10 +364,14 @@ function BridgeFollow:showAudiobookTime(xpointer)
         return T(_("%1 (%2 at %3×)"), clockTime(seconds), clockTime(seconds / rate), string.format("%.3g", rate))
     end
     local at, lines = sentence[1], {}
+    if untimed then
+        lines[1] = _("BookBridge has no audiobook time for this place. The last sentence before it that has one:")
+    end
+    -- The times are good to a second or so: a sentence is in the chapter most of it is in.
+    local middle = (sentence[1] + sentence[2]) / 2
     for index, chapter in ipairs(chapters) do
-        -- A sentence timed in a chapter's last moments opens the next one.
-        if at < chapter[2] - 3 or index == #chapters then
-            if at >= chapter[1] - 3 then
+        if middle < chapter[2] or index == #chapters then
+            if middle >= chapter[1] then
                 lines[#lines + 1] = T(_("%1\n%2 into the chapter"),
                     chapter[3] ~= "" and chapter[3] or _("Chapter"), shown(at - chapter[1]))
             end

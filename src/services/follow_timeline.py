@@ -234,7 +234,8 @@ def build_timeline(parser: "EbookParser", epub: Union[str, Path], alignment_serv
         clips = by_item.get(item["spine_index"])
         if not clips:
             continue
-        clips = finer_clips(clips, text, lambda char: alignment_service.get_time_for_char(abs_id, char))
+        clips = finer_clips(clips, text, lambda char: alignment_service.get_time_for_char(abs_id, char)
+                            if _sound(bisect_right(anchor_chars, char) - 1, anchors, pace) else None)
         spans = [(clip.char_start - item["start"], clip.char_end - item["start"]) for clip in clips]
         ranges = chapter_ranges(item["spine_index"], item["content"], text[item["start"]:item["end"]], spans)
         if ranges is None:
@@ -264,11 +265,15 @@ def _anchored(clip: SentenceClip, anchors: List[Tuple[int, float]], anchor_chars
     if before < 0 or after >= len(anchors):
         return False
     # Only the unanchored stretches at its two ends are guesswork, not a long sentence itself.
-    for left in {before, after - 1}:
-        gap = anchors[left + 1][1] - anchors[left][1]
-        if 0 <= gap <= _MAX_ANCHOR_GAP_SECONDS:
-            continue
-        chars = anchors[left + 1][0] - anchors[left][0]
-        if not 0 < gap <= _MAX_WIDE_GAP_SECONDS or not _USUAL_PACE[0] * pace <= chars / gap <= _USUAL_PACE[1] * pace:
-            return False
-    return True
+    return all(_sound(left, anchors, pace) for left in {before, after - 1})
+
+
+def _sound(left: int, anchors: List[Tuple[int, float]], pace: float) -> bool:
+    """Whether times between anchor ``left`` and the next one can be trusted."""
+    if not 0 <= left < len(anchors) - 1:
+        return False
+    gap = anchors[left + 1][1] - anchors[left][1]
+    if 0 <= gap <= _MAX_ANCHOR_GAP_SECONDS:
+        return True
+    chars = anchors[left + 1][0] - anchors[left][0]
+    return 0 < gap <= _MAX_WIDE_GAP_SECONDS and _USUAL_PACE[0] * pace <= chars / gap <= _USUAL_PACE[1] * pace

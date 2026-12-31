@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 from src.services.follow_timeline import FollowTimeline, build_timeline
 from src.services.playback_tracker import PLAYING, WAITING, Estimate, PlaybackTracker
 from src.services.write_tracker import get_recent_write, marker_echo_verdict
+from src.sync_clients.abs_ebook_sync_client import ABSEbookSyncClient
 from src.utils.service_names import SERVICE_DISPLAY_NAMES
 from src.utils.user_context import (
     reset_current_user_credentials,
@@ -85,8 +86,8 @@ class _Follow:
         # What each source held at the last look, and what it holds that no player put there.
         self._seen: Dict[str, tuple] = {}
         self._not_the_player: Dict[str, tuple] = {}
-        # The speed each player ran at the last time this book was followed.
-        self.known_rates: Dict[str, float] = {}
+        # The speed each player ran at the last time this book was followed, by source and item.
+        self.known_rates: Dict[tuple, float] = {}
         self.use(bundle)
 
     def use(self, bundle) -> None:
@@ -97,9 +98,16 @@ class _Follow:
             self._clients = {name: bundle.sync_clients[name] for name in _PLAYERS if name in bundle.sync_clients}
             if logins != self._logins:
                 # Another login may be another listener.
-                self.trackers.clear()
+                for name in _PLAYERS:
+                    self._forget(name)
+                self.known_rates.clear()
             self._logins = logins
             self._skip_until.clear()
+
+    def _forget(self, name: str) -> None:
+        """Drop everything learned about one source. Call with ``changed`` held."""
+        for learned in (self.trackers, self._marks, self._player_checked, self._seen, self._not_the_player):
+            learned.pop(name, None)
 
     @property
     def clients(self) -> dict:
@@ -112,8 +120,9 @@ class _Follow:
         book no longer plays from, says nothing about it now and is dropped."""
         items = {name: self._item_id(name, client, book) for name, client in clients.items()}
         with self.changed:
-            for name in [name for name in self.trackers if items.get(name) != self._items.get(name)]:
-                del self.trackers[name]
+            for name in _PLAYERS:
+                if items.get(name) != self._items.get(name):
+                    self._forget(name)
             self._items = items
         return items
 
@@ -131,32 +140,36 @@ class _Follow:
             except Exception as e:
                 logger.warning("Live follow could not read %s for '%s': %s", name, book.abs_id, e, exc_info=True)
                 state = None
-            now = time.time()
             current = state.current if state else {}
             position, sampled_at = current.get("ts"), current.get("service_updated_at")
-            # A book nobody started is at 0 as well, but not since any moment.
-            if position is None or (not position and sampled_at is None):
-                self._skip_until[name] = now + _IDLE_LOOK_SECONDS
-                continue
-            ours = self._is_our_write(name, items[name], current)
-            key = (float(position), sampled_at)
-            if key == self._not_the_player.get(name) or self._is_ebook_write(name, key):
-                # Our write of the ebook's place into the same Audiobookshelf record: the audio
-                # stands where the player left it, with a new time on it. That is not a pause.
-                self._not_the_player[name] = key
-                continue
-            self._seen[name] = key
-            tracker = self.trackers.get(name)
-            if (not ours and now >= self._player_checked.get(name, 0.0)
-                    and (tracker is None or tracker.state != PLAYING and tracker.is_news(float(position), sampled_at))):
-                # Before the report is taken in: the first one after pressing play is the one it helps with.
-                self._player_checked[name] = now + _PLAYER_CHECK_SECONDS
-                self._marks[name] = self._report_marks(name, client, items[name])
-                now = time.time()
             with self.changed:
-                if self._clients.get(name) is not client or self._items.get(name) != items[name]:
+                if not self._still_plays(name, client, items[name]):
                     continue
-                tracker = self.trackers.setdefault(name, PlaybackTracker(self.known_rates.get(name)))
+                now = time.time()
+                # A book nobody started is at 0 as well, but not since any moment.
+                if position is None or (not position and sampled_at is None):
+                    self._skip_until[name] = now + _IDLE_LOOK_SECONDS
+                    continue
+                ours = self._is_our_write(name, items[name], current)
+                key = (float(position), sampled_at)
+                if key == self._not_the_player.get(name) or self._is_ebook_write(name, items[name], key):
+                    # Our write of the ebook's place into the same Audiobookshelf record: the audio
+                    # stands where the player left it, with a new time on it. That is not a pause.
+                    self._not_the_player[name] = key
+                    continue
+                self._seen[name] = key
+                tracker = self.trackers.get(name)
+                ask = (not ours and now >= self._player_checked.get(name, 0.0)
+                       and (tracker is None or tracker.estimate(now).state != PLAYING and tracker.is_news(*key)))
+            # Before the report is taken in: the first one after pressing play is the one it helps with.
+            marks = self._report_marks(name, client, items[name]) if ask else None
+            with self.changed:
+                if not self._still_plays(name, client, items[name]):
+                    continue
+                now = time.time()
+                if ask:
+                    self._player_checked[name], self._marks[name] = now + _PLAYER_CHECK_SECONDS, marks
+                tracker = self.trackers.setdefault(name, PlaybackTracker(self.known_rates.get((name, items[name]))))
                 tracker.marks = self._marks.get(name)
                 if tracker.observe(float(position), sampled_at, now, ours=ours):
                     self.reports += 1
@@ -167,6 +180,16 @@ class _Follow:
                 self._told = (estimate, now)
                 self.version += 1
                 self.changed.notify_all()
+
+    def _still_plays(self, name: str, client, item_id: object) -> bool:
+        """Whether an answer read from ``client`` is still about this book. Call with ``changed`` held."""
+        return self._clients.get(name) is client and self._items.get(name) == item_id
+
+    def rates(self) -> Dict[tuple, float]:
+        """The speeds to start the next follow of this book with."""
+        with self.changed:
+            measured = {(name, self._items.get(name)): t.rate for name, t in self.trackers.items() if t.rate_known}
+            return {**self.known_rates, **measured}
 
     def estimate(self, now: float) -> Estimate:
         """The player that is running, else the one heard from last. Call with ``changed`` held."""
@@ -211,10 +234,13 @@ class _Follow:
         """The service's own id for the audio ``book`` plays from."""
         return client._audio_item_id(book) if name == "ABS" else client.resolve_bookorbit_book_id(book)
 
-    def _is_ebook_write(self, name: str, key: tuple) -> bool:
+    def _is_ebook_write(self, name: str, item_id: object, key: tuple) -> bool:
         """Whether the same position only got a new time because a sync cycle saved the ebook's place."""
         seen = self._seen.get(name)
         if name != "ABS" or seen is None or key[0] != seen[0] or key[1] is None or key == seen:
+            return False
+        if ABSEbookSyncClient._resolve_target_id(self.book) != item_id:
+            # The ebook is another item there, with a record of its own.
             return False
         recent = get_recent_write("ABS_Ebook", self.book.abs_id, 120, user_id=self.user_id)
         return bool(recent) and -15.0 < key[1] - recent["ts"] < 2.0
@@ -247,9 +273,8 @@ class LiveFollowService:
         self._follows: Dict[Tuple[Optional[int], str], _Follow] = {}
         self._timelines: "OrderedDict[tuple, Optional[FollowTimeline]]" = OrderedDict()
         self._timeline_lock = threading.Lock()
-        self._chapter_lists: "OrderedDict[object, List[list]]" = OrderedDict()
         # Listeners keep their speed, so the next follow of a book starts at the last one's.
-        self._rates: "OrderedDict[tuple, Dict[str, float]]" = OrderedDict()
+        self._rates: "OrderedDict[tuple, Dict[tuple, float]]" = OrderedDict()
 
     def follow(self, book: "Book", user_id: Optional[int], epub: Optional[str], *,
                version: Optional[int] = None, hold: float = 0.0) -> Tuple[int, dict]:
@@ -308,36 +333,26 @@ class LiveFollowService:
 
     def _chapters(self, book: "Book", user_id: Optional[int]) -> List[list]:
         """The audiobook's chapters as ``[start, end, title]``, or none when the player has none to give."""
-        with self._lock:
-            follow = self._follows.get((user_id, book.abs_id))
         try:
-            bundle = None if follow else self._registry.get_clients(user_id) if user_id is not None else self._registry.new_clients(user_id)
-            client = follow.clients.get("ABS") if follow else bundle.sync_clients.get("ABS")
+            # Always the user's present login, and asked anew each time: what one account may see of
+            # an item, another may not.
+            bundle = self._registry.get_clients(user_id) if user_id is not None else self._registry.new_clients(user_id)
+            client = bundle.sync_clients.get("ABS")
             item_id = client._audio_item_id(book) if client and client.is_configured() else None
             if not item_id:
                 return []
-            with self._lock:
-                if item_id in self._chapter_lists:
-                    return self._chapter_lists[item_id]
             user_token = set_current_user_id(user_id)
-            credentials_token = set_current_user_credentials(follow.credentials if follow else bundle.credentials)
+            credentials_token = set_current_user_credentials(bundle.credentials)
             try:
                 details = client.abs_client.get_item_details(item_id)
             finally:
                 reset_current_user_credentials(credentials_token)
                 reset_current_user_id(user_token)
-            if details is None:
-                return []
-            chapters = [[float(c.get("start") or 0.0), float(c.get("end") or 0.0), str(c.get("title") or "")]
-                        for c in (details.get("media") or {}).get("chapters") or []]
+            return [[float(c.get("start") or 0.0), float(c.get("end") or 0.0), str(c.get("title") or "")]
+                    for c in ((details or {}).get("media") or {}).get("chapters") or []]
         except Exception as e:
             logger.warning("Live follow could not read the chapters of '%s': %s", book.abs_id, e, exc_info=True)
             return []
-        with self._lock:
-            self._chapter_lists[item_id] = chapters
-            while len(self._chapter_lists) > _MAX_FOLLOWS:
-                self._chapter_lists.popitem(last=False)
-        return chapters
 
     def _join(self, book: "Book", user_id: Optional[int]) -> Optional[_Follow]:
         """The running follow for this user and book, started if there is none."""
@@ -389,12 +404,10 @@ class LiveFollowService:
             with self._lock:
                 if self._follows.get(key) is follow:
                     del self._follows[key]
-                rates = {name: tracker.rate for name, tracker in follow.trackers.items() if tracker.rate_known}
-                if rates:
-                    self._rates[key] = rates
-                    self._rates.move_to_end(key)
-                    while len(self._rates) > 5 * _MAX_FOLLOWS:
-                        self._rates.popitem(last=False)
+                self._rates[key] = follow.rates()
+                self._rates.move_to_end(key)
+                while len(self._rates) > 5 * _MAX_FOLLOWS:
+                    self._rates.popitem(last=False)
         logger.info("🎧 Live follow ended for '%s' (user %s) after %d min: %s", key[1], key[0],
                     (time.monotonic() - began) // 60, _summary(follow))
 

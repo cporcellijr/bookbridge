@@ -43,6 +43,8 @@ stub("ui/trapper", { wrap = function(_, fn) fn() end })
 
 local UIManager = {}
 function UIManager:show(widget) shown[#shown + 1] = widget end
+function UIManager:close(widget) widget.closed = true end
+function UIManager:forceRePaint() shown[#shown].painted = true end
 function UIManager:scheduleIn(delay, fn, ...)
     queue[#queue + 1] = { at = now + delay, fn = fn, args = { ... } }
 end
@@ -1095,7 +1097,18 @@ test("Audiobook time here names the chapter and the time, plain and divided by t
     w.follow:showAudiobookTime(xp(7, 250))
     assert(answered("0:06:30 into the chapter") and answered("1:06:30 from the start") and not answered("×"), "speed at 1x")
     w.follow:showAudiobookTime(xp(7, 350))
-    assert(#asked == 1, "the chapter's sentences were fetched again")
+    assert(#asked == 1 and asked[1] == 1, "the chapter's sentences were fetched again")
+    -- Twelve pages on nothing was matched: the last sentence's time is not this place's.
+    w.follow:showAudiobookTime(xp(19, 0))
+    assert(answered("no audiobook time for this place. The last sentence before") and answered("1:06:40 from"), "gap not told")
+    w.follow:showAudiobookTime(xp(7, 350))
+    assert(not answered("no audiobook time"), "a timed sentence was called untimed")
+    -- Read out at 58 s of a chapter that ends at 60 it belongs there; mostly after the end, to the next.
+    w.follow.fragments[1].sentences = { sentence(3598, 3599.5, xp(7, 100), xp(7, 200)), sentence(3599.5, 3606, xp(7, 200), xp(7, 300)) }
+    w.follow:showAudiobookTime(xp(7, 150))
+    assert(answered("One\n0:59:58 into"), "last sentence of a chapter: " .. shown[#shown].text)
+    w.follow:showAudiobookTime(xp(7, 250))
+    assert(answered("Two\n0:00:00 into"), "first sentence of a chapter: " .. shown[#shown].text)
     function w.plugin.api:followSentences() return false, 503, nil end
     w.follow.fragments = {}
     w.follow:showAudiobookTime(xp(7, 250))
@@ -1117,6 +1130,39 @@ test("Audiobook time here names the chapter and the time, plain and divided by t
     w.follow:stop()
     w.follow:showAudiobookTime(xp(7, 250))
     assert(#shown == messages, "answered while not following")
+end)
+
+test("Audiobook time here is a button in the dictionary and the selection menu, and says that it asks", function()
+    local w, button, build = new(), nil, nil
+    w.ui.dictionary = { addToDictButtons = function(_, spec) button = spec end }
+    w.ui.highlight.addToHighlightDialog = function(_, _, builder) build = builder end
+    w.follow:onReaderReady()
+    assert(button and build, "a button is missing")
+    assert(not button.show_func(), "offered while not following")
+    w.follow:start()
+    send(w, playing({ onPage(1) }))
+    assert(button.show_func(), "not offered while following")
+    local place, asked, closed = "/body/DocFragment[12]/body/p[3]/text().5", {}, 0
+    function w.document:compareXPointers(a, b) return a == b and 0 or 1 end
+    function w.plugin.api:followSentences(abs_id, fragment)
+        local waiting = shown[#shown]
+        assert(waiting.text == "Asking BookBridge…" and waiting.painted and not waiting.closed, "no word while waiting")
+        asked[#asked + 1] = abs_id .. " " .. fragment
+        return true, 200, { sentences = { sentence(60, 70, place, place, 9) }, chapters = {} }
+    end
+    local function pressed(press)
+        w.follow.fragments = {}
+        press()
+        assert(asked[#asked] == "a1 12", "asked for " .. tostring(asked[#asked]))
+        assert(shown[#shown - 1].closed, "still asking")
+        assert(shown[#shown].text:find("0:01:00 from the start", 1, true), shown[#shown].text)
+    end
+    w.ui.highlight.selected_text = { pos0 = place }
+    pressed(function() button.callback({ onClose = function() closed = closed + 1 end }) end)
+    local choice = build({ selected_text = { pos0 = place }, onClose = function() closed = closed + 1 end })
+    assert(choice.show_in_highlight_dialog_func(), "not offered for a selection")
+    pressed(choice.callback)
+    assert(closed == 2, "a window was left open")
 end)
 
 for _, case in ipairs(tests) do

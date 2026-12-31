@@ -161,6 +161,19 @@ def test_speech_that_is_cut_off_ends_its_sentence():
     assert [c.sentence_id for c in finer] == ["s0", "s0", "s1"]
 
 
+@pytest.mark.parametrize("silence, sentences", [(3.0, 3), (100.0, 2), (340.0, 2)])
+def test_speech_is_not_cut_off_at_a_moment_that_is_a_guess(tmp_path, silence, sentences):
+    """Both ends of the sentence are pinned down, but audio that is not in the book lies inside it."""
+    parser, path = _parser(tmp_path), tmp_path / "books" / "b.epub"
+    text = "“Not even Tayschrenn—” She stopped, pursing her lips. He nodded."
+    _write_epub(path, {"one": _xhtml(f"<p>{text}</p>")})
+    text, _ = parser.extract_text_and_map(path)
+    before, after = text.index("Tays"), text.index("pursing")
+    points = [{"char": 0, "ts": 0.0}, {"char": before, "ts": before / 10}]
+    points += [{"char": char, "ts": before / 10 + silence + (char - after) / 10} for char in (after, text.index("He"), len(text))]
+    assert len(build_timeline(parser, path, _alignment(points, len(text)), "b")) == sentences
+
+
 def test_a_dash_inside_speech_or_before_a_small_letter_cuts_nothing():
     text = "“Wait—” he said. “I—I mean it—” and then nothing."
     clips = _clips(text, "“Wait—” he said.", "“I—I mean it—” and then nothing.")

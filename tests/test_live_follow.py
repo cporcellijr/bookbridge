@@ -13,7 +13,7 @@ from src.services.follow_timeline import FollowSentence, FollowTimeline
 from src.services.live_follow import LiveFollowService
 from src.utils.user_context import get_current_user_id
 
-BOOK = SimpleNamespace(abs_id="book-1", audio_source="BookOrbit")
+BOOK = SimpleNamespace(abs_id="book-1", audio_source="BookOrbit", abs_ebook_item_id=None)
 TIMELINE = FollowTimeline([
     FollowSentence(float(t), t + 4.5, f"/body/p[{t}]/text().0", f"/body/p[{t}]/text().9", 9) for t in range(0, 20000, 5)
 ])
@@ -534,8 +534,24 @@ def test_a_chapter_of_the_book_is_answered_with_its_sentences_and_the_audio_chap
     assert body["chapters"] == [[0.0, 600.5, "One"], [600.5, 900.0, ""]]
     assert service.sentences(BOOK, 1, "b.epub", 20)[1]["sentences"][0][0] == 700.0
     assert service.sentences(BOOK, 1, "b.epub", 3)[1]["sentences"] == []
-    assert asked == [BOOK.abs_id]
+    assert set(asked) == {BOOK.abs_id}
     assert service._follows == {} and player.reads == 0
+
+
+def test_the_chapters_are_only_ever_the_ones_the_readers_present_login_may_see(make):
+    """Two users with one book, one of them without access to it in Audiobookshelf; then a new login."""
+    allowed, denied = Player(1000.0), Player(1000.0)
+    details = {"media": {"chapters": [{"start": 0, "end": 600, "title": "One"}]}}
+    allowed.abs_client = SimpleNamespace(get_item_details=lambda item_id: details,
+                                         get_item_listening_sessions=lambda item_id, items_per_page: None)
+    denied.abs_client = SimpleNamespace(get_item_details=lambda item_id: None)
+    service = make({1: {"ABS": allowed}, 2: {"ABS": denied}})
+    service.follow(BOOK, 1, "b.epub")
+    assert service.sentences(BOOK, 1, "b.epub", 1)[1]["chapters"] == [[0.0, 600.0, "One"]]
+    assert service.sentences(BOOK, 2, "b.epub", 1)[1]["chapters"] == []
+    service._registry.credentials[1] = {"ABS_KEY": "other"}
+    service._registry.players[1] = {"ABS": denied}
+    assert service.sentences(BOOK, 1, "b.epub", 1)[1]["chapters"] == []
 
 
 def test_sentences_of_a_book_that_cannot_be_followed_are_refused_and_a_player_without_chapters_gives_none(make):
@@ -557,9 +573,85 @@ def test_absorb_is_known_by_name_and_the_last_speed_is_kept_for_the_next_follow(
     follow.wanted_until = 0.0
     _no_threads_left()
 
-    assert service.follow(BOOK, 1, "b.epub")[0] == 200
-    time.sleep(0.2)
-    assert service._follows[(1, BOOK.abs_id)].trackers["ABS"].rate == pytest.approx(2.0, abs=0.05)
+    # Nothing plays now, so nothing but the last time can tell the speed.
+    vars(player).update(position=1000.0, rate=0.0)
+    assert _until(service, 1, lambda b: b["position"] is not None)["rate"] == pytest.approx(2.0, abs=0.05)
+    # Another recording, and later another login: other listening, so not that speed.
+    player.item_id = "another recording"
+    vars(player).update(position=3000.0)
+    assert _until(service, 1, lambda b: b["position"] == 3000.0)["rate"] == 1.0
+    player.item_id = None
+    vars(player).update(position=1000.0)
+    assert _until(service, 1, lambda b: b["position"] == 1000.0)["rate"] == pytest.approx(2.0, abs=0.05)
+    service._registry.credentials[1] = {"ABS_KEY": "other"}
+    service._registry.players[1] = {"ABS": Player(2000.0)}
+    assert _until(service, 1, lambda b: b["position"] == 2000.0)["rate"] == 1.0
+
+
+def _follow_of(player, **book):
+    return live_follow._Follow(SimpleNamespace(**{**vars(BOOK), **book}), 1,
+                               SimpleNamespace(credentials={"ABS_KEY": "1"}, sync_clients={"ABS": player}))
+
+
+def _heard(player, position, ago=0.0):
+    """What Audiobookshelf holds from now on: a report made ``ago`` seconds back."""
+    state = SimpleNamespace(current={"pct": 0.5, "ts": position, "service_updated_at": time.time() - ago})
+    player.get_service_state = lambda book, prev_state: state
+
+
+def test_what_was_learned_of_one_listener_does_not_survive_an_answer_that_comes_after_a_new_login():
+    """The old login's Absorb was read when the login changed. Its marks made the new listener's
+    web player, stopped at a whole five seconds, read as playing."""
+    old, new = Player(), Player()
+    old.abs_client = SimpleNamespace(get_item_listening_sessions=lambda item_id, items_per_page: _sessions(("Absorb", "Apple")))
+    new.abs_client = SimpleNamespace(get_item_listening_sessions=lambda item_id, items_per_page: _sessions(("Abs Web", None)))
+    follow = _follow_of(old)
+    _heard(old, 995.0)
+    follow.look()
+    assert follow.trackers["ABS"].marks == 5.0
+    answer = old.get_service_state
+
+    def read(book, prev_state):
+        follow.use(SimpleNamespace(credentials={"ABS_KEY": "2"}, sync_clients={"ABS": new}))
+        return answer(book, prev_state)
+
+    old.get_service_state = read
+    follow.look()
+    assert follow.trackers == {} and follow._seen == {} and follow._marks == {}
+    _heard(new, 1000.0)
+    follow.look()
+    assert follow.trackers["ABS"].marks is None
+    assert follow.estimate(time.time()).state == "waiting"
+
+
+def test_after_a_silence_the_player_is_asked_for_again():
+    """The web player went quiet without a word, and the listener went on in Absorb."""
+    player, device = Player(), ["Abs Web", None]
+    player.abs_client = SimpleNamespace(get_item_listening_sessions=lambda item_id, items_per_page: _sessions(device))
+    follow = _follow_of(player)
+    for ago in (100, 90, 80):
+        with patch.object(live_follow, "time", SimpleNamespace(time=lambda now=time.time() - ago: now)):
+            _heard(player, 1100.0 - ago, ago)
+            follow.look()
+    assert follow.trackers["ABS"].state == "playing" and follow.trackers["ABS"].marks is None
+    device[:] = ["Absorb", "Apple"]
+    _heard(player, 1050.0)
+    follow.look()
+    assert follow.trackers["ABS"].marks == 5.0
+
+
+@pytest.mark.parametrize("ebook_item, state", [(None, "playing"), ("the ebook's own item", "paused")])
+def test_only_an_ebook_in_the_same_item_can_put_a_new_time_on_the_audio(ebook_item, state):
+    player = Player()
+    follow = _follow_of(player, abs_ebook_item_id=ebook_item)
+    for ago in (30, 20, 10):
+        with patch.object(live_follow, "time", SimpleNamespace(time=lambda now=time.time() - ago: now)):
+            _heard(player, 1100.0 - ago, ago)
+            follow.look()
+    write_tracker.record_write("ABS_Ebook", BOOK.abs_id, user_id=1)
+    _heard(player, 1090.0)
+    follow.look()
+    assert follow.estimate(time.time()).state == state
 
 
 def test_saving_the_ebooks_place_in_audiobookshelf_is_not_taken_for_a_pause(make):
@@ -582,4 +674,4 @@ def test_saving_the_ebooks_place_in_audiobookshelf_is_not_taken_for_a_pause(make
         assert follow._not_the_player["ABS"] == (state["ts"], restamped.current["service_updated_at"])
     # Without such a write, the same position at a new time is the player saying it stopped.
     with patch.object(live_follow, "get_recent_write", return_value=None):
-        assert not follow._is_ebook_write("ABS", (state["ts"], CLOCK.time()))
+        assert not follow._is_ebook_write("ABS", BOOK.abs_id, (state["ts"], CLOCK.time()))
