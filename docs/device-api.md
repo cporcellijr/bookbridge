@@ -1,6 +1,6 @@
 # Device API for Reader Apps
 
-Reader apps that pair an ebook with its audiobook can use three extra routes on the KOSync server: find a book, download its word map, and ask for a sync right away. The word map lets an app highlight each word as the narrator reads it, and jump from the audiobook to the same word in the ebook (and back) without waiting for the next sync.
+Reader apps that pair an ebook with its audiobook can use four extra routes on the KOSync server: find a book, download its word map, follow the audiobook while it plays, and ask for a sync right away. The word map lets an app highlight each word as the narrator reads it, and jump from the audiobook to the same word in the ebook (and back) without waiting for the next sync.
 
 The routes live beside KOReader's own device-sync routes, so they are served on the KOSync port in split-port mode and use the same sign-in: the `x-auth-user` and `x-auth-key` headers with the reader's KOSync username and password (or its MD5 hash, as KOReader sends it). A device only sees books its reader has matched. Any other book answers `404`, exactly like one that doesn't exist.
 
@@ -73,6 +73,39 @@ Points are in audio order, one per matched word. Seconds count from the start of
 The CFIs are for the EPUB named in `epub`. If the app has a different copy of the book (compare `sha256` with the file it downloaded), the positions may not line up and the app should fall back to chapter-level positions.
 
 The map is built the first time it's asked for after each match or re-match, then kept in memory, so that first request for a long book can take several seconds.
+
+## Follow the audiobook
+
+```
+GET /device-sync/books/<abs_id>/follow
+GET /device-sync/books/<abs_id>/follow?version=1798675339269&hold=25
+```
+
+Says where the reader's own audio player (BookOrbit or Audiobookshelf) is and which sentences come next. Without `version` it answers at once. With the `version` of the last answer it waits up to `hold` seconds (at most 25) and answers early when playback starts, stops, jumps or changes speed.
+
+```json
+{
+  "status": "playing",
+  "version": 1798675339269,
+  "source": "BookOrbit",
+  "position": 3040.502,
+  "rate": 1.0,
+  "until": 3340.502,
+  "sentences": [
+    [3038.1, 3042.77, "/body/DocFragment[9]/body/section/p[12]/text().0", "/body/DocFragment[9]/body/section/p[12]/text().74", 61]
+  ]
+}
+```
+
+`status` is `playing`, `paused` or `waiting` (nothing heard yet, or not for a while). While it is `playing`, count on from `position` at `rate`. Each sentence is `[start, end, from, to, length]`: seconds in the whole audiobook, KOReader pointers in the matched EPUB, and the number of characters without spaces, to check that the app has the same copy. `sentences` reaches up to `until`; ask again before that.
+
+| Response | Meaning |
+| --- | --- |
+| `200` | The answer above. |
+| `409` | It can't be followed. `reason` is `not_matched_yet`, `coarse_alignment`, `no_ebook`, `different_ebook` or `no_player`. |
+| `503` | Too many readers are following. Try again later. |
+
+The position is an estimate for showing on screen. Don't send it back as reading progress.
 
 ## Sync a book now
 

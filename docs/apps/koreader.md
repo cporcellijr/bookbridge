@@ -6,7 +6,7 @@ description: "Connect KOReader to BookBridge's built-in sync server, choose a sy
 
 # KOReader
 
-BookBridge is a KOReader sync server, so devices sync straight to it with no other server. Position sync works with plain KOReader. The free Bridge Sync plugin adds highlights, notes, reading status, History and book delivery.
+BookBridge is a KOReader sync server, so devices sync straight to it with no other server. Position sync works with plain KOReader. The free Bridge Sync plugin adds highlights, notes, reading status, History and book delivery, and can [follow an audiobook](../using/koreader-devices.md#follow-an-audiobook) while it plays.
 
 ## 1. Turn it on (admin)
 

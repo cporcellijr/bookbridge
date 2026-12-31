@@ -614,6 +614,21 @@ function APIClient:getBookRecap(abs_id)
     return true, code, scrubJsonNulls(result)
 end
 
+--- Where the audiobook of a book is right now, with the sentences around that moment.
+-- With the version of the last answer it returns once playback did something unexpected, or
+-- after hold seconds. Returns ok, http_code and the answer (also for a refusal, when readable).
+function APIClient:followBook(abs_id, version, hold)
+    local path = "/koreader/device-sync/books/" .. _urlencode(abs_id) .. "/follow?hold=" .. tostring(hold)
+    if version then path = path .. "&version=" .. string.format("%.0f", version) end
+    local ok, code, body = self:_request("GET", path, nil, nil,
+        { block_timeout = 35, total_timeout = 45, attempts = 1 })
+    local parsed, result = pcall(json.decode, body or "")
+    if not parsed or type(result) ~= "table" then
+        return false, code, nil
+    end
+    return ok, code, scrubJsonNulls(result)
+end
+
 function APIClient:getMergedStatistics(device, device_id, since)
     local path = "/koreader/device-sync/statistics/merged"
         .. "?device=" .. _urlencode(device)

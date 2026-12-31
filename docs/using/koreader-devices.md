@@ -4,7 +4,7 @@ description: "KOReader devices with the Bridge Sync plugin: the plugin menu, hig
 
 # KOReader devices
 
-Plain KOReader syncs your reading position with BookBridge. The free **Bridge Sync** plugin adds the rest: highlights and notes, reading status and History across your devices, collections, and delivering books to the device. To set up the sync server first, see [KOReader](../apps/koreader.md).
+Plain KOReader syncs your reading position with BookBridge. The free **Bridge Sync** plugin adds the rest: highlights and notes, reading status and History across your devices, collections, delivering books to the device, and following an audiobook while it plays. To set up the sync server first, see [KOReader](../apps/koreader.md).
 
 ## Connect a device
 
@@ -29,6 +29,27 @@ In KOReader, **Tools → Bridge Sync** holds:
 - **Settings**, grouped into Connection, Library, Reading stats & status, Highlights, Advanced and About & updates. Long-press an item to see what it does.
 
 **Settings → Library → Get books from BookBridge** turns off every book download, including from Sync now, for readers who get their books through another plugin or USB; sessions, stats and highlights keep syncing. **About & updates → Tell me about updates on wake** checks once a day and offers each new plugin version once.
+
+## Follow an audiobook
+
+Play the audiobook in BookOrbit or Audiobookshelf, open the matching EPUB in KOReader and choose **Tools → Bridge Sync → Follow audiobook → Start following**. KOReader goes to the sentence being narrated, marks it and turns the pages. You can also set a gesture to **Bridge Sync: Follow audiobook**.
+
+- **Turn a page yourself** to look around: the pages stop turning until you are back at the narration, or choose **Go to the narration**. After five pages of your own, following ends.
+- **Your reading position is safe.** Pages turned by following are not sent as progress and don't count in your statistics. If you close the book while following, it opens next time where you were before. To carry on reading from the narrated page, pause the audiobook or stop following, and turn a page: from there it is your own reading again.
+- **Mark the sentence being read**, **Underline instead of shading**, **Turn pages automatically** and **Timing** are in the same menu.
+
+BookBridge must have matched the book's text to the audiobook, and the EPUB on the device must be the copy it was matched to. Parts where the match is too loose are not marked, and the page waits there. If a book can't be followed, the device says why.
+
+Players don't tell anyone that you pressed play or changed the speed, so BookBridge works it out from the positions they report. The first lock takes two reports, and later changes show with the next one or two:
+
+| Player | Reports about every | Pause noticed |
+| :--- | :--- | :--- |
+| BookOrbit in the browser | 5 seconds | Usually at once, at most 10 seconds |
+| Audiobookshelf in the browser | 10–20 seconds | Within about 15 seconds |
+| Audiobookshelf's phone apps | 15 seconds | Usually at once, at most 25 seconds |
+| BookOrbit's phone app | 35 seconds to 2 minutes | Up to a few minutes |
+
+The device stays awake and on Wi-Fi while it follows, which uses more battery than reading. Needs Bridge Sync 0.9.34.
 
 ## Switching between devices and apps
 

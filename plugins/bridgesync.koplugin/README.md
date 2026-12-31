@@ -13,6 +13,7 @@ This plugin is **not required** for normal bridge syncing — it is an optional 
 - Syncs automatically on device wake, WiFi reconnect or book close, or manually on demand; getting books can be switched off on its own
 - Skips auto-sync while you are reading to avoid interruptions
 - Tracks reading sessions (time, pages, progress) and uploads them to the bridge
+- Follows an audiobook playing in BookOrbit or Audiobookshelf: marks the narrated sentence and turns the pages, without touching your reading position
 - Serializes book, statistics, session, and highlight jobs so lifecycle syncs are queued instead of dropped
 - Keeps network requests off the KOReader UI thread and retries persisted close-time highlight snapshots after reconnect/restart
 - Uploads large statistics and highlight backlogs in byte-bounded, acknowledgment-gated batches without repeatedly rebuilding unchanged key sets
@@ -56,6 +57,7 @@ Everything is in KOReader under **Tools > Bridge Sync**. Long-press any item to 
 |-------------|--------------|
 | Sync now    | Syncs every part that is switched on, one after another: books (if **Get books from BookBridge** is on), waiting reading sessions, stats and status, then highlights. One message at the end says how each part went. Also available as the gesture action **Bridge Sync: Sync now**. |
 | This book   | Only while a book is open. Where this device is next to each reading app BookBridge syncs the book with (and which one is ahead), with **Send this position** and **Get BookBridge's position** buttons that use KOReader's Progress Sync. Also the gesture action **Bridge Sync: This book**. Not in the file browser's book popup. When Story so far is on in BookBridge's settings, **Story so far** and **Characters** buttons show the recap and the people in it up to your furthest point in any app, as on the web book page, each on its own page (Story so far is also the gesture action **Bridge Sync: Story so far**); they are fetched only when you tap them. |
+| Follow audiobook | Only while an EPUB is open. Marks the sentence the audiobook is at and turns the pages with it. Turn pages yourself to look around, **Go to the narration** to return. Also in here: mark or underline, turn the pages or not, and the timing. Pages turned this way are not sent as progress and don't count in statistics. Also the gesture action **Bridge Sync: Follow audiobook** |
 | Sync status | Whether everything is synced, what is waiting to send, and when each part (books, sessions, stats, highlights) last ran; with Sync now, Test connection and technical details |
 | Settings    | The groups below |
 

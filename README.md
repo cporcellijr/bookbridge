@@ -78,6 +78,7 @@ Each reader signs in with their own service accounts and their own progress, and
 
 - Syncs progress across Audiobookshelf, KOReader, BookFusion, Storyteller, Grimmory, BookOrbit, Kavita, Calibre-Web Automated (Kobo sync) and reading trackers.
 - Use Audiobookshelf, Grimmory or BookOrbit as the audio side; Audiobookshelf ebooks, BookFusion, Grimmory, BookOrbit, Kavita, Calibre-Web Automated or local files as the text side.
+- KOReader follows an audiobook playing in BookOrbit or Audiobookshelf: it marks the narrated sentence and turns the pages (Bridge Sync plugin).
 - Instant sync from Audiobookshelf playback and KOReader pushes, per-app polling, and a scheduled sweep as a safety net.
 - Anti-regression guardrails, a deadband for tiny back-and-forth, and rewinds that stick once you continue from the new spot.
 - Highlight and note relay to Grimmory, BookOrbit, BookFusion, Readest and Hardcover.
@@ -221,6 +222,8 @@ The runner uses four workers and keeps each test file together; pass `-n 0` for 
 ## Credits
 
 BookBridge began as a fork of [abs-kosync-bridge](https://github.com/J-Lich/abs-kosync-bridge) by [@J-Lich](https://github.com/J-Lich), the original Audiobookshelf ↔ KOReader progress bridge this project grew out of. Thanks also to everyone who has contributed since; see the [contributors](https://github.com/cporcellijr/bookbridge/graphs/contributors).
+
+Following an audiobook in KOReader was inspired by [BookFollow](https://github.com/ratherDashing/bookfollow) by [@ratherDashing](https://github.com/ratherDashing).
 
 ## License
 

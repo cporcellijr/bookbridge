@@ -1,0 +1,594 @@
+-- Executable coverage for bridge_follow.lua ("Follow audiobook"). KOReader, the
+-- connection child and the clock are faked; the scheduler is stepped by hand.
+
+local plugin_dir = assert(arg[1], "plugin directory argument required")
+package.path = plugin_dir .. "/?.lua;" .. package.path
+
+local now, queue, shown, top, children = 1000, {}, {}, nil, {}
+os.time = function() return math.floor(now) end
+
+local function stub(name, value)
+    package.preload[name] = function() return value end
+end
+
+local PluginShare = {}
+stub("pluginshare", PluginShare)
+stub("ui/event", { new = function(_, name, arg1) return { name = name, arg = arg1 } end })
+stub("ffi/util", {
+    template = function(text, first) return (text:gsub("%%1", tostring(first))) end,
+    runInSubProcess = function()
+        children[#children + 1] = { terminated = false }
+        return #children, #children
+    end,
+    isSubProcessDone = function(pid) return children[pid].terminated end,
+    terminateSubProcess = function(pid) children[pid].terminated = true end,
+    getNonBlockingReadSize = function() return 0 end,
+    writeToFD = function() return true end,
+    sleep = function() end,
+})
+local Geom = {}
+function Geom:new(rect)
+    rect.combine = function(a) return a end
+    return rect
+end
+stub("ui/geometry", Geom)
+stub("ui/widget/infomessage", { new = function(_, o) o.kind = "info"; return o end })
+stub("ui/widget/notification", { new = function(_, o) o.kind, o.toast = "toast", true; return o end })
+stub("ui/trapper", { wrap = function(_, fn) fn() end })
+
+local UIManager = {}
+function UIManager:show(widget) shown[#shown + 1] = widget end
+function UIManager:scheduleIn(delay, fn, ...)
+    queue[#queue + 1] = { at = now + delay, fn = fn, args = { ... } }
+end
+function UIManager:nextTick(fn) self:scheduleIn(0, fn) end
+function UIManager:unschedule(fn)
+    for i = #queue, 1, -1 do
+        if queue[i].fn == fn then table.remove(queue, i) end
+    end
+end
+function UIManager:setDirty() end
+function UIManager:getTopmostVisibleWidget() return top end
+stub("ui/uimanager", UIManager)
+
+local WidgetContainer = {}
+function WidgetContainer:extend(o)
+    self.__index = self
+    return setmetatable(o, self)
+end
+function WidgetContainer:new(o)
+    self.__index = self
+    setmetatable(o, self)
+    if o.init then o:init() end
+    return o
+end
+stub("ui/widget/container/widgetcontainer", WidgetContainer)
+stub("string.buffer", { encode = function() return "" end, decode = function() return {} end })
+stub("ffi", { C = { close = function() end, read = function() return 0 end } })
+stub("logger", { warn = function() end, info = function() end, dbg = function() end })
+stub("ui/time", { boottime_or_monotonic = function() return now end, to_s = function(t) return t end })
+stub("gettext", function(text) return text end)
+
+local BridgeFollow = require("bridge_follow")
+
+-- Runs everything due within `seconds`, in time order.
+local function advance(seconds)
+    local until_at = now + seconds
+    for _step = 1, 100000 do
+        local index
+        for i, task in ipairs(queue) do
+            if task.at <= until_at and (not index or task.at < queue[index].at) then index = i end
+        end
+        if not index then
+            now = until_at
+            return
+        end
+        local task = table.remove(queue, index)
+        now = math.max(now, task.at)
+        task.fn(table.unpack(task.args))
+    end
+    error("scheduler did not settle")
+end
+
+-- Xpointers are "x/<page>/<offset>"; a page holds 1000 characters.
+local function xp(page, offset) return string.format("x/%d/%d", page, offset) end
+local function parse(pointer)
+    local page, offset = pointer:match("^x/(%d+)/(%d+)$")
+    return tonumber(page), tonumber(offset)
+end
+local function chars(a, b)
+    local page_a, off_a = parse(a)
+    local page_b, off_b = parse(b)
+    return (page_b * 1000 + off_b) - (page_a * 1000 + off_a)
+end
+
+local function sentence(start, stop, pos0, pos1, length)
+    return { start, stop, pos0, pos1, length or chars(pos0, pos1) }
+end
+local function onPage(page, start, stop)
+    return sentence(start or 0, stop or 500, xp(page, 100), xp(page, 200))
+end
+
+-- A fresh follow object with its own reader. `opts` overrides plugin settings.
+local function new(opts)
+    opts = opts or {}
+    if not opts.keep_world then
+        queue, shown, children = {}, {}, {}
+        PluginShare.pause_auto_suspend = nil
+    end
+    local w = { turns = {}, pushes = {}, pulls = 0, closes = 0, stats = {}, saved = {},
+        ended = 0, started = 0, registered = 0, drawn = 0 }
+
+    local document = { file = "/books/a.epub", page = 1 }
+    function document:getCurrentPage() return self.page end
+    function document:getVisiblePageNumberCount() return 1 end
+    function document:getPageFromXPointer(pointer) return (parse(pointer)) end
+    function document:getPageXPointer(page) return xp(page, 0) end
+    function document:isXPointerInDocument() return true end
+    function document:getTextFromXPointers(a, b) return string.rep("a", chars(a, b)) end
+    function document:getScreenBoxesFromPositions() return { require("ui/geometry"):new({ x = 0, y = 10, w = 100, h = 20 }) } end
+
+    local view = { view_mode = "page", footer = { percent_finished = 0.25 }, dialog = {} }
+    function view:registerViewModule(_, module)
+        w.registered = w.registered + 1
+        module.view = self
+    end
+    function view:drawHighlightRect() w.drawn = w.drawn + 1 end
+
+    local KOSync = {}
+    KOSync.__index = KOSync
+    function KOSync:updateProgress(_, interactive) w.pushes[#w.pushes + 1] = { interactive = interactive } end
+    function KOSync:getProgress() w.pulls = w.pulls + 1 end
+    function KOSync:_onCloseDocument() w.closes = w.closes + 1 end
+    KOSync.onCloseDocument = KOSync._onCloseDocument
+
+    local Statistics = {}
+    Statistics.__index = Statistics
+    function Statistics:onPageUpdate(page) w.stats[#w.stats + 1] = page end
+    function Statistics:insertDB() end
+    function Statistics:resetVolatileStats() end
+
+    local ui = {
+        -- KOReader's saved place: moved by going somewhere, never by a new layout.
+        rolling = { xpointer = xp(1, 0), getLastProgress = function(rolling) return rolling.xpointer end },
+        document = document,
+        view = view,
+        dimen = { h = 1000 },
+        highlight = {},
+        kosync = setmetatable({ settings = { auto_sync = true } }, KOSync),
+        statistics = setmetatable({}, Statistics),
+        doc_settings = {
+            saveSetting = function(_, key, value) w.saved[key] = value end,
+            readSetting = function(_, key) return w.saved[key] end,
+            delSetting = function(_, key) w.saved[key] = nil end,
+        },
+    }
+
+    local plugin = {
+        api = {},
+        follow_turn_pages = opts.follow_turn_pages ~= false,
+        follow_highlight = opts.follow_highlight ~= false,
+        follow_underline = false,
+        follow_lead = 0,
+        logInfo = function() end,
+        _lookUpThisBook = function() return { abs_id = "a1" } end,
+        endSession = function() w.ended = w.ended + 1 end,
+        startSession = function() w.started = w.started + 1 end,
+    }
+
+    local follow = BridgeFollow:new{ plugin = plugin, ui = ui }
+    function ui:handleEvent(event)
+        assert(event.name == "GotoXPointer", "only GotoXPointer may turn pages, got " .. event.name)
+        document.page, self.rolling.xpointer = parse(event.arg), event.arg
+        w.turns[#w.turns + 1] = document.page
+        follow:onPageUpdate()
+    end
+    follow._receive = function()
+        local message = w.inbox
+        w.inbox = nil
+        return message
+    end
+    top = ui
+    w.follow, w.ui, w.document, w.plugin = follow, ui, document, plugin
+    return w
+end
+
+local function playing(sentences, position, status)
+    return { status = status or "playing", position = position or 1, rate = 1, at = now,
+        source = "BookOrbit", version = 1, sentences = sentences }
+end
+
+local function send(w, message)
+    w.inbox = message
+    advance(1)
+    assert(w.inbox == nil, "the message was never read")
+end
+
+-- Opens, starts and feeds one sentence on `page` (the book is open on page 1).
+local function following(page, opts)
+    local w = new(opts)
+    w.follow:onReaderReady()
+    w.follow:start()
+    send(w, playing({ onPage(page or 2) }))
+    return w
+end
+
+local function readerTurns(w, page)
+    w.document.page, w.ui.rolling.xpointer = page, xp(page, 0)
+    w.follow:onPageUpdate()
+    advance(0)
+end
+
+local function scheduledTicks(follow)
+    local count = 0
+    for _, task in ipairs(queue) do
+        if task.fn == follow.tick_action then count = count + 1 end
+    end
+    return count
+end
+
+local function said(pattern)
+    for _, widget in ipairs(shown) do
+        if widget.text:find(pattern, 1, true) then return true end
+    end
+    return false
+end
+
+local function marked(w) return w.follow.boxes ~= nil and #w.follow.boxes > 0 end
+
+local tests = {}
+local function test(name, fn) tests[#tests + 1] = { name, fn } end
+
+test("turns to the narrated sentence, marks it and keeps the old place", function()
+    local w = following(2)
+    assert(w.document.page == 2, "page was not turned")
+    assert(marked(w) and w.follow.marked == xp(2, 100), "sentence was not marked")
+    w.follow:paintTo({}, 0, 0)
+    assert(w.drawn == 1, "mark was not painted")
+    assert(w.follow.anchor.xpointer == xp(1, 0), "anchor is not the place before the first turn")
+    assert(w.follow.anchor.percent_finished == 0.25, "anchor lost the percentage")
+    assert(w.follow:ownsPage(), "ownsPage() must be true")
+    send(w, playing({ onPage(3) }))
+    assert(w.document.page == 3 and w.follow.anchor.xpointer == xp(1, 0), "a later turn moved the anchor")
+end)
+
+test("progress sync and statistics are held back while anchored", function()
+    local w = following(2)
+    local kosync = w.ui.kosync
+    kosync:updateProgress(false, false)
+    assert(#w.pushes == 0 and not said("wasn't sent"), "automatic push must be dropped silently")
+    kosync:updateProgress(true, true)
+    assert(#w.pushes == 0 and said("wasn't sent"), "asked-for push must be refused with a message")
+    kosync:getProgress(false, false)
+    assert(w.pulls == 0, "automatic pull passed through")
+    kosync:getProgress(true, true)
+    assert(w.pulls == 1, "a pull the reader asked for must pass")
+    kosync:_onCloseDocument()
+    kosync:onCloseDocument()
+    assert(w.closes == 0 and #w.pushes == 0, "closing pushed the narrator's page")
+    local records = #w.stats
+    w.ui.statistics:onPageUpdate(2)
+    assert(#w.stats == records, "statistics recorded a narrator's page")
+end)
+
+test("onSaveSettings writes the anchor, and nothing without one", function()
+    local w = new()
+    w.follow:onSaveSettings()
+    assert(next(w.saved) == nil, "wrote settings without an anchor")
+    w = following(2)
+    w.follow:onSaveSettings()
+    assert(w.saved.last_xpointer == xp(1, 0), "xpointer not restored")
+    assert(w.saved.percent_finished == 0.25, "percentage not restored")
+end)
+
+test("stopping keeps the anchor until the reader turns a page", function()
+    local w = following(2)
+    w.follow:stop()
+    assert(w.follow:ownsPage(), "stop released the anchor")
+    w.ui.kosync:updateProgress(false, false)
+    assert(#w.pushes == 0 and w.started == 0, "stop let progress through")
+    readerTurns(w, 3)
+    assert(not w.follow:ownsPage(), "reader's page turn did not release the anchor")
+    w.ui.kosync:updateProgress(false, false)
+    w.ui.kosync:getProgress(false, false)
+    w.ui.kosync:_onCloseDocument()
+    assert(#w.pushes == 1 and w.pulls == 1 and w.closes == 1, "progress sync still held back")
+    assert(rawget(w.ui.statistics, "onPageUpdate") == nil, "statistics method not restored")
+    local records = #w.stats
+    w.ui.statistics:onPageUpdate(3)
+    assert(#w.stats == records + 1, "statistics no longer record")
+    assert(w.started == 1, "reading session not restarted")
+end)
+
+test("the reader's own progress is pushed once before the first turn", function()
+    local w = new()
+    w.follow:onReaderReady()
+    readerTurns(w, 3)
+    w.follow:start()
+    send(w, playing({ onPage(5) }))
+    send(w, playing({ onPage(6) }))
+    assert(#w.pushes == 1, "expected one push, got " .. #w.pushes)
+    assert(w.ended == 1, "reading session not ended")
+end)
+
+test("a book that was only opened pushes nothing", function()
+    local w = following(2)
+    assert(#w.pushes == 0, "pushed the place the book was opened at")
+    assert(w.ended == 1, "reading session not ended")
+end)
+
+test("a hand-turned page pauses turning, can be undone, and the fifth ends following", function()
+    local w = following(2)
+    readerTurns(w, 7)
+    assert(w.follow.away, "not away")
+    send(w, playing({ onPage(2) }))
+    assert(w.document.page == 7 and #w.turns == 1, "turned while the reader was away")
+    w.follow:returnToNarration()
+    assert(w.document.page == 2 and not w.follow.away, "did not return to the narration")
+    advance(0)
+    for page = 10, 13 do readerTurns(w, page) end
+    assert(w.follow.active and w.follow:ownsPage(), "ended before the fifth page")
+    readerTurns(w, 14)
+    assert(not w.follow.active and not w.follow:ownsPage(), "fifth page did not end following")
+    assert(said("reading on your own") and w.started == 1, "no message or session")
+    assert(scheduledTicks(w.follow) == 0, "tick left scheduled")
+end)
+
+test("a re-layout is not a reader's page turn", function()
+    local w = following(2)
+    -- A new font renumbers the pages, with or without DocumentRerendered; the place stays.
+    local function relayout(page)
+        w.document.page = page
+        w.follow:onPageUpdate()
+        advance(0)
+    end
+    relayout(2)
+    assert(marked(w), "the mark was not drawn again")
+    relayout(4)
+    assert(not w.follow.away and w.follow.own_pages == 0, "re-layout counted as a turn")
+    w.follow:stop()
+    relayout(6)
+    assert(w.follow:ownsPage(), "re-layout released the anchor")
+    readerTurns(w, 7)
+    assert(not w.follow:ownsPage(), "the next real turn was missed")
+end)
+
+test("pages turned by hand while the audiobook is paused are the reader's own", function()
+    local w = following(2)
+    send(w, playing({ onPage(2) }, 1, "paused"))
+    assert(w.follow:ownsPage(), "a pause alone released the anchor")
+    readerTurns(w, 3)
+    assert(w.follow.active and w.follow.away, "did not leave the reader alone")
+    assert(not w.follow:ownsPage() and w.started == 1, "the reader's page is still held back")
+    w.ui.kosync:updateProgress(false, false)
+    assert(#w.pushes == 1, "progress still held back")
+    w.follow:onSaveSettings()
+    assert(next(w.saved) == nil, "saved another place than the reader's")
+    readerTurns(w, 4)
+    send(w, playing({ onPage(2) }))
+    assert(w.document.page == 4, "pulled the reader back")
+    w.follow:returnToNarration()
+    assert(w.document.page == 2 and w.follow.anchor.xpointer == xp(4, 0), "anchor is not the last page read by hand")
+end)
+
+test("with page turning switched off every page is the reader's own", function()
+    local w = following(2)
+    w.plugin.follow_turn_pages = false
+    readerTurns(w, 3)
+    assert(w.follow.active and not w.follow:ownsPage(), "the reader's page is still held back")
+end)
+
+test("following goes on by itself once the narration reaches the reader's page", function()
+    local w = following(2)
+    readerTurns(w, 3)
+    assert(w.follow.away and not PluginShare.pause_auto_suspend, "not away")
+    send(w, playing({ onPage(3) }))
+    assert(not w.follow.away and w.follow.own_pages == 0, "still away")
+    assert(PluginShare.pause_auto_suspend, "keep-awake not restored")
+    send(w, playing({ onPage(4) }))
+    assert(w.document.page == 4, "did not go on")
+end)
+
+test("nothing is turned or judged while the reader is scrolling", function()
+    local w = following(2)
+    UIManager.currently_scrolling = true
+    w.follow:onPosUpdate()
+    send(w, playing({ onPage(5) }))
+    assert(w.document.page == 2, "turned under the reader's finger")
+    UIManager.currently_scrolling = nil
+    w.ui.rolling.xpointer = xp(2, 700)
+    advance(1)
+    assert(w.follow.away and w.follow.own_pages == 0, "scroll within the page was not noticed, or counted as a page")
+end)
+
+test("the same wrong sentence sent again is still one wrong sentence", function()
+    local w = following(2)
+    for _i = 1, 5 do send(w, playing({ sentence(0, 500, xp(3, 100), xp(3, 200), 400) })) end
+    assert(w.follow.active, "one wrong sentence stopped following")
+end)
+
+test("no turn under another widget or during a selection", function()
+    local w = following(2)
+    top = {}
+    send(w, playing({ onPage(3) }))
+    assert(w.document.page == 2, "turned under a dialog")
+    top = { toast = true }
+    advance(1)
+    assert(w.document.page == 3, "a toast must not block turning")
+    top = w.ui
+    w.ui.highlight.hold_pos = {}
+    send(w, playing({ onPage(4) }))
+    assert(w.document.page == 3, "turned during a selection")
+    w.ui.highlight.hold_pos = nil
+    advance(1)
+    assert(w.document.page == 4, "did not turn after the selection")
+end)
+
+test("a sentence across a page break turns at the break", function()
+    local w = new()
+    w.follow:onReaderReady()
+    w.follow:start()
+    -- Half of the text is before the break: 10 s + 20 s / 2.
+    send(w, playing({ sentence(10, 30, xp(1, 900), xp(2, 100)) }, 12))
+    advance(6)
+    assert(w.document.page == 1, "turned before the break was read")
+    advance(2)
+    assert(w.document.page == 2, "did not turn after the break")
+end)
+
+test("three wrong sentences in a row stop following, one does not", function()
+    local function wrong(offset) return playing({ sentence(0, 500, xp(1, offset), xp(1, offset + 100), 300) }) end
+    local w = following(1)
+    send(w, wrong(200))
+    assert(w.follow.active and not marked(w), "one mismatch must only remove the mark")
+    send(w, playing({ onPage(1) }))
+    send(w, wrong(300))
+    send(w, wrong(400))
+    assert(w.follow.active, "a good sentence must reset the count")
+    send(w, wrong(500))
+    assert(not w.follow.active and said("differs from the one"), "no stop after three mismatches")
+    assert(scheduledTicks(w.follow) == 0, "tick left scheduled")
+end)
+
+test("each refusal stops with its own message", function()
+    local cases = {
+        { 409, "not_matched_yet", "has not matched" },
+        { 409, "coarse_alignment", "too rough" },
+        { 409, "different_ebook", "another copy" },
+        { 409, "no_ebook", "can't open the ebook" },
+        { 409, "no_player", "no audiobook app" },
+        { 409, nil, "can't be followed" },
+        { 401, nil, "refused this device's login" },
+        { 404, nil, "Update BookBridge" },
+    }
+    for _, case in ipairs(cases) do
+        local w = following(1)
+        send(w, { refused = case[1], reason = case[2] })
+        assert(not w.follow.active and said(case[3]), "no message for " .. case[1] .. " " .. tostring(case[2]))
+        assert(#shown == 1, "expected one message")
+        assert(scheduledTicks(w.follow) == 0 and children[1].terminated, "still ticking or connected")
+    end
+end)
+
+test("silence loses the connection until a message arrives", function()
+    local w = following(2)
+    assert(PluginShare.pause_auto_suspend == true, "device may sleep while playing")
+    advance(40)
+    assert(w.follow.state == "playing", "lost too early")
+    advance(7)
+    assert(w.follow.state == "lost", "not lost after the silence")
+    assert(not marked(w) and not PluginShare.pause_auto_suspend, "mark or keep-awake left")
+    local turns = #w.turns
+    w.follow.sentences = { onPage(9) }
+    advance(5)
+    assert(#w.turns == turns, "turned while lost")
+    send(w, playing({ onPage(3) }))
+    assert(w.follow.state == "playing" and w.document.page == 3 and marked(w), "did not resume")
+    assert(PluginShare.pause_auto_suspend == true, "keep-awake not restored")
+end)
+
+test("suspend disconnects and a short nap resumes", function()
+    local w = following(2)
+    w.follow:onSuspend()
+    assert(not w.follow.active and children[1].terminated, "still connected while asleep")
+    assert(scheduledTicks(w.follow) == 0, "tick left scheduled")
+    now = now + 60
+    w.follow:onResume()
+    advance(2)
+    assert(w.follow.active and #children == 2, "did not resume")
+
+    w.follow:onSuspend()
+    now = now + 1801
+    w.follow:onResume()
+    advance(2)
+    assert(not w.follow.active and #children == 2, "resumed after a long nap")
+
+    w = following(2)
+    w.follow:stop()
+    w.follow:onSuspend()
+    w.follow:onResume()
+    advance(2)
+    assert(not w.follow.active and #children == 1, "resumed although following was off")
+end)
+
+test("closing the book leaves nothing running", function()
+    local w = following(2)
+    w.follow:onCloseDocument()
+    assert(children[1].terminated and scheduledTicks(w.follow) == 0, "left running")
+    local next_w = new({ keep_world = true })
+    next_w.follow:onReaderReady()
+    assert(not next_w.follow.active and not next_w.follow:ownsPage(), "carried over without a reload")
+end)
+
+test("KOReader's reload carries on with the same anchor", function()
+    local w = following(2)
+    local anchor = w.follow.anchor
+    w.follow:onPreserveCurrentSession()
+    w.follow:onSaveSettings()
+    assert(w.saved.last_xpointer == nil, "the reload would not open at the narration")
+    w.follow:onCloseDocument()
+    assert(children[1].terminated and scheduledTicks(w.follow) == 0, "left running")
+    local next_w = new({ keep_world = true })
+    next_w.saved, next_w.document.page, next_w.ui.rolling.xpointer = w.saved, 2, xp(2, 0)
+    next_w.follow:onReaderReady()
+    assert(next(w.saved) == nil, "the kept anchor was left in the book's settings")
+    assert(next_w.follow.active and next_w.follow.abs_id == "a1", "did not carry on")
+    assert(next_w.follow.anchor == anchor, "anchor changed")
+    next_w.ui.kosync:updateProgress(false, false)
+    assert(#next_w.pushes == 0, "new reader's progress sync not held back")
+    next_w.follow:stop()
+end)
+
+test("a crash during KOReader's reload does not make the narration the reader's place", function()
+    local w = following(2)
+    w.follow:onPreserveCurrentSession()
+    w.follow:onCloseDocument()
+    w.follow:onSaveSettings()
+    now = now + 3600
+    local next_w = new({ keep_world = true })
+    next_w.saved, next_w.document.page, next_w.ui.rolling.xpointer = w.saved, 2, xp(2, 0)
+    next_w.follow:onReaderReady()
+    assert(not next_w.follow.active and next_w.follow:ownsPage(), "anchor lost")
+    next_w.follow:onSaveSettings()
+    assert(next_w.saved.last_xpointer == xp(1, 0), "saved the narrator's page")
+end)
+
+test("page turning and highlighting can each be switched off", function()
+    local w = following(1, { follow_turn_pages = false })
+    assert(marked(w), "not marked")
+    send(w, playing({ onPage(3) }))
+    assert(#w.turns == 0 and not w.follow:ownsPage(), "turned although switched off")
+    w = following(2, { follow_highlight = false })
+    assert(w.document.page == 2 and not marked(w), "highlight switch ignored")
+end)
+
+test("ten start/stop cycles leave nothing behind", function()
+    local w = new()
+    for _ = 1, 10 do
+        w.follow:start()
+        send(w, playing({ onPage(1) }))
+        w.follow:stop()
+    end
+    assert(#children == 10, "expected ten connections")
+    for _, child in ipairs(children) do assert(child.terminated, "a child was left running") end
+    assert(scheduledTicks(w.follow) == 0 and #queue == 0, "something is still scheduled")
+    assert(w.registered == 1, "view module registered " .. w.registered .. " times")
+end)
+
+test("somebody else's auto-suspend pause is left alone", function()
+    local w = new()
+    PluginShare.pause_auto_suspend = true
+    w.follow:start()
+    send(w, playing({ onPage(1) }))
+    w.follow:stop()
+    assert(PluginShare.pause_auto_suspend == true, "cleared another owner's pause")
+end)
+
+for _, case in ipairs(tests) do
+    local ok, err = xpcall(case[2], debug.traceback)
+    if not ok then
+        io.stderr:write("FAIL: " .. case[1] .. "\n" .. err .. "\n")
+        os.exit(1)
+    end
+end
+print("BridgeSync follow-audiobook tests passed")

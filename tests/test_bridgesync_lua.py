@@ -159,3 +159,25 @@ def test_bridgesync_collections():
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert "BridgeSync collections tests passed" in result.stdout
+
+
+def test_bridge_follow_lua_behaviors():
+    """Follow audiobook: page turns and marks, the held reading position, and cleanup."""
+    repo = Path(__file__).resolve().parents[1]
+    lua = shutil.which("lua") or shutil.which("lua5.4") or shutil.which("lua5.3")
+    assert lua, "Lua is required to run BridgeSync plugin regression tests"
+
+    result = subprocess.run(
+        [
+            lua,
+            str(repo / "tests" / "lua" / "test_bridge_follow.lua"),
+            str(repo / "plugins" / "bridgesync.koplugin"),
+        ],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "BridgeSync follow-audiobook tests passed" in result.stdout

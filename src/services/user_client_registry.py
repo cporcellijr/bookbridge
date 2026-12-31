@@ -11,6 +11,7 @@ A bundle mirrors the client wiring in di_container, but scoped to one user.
 import logging
 import threading
 from dataclasses import dataclass, field
+from typing import Optional
 
 from src.utils.user_config import (
     PER_USER_CREDENTIAL_KEYS,
@@ -129,6 +130,16 @@ class UserClientRegistry:
                 bundle = self._build(user_id, creds)
                 self._cache[user_id] = bundle
             return bundle
+
+    def new_clients(self, user_id: Optional[int]) -> UserClients:
+        """A bundle nobody else holds, for a reader that looks at a service on its own schedule.
+
+        The API clients remember the last position they read and send its revision with
+        the next write. A second reader of the shared bundle would refresh that behind
+        the sync cycle's back and hide a move the service would otherwise refuse to
+        overwrite. ``None`` is an install without accounts.
+        """
+        return self._build(user_id, None if user_id is None else self._user_credentials(user_id))
 
     def invalidate(self, user_id: int = None) -> None:
         """Drop cached bundle(s) — call after a user's credentials change."""

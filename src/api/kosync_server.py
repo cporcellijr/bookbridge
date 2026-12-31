@@ -3101,6 +3101,25 @@ def _get_word_map_service():
         return _word_map_service
 
 
+_live_follow_service = None
+
+
+def _get_live_follow_service():
+    global _live_follow_service
+    if _container is None or _database_service is None:
+        return None
+    with _word_map_service_lock:
+        if _live_follow_service is None:
+            from src.services.live_follow import LiveFollowService
+            _live_follow_service = LiveFollowService(
+                _database_service,
+                _container.alignment_service(),
+                _container.ebook_parser(),
+                _container.user_client_registry(),
+            )
+        return _live_follow_service
+
+
 def _device_claimed_book(abs_id):
     """The book when the authenticated device's user has claimed it, else None."""
     if _database_service is None:
@@ -3290,6 +3309,33 @@ def device_sync_word_map(abs_id: str) -> ResponseReturnValue:
     response = jsonify(body)
     response.set_etag(word_map_etag(body))
     return response.make_conditional(request)
+
+
+@kosync_sync_bp.route('/device-sync/books/<path:abs_id>/follow', methods=['GET'])
+@kosync_sync_bp.route('/koreader/device-sync/books/<path:abs_id>/follow', methods=['GET'])
+@kosync_auth_required
+def device_sync_follow(abs_id: str) -> ResponseReturnValue:
+    """Where the user's audiobook is right now, and the sentences around that moment.
+
+    For Follow Mode in the KOReader plugin. ``position`` is the audio second at the
+    moment of the answer and moves on at ``rate`` while ``status`` is ``playing``.
+    Pass back the last ``version`` with ``hold`` (seconds, at most 25) to be answered
+    as soon as playback pauses, jumps or changes speed. Read-only: these positions
+    are estimates and never become reading progress.
+    409 with a ``reason`` when the book cannot be followed.
+    """
+    book = _device_claimed_book(abs_id)
+    if book is None:
+        return jsonify({"error": "Book not available"}), 404, _NO_STORE
+    service = _get_live_follow_service()
+    if service is None:
+        return jsonify({"error": "Follow Mode unavailable"}), 503, _NO_STORE
+    epub = (_manager and _manager._get_alignment_epub_filename(book)) or getattr(book, "ebook_filename", None)
+    status, body = service.follow(
+        book, getattr(g, "kosync_user_id", None), epub,
+        version=request.args.get("version", type=int), hold=request.args.get("hold", 0.0, type=float),
+    )
+    return jsonify(body), status, _NO_STORE
 
 
 @kosync_sync_bp.route('/device-sync/books/<path:abs_id>/sync-now', methods=['POST'])

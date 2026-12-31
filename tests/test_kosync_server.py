@@ -2407,6 +2407,47 @@ class TestKosyncEndpoints(unittest.TestCase):
         service.get_word_map.assert_not_called()
         manager.sync_cycle.assert_not_called()
 
+    def test_device_follow_answers_for_the_device_user_and_the_aligned_epub(self):
+        from src.api import kosync_server
+        from src import web_server
+        self._save_claimed_book("abs-follow", ebook_filename="readalong.epub")
+        service, manager = MagicMock(), MagicMock()
+        service.follow.return_value = (200, {"status": "playing", "version": 8})
+        manager._get_alignment_epub_filename.return_value = "original.epub"
+
+        with patch.object(kosync_server, '_get_live_follow_service', return_value=service), \
+                patch.object(kosync_server, '_manager', manager):
+            response = self.client.get('/koreader/device-sync/books/abs-follow/follow?version=7&hold=20',
+                                       headers=self.auth_headers)
+            self.client.get('/device-sync/books/abs-follow/follow?version=junk&hold=junk', headers=self.auth_headers)
+
+        self.assertEqual((response.status_code, response.get_json()), (200, {"status": "playing", "version": 8}))
+        self.assertEqual(response.headers["Cache-Control"], "private, no-store")
+        first, second = service.follow.call_args_list
+        self.assertEqual(first[0][0].abs_id, "abs-follow")
+        self.assertEqual(first[0][1:], (web_server.database_service._default_user_id(), "original.epub"))
+        self.assertEqual(first[1], {"version": 7, "hold": 20.0})
+        self.assertEqual(second[1], {"version": None, "hold": 0.0})
+        manager.sync_cycle.assert_not_called()
+
+    def test_device_follow_is_refused_for_a_foreign_book_and_without_a_login(self):
+        from src.api import kosync_server
+        from src import web_server
+        svc = web_server.database_service
+        other = svc.create_user(f"follow_other_user_{time.time_ns()}", "pw", role="user")
+        svc.save_book(Book(abs_id="theirs-follow", abs_title="Theirs", ebook_filename="t.epub",
+                           status="active", user_id=other.id))
+        service = MagicMock()
+
+        with patch.object(kosync_server, '_get_live_follow_service', return_value=service):
+            foreign = self.client.get('/koreader/device-sync/books/theirs-follow/follow', headers=self.auth_headers)
+            missing = self.client.get('/koreader/device-sync/books/no-such-book/follow', headers=self.auth_headers)
+            anonymous = self.client.get('/koreader/device-sync/books/theirs-follow/follow')
+
+        self.assertEqual((foreign.status_code, foreign.get_json()), (missing.status_code, missing.get_json()))
+        self.assertEqual((foreign.status_code, anonymous.status_code), (404, 401))
+        service.follow.assert_not_called()
+
     def test_device_sync_now_syncs_the_book_for_the_device_user(self):
         from src.api import kosync_server
         from src import web_server

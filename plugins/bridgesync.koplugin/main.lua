@@ -54,6 +54,15 @@ do
     end
 end
 
+local BridgeFollow
+do
+    -- Needs parts of KOReader that old versions lack; they keep everything else.
+    local ok, mod = pcall(require, "bridge_follow")
+    if ok then
+        BridgeFollow = mod
+    end
+end
+
 local _ = require("gettext")
 local T = require("ffi/util").template
 local STATS_UPLOAD_BATCH = 3000
@@ -105,6 +114,14 @@ function BridgeSync:onDispatcherRegisterActions()
         title = _("Bridge Sync: Story so far"),
         reader = true,
     })
+    if BridgeFollow then
+        Dispatcher:registerAction("bridgesync_follow_audiobook", {
+            category = "none",
+            event = "BridgeSyncFollowAudiobook",
+            title = _("Bridge Sync: Follow audiobook"),
+            reader = true,
+        })
+    end
     Dispatcher:registerAction("bridgesync_sync_books", {
         category = "none",
         event = "BridgeSyncSyncBooks",
@@ -254,6 +271,17 @@ function BridgeSync:init()
         self.annotation_sync_enabled = true
     else
         self.annotation_sync_enabled = annotation_sync
+    end
+
+    self.follow_highlight = get_setting("follow_highlight", true)
+    self.follow_turn_pages = get_setting("follow_turn_pages", true)
+    self.follow_underline = get_setting("follow_underline", false)
+    -- About what an e-ink screen takes to show a change.
+    self.follow_lead = tonumber(get_setting("follow_lead", 0.3)) or 0.3
+    if BridgeFollow and self.ui.document then
+        -- As a child it gets KOReader's events before this plugin does.
+        self.follow = BridgeFollow:new{ plugin = self, ui = self.ui }
+        self[1] = self.follow
     end
 
     local settings_version = tonumber(get_setting("settings_version")) or 0
@@ -562,6 +590,10 @@ function BridgeSync:_saveSettings()
     self:_saveSetting("min_session_duration", self.min_session_duration)
     self:_saveSetting("auto_sync_stats", self.auto_sync_stats)
     self:_saveSetting("annotation_sync_enabled", self.annotation_sync_enabled)
+    self:_saveSetting("follow_highlight", self.follow_highlight)
+    self:_saveSetting("follow_turn_pages", self.follow_turn_pages)
+    self:_saveSetting("follow_underline", self.follow_underline)
+    self:_saveSetting("follow_lead", self.follow_lead)
     
     -- If using LuaSettings, flush both settings and state files
     if not self.sqlite_available then
@@ -2630,6 +2662,10 @@ function BridgeSync:startSession()
         return
     end
     if not self.ui or not self.ui.document then
+        return
+    end
+    -- On a page the audiobook turned to, nobody has started reading yet.
+    if self.follow and self.follow:ownsPage() then
         return
     end
 

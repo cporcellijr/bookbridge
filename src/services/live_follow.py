@@ -1,0 +1,285 @@
+"""Follow Mode: tells a reader which sentence of its book is being narrated right now.
+
+While a reader asks, one thread per (user, book) looks at the user's own audio
+services about once a second, feeds what it sees to a ``PlaybackTracker`` and wakes
+the waiting requests when playback did something the reader could not have worked out
+itself. It stops shortly after the last request.
+
+Everything here is for showing. Nothing is written to the database or to a service,
+and nothing reaches the sync engine: an estimated position must never become progress.
+"""
+
+import logging
+import threading
+import time
+from collections import OrderedDict
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
+
+from src.services.follow_timeline import FollowTimeline, build_timeline
+from src.services.playback_tracker import PLAYING, WAITING, Estimate, PlaybackTracker
+from src.services.write_tracker import get_recent_write
+from src.utils.service_names import SERVICE_DISPLAY_NAMES
+from src.utils.user_context import (
+    reset_current_user_credentials,
+    reset_current_user_id,
+    set_current_user_credentials,
+    set_current_user_id,
+)
+
+if TYPE_CHECKING:
+    from src.db.database_service import DatabaseService
+    from src.db.models import Book
+    from src.services.alignment_service import AlignmentService
+    from src.services.user_client_registry import UserClientRegistry
+    from src.utils.ebook_utils import EbookParser
+
+logger = logging.getLogger(__name__)
+
+# The audio sync clients whose reports say when a position was taken.
+_PLAYERS = ("BookOrbitAudio", "ABS")
+# Maps drawn as a straight line from start to end: they know no sentence's time.
+_UNTIMED_METHODS = frozenset({"linear", "storyteller_linear"})
+_WINDOW_BACK = 20.0
+_WINDOW_AHEAD = 300.0
+_LOOK_SECONDS = 1.0
+# A source that fails or holds no position yet is looked at less often.
+_IDLE_LOOK_SECONDS = 10.0
+# How long to keep looking after the last request: long enough to reconnect.
+_LINGER_SECONDS = 45.0
+_MAX_HOLD_SECONDS = 25.0
+_MAX_FOLLOWS = 20
+_TIMELINES_KEPT = 3
+# How far playback may leave the line a reader was given before it is told.
+_TOLD_TOLERANCE = 0.3
+
+
+class _Follow:
+    """One user listening to one book."""
+
+    def __init__(self, book: "Book", user_id: Optional[int], bundle) -> None:
+        self.book = book
+        self.user_id = user_id
+        self.changed = threading.Condition()
+        self.wanted_until = 0.0
+        # Starts at the clock so a version from before a restart is never taken for a current one.
+        self.version = int(time.time() * 1000)
+        self.trackers: Dict[str, PlaybackTracker] = {}
+        self.source: Optional[str] = None
+        self.reports = 0
+        self._told: Tuple[Estimate, float] = (Estimate(WAITING, None, 1.0), 0.0)
+        self._skip_until: Dict[str, float] = {}
+        self.use(bundle)
+
+    def use(self, bundle) -> None:
+        """Take the user's current clients, at the start and when their settings change."""
+        self.credentials = bundle.credentials
+        self._clients = {name: bundle.sync_clients[name] for name in _PLAYERS if name in bundle.sync_clients}
+        self._skip_until.clear()
+
+    @property
+    def clients(self) -> dict:
+        """The audio services that are switched on for this book right now."""
+        return {name: client for name, client in self._clients.items()
+                if client.is_configured() and client.supports_book(self.book)}
+
+    def look(self) -> None:
+        """Read every source once and wake the readers if something changed."""
+        for name, client in self.clients.items():
+            now = time.time()
+            if now < self._skip_until.get(name, 0.0):
+                continue
+            try:
+                state = client.get_service_state(self.book, None)
+            except Exception as e:
+                logger.warning("Live follow could not read %s for '%s': %s", name, self.book.abs_id, e, exc_info=True)
+                state = None
+            now = time.time()
+            current = state.current if state else {}
+            position, sampled_at = current.get("ts"), current.get("service_updated_at")
+            if not position:
+                self._skip_until[name] = now + _IDLE_LOOK_SECONDS
+                continue
+            ours = self._is_our_write(name, client, current)
+            with self.changed:
+                if self.trackers.setdefault(name, PlaybackTracker()).observe(float(position), sampled_at, now, ours=ours):
+                    self.reports += 1
+        with self.changed:
+            now = time.time()
+            estimate = self.estimate(now)
+            if self._departs(estimate, now):
+                self._told = (estimate, now)
+                self.version += 1
+                self.changed.notify_all()
+
+    def estimate(self, now: float) -> Estimate:
+        """The player that is running, else the one heard from last. Call with ``changed`` held."""
+        best: Tuple[bool, float] = (False, 0.0)
+        answer = Estimate(WAITING, None, 1.0)
+        for name, tracker in self.trackers.items():
+            estimate = tracker.estimate(now)
+            rank = (estimate.state == PLAYING, tracker.last_report_at or 0.0)
+            if rank > best:
+                best, answer, self.source = rank, estimate, name
+        return answer
+
+    def _departs(self, estimate: Estimate, now: float) -> bool:
+        told, told_at = self._told
+        if estimate.state != told.state or (estimate.position is None) != (told.position is None):
+            return True
+        if estimate.position is None:
+            return False
+        expected = told.position + (told.rate * (now - told_at) if told.state == PLAYING else 0.0)
+        return abs(estimate.position - expected) > _TOLD_TOLERANCE or abs(estimate.rate - told.rate) > 0.02
+
+    def _is_our_write(self, name: str, client, current: dict) -> bool:
+        """Whether the service only holds what a sync cycle just put there."""
+        # Writes to an Audiobookshelf copy of another service's book are noted under its own id.
+        item_id = client._audio_item_id(self.book) if name == "ABS" else self.book.abs_id
+        recent = get_recent_write(name, item_id, 120, user_id=self.user_id)
+        if not recent or recent["pct"] is None or current.get("pct") is None:
+            return False
+        sampled_at = current.get("service_updated_at")
+        if sampled_at is not None and not -15.0 < sampled_at - recent["ts"] < 2.0:
+            return False
+        return abs(current["pct"] - recent["pct"]) < 0.0005
+
+
+class LiveFollowService:
+    """Answers readers' follow requests. One per process; holds nothing across a restart."""
+
+    def __init__(self, database_service: "DatabaseService", alignment_service: "AlignmentService",
+                 ebook_parser: "EbookParser", client_registry: "UserClientRegistry") -> None:
+        self._db = database_service
+        self._alignment = alignment_service
+        self._parser = ebook_parser
+        self._registry = client_registry
+        self._lock = threading.Lock()
+        self._follows: Dict[Tuple[Optional[int], str], _Follow] = {}
+        self._timelines: "OrderedDict[tuple, Optional[FollowTimeline]]" = OrderedDict()
+        self._timeline_lock = threading.Lock()
+
+    def follow(self, book: "Book", user_id: Optional[int], epub: Optional[str], *,
+               version: Optional[int] = None, hold: float = 0.0) -> Tuple[int, dict]:
+        """``(http_status, body)`` for one request.
+
+        With ``version`` still current, waits up to ``hold`` seconds for playback to
+        leave the course that answer described.
+        """
+        timeline, reason = self._timeline(book, epub)
+        if timeline is None:
+            return 409, {"status": "unsupported", "reason": reason}
+        follow = self._join(book, user_id)
+        if follow is None:
+            return 503, {"status": "busy"}
+        if not follow.clients:
+            return 409, {"status": "unsupported", "reason": "no_player"}
+        deadline = time.monotonic() + min(max(hold, 0.0), _MAX_HOLD_SECONDS)
+        with follow.changed:
+            while version == follow.version and time.monotonic() < deadline:
+                follow.changed.wait(deadline - time.monotonic())
+            now = time.time()
+            version, estimate = follow.version, follow.estimate(now)
+        body = {
+            "status": estimate.state,
+            "version": version,
+            "source": SERVICE_DISPLAY_NAMES.get((follow.source or "").lower()),
+            "position": estimate.position and round(estimate.position, 3),
+            "rate": round(estimate.rate, 4),
+            "sentences": [],
+        }
+        if estimate.position is not None:
+            until = estimate.position + _WINDOW_AHEAD
+            body["until"] = round(until, 3)
+            body["sentences"] = [
+                [round(s.start, 2), round(s.end, 2), s.pos0, s.pos1, s.length]
+                for s in timeline.window(estimate.position - _WINDOW_BACK, until)
+            ]
+        return 200, body
+
+    def _join(self, book: "Book", user_id: Optional[int]) -> Optional[_Follow]:
+        """The running follow for this user and book, started if there is none."""
+        key = (user_id, book.abs_id)
+        wanted_until = time.monotonic() + _MAX_HOLD_SECONDS + _LINGER_SECONDS
+        with self._lock:
+            follow = self._follows.get(key)
+            if follow is not None:
+                follow.wanted_until = wanted_until
+                # It may have been linked to other audio since.
+                follow.book = book
+        if follow is not None:
+            if user_id is not None and self._registry.get_clients(user_id).credentials != follow.credentials:
+                follow.use(self._registry.new_clients(user_id))
+            return follow
+        started = _Follow(book, user_id, self._registry.new_clients(user_id))
+        started.wanted_until = wanted_until
+        with self._lock:
+            # Another reader of the same user may have started it meanwhile.
+            follow = self._follows.setdefault(key, started) if len(self._follows) < _MAX_FOLLOWS else None
+        if follow is started and started.clients:
+            threading.Thread(target=self._run, args=(key, started), daemon=True, name="live-follow").start()
+        elif follow is started:
+            with self._lock:
+                self._follows.pop(key, None)
+        return follow
+
+    def _run(self, key: tuple, follow: _Follow) -> None:
+        began = time.monotonic()
+        logger.info("🎧 Live follow started for '%s' (user %s), looking at %s",
+                    key[1], key[0], ", ".join(follow.clients))
+        try:
+            while True:
+                with self._lock:
+                    if time.monotonic() > follow.wanted_until:
+                        self._follows.pop(key, None)
+                        break
+                user_token = set_current_user_id(follow.user_id)
+                credentials_token = set_current_user_credentials(follow.credentials)
+                try:
+                    follow.look()
+                finally:
+                    reset_current_user_credentials(credentials_token)
+                    reset_current_user_id(user_token)
+                time.sleep(_LOOK_SECONDS)
+        finally:
+            with self._lock:
+                if self._follows.get(key) is follow:
+                    del self._follows[key]
+        logger.info("🎧 Live follow ended for '%s' (user %s) after %d min: %s", key[1], key[0],
+                    (time.monotonic() - began) // 60, _summary(follow))
+
+    def _timeline(self, book: "Book", epub: Optional[str]) -> Tuple[Optional[FollowTimeline], Optional[str]]:
+        """The book's timeline, or why it has none. Built once per map and EPUB version."""
+        meta = self._db.get_alignment_meta(book.abs_id)
+        if meta is None:
+            return None, "not_matched_yet"
+        if meta["align_method"] in _UNTIMED_METHODS:
+            return None, "coarse_alignment"
+        if not epub:
+            return None, "no_ebook"
+        try:
+            path = self._parser.resolve_book_path(epub)
+            stat = path.stat()
+        except OSError as e:
+            logger.warning("Live follow could not open the EPUB of '%s': %s", book.abs_id, e, exc_info=True)
+            return None, "no_ebook"
+        key = (book.abs_id, str(meta["last_updated"]), str(path), stat.st_mtime_ns, stat.st_size)
+        # One build at a time; the few seconds only matter to a reader that is starting.
+        with self._timeline_lock:
+            if key not in self._timelines:
+                self._timelines[key] = build_timeline(self._parser, path, self._alignment, book.abs_id)
+                while len(self._timelines) > max(_TIMELINES_KEPT, len(self._follows)):
+                    self._timelines.popitem(last=False)
+            self._timelines.move_to_end(key)
+            timeline = self._timelines[key]
+        if timeline is None:
+            return None, "different_ebook"
+        return (timeline, None) if len(timeline) else (None, "coarse_alignment")
+
+
+def _summary(follow: _Follow) -> str:
+    """What the players did, for diagnosing accuracy: rhythm and speed, no positions."""
+    parts: List[str] = [f"{follow.reports} reports"]
+    for name, tracker in follow.trackers.items():
+        rhythm = "/".join(f"{seconds:.0f}" for seconds in tracker.intervals) or "unknown"
+        parts.append(f"{name} every {rhythm} s at {tracker.rate:.2f}x")
+    return ", ".join(parts)

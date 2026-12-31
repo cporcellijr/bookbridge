@@ -6,6 +6,10 @@ All notable changes to BookBridge will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Follow an audiobook on your KOReader.** Play a book in BookOrbit or Audiobookshelf, open the matching EPUB in KOReader and choose **Tools → Bridge Sync → Follow audiobook → Start following**. The sentence being narrated is marked and the pages turn by themselves, at any playback speed. Pages turned this way don't change your reading position or statistics. Pages you turn yourself count again once the audiobook is paused or you stop following. It needs a book BookBridge has matched to its audiobook, and Bridge Sync 0.9.34 on the device. How quickly it notices a pause, a jump or a new speed depends on how often your player reports: seconds with BookOrbit's web player, up to a minute or two with its phone app. Inspired by [BookFollow](https://github.com/ratherDashing/bookfollow).
+
 ### Fixed
 
 - **CTC rejects incomplete audiobook decodes.** BookBridge checks the decoded duration of each track and reports decoder errors before saving a CTC map. If an xHE-AAC track fails, use a decoder that supports xHE-AAC to make an AAC-LC copy, then re-align the affected book. (#729)

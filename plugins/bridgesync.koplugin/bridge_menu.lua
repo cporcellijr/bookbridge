@@ -323,6 +323,43 @@ local function settingsItems(plugin)
     }
 end
 
+local function followItems(plugin)
+    local follow = plugin.follow
+    return {
+        {
+            text_func = function()
+                return follow.active and T(_("Stop following (%1)"), follow:statusText()) or _("Start following")
+            end,
+            help_text = _("Marks the sentence the audiobook is reading and turns the pages with it, while your audiobook app plays. Needs a book BookBridge has matched to its audiobook, and Wi-Fi. The pages turned this way are not saved or sent as your reading position."),
+            callback = function()
+                if follow.active then follow:stop() else Trapper:wrap(function() follow:start() end) end
+            end,
+        },
+        {
+            text = _("Go to the narration"),
+            help_text = _("Turning pages yourself pauses the automatic page turns. This returns to the sentence being read and continues."),
+            enabled_func = function() return follow.active and follow.away end,
+            callback = function() follow:returnToNarration() end,
+            separator = true,
+        },
+        toggle(plugin, "follow_highlight", _("Mark the sentence being read"),
+            _("Off: only the pages turn.")),
+        toggle(plugin, "follow_underline", _("Underline instead of shading"),
+            _("How the sentence is marked. The marks are not saved as highlights."),
+            function() return plugin.follow_highlight end),
+        toggle(plugin, "follow_turn_pages", _("Turn pages automatically"),
+            _("Off: the sentence is marked while it is on the page you have open.")),
+        {
+            text_func = function() return T(_("Timing: %1 s early"), plugin.follow_lead) end,
+            help_text = _("How far ahead of the audiobook the mark and the page turns run. Raise it if they come late, for example with a slow screen; a negative number makes them later, for example for headphones with a delay."),
+            keep_menu_open = true,
+            callback = prompt(plugin, _("Seconds early"), function() return tostring(plugin.follow_lead) end,
+                _("Between -5 and 5"),
+                function(value) plugin.follow_lead = math.max(-5, math.min(5, tonumber(value) or 0.3)) end),
+        },
+    }
+end
+
 --- The "Bridge Sync" entry for KOReader's Tools menu.
 function BridgeMenu.build(plugin)
     local items = {
@@ -340,6 +377,13 @@ function BridgeMenu.build(plugin)
             help_text = _("Where this device is in the book next to each reading app BookBridge syncs it with, with buttons to send this position or get BookBridge's."),
             callback = function() plugin:onBridgeSyncThisBook() end,
         }
+        if plugin.follow and plugin.ui.rolling then
+            items[#items + 1] = {
+                text = _("Follow audiobook"),
+                help_text = _("Follow the audiobook you are listening to in this book."),
+                sub_item_table = followItems(plugin),
+            }
+        end
     end
     items[#items + 1] = {
         text_func = function()
