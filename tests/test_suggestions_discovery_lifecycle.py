@@ -297,9 +297,55 @@ def test_scan_records_finished_books_and_keeps_the_last_list_when_a_library_fail
         "ABS": ["old-abs"], "BookLore": ["old-grimmory"], "BookOrbit": [ebook_key("BookOrbit", 7)],
     }
 
+    assert _finished_book_keys(clients, {}) == {"BookOrbit": [ebook_key("BookOrbit", 7)]}
+
     with patch("src.web.suggestions_scan_workflow._finished_book_keys", return_value={"BookOrbit": ["k"]}) as read:
         result, _ = _run_scan([_ebook("one")], previous={
             "ebook_discovery": {"state": "complete", "entries": {}, "finished_keys": previous},
         })
     assert read.call_args.args[1] == previous
     assert result["ebook_discovery"]["finished_keys"] == {"BookOrbit": ["k"]}
+
+
+def test_hide_finished_works_on_a_scan_from_before_finished_books_were_read(tmp_path):
+    """Owner report 12-31: "ticked the box nothing happened"; the last scan predated the update."""
+    app = Flask(__name__)
+    init_suggestions_redesign_routes(app)
+    entries = {
+        key: {"key": key, "title": title, "source": "BookOrbit", "source_id": source_id, "classification": "no_audio"}
+        for source_id, title in (("1", "Finished"), ("2", "Unread"))
+        for key in [ebook_key("BookOrbit", source_id)]
+    }
+    bookorbit = SimpleNamespace(is_configured=lambda: True, get_finished_book_ids=MagicMock(return_value=None))
+    db = MagicMock()
+    db.get_all_books.return_value = []
+
+    def titles(finished):
+        response = app.test_client().get("/api/suggestions/discovery", query_string={
+            "tab": "ebook_only", "filters": '{"finished": "%s"}' % finished,
+        })
+        assert response.status_code == 200
+        return [entry["title"] for entry in response.get_json()["entries"]]
+
+    with patch.object(web, "DATA_DIR", tmp_path, create=True), \
+            patch.object(web, "get_current_user_id", return_value=7), \
+            patch.object(web, "database_service", db), \
+            patch.object(web, "current_user", return_value=SimpleNamespace(id=7, is_admin=True)), \
+            patch.object(web, "_dashboard_visible_books_for_user", side_effect=lambda books, _user: books), \
+            patch.object(web, "_load_match_queue", return_value=[]), \
+            patch.object(web, "_get_ignored_suggestion_source_ids", return_value=[]), \
+            patch.object(web, "_scan_user_clients", return_value=SimpleNamespace(bookorbit_client=bookorbit)):
+        web._save_persisted_suggestions_cache({
+            "ebook_discovery": {"state": "complete", "generation": "g1", "entries": entries},
+        })
+        assert titles("include") == ["Finished", "Unread"]
+        bookorbit.get_finished_book_ids.assert_not_called()
+        # A failed read shows everything and is tried again; a good one is kept for the next view.
+        assert titles("hide") == ["Finished", "Unread"]
+        bookorbit.get_finished_book_ids.return_value = [1]
+        assert titles("hide") == ["Unread"]
+        assert titles("hide") == ["Unread"]
+        assert bookorbit.get_finished_book_ids.call_count == 2
+        saved = web._load_persisted_suggestions_cache()["ebook_discovery"]
+        assert saved["finished_keys"] == {"BookOrbit": [ebook_key("BookOrbit", 1)]}
+        assert saved["entries"] == entries
