@@ -410,6 +410,25 @@ def test_a_report_that_is_hours_old_does_not_start_playback(age):
     assert tracker.estimate(START + 21) == Estimate(PLAYING, pytest.approx(5011.3, abs=0.2), 1.0)
 
 
+@pytest.mark.parametrize("phase", [0.0, 0.2, 0.4, 0.6, 0.8])
+def test_a_regular_report_saved_twice_is_no_pause(phase):
+    """2026-12-31 19:47, Absorb playing from BookOrbit at 1.5x: 35 seconds of audio every 23.3 s, each
+    saved again 0.2 s later. A look between the two saves made the reader stand still until the next."""
+    tracker = PlaybackTracker()
+    saves = [(23.33 * n + 1.1 + again, 2950.0 + 35 * n, START + 23.33 * n + again) for n in range(26) for again in (0.0, 0.2)]
+    for second in range(0, 580):
+        now = second + phase
+        held = [save for save in saves if save[0] <= now]
+        if held:
+            tracker.observe(held[-1][1], held[-1][2], START + now)
+        if second >= 50:
+            assert tracker.estimate(START + now) == Estimate(
+                PLAYING, pytest.approx(2950 + 1.5 * now, abs=0.5), pytest.approx(1.5, abs=0.02)), second
+    # A pause is still one: the same place some seconds later.
+    tracker.observe(held[-1][1], START + 581, START + 582)
+    assert tracker.estimate(START + 583).state == PAUSED
+
+
 def test_a_book_of_several_files_reports_a_little_past_the_marks():
     """A file that starts at 1234.17 s: Absorb's 0.2 s steps through it never land on a whole second."""
     reports = [(second, 5000.17 + 1.25 * second, START + second - 0.3) for second in range(0, 101, 20)]

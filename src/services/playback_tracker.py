@@ -29,6 +29,8 @@ _ON_LINE = 1.0
 _STILL = 0.3
 # When every report seems to arrive later than this (seconds), the player's clock is slow.
 _SLOW_UPLOAD = 1.0
+# The same place saved again this soon (seconds) is one report.
+_SAVED_TWICE = 1.0
 # How long to trust the estimate before a player's rhythm is known.
 _DEFAULT_PATIENCE = 25.0
 _MAX_PATIENCE = 240.0
@@ -132,7 +134,11 @@ class PlaybackTracker:
         # Our own write was stamped by our clock, not the player's.
         at = now - self._clock_offset if ours else self._sample_time(sampled_at, now, previous_look)
         report = _Report(position, at)
-        last, self._last = self._last, report
+        last = self._last
+        if not ours and last is not None and position == last.position and 0 <= at - last.at < _SAVED_TWICE:
+            # Absorb saves each regular report to BookOrbit twice, 0.2 s apart. That is no pause.
+            return False
+        self._last = report
         if ours or self.state == PLAYING and report.at - last.at > self._patience():
             self.state = WAITING
         if last is None:
